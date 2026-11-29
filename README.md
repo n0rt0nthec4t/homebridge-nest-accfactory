@@ -89,15 +89,21 @@ Unlike the Google (Nest) authentication method, this method does not require cap
 
 #### Obtaining your credentials
 
-A macOS sign-in helper is available to obtain the required authentication credentials.
+Use the macOS command-line sign-in helper to obtain your Google Home credentials.
 
 1. Follow the [macOS sign-in helper instructions](tools/macos-sign-in/README.md) to download and run the helper.
 2. Sign in using the Google account associated with your Google Home devices.
-3. Obtain the **Refresh Token** and associated **Device ID**.
+3. Copy the printed **Refresh Token** and associated **Device ID** for the account setup below.
 
 The sign-in helper runs independently of Homebridge. You do not need to run Homebridge on a Mac to use this authentication method. Homebridge can continue to run on a Raspberry Pi, Linux server or any other supported platform.
 
-Download the compiled helper from [GitHub Releases](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/releases/tag/mac-sign-in-v0.1.0). Choose **arm64** for Apple Silicon or **x64** for Intel. The download includes Node.js and does not require Xcode. The helper is not included in the npm plugin package.
+Download the **universal DMG** from [GitHub Releases](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/releases/tag/mac-sign-in-v0.1.0). Open the disk image, then run the following in Terminal:
+
+```sh
+"/Volumes/Nest Accfactory Sign-in/nest-sign-in"
+```
+
+Keep the disk image mounted until the command finishes. One download includes native binaries for both Apple Silicon and Intel Macs running **macOS 14 or later**. Neither Node.js nor Xcode is required. The helper is not included in the npm plugin package.
 
 #### Connecting your account
 

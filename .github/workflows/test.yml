@@ -2,7 +2,13 @@ name: Test
 
 on:
   pull_request:
+    paths-ignore:
+      - 'tools/**'
+      - '.github/workflows/macos-sign-in.yml'
   push:
+    paths-ignore:
+      - 'tools/**'
+      - '.github/workflows/macos-sign-in.yml'
     branches:
       - main
 

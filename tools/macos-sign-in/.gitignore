@@ -1,0 +1,5 @@
+build/
+release/
+**/xcuserdata/
+*.xcuserstate
+.DS_Store

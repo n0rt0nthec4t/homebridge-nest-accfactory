@@ -1,25 +1,21 @@
 name: Mac Sign-in Helper
 
-# Branch and manual runs build downloadable test artifacts. Only this tool's
-# version tags publish a release; npm and plugin release notes are not involved.
+# Source changes produce test artifacts. Only helper version tags publish signed,
+# notarized releases; plugin versions and npm publishing are independent.
 on:
   workflow_dispatch:
   push:
     branches: [main]
     tags: ['mac-sign-in-v*']
     paths:
-      - tools/macos-sign-in/**
-      - src/protobuf.js
-      - package.json
-      - package-lock.json
-      - .github/workflows/macos-sign-in.yml
+      - 'tools/macos-sign-in/**'
+      - '.github/workflows/macos-sign-in.yml'
+      - '.github/tests/macos-sign-in-release.test.cjs'
   pull_request:
     paths:
-      - tools/macos-sign-in/**
-      - src/protobuf.js
-      - package.json
-      - package-lock.json
-      - .github/workflows/macos-sign-in.yml
+      - 'tools/macos-sign-in/**'
+      - '.github/workflows/macos-sign-in.yml'
+      - '.github/tests/macos-sign-in-release.test.cjs'
 
 permissions:
   contents: read
@@ -28,107 +24,186 @@ concurrency:
   group: mac-sign-in-${{ github.ref }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build:
+  check:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x64
+        runner: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          architecture: ${{ matrix.arch }}
-          cache: npm
-      - run: npm ci
-      - name: Validate helper source and offline behaviour
+      - name: Validate helper source and offline behavior
         run: |
-          npx eslint 'tools/macos-sign-in/**/*.mjs' --max-warnings=0
-          npm run check --prefix tools/macos-sign-in
-      - name: Build and verify standalone download
+          bash -n tools/macos-sign-in/build.sh tools/macos-sign-in/test/*.sh
+          tools/macos-sign-in/build.sh --check
+          node --test .github/tests/macos-sign-in-release.test.cjs
+      - name: Build and check the universal test package
         env:
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: |
-          args=()
-          if [[ -n "$RELEASE_TAG" ]]; then
-            args+=(--tag "$RELEASE_TAG")
-          fi
-          node tools/macos-sign-in/build.mjs "${args[@]}"
+          MAC_SIGNING_IDENTITY: '-'
+          MAC_NOTARY_PROFILE: ''
+        run: tools/macos-sign-in/build.sh --out "$RUNNER_TEMP/sign-in-check"
+      # Keep the ARM runner's universal DMG only. Both runners build both slices
+      # and exercise their native architecture; these are not live Google tests.
       - uses: actions/upload-artifact@v4
+        if: matrix.runner == 'macos-15'
         with:
-          name: mac-sign-in-${{ matrix.arch }}
+          name: mac-sign-in-test-${{ github.sha }}
           path: |
-            tools/macos-sign-in/release/*.zip
-            tools/macos-sign-in/release/*.sha256
+            ${{ runner.temp }}/sign-in-check/*.dmg
+            ${{ runner.temp }}/sign-in-check/*.dmg.sha256
+            ${{ runner.temp }}/sign-in-check/*.metadata.json
+          retention-days: 7
           if-no-files-found: error
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mac-sign-in-v')
-    needs: build
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
+    needs: check
+    runs-on: macos-15
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - uses: actions/download-artifact@v5
-        with:
-          pattern: mac-sign-in-*
-          path: downloads
-          merge-multiple: true
-      - name: Validate release metadata and both architecture downloads
+      - name: Validate release version and notes
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          node tools/macos-sign-in/build.mjs --metadata --tag "$RELEASE_TAG" > helper-release.json
-          node <<'NODE'
-          const fs = require('node:fs');
-          const metadata = JSON.parse(fs.readFileSync('helper-release.json', 'utf8'));
-          const expected = ['arm64', 'x64'].flatMap((arch) => {
-            const name = 'Nest-Accfactory-Sign-In-' + metadata.version + '-macOS-' + arch + '.zip';
-            return [name, name + '.sha256'];
-          }).sort();
-          const files = fs.readdirSync('downloads').sort();
-          if (JSON.stringify(files) !== JSON.stringify(expected)) {
-            throw new Error('Release must contain exactly both downloads and their checksums');
-          }
-          const requirements = '\n\nRequires macOS 13.5 or later. Node.js is included; Xcode is not required.\n' +
-            'These builds are locally signed, not Developer ID signed or Apple notarized.\n' +
-            'Extract the entire ZIP and open Sign in.command. See README.txt in the download for setup and security-alert guidance.\n';
-          fs.writeFileSync('helper-release-notes.md', metadata.notes + requirements);
-          NODE
-          cd downloads
-          shasum -a 256 -c ./*.sha256
-      - name: Publish helper release assets
+          tools/macos-sign-in/build.sh --metadata --tag "$RELEASE_TAG" > "$RUNNER_TEMP/helper-release.json"
+          plutil -extract notes raw -o "$RUNNER_TEMP/helper-release-notes.md" "$RUNNER_TEMP/helper-release.json"
+      # Signing and notarization credentials are used only by the tag job, never
+      # by pull-request builds. All key material lives in the disposable runner.
+      - name: Configure signing and notarization
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          MAC_SIGNING_CERTIFICATE: ${{ secrets.MAC_SIGNING_CERTIFICATE }}
+          MAC_SIGNING_PASSWORD: ${{ secrets.MAC_SIGNING_PASSWORD }}
+          MAC_SIGNING_IDENTITY: ${{ secrets.MAC_SIGNING_IDENTITY }}
+          MAC_NOTARY_API_KEY: ${{ secrets.MAC_NOTARY_API_KEY }}
+          MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
+          MAC_NOTARY_ISSUER_ID: ${{ secrets.MAC_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for name in MAC_SIGNING_CERTIFICATE MAC_SIGNING_PASSWORD MAC_SIGNING_IDENTITY MAC_NOTARY_API_KEY MAC_NOTARY_KEY_ID MAC_NOTARY_ISSUER_ID; do
+            if [[ -z "${!name}" ]]; then
+              printf 'Missing helper release secret: %s\n' "$name" >&2
+              exit 1
+            fi
+          done
+          umask 077
+          certificate="$RUNNER_TEMP/helper-signing.p12"
+          api_key="$RUNNER_TEMP/helper-notary.p8"
+          keychain="$RUNNER_TEMP/helper-signing.keychain-db"
+          password=$(openssl rand -hex 32)
+          printf '%s' "$MAC_SIGNING_CERTIFICATE" | base64 --decode > "$certificate"
+          printf '%s' "$MAC_NOTARY_API_KEY" > "$api_key"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$MAC_SIGNING_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          xcrun notarytool store-credentials mac-sign-in --key "$api_key" \
+            --key-id "$MAC_NOTARY_KEY_ID" --issuer "$MAC_NOTARY_ISSUER_ID" --keychain "$keychain"
+          rm -f "$certificate" "$api_key"
+      - name: Build signed and notarized universal release
+        env:
+          MAC_SIGNING_IDENTITY: ${{ secrets.MAC_SIGNING_IDENTITY }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          # Refuse replacement of an existing release. The tag must already exist;
-          # this helper release must not become the plugin repository's Latest.
-          args=()
-          if [[ "$(node -p 'require("./helper-release.json").prerelease')" == true ]]; then
-            args+=(--prerelease)
+          tools/macos-sign-in/build.sh --tag "$RELEASE_TAG" \
+            --keychain "$RUNNER_TEMP/helper-signing.keychain-db" \
+            --notary-profile mac-sign-in --notary-keychain "$RUNNER_TEMP/helper-signing.keychain-db" \
+            --out "$RUNNER_TEMP/sign-in-release"
+      - name: Remove signing credentials
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/helper-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/helper-signing.keychain-db"
           fi
-          version=$(node -p 'require("./helper-release.json").version')
-          gh release create "$RELEASE_TAG" downloads/* \
-            --verify-tag --latest=false \
-            --title "Nest Accfactory Sign-in $version" \
-            --notes-file helper-release-notes.md "${args[@]}"
+          rm -f "$RUNNER_TEMP/helper-signing.p12" "$RUNNER_TEMP/helper-notary.p8"
+      - name: Publish helper release
+        uses: actions/github-script@v8
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const crypto = require('node:crypto');
+            const directory = process.env.RUNNER_TEMP;
+            const metadata = JSON.parse(fs.readFileSync(path.join(directory, 'helper-release.json'), 'utf8'));
+            const tag = process.env.RELEASE_TAG;
+            if (tag !== 'mac-sign-in-v' + metadata.version || typeof metadata.prerelease !== 'boolean') {
+              throw new Error('Release tag and helper metadata do not match');
+            }
+            const name = 'Nest-Accfactory-Sign-In-' + metadata.version + '-macOS-universal.dmg';
+            const data = fs.readFileSync(path.join(directory, 'sign-in-release', name));
+            const digest = 'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
+            const title = 'Nest Accfactory Sign-in ' + metadata.version;
+            await github.rest.git.getRef({ ...context.repo, ref: 'tags/' + tag });
+            const releases = await github.paginate(github.rest.repos.listReleases, { ...context.repo, per_page: 100 });
+
+            // An untagged draft is reusable only when its title names this exact
+            // helper version. Published versions and ambiguous drafts are immutable.
+            const candidates = releases.filter((release) => release.tag_name === tag ||
+              (release.draft === true && release.tag_name.startsWith('untagged-') && release.name === title));
+            if (candidates.length > 1 || candidates.some((release) => release.draft !== true)) {
+              throw new Error('Release already published or multiple matching drafts exist');
+            }
+            let release = candidates[0];
+            if (release === undefined) {
+              release = (await github.rest.repos.createRelease({ ...context.repo,
+                tag_name: tag, target_commitish: context.sha, name: title, draft: true,
+                prerelease: metadata.prerelease, make_latest: 'false' })).data;
+            }
+
+            // Upload and verify the replacement before deleting any draft assets.
+            // A failed upload leaves the existing download available for review.
+            let asset = release.assets.find((item) => item.name === name && item.digest === digest);
+            if (asset === undefined) {
+              asset = (await github.rest.repos.uploadReleaseAsset({ ...context.repo,
+                release_id: release.id, name: name + '.' + crypto.randomUUID() + '.pending', data,
+                headers: { 'content-type': 'application/x-apple-diskimage', 'content-length': data.length } })).data;
+            }
+            if (asset.state !== 'uploaded' || asset.size !== data.length || asset.digest !== digest) {
+              throw new Error('Uploaded DMG does not match the verified build');
+            }
+            release = (await github.rest.repos.getRelease({ ...context.repo, release_id: release.id })).data;
+            if (release.draft !== true) {
+              throw new Error('Release was published during upload; no assets will be replaced');
+            }
+            for (const existing of release.assets) {
+              if (existing.id !== asset.id) {
+                await github.rest.repos.deleteReleaseAsset({ ...context.repo, asset_id: existing.id });
+              }
+            }
+            if (asset.name !== name) {
+              await github.rest.repos.updateReleaseAsset({ ...context.repo, asset_id: asset.id, name });
+            }
+            release = (await github.rest.repos.getRelease({ ...context.repo, release_id: release.id })).data;
+            if (release.draft !== true || release.assets.length !== 1 ||
+              release.assets[0].name !== name || release.assets[0].digest !== digest) {
+              throw new Error('Draft must contain exactly the verified DMG before publication');
+            }
+
+            // Tag builds publish only after both architecture checks and notarization.
+            // Keep this independent release out of the plugin repository's Latest slot.
+            const body = metadata.notes + '\n\n' + [
+              'Requires macOS 14 or later on Apple Silicon or Intel. No Node.js or Xcode is required.',
+              'Download and open the DMG, then run this command in Terminal:',
+              '```sh\n"/Volumes/Nest Accfactory Sign-in/nest-sign-in"\n```',
+              'Keep the disk image mounted until the command finishes. Copy the printed Refresh token and Device ID into Google Home account setup in Homebridge.',
+              'The DMG is Developer ID-signed, Apple-notarized and stapled. SHA-256: `' + digest.slice(7) + '`.'
+            ].join('\n\n');
+            await github.rest.repos.updateRelease({ ...context.repo, release_id: release.id,
+              tag_name: tag, name: title, body, draft: false,
+              prerelease: metadata.prerelease, make_latest: 'false' });
+            core.notice('Published helper DMG for ' + tag);

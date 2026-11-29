@@ -1,0 +1,10 @@
+{
+  "indentation": {
+    "spaces": 4
+  },
+  "lineLength": 120,
+  "maximumBlankLines": 2,
+  "rules": {
+    "OrderedImports": false
+  }
+}
