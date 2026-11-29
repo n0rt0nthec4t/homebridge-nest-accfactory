@@ -25,7 +25,7 @@
 // - Data helpers return undefined for invalid inputs where appropriate
 // - UDP allocation rejects socket failures; owners release reservations on teardown
 //
-// Code version 2026.11.26
+// Code version 2026.11.28
 // Mark Hulskamp
 'use strict';
 
@@ -388,14 +388,7 @@ function isNumeric(input, { type = 'number', min = -Infinity, max = Infinity } =
 
 // Composite keys belong to the combined cache, never to a cloud request.
 // JSON preserves account/source/native-ID boundaries even when values contain separators.
-/**
- * Identify a resource in the shared cache without changing its native cloud ID.
- * @param {string} connection Account identity.
- * @param {string} source Data-source identity.
- * @param {string} resourceId Native resource ID.
- * @param {'DEVICE'|'STRUCTURE'} [kind='DEVICE'] Resource kind.
- * @returns {string} Account- and source-scoped cache key.
- */
+// Identify a resource in the shared cache without changing its native cloud ID.
 function getResourceKey(connection, source, resourceId, kind = 'DEVICE') {
   return kind + '_' + JSON.stringify([connection, source, resourceId]);
 }

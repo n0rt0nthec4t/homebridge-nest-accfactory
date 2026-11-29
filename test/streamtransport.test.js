@@ -242,7 +242,7 @@ test('transport initializes diagnostic counters and contains failing consumer ca
     transport[hook] = async () => {
       throw new Error('Fixture transport failure');
     };
-    await transport[method]();
+    assert.equal(await transport[method](), method === 'open' ? false : undefined);
   }
   assert.equal(logs.length, 6);
 });

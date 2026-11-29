@@ -1431,6 +1431,7 @@ test('HomeGraph starts push after discovery and uses the same account transport 
 test('production Google Home accounts start their own receiver without registration callbacks', async (context) => {
   let flow = setup(context, { storagePath: '/fixture/private-storage' });
   flow.session.account.type = ACCOUNT_TYPE.GOOGLE_HOME;
+  flow.session.account.useHomeGraph = true;
   await flow.client.connect();
   assert.equal(flow.pushes.length, 1);
   assert.equal(flow.pushes[0].options.register, undefined);
@@ -2907,5 +2908,15 @@ for (let ready of [false, true]) {
     context.mock.timers.tick(1);
     await flushPush();
     assert.equal(transport.command.mock.callCount(), 4, 'the next failure continues the twenty-second backoff');
+  });
+}
+
+for (let useHomeGraph of [undefined, false]) {
+  test('Nest-scoped Google Home accounts do not register a HomeGraph push receiver: ' + String(useHomeGraph), async (context) => {
+    let flow = setup(context, { storagePath: '/fixture/private-storage' });
+    flow.session.account.type = ACCOUNT_TYPE.GOOGLE_HOME;
+    flow.session.account.useHomeGraph = useHomeGraph;
+    await flow.client.connect();
+    assert.equal(flow.pushes.length, 0);
   });
 }

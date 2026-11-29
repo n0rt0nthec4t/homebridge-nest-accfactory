@@ -14,7 +14,7 @@
 // onData({ source, changes, isCurrent }) must accept the cache update before it is
 // committed; System handles accessory delivery separately. poll:false disables polling.
 //
-// Code version 2026.11.28
+// Code version 2026.11.29
 // Mark Hulskamp
 
 // Define node.js modules
@@ -569,14 +569,15 @@ export default class HomeGraphAPI {
     }
   }
 
-  // Start for Google Home accounts or an owner-supplied receiver. Reconfigure
+  // Start for HomeGraph-enabled accounts or an owner-supplied receiver. Reconfigure
   // for discovery or token changes; the receiver owns startup and reconnect retries.
   async #syncPush(connection) {
     if (
       this.#connection !== connection ||
       connection.ready !== true ||
       this.#token() === undefined ||
-      (this.#options.session?.account?.type !== ACCOUNT_TYPE.GOOGLE_HOME && typeof this.#options.registerPush !== 'function')
+      ((this.#options.session?.account?.type !== ACCOUNT_TYPE.GOOGLE_HOME || this.#options.session?.account?.useHomeGraph !== true) &&
+        typeof this.#options.registerPush !== 'function')
     ) {
       return;
     }

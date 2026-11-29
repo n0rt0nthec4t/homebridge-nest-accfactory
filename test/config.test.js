@@ -458,3 +458,15 @@ test('configuration normalises recognised account types without changing credent
   assert.equal(config.accounts[0].cookie, 'fixture-cookie');
   assert.equal(config.accounts[1].access_token, 'fixture-token');
 });
+
+test('configuration preserves the Google Home backend opt-in without enabling it by default', (t) => {
+  t.mock.method(child_process, 'spawnSync', () => ({ error: new Error('No test FFmpeg') }));
+  let accounts = [undefined, false, true].map((useHomeGraph, index) => ({
+    name: 'Home ' + index,
+    type: ACCOUNT_TYPE.GOOGLE_HOME,
+    refreshToken: 'fabricated-refresh',
+    ...(useHomeGraph === undefined ? {} : { useHomeGraph }),
+  }));
+  let result = processConfig({ accounts: structuredClone(accounts) }, { warn() {}, info() {}, debug() {} }, {});
+  assert.deepEqual(result.accounts, accounts);
+});

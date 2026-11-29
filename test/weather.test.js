@@ -255,8 +255,9 @@ for (let readings of [
     weather.onAdd();
     assert.equal(weather.temperatureService, cachedTemperature);
     assert.equal(weather.humidityService, cachedHumidity);
-    assert.equal(services.has('pressure'), false);
-    assert.equal(services.has('history'), false);
+    assert.equal(weather.airPressureService, services.get('pressure'));
+    assert.equal(services.has('pressure'), true);
+    assert.equal(services.has('history'), true);
     assert.deepEqual([...cachedTemperature.characteristics], readings.forecast === 'Fine' ? optional : []);
   });
 }

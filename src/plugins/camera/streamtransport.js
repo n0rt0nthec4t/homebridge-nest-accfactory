@@ -35,7 +35,7 @@
 // Lifecycle states:
 // - CONNECTING, CONNECTED, READY, RECONNECTING, CLOSING and CLOSED
 //
-// Code version 2026.11.23
+// Code version 2026.11.29
 // Mark Hulskamp
 'use strict';
 
@@ -210,6 +210,9 @@ export default class StreamTransport {
       return await this.doOpen(options);
     } catch (error) {
       this?.log?.debug?.('Stream transport open failed for uuid "%s": %s', this.uuid, error?.message || String(error));
+      // Keep transport-owned reconnect calls rejection-safe while allowing the
+      // source owner to distinguish a failed acquisition from an accepted open.
+      return false;
     }
   }
 

@@ -32,7 +32,7 @@
 // - Protocol signalling, packet reordering and frame assembly remain in the source
 // - FFmpeg owns command construction and the bounded MP4 fragment reader
 //
-// Code version 2026.11.26
+// Code version 2026.11.29
 // Mark Hulskamp
 'use strict';
 
@@ -596,7 +596,28 @@ export default class Streamer {
 
     // Ensure retained timeline exists and start/connect source if needed.
     this.#timeline ??= new MediaTimeline(0, STREAMER_INITIAL_BUFFER_CAPACITY, STREAMER_MAX_BUFFER_CAPACITY);
-    await this.#doConnect(options);
+    let connecting = this.#doConnect(options);
+    if (type === Streamer.STREAM_TYPE.LIVE && waitForReady > 0) {
+      // HomeKit waits for local output setup, not the entire cloud negotiation.
+      // Include source acquisition in the readiness budget so a cold camera
+      // cannot hold its START handler open beyond that budget.
+      let timer;
+      try {
+        await Promise.race([connecting, new Promise((resolve) => (timer = setTimeout(resolve, waitForReady)))]);
+      } finally {
+        clearTimeout(timer);
+      }
+
+      // A timed-out wait does not cancel the shared source. Report a later
+      // failure through this output's owner; a stopped or replaced session must
+      // never lose its replacement to the old connection's rejection.
+      connecting
+        .catch((error) => this.#stopOutput(sessionID, type, output, error))
+        .catch((error) => this.log?.error?.('Live source cleanup failed: %s', String(error)));
+    } else {
+      // Recording retains acquisition errors and decoder-safe prebuffer setup.
+      await connecting;
+    }
     timeline = this.#timeline;
 
     if (timeline instanceof MediaTimeline !== true || this.#outputs.get(sessionID) !== output) {
@@ -936,7 +957,17 @@ export default class Streamer {
       }
 
       if (typeof this.#transport?.open === 'function') {
-        await this.#transport.open(this.#connectOptions);
+        let opened = await this.#transport.open(this.#connectOptions);
+        // Transports contain their own exceptions and can reject an offer by
+        // closing normally. Neither result is a successful source acquisition.
+        if (
+          this.hasActiveStreams() === true &&
+          this.online === true &&
+          this.videoEnabled === true &&
+          (opened === false || this.#transport.closed === true)
+        ) {
+          throw new Error('Camera source connection failed');
+        }
       }
     });
   }

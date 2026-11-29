@@ -25,7 +25,7 @@
 // - connect() starts ingestion without a consumer; onData optionally reports committed changes
 // - Google Home Foyer media signalling belongs to the WebRTC camera transport
 //
-// Code version 2026.11.27
+// Code version 2026.11.29
 // Mark Hulskamp
 
 // Define node.js modules
@@ -166,7 +166,7 @@ export default class GoogleProtobufAPI {
             type.fullName.startsWith('.nest.trait.product.camera') === false &&
             type.fullName.startsWith('.nest.trait.product.doorbell') === false &&
             (type.fullName.startsWith('.nest.trait') === true || type.fullName.startsWith('.weave.') === true)) ||
-          (account.type === ACCOUNT_TYPE.GOOGLE &&
+          ([ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.GOOGLE_HOME].includes(account.type) === true &&
             (type.fullName.startsWith('.nest.trait') === true ||
               type.fullName.startsWith('.weave.') === true ||
               type.fullName.startsWith('.google.trait.product.camera') === true))
@@ -1326,6 +1326,10 @@ export default class GoogleProtobufAPI {
   }
 
   async #getCameraEvents(resourceId) {
+    // Keep both bounds and their seconds/nanoseconds components on one clock
+    // sample, including when a query starts at a seconds rollover.
+    let queryEnd = Date.now();
+    let queryStart = queryEnd - 15000;
     let grpcResult = await this.#observation?.transport.command(
       'nestlabs.gateway.v1.',
       'ResourceApi',
@@ -1343,12 +1347,12 @@ export default class GoogleProtobufAPI {
               value: {
                 // We want camera history from up to 15 seconds ago until now
                 queryStartTime: {
-                  seconds: Math.floor((Date.now() - 15000) / 1000),
-                  nanos: ((Date.now() - 15000) % 1000) * 1e6,
+                  seconds: Math.floor(queryStart / 1000),
+                  nanos: (queryStart % 1000) * 1e6,
                 },
                 queryEndTime: {
-                  seconds: Math.floor(Date.now() / 1000),
-                  nanos: (Date.now() % 1000) * 1e6,
+                  seconds: Math.floor(queryEnd / 1000),
+                  nanos: (queryEnd % 1000) * 1e6,
                 },
               },
             },
@@ -1368,28 +1372,45 @@ export default class GoogleProtobufAPI {
 
     // Only continue if gRPC reports the camera history request completed successfully
     if (commandResponse?.traitOperations?.[0]?.progress === 'COMPLETE') {
+      const milliseconds = (timestamp) => {
+        // Proto3 omits zero nanos. Missing/invalid seconds cannot identify an
+        // episode; never substitute its advancing end as a new motion start.
+        return isNumeric(timestamp?.seconds, { type: 'integer', min: 0, max: 253402300799 }) === true &&
+          isNumeric(timestamp?.nanos ?? 0, { type: 'integer', min: 0, max: 999999999 }) === true
+          ? Number(timestamp.seconds) * 1000 + Number(timestamp.nanos ?? 0) / 1e6
+          : undefined;
+      };
       let events =
         Array.isArray(commandResponse?.traitOperations?.[0]?.event?.event?.cameraEventWindow?.cameraEvent) === true
           ? commandResponse.traitOperations[0].event.event.cameraEventWindow.cameraEvent
-              .map((event) => ({
-                playback_time: parseInt(event.startTime.seconds) * 1000 + parseInt(event.startTime.nanos) / 1000000,
-                start_time: parseInt(event.startTime.seconds) * 1000 + parseInt(event.startTime.nanos) / 1000000,
-                end_time: parseInt(event.endTime.seconds) * 1000 + parseInt(event.endTime.nanos) / 1000000,
-                id: event.eventId,
-                zone_ids:
-                  Array.isArray(event.activityZone) === true
-                    ? event.activityZone.map((zone) => (zone?.zoneIndex !== undefined ? zone.zoneIndex : zone.internalIndex))
-                    : [],
-                types:
-                  Array.isArray(event.eventType) === true
-                    ? event.eventType
-                        .map((type) => {
-                          // Match Nest REST event names and automatically support future protobuf enum additions.
-                          return type.startsWith('EVENT_') === true ? type.slice(6).toLowerCase().replaceAll('_', '-') : '';
-                        })
-                        .filter(Boolean)
-                    : [],
-              }))
+              .map((event) => {
+                let start = milliseconds(event.startTime);
+                if (start === undefined || start <= 0) {
+                  return;
+                }
+                return {
+                  playback_time: start,
+                  start_time: start,
+                  // Ongoing events may not have an end yet. Keep the stable start
+                  // and let later history responses advance the same episode.
+                  end_time: Math.max(start, milliseconds(event.endTime) ?? start),
+                  id: event.eventId,
+                  zone_ids:
+                    Array.isArray(event.activityZone) === true
+                      ? event.activityZone.map((zone) => (zone?.zoneIndex !== undefined ? zone.zoneIndex : zone.internalIndex))
+                      : [],
+                  types:
+                    Array.isArray(event.eventType) === true
+                      ? event.eventType
+                          .map((type) => {
+                            // Match Nest REST event names and automatically support future protobuf enum additions.
+                            return type.startsWith('EVENT_') === true ? type.slice(6).toLowerCase().replaceAll('_', '-') : '';
+                          })
+                          .filter(Boolean)
+                      : [],
+                };
+              })
+              .filter((event) => event !== undefined)
               .sort((a, b) => b.start_time - a.start_time)
           : [];
 

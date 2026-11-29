@@ -8,6 +8,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.6] - 2026-11-29
+
+### Changed
+
+- Reduced the default camera motion cooldown from 60 to 30 seconds. Explicit per-device settings are preserved.
+- Updated Werift to `0.29.1`.
+- Made protobuf the default connection for Google Home accounts, using Nest-scoped OAuth and Nest JWT authentication. HomeGraph remains available as an account-level opt-in.
+- Updated the macOS sign-in helper to a universal command-line tool for Apple Silicon and Intel Macs, using system-browser sign-in to obtain a refresh token and device ID. See the separately versioned [helper changelog](tools/macos-sign-in/CHANGELOG.md).
+- Separated macOS helper builds, signing, notarization and GitHub Releases from npm plugin publishing.
+
+### Fixed
+
+- Fixed protobuf camera event timestamps when nanoseconds or an ongoing event’s end time are omitted. Added debug timing for accepted motion events and continuations.
+- Fixed slow HomeKit responses when starting camera streams. Delayed connection failures now stop only the affected session.
+- Restored Eve weather history and configured elevation.
+
 ## [1.0.0-beta.5] - 2026-11-28
 
 ### Testing
@@ -1452,7 +1468,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.5...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.6...HEAD
+[1.0.0-beta.6]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.5...v1.0.0-beta.6
 [1.0.0-beta.5]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.4...v1.0.0-beta.5
 [1.0.0-beta.4]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.3...v1.0.0-beta.4
 [1.0.0-beta.3]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.2...v1.0.0-beta.3

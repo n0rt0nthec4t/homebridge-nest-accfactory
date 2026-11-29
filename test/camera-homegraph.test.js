@@ -187,6 +187,7 @@ for (let changed of [
     raw.STRUCTURE_HOME = { value: {} };
     let result = map(raw, changed === undefined ? undefined : new Map([[changed, {}]]));
     assert.equal(result.full, true);
+    assert.equal(result.data.motionCooldown, 30);
     assert.equal(result.data.nest_google_device_uuid, getResourceKey('account', 'HomeGraph', 'camera'));
   });
 }

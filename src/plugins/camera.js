@@ -91,7 +91,7 @@ const PREBUFFER_LENGTH = 4000;
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.11.26'; // Code version
+  static VERSION = '2026.11.29'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -524,6 +524,16 @@ export default class NestCamera extends HomeKitDevice {
             continue;
           }
           this.#lastMotionEvent = { start, end };
+
+          // Log only accepted events/continuations, not every replayed history
+          // poll. Epoch milliseconds distinguish detection time from poll delay.
+          if (typeof this.log?.debug === 'function') {
+            let received = Date.now();
+            this.log.debug(
+              'Motion event timing for "%s": start=%s end=%s received=%s startAgeMs=%s continuation=%s',
+              deviceData.description, start, end, received, received - start, this.#motionCooldownActive,
+            );
+          }
 
           // Only set motion to true on first detection
           if (this.#motionCooldownActive === false) {
@@ -1847,7 +1857,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         tempDevice.eveHistory =
           deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config.options?.eveHistory === true;
         tempDevice.doorbellCooldown = parseDurationToSeconds(deviceOptions?.doorbellCooldown, { defaultValue: 60, min: 0, max: 300 });
-        tempDevice.motionCooldown = parseDurationToSeconds(deviceOptions?.motionCooldown, { defaultValue: 60, min: 0, max: 300 });
+        tempDevice.motionCooldown = parseDurationToSeconds(deviceOptions?.motionCooldown, { defaultValue: 30, min: 0, max: 300 });
         tempDevice.ffmpeg = {
           binary: config.options.ffmpeg.binary,
           valid: config.options.ffmpeg.valid === true,

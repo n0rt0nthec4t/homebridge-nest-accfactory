@@ -937,6 +937,7 @@ test('Google Home remains an inactive account login type', (context) => {
 
 const homeAccount = {
   name: 'Home fixture',
+  useHomeGraph: true,
   type: ACCOUNT_TYPE.GOOGLE_HOME,
   refreshToken: 'fixture-sso-secret',
   deviceId: '11111111-2222-3333-4444-555555555555',
@@ -1046,7 +1047,7 @@ test('Google Home isolated connection check uses the SSO flow without scheduling
 });
 
 test('Google Home generates an account-local device ID when omitted and reuses it for renewal', async (context) => {
-  let configured = { name: 'Generated ID', type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture-sso-secret' };
+  let configured = { name: 'Generated ID', type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture-sso-secret', useHomeGraph: true };
   let { connection } = setup(context, [configured]);
   let id = connection.deviceId;
   assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
@@ -1064,7 +1065,7 @@ test('Google Home generates an account-local device ID when omitted and reuses i
 });
 
 test('Google Home isolated connection check accepts refresh token without device ID', async (context) => {
-  let configured = { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture-sso-secret' };
+  let configured = { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture-sso-secret', useHomeGraph: true };
   let request = context.mock.method(network, 'request', async () => response({ token: 'fixture-oauth', expiresIn: 3600 }));
   assert.equal(await AccountSession.testConnection(configured), 'success');
   assert.match(
@@ -1096,3 +1097,175 @@ for (let denial of ['http', 'json']) {
     assert.equal(scopes[1].includes('https://www.googleapis.com/auth/notifications'), false);
   });
 }
+
+for (let useHomeGraph of [undefined, false, 'true']) {
+  test('Google Home defaults to Nest scope and protobuf Observe: ' + String(useHomeGraph), async (context) => {
+    let { manager, uuid, connection } = setup(context, [{ ...homeAccount, useHomeGraph }]);
+    let graph = context.mock.method(connection.homegraphAPI, 'connect', async () => true);
+    let requests = context.mock.method(network, 'request', async (_method, url) =>
+      response(url.endsWith('/issue_jwt') === true ? { jwt: 'fixture-nest-jwt' } : { token: 'fixture-nest-oauth', expiresIn: 7200 }),
+    );
+    let count = grpcRuntime.observations.length;
+    await startAndAuthenticate(manager, uuid);
+    assert.equal(graph.mock.callCount(), 0);
+    assert.equal(requests.mock.callCount(), 2, 'Observe auth must not create a Nest website session');
+    let form = new URLSearchParams(requests.mock.calls[0].arguments[3].toString());
+    let scopes = form.get('scope').split(' ');
+    assert.equal(scopes.includes('https://www.googleapis.com/auth/nest-account'), true);
+    assert.equal(scopes.includes('https://www.googleapis.com/auth/homegraph'), false);
+    assert.equal(scopes.includes('https://www.googleapis.com/auth/notifications'), false);
+    let [, url, options, body] = requests.mock.calls[1].arguments;
+    assert.equal(url, 'https://nestauthproxyservice-pa.googleapis.com/v1/issue_jwt');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.headers.Authorization, 'Bearer fixture-nest-oauth');
+    assert.equal(body.google_oauth_access_token, 'fixture-nest-oauth');
+    assert.equal(body.expire_after, '3600s');
+    assert.equal(transportFor(connection).options.getAuthHeader(), 'Basic fixture-nest-jwt');
+    assert.equal(connection.oauth2, 'fixture-nest-oauth');
+    assert.deepEqual(connection.cameraAuth, {
+      key: 'Authorization',
+      value: 'Basic ',
+      token: 'fixture-nest-jwt',
+      oauth2: 'fixture-nest-oauth',
+      fieldTest: false,
+    });
+    assert.equal(connection.refreshDelay, 3300000, 'renew before either credential expires');
+    assert.equal(grpcRuntime.observations.length, count + 1);
+    let traits = grpcRuntime.observations.at(-1)[3].traitTypeParams;
+    assert.equal(
+      traits.some((entry) => entry.traitType.startsWith('google.trait.product.camera')),
+      true,
+    );
+    assert.equal(
+      traits.some((entry) => entry.traitType.startsWith('nest.trait')),
+      true,
+    );
+  });
+}
+
+for (let fieldTest of [false, true]) {
+  test('SSO Nest JWT renewal replaces Observe and retains account-local credentials: ' + fieldTest, async (context) => {
+    let { manager, uuid, connection } = setup(context, [{ ...homeAccount, useHomeGraph: false, fieldTest }]);
+    let version = 1;
+    let requests = context.mock.method(network, 'request', async (_method, url) =>
+      response(
+        url.endsWith('/issue_jwt') === true ? { jwt: 'fixture-jwt-' + version } : { token: 'fixture-oauth-' + version, expiresIn: 1800 },
+      ),
+    );
+    await startAndAuthenticate(manager, uuid);
+    let original = transportFor(connection);
+    assert.equal(connection.refreshDelay, 1500000);
+    version++;
+    await startAndAuthenticate(manager, uuid);
+    assert.equal(original.released, true);
+    assert.equal(transportFor(connection).options.getAuthHeader(), 'Basic fixture-jwt-2');
+    assert.equal(connection.cameraAuth.oauth2, 'fixture-oauth-2');
+    assert.equal(connection.cameraAuth.fieldTest, fieldTest);
+    for (let call of requests.mock.calls.filter((entry) => entry.arguments[1].endsWith('/issue_jwt'))) {
+      assert.equal(call.arguments[2].headers.Origin, fieldTest === true ? 'https://home.ft.nest.com' : 'https://home.nest.com');
+    }
+    let ids = requests.mock.calls
+      .filter((entry) => entry.arguments[1].endsWith('/issuetoken'))
+      .map((entry) => new URLSearchParams(entry.arguments[3].toString()).get('device_id'));
+    assert.deepEqual(ids, [homeAccount.deviceId, homeAccount.deviceId]);
+    let replacement = transportFor(connection);
+    manager.shutdown();
+    assert.equal(replacement.released, true);
+    assert.equal(replacement.options.getAuthHeader(), '');
+  });
+}
+
+for (let expiresIn of [undefined, 'invalid', 0, 60]) {
+  test('SSO Nest JWT refresh bounds invalid or short OAuth expiry: ' + String(expiresIn), async (context) => {
+    let { connection } = setup(context, [{ ...homeAccount, useHomeGraph: false }]);
+    context.mock.method(network, 'request', async (_method, url) =>
+      response(url.endsWith('/issue_jwt') === true ? { jwt: 'fixture-jwt' } : { token: 'fixture-oauth', expiresIn }),
+    );
+    assert.equal(await connection.session.connect(), true);
+    assert.equal(connection.refreshDelay, expiresIn === 60 ? 60000 : 3300000);
+  });
+}
+
+for (let failure of [{}, { jwt: 1 }, { jwt: ' ' }, { jwt: 'fake\r\nheader' }, new Error('fixture-secret-error')]) {
+  test('SSO Nest JWT failures remain private and do not fall back to HomeGraph: ' + JSON.stringify(failure), async (context) => {
+    let logs = [];
+    let { connection } = setup(context, [{ ...homeAccount, useHomeGraph: false }], {
+      log: { debug: (...args) => logs.push(args), error() {} },
+    });
+    let request = context.mock.method(network, 'request', async (_method, url) => {
+      if (url.endsWith('/issue_jwt') === true) {
+        if (failure instanceof Error) {
+          throw failure;
+        }
+        return response(failure);
+      }
+      return response({ token: 'fixture-secret-oauth', expiresIn: 3600 });
+    });
+    assert.equal(await connection.session.connect(), false);
+    assert.equal(request.mock.callCount(), 2);
+    assert.equal(connection.token, undefined);
+    assert.equal(JSON.stringify(logs).includes('fixture-secret'), false);
+    assert.equal(connection.allowRetry, true);
+  });
+}
+
+test('SSO Nest JWT shutdown ignores a late exchange response', async (context) => {
+  let { manager, connection } = setup(context, [{ ...homeAccount, useHomeGraph: false }]);
+  let pending = Promise.withResolvers();
+  context.mock.method(network, 'request', async (_method, url) =>
+    url.endsWith('/issue_jwt') === true ? pending.promise : response({ token: 'fixture-oauth', expiresIn: 3600 }),
+  );
+  let login = connection.session.connect();
+  await setImmediate();
+  manager.shutdown();
+  pending.resolve(response({ jwt: 'late-fixture-jwt' }));
+  assert.equal(await login, false);
+  assert.equal(connection.authorised, false);
+  assert.equal(connection.token, undefined);
+  assert.equal(connection.oauth2, undefined);
+});
+
+test('Google Home isolated default connection check performs Nest JWT exchange without website login', async (context) => {
+  let request = context.mock.method(network, 'request', async (_method, url) =>
+    response(url.endsWith('/issue_jwt') === true ? { jwt: 'fixture-jwt' } : { token: 'fixture-oauth' }),
+  );
+  assert.equal(await AccountSession.testConnection({ ...homeAccount, useHomeGraph: undefined }), 'success');
+  assert.equal(request.mock.callCount(), 2);
+  assert.equal(new URLSearchParams(request.mock.calls[0].arguments[3].toString()).get('scope').includes('/homegraph'), false);
+});
+
+for (let status of [403, 503]) {
+  test('SSO Nest JWT HTTP failures preserve retry classification: ' + status, async (context) => {
+    let { connection } = setup(context, [{ ...homeAccount, useHomeGraph: false }]);
+    context.mock.method(network, 'request', async (_method, url) => {
+      if (url.endsWith('/issue_jwt') === true) {
+        throw Object.assign(new Error('fabricated-private-response'), { status });
+      }
+      return response({ token: 'fabricated-oauth' });
+    });
+    assert.equal(await connection.session.connect(), false);
+    assert.equal(connection.allowRetry, status !== 403);
+  });
+}
+
+test('concurrent Google Home accounts keep Nest JWT and HomeGraph credentials separate', async (context) => {
+  let { manager } = setup(context, [
+    { ...homeAccount, name: 'Nest scope', useHomeGraph: false },
+    { ...homeAccount, name: 'HomeGraph scope', refreshToken: 'other-fixture-refresh', useHomeGraph: true },
+  ]);
+  let [nest, graph] = [...manager.entries()].map(([, value]) => value);
+  context.mock.method(network, 'request', async (_method, url, options) => {
+    if (url.endsWith('/issue_jwt') === true) {
+      assert.equal(options.headers.Authorization, 'Bearer fixture-nest-oauth');
+      return response({ jwt: 'fixture-nest-jwt' });
+    }
+    return response({
+      token: options.headers.Authorization === 'Bearer other-fixture-refresh' ? 'fixture-graph-oauth' : 'fixture-nest-oauth',
+    });
+  });
+  assert.deepEqual(await Promise.all([nest.session.connect(), graph.session.connect()]), [true, true]);
+  assert.equal(nest.token, 'fixture-nest-jwt');
+  assert.equal(nest.oauth2, 'fixture-nest-oauth');
+  assert.equal(graph.token, 'fixture-graph-oauth');
+  assert.deepEqual(graph.cameraAuth, { oauth2: 'fixture-graph-oauth', fieldTest: false });
+});

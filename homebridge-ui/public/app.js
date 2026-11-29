@@ -17,7 +17,7 @@
 // - The guided connection controller stages accounts through this host's draft facade
 // - Homebridge owns configuration persistence and the surrounding settings dialog
 //
-// Code version 2026.11.28
+// Code version 2026.11.29
 // Mark Hulskamp
 
 // Define our modules
@@ -159,6 +159,7 @@ export async function startSettings(homebridge, document) {
       account?.access_token,
       account?.refreshToken,
       account?.deviceId,
+      account?.useHomeGraph === true,
       account?.fieldTest === true,
     ]);
 
@@ -627,7 +628,7 @@ export async function startSettings(homebridge, document) {
       const result = await homebridge.request('/accounts/test', {
         type: account.type,
         ...(account.type === ACCOUNT_TYPE.GOOGLE_HOME
-          ? { refreshToken: account.refreshToken, deviceId: account.deviceId }
+          ? { refreshToken: account.refreshToken, deviceId: account.deviceId, useHomeGraph: account.useHomeGraph === true }
           : account.type === ACCOUNT_TYPE.GOOGLE
             ? { issueToken: account.issueToken, cookie: account.cookie }
             : { access_token: account.access_token }),

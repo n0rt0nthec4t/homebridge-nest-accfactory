@@ -135,6 +135,6 @@ CI is configured to run checks with Node.js 22.13.0, 24 and 26 against Homebridg
 
 ## Release notes
 
-Record meaningful alpha and beta changes under the current version in `PRERELEASE_NOTES.md`. Entries describe that pre-release only and are not cumulative.
+Record meaningful alpha and beta changes under the current version in `PRERELEASE_NOTES.md`. Entries describe that pre-release only and are not cumulative. Once that version is published, record subsequent work under `[Unreleased]` until the next pre-release version is assigned during release preparation.
 
 For a final release, consolidate meaningful outcomes into `CHANGELOG.md`. Shared modules may maintain their own code-date changelogs. Update existing source code-date metadata when changing those files, without changing unrelated package or release versions.

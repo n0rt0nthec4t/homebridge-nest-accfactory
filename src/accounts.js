@@ -3,7 +3,7 @@
 //
 // Registers configured accounts, each with one shared AccountSession and a
 // Google protobuf API client and a HomeGraph client. Account type selects the login
-// flow and primary source; both API clients remain available.
+// flow; Google Home accounts opt into HomeGraph as their primary source.
 //
 // Responsibilities:
 // - Assign runtime account identities and create their sessions and API clients
@@ -17,7 +17,7 @@
 // - Each client owns its source cache; System owns the combined view and HomeKit devices
 // - Notification acknowledgement confirms System received a batch, independently of HomeKit delivery
 //
-// Code version 2026.11.26
+// Code version 2026.11.29
 // Mark Hulskamp
 'use strict';
 
@@ -81,7 +81,7 @@ export default class Accounts {
           type,
           fieldTest: account.fieldTest === true,
           ...Object.fromEntries(fields.map((field) => [field, account[field].trim()])),
-          ...(type === ACCOUNT_TYPE.GOOGLE_HOME ? { deviceId: account.deviceId } : {}),
+          ...(type === ACCOUNT_TYPE.GOOGLE_HOME ? { deviceId: account.deviceId, useHomeGraph: account.useHomeGraph === true } : {}),
         },
         {
           uuid,
@@ -147,7 +147,9 @@ export default class Accounts {
     }
 
     if (account.allowRetry !== false) {
-      for (let api of [account.type === ACCOUNT_TYPE.GOOGLE_HOME ? account.homegraphAPI : account.googleProtobufAPI]) {
+      for (let api of [
+        account.type === ACCOUNT_TYPE.GOOGLE_HOME && account.useHomeGraph === true ? account.homegraphAPI : account.googleProtobufAPI,
+      ]) {
         api.connect().catch((error) => {
           // Authentication already reports account failures. Log API startup failures separately.
           if (account.authorised === true) {

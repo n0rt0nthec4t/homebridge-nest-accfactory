@@ -15,7 +15,7 @@
 // - The settings host owns the surrounding draft and final Save/Cancel actions
 // - The UI server owns network requests and temporary API clients
 //
-// Code version 2026.11.28
+// Code version 2026.11.29
 // Mark Hulskamp
 
 // Define our modules
@@ -30,6 +30,7 @@ export async function startSetup(homebridge, document) {
   let generation = 0;
   let pending;
   let target;
+  let useHomeGraph = false;
   let busy = false;
   let allowedTypes = [ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST];
 
@@ -84,6 +85,7 @@ export async function startSetup(homebridge, document) {
           : 'Update sign-in details for “' + selected.name + '”.';
       element('account-name').value = selected?.name ?? (type === ACCOUNT_TYPE.GOOGLE_HOME ? 'Google Home' : 'Google');
       element('field-test').checked = selected?.fieldTest === true;
+      useHomeGraph = selected?.useHomeGraph === true;
       // The section owns the available account types; reconnect retains the
       // selected account's type and never turns it into another data source.
       allowedTypes =
@@ -184,7 +186,12 @@ export async function startSetup(homebridge, document) {
     element('account-type').disabled = true;
     status('Checking account connection…');
     try {
-      const payload = { type, ...credentials, fieldTest: element('field-test').checked === true };
+      const payload = {
+        type,
+        ...credentials,
+        fieldTest: element('field-test').checked === true,
+        ...(type === ACCOUNT_TYPE.GOOGLE_HOME ? { useHomeGraph } : {}),
+      };
       const result = await homebridge.request('/accounts/test', payload);
 
       if (current !== generation) {

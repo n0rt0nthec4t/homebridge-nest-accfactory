@@ -73,13 +73,12 @@ export default class NestWeather extends HomeKitDevice {
     // Setup battery service if not already present on the accessory (required for EveHome support)
     this.batteryService = this.addService(this.hap.Service.Battery, '', 1, { hidden: true });
 
-    // Neither weather source supplies pressure. Remove the cached service rather
-    // than presenting an unmeasured pressure value or elevation-only sensor.
+    // Eve weather history and configured elevation are linked through this service.
     if (this.hap.Service?.EveAirPressureSensor !== undefined) {
+      this.airPressureService = this.addService(this.hap.Service.EveAirPressureSensor, '', 1, { history: {} });
+    } else {
       this.removeService(this.hap.Service.EveAirPressureSensor, 1);
-    }
-    if (this.hap.Service?.EveHomeHistory !== undefined) {
-      this.removeService(this.hap.Service.EveHomeHistory);
+      this.airPressureService = undefined;
     }
 
     // Reconcile optional characteristics at setup, including cached accessories.
@@ -95,15 +94,11 @@ export default class NestWeather extends HomeKitDevice {
       ['SunsetTime', 'sunset', true],
     ]) {
       let characteristic = this.hap.Characteristic?.[name];
-      if (characteristic === undefined) {
-        continue;
-      }
       let value = this.deviceData[field];
-      let available = numeric === true ? Number.isFinite(value) === true : typeof value === 'string' && value.trim() !== '';
-      if (available === true) {
-        this.addCharacteristic(this.temperatureService, characteristic);
-      } else {
-        this.removeCharacteristic(this.temperatureService, characteristic);
+      if (characteristic !== undefined) {
+        (numeric === true ? Number.isFinite(value) === true : typeof value === 'string' && value.trim() !== '')
+          ? this.addCharacteristic(this.temperatureService, characteristic)
+          : this.removeCharacteristic(this.temperatureService, characteristic);
       }
     }
 

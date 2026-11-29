@@ -367,7 +367,7 @@ The `"name"` field is optional and is only used to help identify the entry in th
 | hotwaterMinTemp      | Lower hot-water target limit in °C, where temperature control is supported                     | 30                           |
 | humiditySensor       | Enable a separate humidity sensor for thermostat(s) where supported                            | false                        |
 | logMotionEvents      | Log supported camera, doorbell and Nest Protect motion events                                  | Inherits global setting      |
-| motionCooldown       | Time between detected motion events                                                            | 60s                          |
+| motionCooldown       | How long motion remains active after the latest event                                           | 30s                          |
 | name                 | Optional label to help identify this device entry                                              |                              |
 | serialNumber         | Device serial number this configuration applies to                                             |                              |
 

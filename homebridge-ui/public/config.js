@@ -23,11 +23,7 @@ import { ACCOUNT_TYPE } from './constants.js';
 
 // Accept only persistent SSO fields; names, routing and advanced options
 // remain owned by the account setup form.
-/**
- * Validate and select persistent Google SSO credentials.
- * @param {unknown} value Manually entered credential record.
- * @returns {{refreshToken: string, deviceId?: string}} Trimmed SSO fields only.
- */
+// Validate and select persistent Google SSO credentials.
 export function googleHomeCredentials(value) {
   if (
     value === null ||

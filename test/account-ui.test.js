@@ -71,7 +71,7 @@ class Element {
     this.children = [];
   }
 }
-async function ui(request) {
+async function ui(request, initial = configs) {
   let elements = new Map();
   let document = {
     getElementById: (id) => {
@@ -85,7 +85,7 @@ async function ui(request) {
   let updates = [];
   let calls = [];
   let homebridge = {
-    getPluginConfig: async () => structuredClone(configs),
+    getPluginConfig: async () => structuredClone(initial),
     updatePluginConfig: async (next) => updates.push(next),
     showSchemaForm() {},
     hideSchemaForm() {},
@@ -296,6 +296,7 @@ test('settings host checks both account types and edits Nest credentials using t
     await check.handlers.get('click')();
     assert.deepEqual(requests.at(-1).payload, {
       type: 'googlehome',
+      useHomeGraph: false,
       refreshToken: 'fabricated-sso-token',
       deviceId: '11111111-2222-3333-4444-555555555555',
       fieldTest: false,
@@ -600,7 +601,7 @@ test('Google Home imports only validated persistent fields and rejects master-to
 });
 
 test('Google Home reconnect stages new credentials without changing unrelated fields or inheriting a stale device ID', () => {
-  const original = { name: 'Home', type: 'googlehome', ...homeCredentials, exclude: true, advanced: 1 };
+  const original = { name: 'Home', type: 'googlehome', ...homeCredentials, exclude: true, advanced: 1, useHomeGraph: true };
   const before = [{ platform: 'NestAccfactory', accounts: [original], options: { debug: true } }];
   const next = stageAccount(before, {
     name: 'Updated',
@@ -614,6 +615,7 @@ test('Google Home reconnect stages new credentials without changing unrelated fi
     refreshToken: 'new-fake-refresh',
     exclude: true,
     advanced: 1,
+    useHomeGraph: true,
   });
   assert.deepEqual(before[0].accounts[0], original);
   assert.deepEqual(next[0].options, before[0].options);
@@ -629,7 +631,7 @@ test('Google Home setup checks pasted fields and stages only after review', asyn
   flow.get('google-home-refresh').value = homeCredentials.refreshToken;
   flow.get('google-home-device').value = homeCredentials.deviceId;
   await flow.get('connect').emit();
-  assert.deepEqual(flow.calls[0].payload, { type: 'googlehome', ...homeCredentials, fieldTest: false });
+  assert.deepEqual(flow.calls[0].payload, { type: 'googlehome', ...homeCredentials, fieldTest: false, useHomeGraph: false });
   assert.equal(flow.get('google-home-refresh').value, '');
   assert.equal(flow.get('google-home-device').value, '');
   assert.equal(flow.updates.length, 0);
@@ -697,3 +699,20 @@ test('Google Nest shows and submits only website credentials, including after sw
   assert.deepEqual(flow.updates[0][0].accounts[1], { name: 'Google', type: 'google', ...credentials });
   assert.throws(() => stageAccount(configs, { name: 'Wrong fields', type: 'google', credentials: homeCredentials }));
 });
+
+for (let useHomeGraph of [true, false]) {
+  test('Google Home reconnect checks and retains its hidden backend choice: ' + useHomeGraph, async () => {
+    const original = { name: 'Home', type: 'googlehome', ...homeCredentials, useHomeGraph };
+    const flow = await ui(undefined, [{ platform: 'NestAccfactory', accounts: [original] }]);
+    await flow.controls.open('googlehome', 0);
+    flow.get('google-home-refresh').value = 'replacement-fabricated-refresh';
+    await flow.get('connect').emit();
+    assert.equal(flow.calls.at(-1).payload.useHomeGraph, useHomeGraph);
+    await flow.get('use-account').emit();
+    assert.equal(flow.updates.at(-1)[0].accounts[0].useHomeGraph, useHomeGraph);
+    await flow.get('open-google-home').emit();
+    flow.get('google-home-refresh').value = 'new-fabricated-refresh';
+    await flow.get('connect').emit();
+    assert.equal(flow.calls.at(-1).payload.useHomeGraph, false, 'new accounts must not inherit another account backend');
+  });
+}

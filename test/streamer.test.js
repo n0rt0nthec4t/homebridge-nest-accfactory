@@ -2020,3 +2020,171 @@ test('camera cache routing IDs stay separate from native transport IDs across cr
   await streamer.onUpdate({ apiAccess: { oauth2: 'replacement', resourceId: 'native-camera' } });
   assert.equal(transport.calls.findLast((call) => call[0] === 'update')[1].uuid, 'native-camera');
 });
+
+// A cold cloud negotiation can exceed HomeKit's handler deadline. The live
+// readiness budget bounds that wait while the source and local receiver retain
+// independent ownership; recording still waits for its source.
+for (let type of [Streamer.MESSAGE_TYPE.START_LIVE, Streamer.MESSAGE_TYPE.START_RECORD]) {
+  test('source acquisition readiness budget applies only to live view: ' + type, async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let pending = Promise.withResolvers();
+    context.after(() => pending.resolve());
+    let { streamer, transport } = setup(context);
+    transport.open = async () => {
+      transport.setState(StreamTransport.STATE.CONNECTING);
+      await pending.promise;
+      transport.setState(StreamTransport.STATE.READY);
+    };
+    let returned = false;
+    let starting = streamer.onMessage(type, { sessionID: 'cold', options: { waitForReady: 2000 } }).then((output) => {
+      returned = true;
+      return output;
+    });
+    await setImmediate();
+    advance(context, 1990);
+    await setImmediate();
+    assert.equal(returned, false);
+    advance(context, 10);
+    await setImmediate();
+    assert.equal(returned, type === Streamer.MESSAGE_TYPE.START_LIVE);
+    if (type === Streamer.MESSAGE_TYPE.START_LIVE) {
+      let output = await starting;
+      let startLive = context.mock.fn(() => []);
+      output.start({ startLive }, {});
+      assert.equal(startLive.mock.callCount(), 1, 'local FFmpeg setup must not wait for cloud negotiation');
+      assert.deepEqual(media(hooks.instances[0]), [], 'source is still negotiating');
+    }
+    pending.resolve();
+    await starting;
+    await setImmediate();
+    addVideo(transport, Date.now());
+    advance(context, 400);
+    assert.equal(media(hooks.instances[0]).length, 3, 'delivery still starts with SPS, PPS and a keyframe');
+    assert.equal(hooks.instances[0].closed, false);
+  });
+}
+
+test('source acquisition failure within the live readiness budget rejects START', async (context) => {
+  let { streamer, transport } = setup(context);
+  transport.open = async () => {
+    throw new Error('Fixture acquisition failure');
+  };
+  await assert.rejects(
+    streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'early-failure', options: { waitForReady: 2000 } }),
+    /Fixture acquisition failure/,
+  );
+  assert.equal(streamer.hasActiveStreams(), false);
+  assert.equal(hooks.instances.length, 0);
+});
+
+test('source acquisition failure after live readiness expires stops the receiver and FFmpeg once', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let pending = Promise.withResolvers();
+  context.after(() => pending.resolve());
+  let { streamer, transport } = setup(context);
+  transport.open = async () => {
+    transport.setState(StreamTransport.STATE.CONNECTING);
+    await pending.promise;
+  };
+  let closed = context.mock.fn();
+  let starting = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+    sessionID: 'late-failure', options: { waitForReady: 2000, onClose: closed },
+  });
+  await setImmediate();
+  advance(context, 2000);
+  let output = await starting;
+  let finished = Promise.withResolvers();
+  let process = { diagnosticLines: [], finished: finished.promise, stop: context.mock.fn(() => finished.resolve({ expected: true })) };
+  output.start({ startLive: () => [process] }, {});
+  let failure = new Error('Fixture late source failure');
+  pending.reject(failure);
+  await setImmediate();
+  assert.equal(closed.mock.callCount(), 1);
+  assert.equal(closed.mock.calls[0].arguments[0], failure);
+  assert.equal(process.stop.mock.callCount(), 1);
+  assert.equal(hooks.instances[0].closed, true);
+  assert.equal(streamer.hasActiveStreams(), false);
+  await output.stop();
+  assert.equal(closed.mock.callCount(), 1);
+});
+
+for (let action of ['stop', 'shutdown', 'replace']) {
+  test('late acquisition failure cannot affect a live output after ' + action, async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let pending = Promise.withResolvers();
+    context.after(() => pending.resolve());
+    let { streamer, transport } = setup(context);
+    let count = 0;
+    transport.open = async () => {
+      if (count++ === 0) {
+        transport.setState(StreamTransport.STATE.CONNECTING);
+        await pending.promise;
+      }
+      transport.setState(StreamTransport.STATE.READY);
+    };
+    let closed = context.mock.fn();
+    let starting = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+      sessionID: 'same', options: { waitForReady: 2000, onClose: closed },
+    });
+    await setImmediate();
+    advance(context, 2000);
+    await starting;
+    let stopping =
+      action === 'shutdown' ? streamer.stopEverything() : streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'same' });
+    await setImmediate();
+    let replacement;
+    let replacementClosed = context.mock.fn();
+    if (action === 'replace') {
+      let replacing = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+        sessionID: 'same', options: { waitForReady: 2000, onClose: replacementClosed },
+      });
+      await setImmediate();
+      advance(context, 2000);
+      replacement = await replacing;
+    }
+    pending.reject(new Error('Retired source failure'));
+    await stopping;
+    await setImmediate();
+    assert.equal(closed.mock.callCount(), 1);
+    assert.equal(closed.mock.calls[0].arguments[0], undefined);
+    if (action === 'replace') {
+      assert.equal(replacementClosed.mock.callCount(), 0);
+      assert.equal(hooks.instances[1].closed, false);
+      assert.equal(await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'same' }), replacement);
+      assert.equal(streamer.isLiveStreaming(), true);
+    }
+  });
+}
+
+for (let failure of ['exception', 'closed']) {
+  test('contained transport ' + failure + ' after the live deadline still retires its output', async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let pending = Promise.withResolvers();
+    context.after(() => pending.resolve());
+    let { streamer, transport } = setup(context);
+    // Exercise the real public wrapper: protocol exceptions are contained there
+    // because transports also call open() during their own reconnects.
+    transport.open = StreamTransport.prototype.open;
+    transport.doOpen = async () => {
+      transport.setState(StreamTransport.STATE.CONNECTING);
+      await pending.promise;
+      if (failure === 'exception') {
+        throw new Error('Fixture protocol failure');
+      }
+      transport.setState(StreamTransport.STATE.CLOSED, { reason: 'offer-rejected' });
+    };
+    let closed = context.mock.fn();
+    let starting = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+      sessionID: 'contained', options: { waitForReady: 2000, onClose: closed },
+    });
+    await setImmediate();
+    advance(context, 2000);
+    await starting;
+    pending.resolve();
+    await setImmediate();
+    assert.equal(closed.mock.callCount(), 1);
+    assert.match(closed.mock.calls[0].arguments[0].message, /Camera source connection failed/);
+    assert.equal(hooks.instances[0].closed, true);
+    assert.equal(streamer.hasActiveStreams(), false);
+  });
+}

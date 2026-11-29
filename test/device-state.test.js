@@ -1158,8 +1158,7 @@ test('weather optional environmental characteristics publish values and preserve
   ]) {
     assert.equal(value(service, C[name]), expected);
   }
-  assert.equal(flow.device.airPressureService, undefined);
-  assert.equal(flow.device.accessory.getService(hap.Service.EveAirPressureSensor), undefined);
+  assert.equal(value(flow.device.airPressureService, C.EveElevation), 50);
   await flow.device.update({ current_temperature: 20 });
   assert.equal(value(service, C.Condition), 'Clear');
   assert.equal(flow.device.temperatureService, service);
@@ -1196,15 +1195,15 @@ test('weather optional environmental characteristics publish values and preserve
     assert.equal(flow.device.temperatureService, service);
   }
   assert.deepEqual(flow.warnings, []);
-  // Restored optional characteristics and the old pressure service are removed
-  // during setup when the new source supplies no corresponding readings.
-  flow.device.accessory.addService(hap.Service.EveAirPressureSensor, '', 1);
+  // Remove unavailable optional characteristics while preserving the service
+  // used by Eve weather history and configured elevation.
+  let pressureService = flow.device.airPressureService;
   for (let field of ['forecast', 'station', 'condition', 'wind_direction', 'wind_speed', 'sunrise', 'sunset']) {
     flow.device.deviceData[field] = null;
   }
   flow.device.onAdd();
   assert.equal(flow.device.temperatureService, service);
-  assert.equal(flow.device.accessory.getService(hap.Service.EveAirPressureSensor), undefined);
+  assert.equal(flow.device.airPressureService, pressureService);
   for (let name of names.filter((name) => name !== 'EveElevation')) {
     assert.equal(service.testCharacteristic(C[name]), false);
   }
@@ -2213,3 +2212,41 @@ for (let humidity of [undefined, 0]) {
     }
   });
 }
+
+test('weather full ADD lifecycle links Eve weather history through the pressure service', async (context) => {
+  let previousHistory = HomeKitDevice.EVEHOME;
+  let previousPlatform = HomeKitDevice.PLATFORM_NAME;
+  HomeKitDevice.EVEHOME = HomeKitHistory;
+  HomeKitDevice.PLATFORM_NAME = 'device-state-test';
+  context.after(() => {
+    HomeKitDevice.EVEHOME = previousHistory;
+    HomeKitDevice.PLATFORM_NAME = previousPlatform;
+  });
+  let device = new classes.weather(
+    undefined,
+    { version: 2.7, hap },
+    {
+      serialNumber: 'WEATHER-EVE-' + serial++,
+      description: 'Weather',
+      manufacturer: 'Nest',
+      model: 'Weather',
+      softwareVersion: '1.0.0',
+      nest_google_device_uuid: 'STRUCTURE_WEATHER',
+      current_temperature: 20,
+      current_humidity: 60,
+      elevation: 602,
+      eveHistory: true,
+    },
+  );
+  device.accessory = new hap.Accessory('Weather', hap.uuid.generate(device.deviceData.serialNumber));
+  context.after(() => device.remove());
+  await device.add({ enableHistory: true });
+  assert.equal(device.airPressureService.subtype, 1);
+  assert.equal(device.historyService?.EveHome?.evetype, 'weather');
+  // Eve elevation uses 10-metre increments.
+  assert.equal(value(device.airPressureService, C.EveElevation), 600);
+  assert.equal(
+    device.accessory.services.some((service) => service.UUID === hap.Service.EveHomeHistory.UUID),
+    true,
+  );
+});

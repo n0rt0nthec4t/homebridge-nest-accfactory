@@ -19,7 +19,7 @@
 // - Camera credential notification completes before clients resume ingestion
 // - This session does not own resource data, API transports or HomeKit accessories
 //
-// Code version 2026.11.28
+// Code version 2026.11.29
 // Mark Hulskamp
 'use strict';
 
@@ -52,8 +52,8 @@ export default class AccountSession extends EventEmitter {
   constructor(account, { uuid, log, onAuthorised } = {}) {
     super();
 
-    // Account type selects only the login exchange. The protobuf client uses this
-    // resulting credential record, including field-test endpoint selection.
+    // Account type selects the login exchange. Both API clients share its
+    // credential record, including field-test endpoints and source selection.
     let fieldTest = account.fieldTest === true;
     this.#account = {
       ...account,
@@ -77,6 +77,7 @@ export default class AccountSession extends EventEmitter {
     if (account.type === ACCOUNT_TYPE.GOOGLE_HOME) {
       this.#account.deviceId = typeof account.deviceId === 'string' ? account.deviceId.trim() : account.deviceId;
       this.#account.deviceId ??= randomUUID();
+      this.#account.useHomeGraph = account.useHomeGraph === true;
     }
     this.#log = log;
     this.#onAuthorised = onAuthorised;
@@ -113,7 +114,7 @@ export default class AccountSession extends EventEmitter {
       type: account.type,
       fieldTest: account.fieldTest === true,
       ...credentials,
-      ...(account.type === ACCOUNT_TYPE.GOOGLE_HOME ? { deviceId: account.deviceId } : {}),
+      ...(account.type === ACCOUNT_TYPE.GOOGLE_HOME ? { deviceId: account.deviceId, useHomeGraph: account.useHomeGraph === true } : {}),
     });
     let controller = new AbortController();
     let timer = setTimeout(() => controller.abort(), 15000);
@@ -332,37 +333,9 @@ export default class AccountSession extends EventEmitter {
       Number.isFinite(Number(tokenData.expires_in)) === true ? Number(tokenData.expires_in) : 'unknown',
     );
 
-    // Convert the OAuth token into the JWT expected by the Nest session endpoint.
-    let jwtResponse = await fetchWrapper(
-      'post',
-      'https://nestauthproxyservice-pa.googleapis.com/v1/issue_jwt',
-      {
-        signal,
-        headers: {
-          Referer: 'https://' + account.referer,
-          Origin: 'https://' + account.referer,
-          Authorization: tokenData.token_type + ' ' + tokenData.access_token,
-          'User-Agent': USER_AGENT,
-          'Content-Type': 'application/json',
-          'Sec-Fetch-Mode': 'cors',
-          'Sec-Fetch-Site': 'cross-site',
-        },
-      },
-      {
-        policy_id: 'authproxy-oauth-policy',
-        google_oauth_access_token: tokenData.access_token,
-        embed_google_oauth_access_token: true,
-        expire_after: '3600s',
-      },
-    );
+    let jwt = await this.#fetchNestJwt(account, googleOAuth2Token, tokenData.token_type, signal);
 
-    let jwtData = await jwtResponse.json();
-
-    if ((jwtData?.jwt?.trim?.() ?? '') === '') {
-      throw new Error('Missing jwt in JWT response');
-    }
-
-    let sessionData = await this.#fetchSession(account, 'Basic ' + jwtData.jwt, signal);
+    let sessionData = await this.#fetchSession(account, 'Basic ' + jwt, signal);
 
     return {
       sessionData,
@@ -377,7 +350,44 @@ export default class AccountSession extends EventEmitter {
     };
   }
 
-  async #connectGoogleHome(account, signal, notifications = true) {
+  async #fetchNestJwt(account, token, tokenType, signal) {
+    // Nest accepts the auth-proxy JWT for Basic authentication. Keep this
+    // exchange separate from website session creation; Observe does not need it.
+    let jwtResponse = await fetchWrapper(
+      'post',
+      'https://nestauthproxyservice-pa.googleapis.com/v1/issue_jwt',
+      {
+        signal,
+        timeout: 15000,
+        redirect: 'error',
+        headers: {
+          Referer: 'https://' + account.referer,
+          Origin: 'https://' + account.referer,
+          Authorization: tokenType + ' ' + token,
+          'User-Agent': USER_AGENT,
+          'Content-Type': 'application/json',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Site': 'cross-site',
+        },
+      },
+      {
+        policy_id: 'authproxy-oauth-policy',
+        google_oauth_access_token: token,
+        embed_google_oauth_access_token: true,
+        expire_after: '3600s',
+      },
+    );
+
+    let jwtData = await jwtResponse.json();
+
+    if (typeof jwtData?.jwt !== 'string' || jwtData.jwt.trim() === '' || /[\r\n]/.test(jwtData.jwt) === true) {
+      throw new Error('Missing jwt in JWT response');
+    }
+
+    return jwtData.jwt.trim();
+  }
+
+  async #connectGoogleHome(account, signal, notifications = account.useHomeGraph === true) {
     // Enrollment is separate from runtime renewal. Exchange only this account's
     // stored SSO credential; never use Nest cookies or a proprietary runtime here.
     if (/^[A-Fa-f0-9-]{36}$/.test(account.deviceId ?? '') !== true || /[\r\n]/.test(account.refreshToken) === true) {
@@ -413,7 +423,7 @@ export default class AccountSession extends EventEmitter {
             scope: [
               'https://www.googleapis.com/auth/userinfo.profile',
               'https://www.googleapis.com/auth/userinfo.email',
-              'https://www.googleapis.com/auth/homegraph',
+              ...(account.useHomeGraph === true ? ['https://www.googleapis.com/auth/homegraph'] : []),
               'https://www.googleapis.com/auth/nest-account',
               ...(notifications === true ? ['https://www.googleapis.com/auth/notifications'] : []),
             ].join(' '),
@@ -447,6 +457,25 @@ export default class AccountSession extends EventEmitter {
     let token = [data?.token, data?.accessToken, data?.access_token].find((value) => typeof value === 'string' && value.trim() !== '');
     if (token === undefined) {
       throw new Error('Google Home token exchange returned no access token');
+    }
+
+    if (account.useHomeGraph !== true) {
+      // Request Nest scope and use its JWT directly for Observe. Keep the OAuth
+      // token for Foyer camera signalling, without creating a Nest website session.
+      let jwt;
+      try {
+        jwt = await this.#fetchNestJwt(account, token.trim(), 'Bearer', signal);
+      } catch (error) {
+        throw Object.assign(new Error('Google Home Nest JWT exchange failed'), { code: error?.status ?? error?.code });
+      }
+      let lifetime = Number(data.expiresIn ?? data.expires_in);
+      return {
+        sessionData: { access_token: jwt },
+        cameraAuth: { key: 'Authorization', value: 'Basic ', token: jwt, oauth2: token.trim(), fieldTest: account.fieldTest === true },
+        oauth2: token.trim(),
+        // The Nest JWT lasts at most an hour even if Google grants a longer OAuth lifetime.
+        refreshSeconds: Math.min(Number.isFinite(lifetime) === true && lifetime > 0 ? lifetime : 3600, 3600) - 300,
+      };
     }
 
     return {
@@ -549,7 +578,7 @@ export default class AccountSession extends EventEmitter {
     this.emit('disconnect', true);
 
     // Keep one credential record for both API clients and camera transports.
-    // Google Home camera transports receive OAuth without Nest session credentials.
+    // HomeGraph uses OAuth; protobuf accounts also supply Basic Nest credentials.
     Object.assign(account, {
       authorised: true,
       allowRetry: true,

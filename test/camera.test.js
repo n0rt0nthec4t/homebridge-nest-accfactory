@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.11.26
+// Code version 2026.11.29
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -77,9 +77,14 @@ test('Protobuf cameras default to two live viewers and forward configured counts
       let result = processRawData(log, raw, config, undefined, changed).CAMERA;
       assert.equal(result?.full, true, source + ' fixture must produce a complete camera');
       assert.equal(result.data.maxStreams, maxStreams ?? 2);
+      assert.equal(result.data.motionCooldown, 30);
       let camera = new Camera(undefined, { hap }, result.data);
       assert.equal(camera.generateControllerOptions().cameraStreamCount, maxStreams ?? 2);
     }
+  }
+  for (let [motionCooldown, expected] of [[0, 0], [60, 60], ['45s', 45]]) {
+    let config = processConfig({ devices: [{ serialNumber: 'CAMERA', motionCooldown }] }, log, {});
+    assert.equal(processRawData(log, raw, config, undefined, changed).CAMERA.data.motionCooldown, expected);
   }
   // Protobuf ratios must not invent a value when metadata is absent or invalid.
   for (let [width, height, expected] of [
@@ -1064,8 +1069,8 @@ test('camera routes commands only to its current streamer after transport replac
   let firstTransport = new StreamTransport();
   let secondTransport = new StreamTransport();
   for (let transport of [firstTransport, secondTransport]) {
-    transport.open = t.mock.fn(async () => {});
-    transport.close = t.mock.fn(async () => {});
+    transport.open = t.mock.fn(async () => transport.setState(StreamTransport.STATE.CONNECTING));
+    transport.close = t.mock.fn(async () => transport.setState(StreamTransport.STATE.CLOSED));
     transport.shutdown = t.mock.fn(async () => {});
   }
   let first = new Streamer(camera.uuid, data, { transport: firstTransport });

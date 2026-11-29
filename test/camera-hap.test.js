@@ -612,3 +612,26 @@ for (const cached of [false, true]) {
     );
   });
 }
+
+test('motion diagnostics retain source timestamps and poll delay without logging replayed events', async (context) => {
+  let { device } = await setup(context);
+  let debug = context.mock.fn();
+  device.log = { debug };
+  let now = 1700000015000;
+  context.mock.method(Date, 'now', () => now);
+  let event = { id: 'fixture-motion', start_time: 1700000000000, end_time: 1700000002000, types: ['motion', 'person'] };
+  await device.update({ events: [event] });
+  let timings = () => debug.mock.calls.filter((call) => call.arguments[0].startsWith('Motion event timing'));
+  assert.equal(timings().length, 1);
+  assert.deepEqual(timings()[0].arguments.slice(2), [event.start_time, event.end_time, now, 15000, false]);
+  await device.update({ events: [event] });
+  assert.equal(timings().length, 1);
+  now += 2000;
+  event = { ...event, end_time: event.end_time + 1000 };
+  await device.update({ events: [event] });
+  assert.equal(timings().length, 2);
+  assert.deepEqual(timings()[1].arguments.slice(2), [event.start_time, event.end_time, now, 17000, true]);
+  await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+  await device.update({ events: [{ ...event, end_time: event.end_time + 1000 }] });
+  assert.equal(timings().length, 2, 'expired episodes remain suppressed even when their reported end advances');
+});
