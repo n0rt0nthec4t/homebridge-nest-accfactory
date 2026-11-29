@@ -50,7 +50,7 @@ import { DATA_SOURCE, DEVICE_TYPE, MAX_ELEVATION, MIN_ELEVATION, NESTLABS_MAC_PR
 
 export default class NestWeather extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.WEATHER;
-  static VERSION = '2026.11.28'; // Code version
+  static VERSION = '2026.11.29'; // Code version
 
   batteryService = undefined;
   airPressureService = undefined;
@@ -76,9 +76,6 @@ export default class NestWeather extends HomeKitDevice {
     // Eve weather history and configured elevation are linked through this service.
     if (this.hap.Service?.EveAirPressureSensor !== undefined) {
       this.airPressureService = this.addService(this.hap.Service.EveAirPressureSensor, '', 1, { history: {} });
-    } else {
-      this.removeService(this.hap.Service.EveAirPressureSensor, 1);
-      this.airPressureService = undefined;
     }
 
     // Reconcile optional characteristics at setup, including cached accessories.
