@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Apple Home live negotiation for 3:4 portrait cameras and enabled H.264 High profile for live streaming.
+
 ## [1.0.0-beta.8] - 2026-11-30
 
 ### Added
