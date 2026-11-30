@@ -58,6 +58,9 @@
               "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$",
               "placeholder": "Generated automatically if omitted"
             },
+            "useHomeGraph": {
+              "type": "boolean"
+            },
             "fieldTest": {
               "type": "boolean",
               "default": false
@@ -162,6 +165,11 @@
               "title": "Name",
               "type": "string",
               "placeholder": "Device description for configuration"
+            },
+            "maxStreams": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4
             },
             "doorbellCooldown": {
               "type": "string"
@@ -307,6 +315,11 @@
               "key": "accounts[].fieldTest",
               "title": "Use Field Test API"
             },
+            {
+              "key": "accounts[].useHomeGraph",
+              "title": "Use HomeGraph API (experimental)",
+              "condition": { "functionBody": "return model.accounts[arrayIndices] && model.accounts[arrayIndices].type === 'googlehome';" }
+            },
             { 
               "key": "accounts[].exclude",
               "title": "Exclude Account"
@@ -418,7 +431,7 @@
         },
         {
           "key": "options.maxStreams",
-          "title": "Simultaneous Live Viewers per Camera"
+          "title": "Maximum live views"
         },
         {
           "key": "options.debug",

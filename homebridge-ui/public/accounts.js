@@ -17,13 +17,14 @@ import { ACCOUNT_TYPE } from './constants.js';
 // Define our modules
 import { accountCredentials } from './credentials.js';
 
-export function stageAccount(configs, { name, type, credentials, target, fieldTest } = {}) {
+export function stageAccount(configs, { name, type, credentials, target, fieldTest, useHomeGraph } = {}) {
   const usingSso = type === ACCOUNT_TYPE.GOOGLE_HOME;
   if (
     Array.isArray(configs) !== true ||
     typeof name !== 'string' ||
     name.trim() === '' ||
-    (fieldTest !== undefined && typeof fieldTest !== 'boolean')
+    (fieldTest !== undefined && typeof fieldTest !== 'boolean') ||
+    (useHomeGraph !== undefined && (usingSso !== true || typeof useHomeGraph !== 'boolean'))
   ) {
     throw new Error('Invalid account connection');
   }
@@ -87,6 +88,12 @@ export function stageAccount(configs, { name, type, credentials, target, fieldTe
   // reconnect updates it; a new production account needs no stored default.
   if (typeof fieldTest === 'boolean' && (fieldTest === true || Object.hasOwn(account, 'fieldTest') === true)) {
     account.fieldTest = fieldTest;
+  }
+
+  // Backend selection is reviewed with the credential check. Keep the default
+  // implicit for new accounts, while allowing an existing opt-in to be disabled.
+  if (typeof useHomeGraph === 'boolean' && (useHomeGraph === true || Object.hasOwn(account, 'useHomeGraph') === true)) {
+    account.useHomeGraph = useHomeGraph;
   }
 
   accounts[index] = account;

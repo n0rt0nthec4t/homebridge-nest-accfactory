@@ -116,6 +116,7 @@ export async function platformHarness(context, options = {}) {
       account.grpcTransport = transport;
       runtime.transport = transport;
       let options = {
+        discoveryOnly: runtime.discoveryOnly === true,
         uuid,
         session: {
           account,

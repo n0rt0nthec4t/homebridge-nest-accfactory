@@ -16,6 +16,7 @@
 import HomeKitDevice from '../HomeKitDevice.js';
 import { adjustTemperature, crc24 } from '../utils.js';
 import { buildMappedObject, createMappingContext } from '../translator.js';
+import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
 import { DATA_SOURCE, DEVICE_TYPE, MAX_ELEVATION, MIN_ELEVATION, NESTLABS_MAC_PREFIX, TIMERS } from '../consts.js';
@@ -275,7 +276,19 @@ const WEATHER_FIELD_MAP = {
             ? String(raw.value.structure_info.name).trim()
             : undefined,
     },
-    googlehome: { fields: ['home'], translate: ({ raw }) => raw.value.home?.name },
+    googlehome: {
+      fields: ['home'],
+      translate: ({ raw }) => {
+        // Match Home/Away and protobuf naming; incomplete addresses retain the home name.
+        let address = raw.value.home?.address?.addressComponents;
+        return typeof address?.city === 'string' &&
+          address.city.trim() !== '' &&
+          typeof address?.state === 'string' &&
+          address.state.trim() !== ''
+          ? address.city.trim() + ' - ' + address.state.trim()
+          : raw.value.home?.name;
+      },
+    },
   },
 
   // Core required weather fields
@@ -405,112 +418,130 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
   // A later full payload will replace an earlier partial payload.
   let devices = {};
 
-  Object.entries(rawData)
-    .filter(
-      ([key, value]) =>
-        key.startsWith('STRUCTURE_') === true && [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH].includes(value?.source) === true,
-    )
-    .forEach(([object_key, value]) => {
-      try {
-        if (changedData instanceof Map) {
-          let fields = changedData.get(object_key)?.fields;
-          if (
-            fields instanceof Set !== true ||
-            (['structure_info', 'structure_location', 'weather', 'time_zone', 'home'].some((field) => fields.has(field)) === false &&
-              [...fields].some((field) => value?.value?.[field]?.timezoneName !== undefined) === false)
-          ) {
-            return;
-          }
+  Object.entries(rawData).forEach(([object_key, value]) => {
+    try {
+      if (changedData instanceof Map) {
+        let fields = changedData.get(object_key)?.fields;
+        if (
+          fields instanceof Set !== true ||
+          (['structure_info', 'structure_location', 'weather', 'time_zone', 'home'].some((field) => fields.has(field)) === false &&
+            [...fields].some((field) => value?.value?.[field]?.timezoneName !== undefined) === false)
+        ) {
+          return;
         }
+      }
 
-        // Map the cached structure so identity, location and weather can arrive in separate Observe messages.
-        let mappedResult = buildMappedObject(
-          WEATHER_FIELD_MAP,
-          createMappingContext(rawData, object_key, {
-            [value.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google']: value,
-          }),
-          new Set(Object.keys(value?.value ?? {})),
+      let identity = identifyDevice(rawData, object_key);
+      if (identity === undefined) {
+        return;
+      }
+
+      // Map the cached structure so identity, location and weather can arrive in separate Observe messages.
+      let mappedResult = buildMappedObject(
+        WEATHER_FIELD_MAP,
+        createMappingContext(rawData, object_key, {
+          [value.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google']: value,
+        }),
+        new Set(Object.keys(value?.value ?? {})),
+      );
+
+      let serialNumber = identity.serialNumber;
+      let existingDevice = devices[serialNumber];
+
+      // If we have all required fields, build a full weather device
+      if (mappedResult?.hasRequired === true) {
+        let tempDevice = {
+          type: DEVICE_TYPE.WEATHER,
+          model: 'Weather',
+          manufacturer: 'Nest',
+          softwareVersion: NestWeather.VERSION, // Use class version for consistency
+          ...mappedResult.data,
+        };
+
+        // Lookup device-specific and home-level configuration
+        let deviceOptions = config?.devices?.find(
+          (device) => device?.serialNumber?.toUpperCase?.() === tempDevice?.serialNumber?.toUpperCase?.(),
         );
 
-        let serialNumber = mappedResult?.data?.serialNumber;
-        let existingDevice = devices[serialNumber];
+        let homeOptions = config?.homes?.find(
+          (home) =>
+            home?.protobuf_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.() ||
+            home?.homegraph_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.(),
+        );
 
-        // If we have all required fields, build a full weather device
-        if (mappedResult?.hasRequired === true) {
-          let tempDevice = {
-            type: DEVICE_TYPE.WEATHER,
-            model: 'Weather',
-            manufacturer: 'Nest',
-            softwareVersion: NestWeather.VERSION, // Use class version for consistency
-            ...mappedResult.data,
-          };
+        // Apply Eve history setting (device overrides global)
+        tempDevice.eveHistory =
+          deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
 
-          // Lookup device-specific and home-level configuration
-          let deviceOptions = config?.devices?.find(
-            (device) => device?.serialNumber?.toUpperCase?.() === tempDevice?.serialNumber?.toUpperCase?.(),
-          );
+        // Apply elevation (validated, fallback to minimum if invalid)
+        tempDevice.elevation =
+          Number.isFinite(Number(homeOptions?.elevation)) === true &&
+          Number(homeOptions.elevation) >= MIN_ELEVATION &&
+          Number(homeOptions.elevation) <= MAX_ELEVATION
+            ? Number(homeOptions.elevation)
+            : MIN_ELEVATION;
 
-          let homeOptions = config?.homes?.find(
-            (home) =>
-              home?.protobuf_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.() ||
-              home?.homegraph_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.(),
-          );
+        // Determine exclusion state
+        // Priority:
+        // 1. Weather disabled at home level (hard exclude)
+        // 2. Device explicitly excluded
+        // 3. Device not explicitly included AND (home excluded OR global excluded)
+        tempDevice.excluded =
+          homeOptions?.weather !== true ||
+          deviceOptions?.exclude === true ||
+          (deviceOptions?.exclude !== false &&
+            (homeOptions?.exclude === true || (homeOptions?.exclude !== false && config?.options?.exclude === true)));
 
-          // Apply Eve history setting (device overrides global)
-          tempDevice.eveHistory =
-            deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
-
-          // Apply elevation (validated, fallback to minimum if invalid)
-          tempDevice.elevation =
-            Number.isFinite(Number(homeOptions?.elevation)) === true &&
-            Number(homeOptions.elevation) >= MIN_ELEVATION &&
-            Number(homeOptions.elevation) <= MAX_ELEVATION
-              ? Number(homeOptions.elevation)
-              : MIN_ELEVATION;
-
-          // Determine exclusion state
-          // Priority:
-          // 1. Weather disabled at home level (hard exclude)
-          // 2. Device explicitly excluded
-          // 3. Device not explicitly included AND (home excluded OR global excluded)
-          tempDevice.excluded =
-            homeOptions?.weather !== true ||
-            deviceOptions?.exclude === true ||
-            (deviceOptions?.exclude !== false &&
-              (homeOptions?.exclude === true || (homeOptions?.exclude !== false && config?.options?.exclude === true)));
-
-          // Store full device
-          // Full always overrides partial if present
-          if (existingDevice?.full !== true) {
-            devices[tempDevice.serialNumber] = {
-              full: true,
-              data: tempDevice,
-            };
-          }
-        }
-
-        // Refresh existing device reference after potential full insert
-        existingDevice = devices[serialNumber];
-
-        // If we only have partial data (no required fields yet), store partial
-        // Only if we don't already have a full or partial device
-        if (
-          mappedResult?.hasRequired === false &&
-          serialNumber !== undefined &&
-          typeof mappedResult?.data === 'object' &&
-          mappedResult.data?.constructor === Object &&
-          Object.keys(mappedResult.data).length !== 0 &&
-          existingDevice === undefined
-        ) {
-          devices[serialNumber] = {
-            full: false,
-            data: mappedResult.data,
+        // Store full device
+        // Full always overrides partial if present
+        if (existingDevice?.full !== true) {
+          devices[tempDevice.serialNumber] = {
+            full: true,
+            data: tempDevice,
           };
         }
-      } catch (error) {
-        log?.error?.('Error processing weather data for object "%s": %s', object_key, String(error));
       }
-    });
+
+      // Refresh existing device reference after potential full insert
+      existingDevice = devices[serialNumber];
+
+      // If we only have partial data (no required fields yet), store partial
+      // Only if we don't already have a full or partial device
+      if (
+        mappedResult?.hasRequired === false &&
+        serialNumber !== undefined &&
+        typeof mappedResult?.data === 'object' &&
+        mappedResult.data?.constructor === Object &&
+        Object.keys(mappedResult.data).length !== 0 &&
+        existingDevice === undefined
+      ) {
+        devices[serialNumber] = {
+          full: false,
+          data: mappedResult.data,
+        };
+      }
+    } catch (error) {
+      log?.error?.('Error processing weather data for object "%s": %s', object_key, String(error));
+    }
+  });
 
   return devices;
+}
+
+// Identify the home-derived accessory without requiring weather or occupancy.
+// Reuse the field map's synthetic serial so existing accessory identity is retained.
+export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.WEATHER) {
+  let raw = rawData?.[objectKey];
+  if (
+    deviceType !== DEVICE_TYPE.WEATHER ||
+    typeof objectKey !== 'string' ||
+    objectKey.startsWith('STRUCTURE_') !== true ||
+    [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH].includes(raw?.source) !== true
+  ) {
+    return;
+  }
+
+  let source = raw.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google';
+  let context = createMappingContext(rawData, objectKey, { [source]: raw });
+  return buildDeviceIdentity(WEATHER_FIELD_MAP, context, deviceType);
 }

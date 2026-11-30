@@ -8,6 +8,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.8] - 2026-11-30
+
+### Added
+
+- Added a per-camera live-view limit (`maxStreams`, 1–4), inherited from the global limit when unset or invalid. HKSV recording remains separate.
+- Added lightweight home and device discovery for protobuf and HomeGraph without constructing accessories or starting streams, including Weather and Home/Away identities.
+
+### Changed
+
+- Updated the settings UI with inline account editing and connection checks, shared home/device discovery and type-specific override controls. Combined credential updates into Edit, added the experimental HomeGraph option for Google Home accounts, clarified inherited exclusions and standardised controls and feedback. Credential fields use ordinary text inputs; manual additions remain available before discovery or if it fails.
+- Reused device plugin identification rules for runtime mapping and discovery, preserving partial identities and camera source fallbacks.
+
+### Fixed
+
+- Aligned HomeGraph Weather names with Home/Away and protobuf: city and state when available, otherwise the home name. Accessory identity remains unchanged.
+- Restored native device IDs in camera stream diagnostics instead of internal account/source cache keys.
+
 ## [1.0.0-beta.7] - 2026-11-30
 
 ### Removed
@@ -1490,7 +1507,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.7...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.8...HEAD
+[1.0.0-beta.8]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.7...v1.0.0-beta.8
 [1.0.0-beta.7]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.6...v1.0.0-beta.7
 [1.0.0-beta.6]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.5...v1.0.0-beta.6
 [1.0.0-beta.5]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.4...v1.0.0-beta.5

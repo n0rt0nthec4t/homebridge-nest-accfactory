@@ -2,6 +2,7 @@
 import timers from 'node:timers';
 import HomeKitDevice from '../../src/HomeKitDevice/HomeKitDevice.js';
 import { DEVICE_CATEGORY_MAP } from '../../src/consts.js';
+
 export function getDeviceHKCategory(type) {
   return DEVICE_CATEGORY_MAP[type] ?? 1;
 }

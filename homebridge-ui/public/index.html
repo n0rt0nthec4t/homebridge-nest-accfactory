@@ -8,35 +8,42 @@
   <section id="settings-form" aria-label="Plugin settings">
     <fieldset id="settings-fields">
       <details id="accounts-settings" class="settings-card" open>
-        <summary><span>Accounts</span></summary>
+        <summary><span>Accounts</span>
+          <span id="connection-toolbar" class="section-actions">
+            <button id="discover-devices" type="button" class="btn btn-secondary" aria-label="Discover homes and devices" aria-busy="false">
+              <span class="discovery-idle" aria-hidden="true">Discover homes and devices</span>
+              <span class="discovery-busy" aria-hidden="true"><span class="button-spinner"></span>Discovering…</span>
+            </button>
+            <button id="open-connection" type="button" class="btn btn-secondary">+ Connect Account</button>
+          </span>
+        </summary>
         <div class="card-content">
+          <p id="device-discovery-status" class="section-description" role="status" aria-live="polite"></p>
           <div id="google-home-toolbar" class="section-actions">
             <h3 id="google-home-heading">Google Home</h3>
-            <button id="open-google-home" type="button" class="btn btn-primary">+ Connect Account</button>
           </div>
           <p id="google-home-description" class="section-description">Connect your Google account to access devices through Google Home.</p>
           <div id="accounts-list"></div>
-          <div id="connection-toolbar" class="section-actions">
-            <button id="open-connection" type="button" class="btn btn-secondary">+ Connect Account</button>
-          </div>
           <div id="manual-account-editor" class="editor-panel" hidden></div>
         </div>
       </details>
       <details class="settings-card">
         <summary><span>Home Settings</span></summary>
         <div class="card-content">
-          <p class="section-description">Enter the home name as it appears in Nest or Google Home.</p>
+          <p class="section-description">Choose a discovered home, or enter its name as it appears in Nest or Google Home.</p>
+          <div id="home-picker-field" class="field" hidden><label for="home-picker">Add a discovered home</label><select id="home-picker" class="form-control" disabled><option value="">Select a home</option></select></div>
           <div id="homes-list"></div>
           <div class="section-actions"><button id="add-home" type="button" class="btn btn-secondary">+ Add home</button></div>
         </div>
       </details>
-      <details class="settings-card">
+      <details id="device-settings" class="settings-card">
         <summary><span>Device Settings</span></summary>
         <div class="card-content">
           <p class="section-description">Global settings apply unless overridden below.</p>
           <div id="global-device-settings" class="field-grid"></div>
           <hr><h3>Device Overrides</h3>
-          <p class="section-description">Enter a device serial number to configure its overrides.</p>
+          <p class="section-description">Discover devices to choose their settings, or enter a serial number manually.</p>
+          <div id="device-picker-field" class="field" hidden><label for="device-picker">Add a discovered device</label><select id="device-picker" class="form-control" disabled><option value="">Select a device</option></select></div>
           <div id="devices-list"></div>
           <div class="section-actions"><button id="add-device" type="button" class="btn btn-secondary">+ Add device override</button></div>
         </div>
@@ -56,52 +63,52 @@
   <section id="connection-panel" class="card mb-3" aria-labelledby="connection-heading" hidden>
     <div class="card-body">
       <h3 id="connection-heading">Connect an account</h3>
+      <div id="account-type-field" role="heading" aria-level="3">
+        <select id="account-type" aria-label="Account to add">
+          <option value="googlehome">Add Google Home account</option><option value="google">Add Google (Nest) account</option><option value="nest">Add Nest account</option>
+        </select>
+      </div>
       <p id="connection-description" class="text-muted">Check the sign-in details before adding an account.</p>
       <div id="setup-inputs">
-        <label for="account-type" class="form-label">Account type</label>
-        <select id="account-type" class="form-control">
-          <option value="googlehome">Google Home</option><option value="google">Google (Nest)</option><option value="nest">Nest</option>
-        </select>
+        <label for="account-name" class="form-label">Account name</label>
+        <input id="account-name" class="form-control" maxlength="128" autocomplete="off" value="Google">
+        <div id="google-home-fields" hidden>
+          <p>Paste the refresh token and device ID printed by the Mac sign-in helper.
+            <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#google-home-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
+          <label for="google-home-refresh" class="form-label">Refresh token</label>
+          <input id="google-home-refresh" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="8192">
+          <label for="google-home-device" class="form-label">Device ID (optional)</label>
+          <input id="google-home-device" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Generated automatically if omitted">
+        </div>
+        <div id="google-fields">
+          <p>Use the Issue Token URL and Cookie header from Google sign-in in the Nest website.
+            <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#google-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
+          <label for="issue-token" class="form-label">Issue Token URL</label>
+          <input id="issue-token" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <label for="account-cookie" class="form-label">Cookie</label>
+          <input id="account-cookie" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div id="nest-fields" hidden>
+          <p>For an unmigrated Nest account, enter its existing Nest access token.
+            <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#nest-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
+          <label for="access-token" class="form-label">Access Token</label>
+          <input id="access-token" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
         <label class="checkbox-label" for="field-test">
           <input id="field-test" type="checkbox"><span>Use Field Test API</span>
         </label>
         <p class="form-text text-muted">Enable only if your account uses Google's field-test environment.</p>
-        <div id="google-home-fields" hidden>
-          <h4>Google SSO credentials</h4>
-          <p>Paste the refresh token and device ID printed by the Mac sign-in helper.
-            <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#google-home-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
-          <label for="google-home-refresh" class="form-label">Refresh token</label>
-          <input id="google-home-refresh" type="password" class="form-control" autocomplete="off" spellcheck="false" maxlength="8192">
-          <label for="google-home-device" class="form-label">Device ID (optional)</label>
-          <input id="google-home-device" class="form-control" autocomplete="off" spellcheck="false" placeholder="Generated automatically if omitted">
-        </div>
-        <div id="google-fields">
-          <h4>Nest website credentials</h4>
-          <p>Use the Issue Token URL and Cookie header from Google sign-in in the Nest website.
-            <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#google-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
-          <label for="issue-token" class="form-label">Issue Token URL</label>
-          <input id="issue-token" type="password" class="form-control" autocomplete="off" spellcheck="false">
-          <label for="account-cookie" class="form-label">Cookie</label>
-          <input id="account-cookie" type="password" class="form-control" autocomplete="off" spellcheck="false">
-        </div>
-        <div id="nest-fields" hidden>
-          <h4>Nest sign-in</h4>
-          <p>For an unmigrated Nest account, enter its existing Nest access token.
-            <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#nest-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
-          <label for="access-token" class="form-label">Access Token</label>
-          <input id="access-token" type="password" class="form-control" autocomplete="off" spellcheck="false">
-        </div>
       </div>
-      <div id="connection-review" hidden>
-        <label for="account-name" class="form-label">Account name</label>
-        <input id="account-name" class="form-control" maxlength="128" autocomplete="off" value="Google">
-        <p>Use Add or Update account, then Save to apply the change.</p>
+      <div id="homegraph-option" class="field" hidden>
+        <label class="checkbox-label" for="use-homegraph">
+          <input id="use-homegraph" type="checkbox"><span>Use HomeGraph API (experimental)</span>
+        </label>
       </div>
       <p id="connection-status" role="status" aria-live="polite"></p>
       <div class="button-row">
-        <button id="cancel-connection" type="button" class="btn btn-secondary">Cancel connection</button>
-        <button id="connect" type="button" class="btn btn-primary">Check connection</button>
-        <button id="use-account" type="button" class="btn btn-primary" hidden>Add to Accounts</button>
+        <button id="cancel-connection" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="connect" type="button" class="btn btn-secondary">Check connection</button>
+        <button id="use-account" type="button" class="btn btn-primary" disabled>Add account</button>
       </div>
     </div>
   </section>

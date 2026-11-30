@@ -15,6 +15,7 @@
 import HomeKitDevice from '../HomeKitDevice.js';
 import { getResourceKey, adjustTemperature, scaleValue, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
+import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
 import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM_CHARACTERISTIC_UUID } from '../consts.js';
@@ -322,12 +323,11 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
   let contexts = new Map();
 
   // Both APIs identify the same physical sensor; only relationship discovery differs.
-  const addSource = (objectKey, raw, source, details, relatedIds) => {
-    let serial = raw.value.technicalInformation?.serialNumber ?? raw.value.device_identity?.serialNumber;
-    if (typeof serial !== 'string' || serial.trim() === '') {
+  const addSource = (objectKey, raw, identity, source, details, relatedIds) => {
+    if (identity === undefined) {
       return;
     }
-    serial = serial.trim().toUpperCase();
+    let serial = identity.serialNumber;
     let candidate = contexts.get(serial) ?? {
       context: createMappingContext(rawData, objectKey),
       fields: new Set(['home', 'located_annotations']),
@@ -379,6 +379,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           addSource(
             sensorUUID,
             sensorRaw,
+            identifyDevice(rawData, sensorUUID),
             'google',
             {
               sensorUUID,
@@ -397,12 +398,11 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 
   for (let [objectKey, raw] of Object.entries(rawData)) {
     let device = raw?.value?.googleHome;
-    if (
-      raw?.source !== DATA_SOURCE.HOMEGRAPH ||
-      device?.type !== 'action.devices.types.SENSOR' ||
-      device.hardware?.model !== 'Nest Temperature Sensor' ||
-      device.id?.thirdPartyId?.idType?.startsWith('nest') !== true
-    ) {
+    if (raw?.source !== DATA_SOURCE.HOMEGRAPH) {
+      continue;
+    }
+    let identity = identifyDevice(rawData, objectKey);
+    if (identity === undefined) {
       continue;
     }
     let structureId = raw.value.structureId;
@@ -437,7 +437,10 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         active_sensor = selected.some((sensor) => sensor.text === device.id.googleUuid);
       }
     }
-    addSource(objectKey, raw, 'googlehome', { homeUUID, parentUUID, active_sensor }, [homeUUID, ...thermostats.map(([key]) => key)]);
+    addSource(objectKey, raw, identity, 'googlehome', { homeUUID, parentUUID, active_sensor }, [
+      homeUUID,
+      ...thermostats.map(([key]) => key),
+    ]);
   }
 
   for (let entry of contexts.values()) {
@@ -477,4 +480,41 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
   }
 
   return devices;
+}
+
+// Identify this plugin's physical devices before operational traits are ready.
+// Runtime uses the serial even if the display name has not arrived yet.
+// Parent selection and active-sensor state remain in processRawData.
+export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.TEMPSENSOR) {
+  let raw = rawData?.[objectKey];
+  if (
+    deviceType !== DEVICE_TYPE.TEMPSENSOR ||
+    typeof objectKey !== 'string' ||
+    objectKey.startsWith('DEVICE_') !== true ||
+    (raw?.source === DATA_SOURCE.PROTOBUF
+      ? (PROTOBUF_RESOURCES.KRYPTONITE.includes(raw?.value?.device_info?.typeName) === true ||
+          (typeof raw?.value?.device_identity?.serialNumber === 'string' &&
+            Object.values(rawData).some(
+              (parent) =>
+                parent?.source === raw.source &&
+                parent?.connection === raw.connection &&
+                PROTOBUF_RESOURCES.THERMOSTAT.includes(parent?.value?.device_info?.typeName) === true &&
+                parent.value.remote_comfort_sensing_settings?.associatedRcsSensors?.some(
+                  (sensor) => sensor?.deviceId?.resourceId === objectKey,
+                ) === true,
+            ) === true)) !== true
+      : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
+        (raw?.value?.googleHome?.type === 'action.devices.types.SENSOR' &&
+          raw.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
+          raw.value.googleHome.hardware?.model === 'Nest Temperature Sensor') !== true)
+  ) {
+    return;
+  }
+  let source = raw.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google';
+  // Resolve the same home relationship used by runtime mapping, within this
+  // account/source view. Discovery needs its name for inherited exclusions.
+  let homeUUID =
+    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+  let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeUUID });
+  return buildDeviceIdentity(TEMPSENSOR_FIELD_MAP, context, deviceType);
 }

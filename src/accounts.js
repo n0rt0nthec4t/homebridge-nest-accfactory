@@ -82,6 +82,8 @@ export default class Accounts {
       // camera credential updates must see the newly installed session details.
       let entry = session.account;
       entry.session = session;
+      entry.primarySource =
+        type === ACCOUNT_TYPE.GOOGLE_HOME && account.useHomeGraph === true ? DATA_SOURCE.HOMEGRAPH : DATA_SOURCE.PROTOBUF;
 
       manager.#accounts.set(uuid, entry);
       manager.#createAPIClients(uuid, entry, options ?? {});
@@ -90,10 +92,11 @@ export default class Accounts {
     return manager;
   }
 
-  #createAPIClients(uuid, account, { onData }) {
+  #createAPIClients(uuid, account, { onData, discoveryOnly }) {
     let dataQueue = Promise.resolve(); // Serialize notifications to System for this account.
     let options = {
       uuid,
+      discoveryOnly: discoveryOnly === true,
       session: account.session,
       log: this.#log,
       onData:
@@ -142,8 +145,7 @@ export default class Accounts {
     }
 
     if (account.allowRetry !== false) {
-      let api =
-        account.type === ACCOUNT_TYPE.GOOGLE_HOME && account.useHomeGraph === true ? account.homegraphAPI : account.googleProtobufAPI;
+      let api = account.sources.get(account.primarySource).api;
       api.connect().catch((error) => {
         // Authentication already reports account failures. Log API startup failures separately.
         if (account.authorised === true) {

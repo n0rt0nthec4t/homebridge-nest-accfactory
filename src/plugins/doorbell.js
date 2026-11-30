@@ -131,3 +131,6 @@ const EXTRA_FIELD_MAP = {
 export function processRawData(log, rawData, config, deviceType = undefined, changedData = undefined) {
   return processCameraRawData(log, rawData, config, deviceType, changedData, EXTRA_FIELD_MAP);
 }
+
+// Camera-family identity rules are shared; the registry supplies this plugin's type.
+export { identifyDevice } from './camera.js';

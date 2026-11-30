@@ -193,3 +193,14 @@ test('resource removal during initial ADD cannot leave a newly published stale a
   assert.equal(flow.removed.length, 1);
   assert.equal(flow.removed[0], flow.registered[0]);
 });
+
+test('identity-only protobuf ingestion skips weather enrichment', async (context) => {
+  const flow = await platformHarness(context, { discoveryOnly: true });
+  await flow.send('STRUCTURE_HOME', {
+    structure_location: {
+      postalCode: { value: '2000' },
+      countryCode: { value: 'AU' },
+    },
+  });
+  assert.equal(flow.requests.length, 0);
+});

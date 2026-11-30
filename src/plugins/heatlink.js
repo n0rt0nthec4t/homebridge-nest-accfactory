@@ -16,6 +16,7 @@
 import HomeKitDevice from '../HomeKitDevice.js';
 import { getResourceKey, processSoftwareVersion, adjustTemperature, parseDurationToSeconds, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
+import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
 import {
@@ -530,86 +531,76 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     return devices;
   }
   let contexts = new Map();
-  Object.entries(rawData)
-    .filter(
-      ([key, value]) =>
-        key.startsWith('DEVICE_') === true &&
-        ((value?.source === DATA_SOURCE.PROTOBUF && PROTOBUF_RESOURCES.THERMOSTAT.includes(value?.value?.device_info?.typeName) === true) ||
-          (value?.source === DATA_SOURCE.HOMEGRAPH &&
-            value.value?.googleHome?.type === 'action.devices.types.SENSOR' &&
-            value.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
-            GOOGLE_HOME_HEATLINK_MODEL.test(value.value.googleHome.hardware?.model ?? '') === true)),
-    )
-    .forEach(([object_key, value]) => {
-      try {
-        let homegraph = value.source === DATA_SOURCE.HOMEGRAPH;
-        let homeId =
-          homegraph === true
-            ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
-            : value.value?.device_info?.pairerId?.resourceId;
-        let parentId =
-          homegraph === true && typeof value.value.googleHome.parentDevice?.googleUuid === 'string'
-            ? getResourceKey(value.connection, value.source, value.value.googleHome.parentDevice.googleUuid)
-            : undefined;
-        let parent = rawData[parentId];
-        // Cloud parent references may arrive before the thermostat. Only resolve
-        // a Nest thermostat in this same account and home; never borrow another API's ID.
-        let parentUUID =
-          parent?.source === value.source &&
-          parent?.connection === value.connection &&
-          parent?.value?.structureId === value.value.structureId &&
-          parent?.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' &&
-          parent.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true
-            ? parentId
-            : undefined;
-        let relatedIds = [
-          homeId,
-          parentId,
-          ...(value.value?.remote_comfort_sensing_settings?.associatedRcsSensors ?? []).map((sensor) => sensor?.deviceId?.resourceId),
-        ];
-
-        if (
-          homegraph === true
-            ? rawData[homeId]?.source !== value.source || rawData[homeId]?.connection !== value.connection
-            : value?.value?.configuration_done?.deviceReady !== true ||
-              typeof rawData?.[value?.value?.device_info?.pairerId?.resourceId] !== 'object' ||
-              ['HEAT_LINK_CONNECTION_TYPE_ON_OFF', 'HEAT_LINK_CONNECTION_TYPE_OPENTHERM'].some(
-                (type) =>
-                  value?.value?.heat_link_settings?.heatConnectionType === type ||
-                  value?.value?.heat_link_settings?.hotWaterConnectionType === type,
-              ) !== true
-        ) {
-          return;
-        }
-
-        let serial =
-          homegraph === true ? value.value.technicalInformation?.serialNumber : value.value.heat_link?.heatLinkSerialNumber?.value;
-        if (typeof serial !== 'string' || serial.trim() === '') {
-          return;
-        }
-        serial = serial.trim().toUpperCase();
-        let candidate = contexts.get(serial) ?? {
-          context: createMappingContext(rawData, object_key),
-          fields: new Set(),
-          changed: changedData instanceof Map !== true,
-        };
-        candidate.context.sources[homegraph === true ? 'googlehome' : 'google'] = normaliseSourceContext(
-          homegraph === true ? 'googlehome' : 'google',
-          object_key,
-          value,
-          { homeUUID: homeId, parentUUID, parent: parentUUID === undefined ? undefined : parent },
-        );
-        for (let id of [object_key, ...relatedIds]) {
-          for (let field of Object.keys(rawData[id]?.value ?? {})) {
-            candidate.fields.add(field);
-          }
-          candidate.changed = candidate.changed === true || changedData?.has?.(id) === true;
-        }
-        contexts.set(serial, candidate);
-      } catch (error) {
-        log?.error?.('Error processing heat link data for "%s": %s', object_key, String(error));
+  Object.entries(rawData).forEach(([object_key, value]) => {
+    try {
+      let identity = identifyDevice(rawData, object_key);
+      if (identity === undefined) {
+        return;
       }
-    });
+
+      let serial = identity.serialNumber;
+      let homegraph = value.source === DATA_SOURCE.HOMEGRAPH;
+      let homeId =
+        homegraph === true
+          ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
+          : value.value?.device_info?.pairerId?.resourceId;
+      let parentId =
+        homegraph === true && typeof value.value.googleHome.parentDevice?.googleUuid === 'string'
+          ? getResourceKey(value.connection, value.source, value.value.googleHome.parentDevice.googleUuid)
+          : undefined;
+      let parent = rawData[parentId];
+      // Cloud parent references may arrive before the thermostat. Only resolve
+      // a Nest thermostat in this same account and home; never borrow another API's ID.
+      let parentUUID =
+        parent?.source === value.source &&
+        parent?.connection === value.connection &&
+        parent?.value?.structureId === value.value.structureId &&
+        parent?.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' &&
+        parent.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true
+          ? parentId
+          : undefined;
+      let relatedIds = [
+        homeId,
+        parentId,
+        ...(value.value?.remote_comfort_sensing_settings?.associatedRcsSensors ?? []).map((sensor) => sensor?.deviceId?.resourceId),
+      ];
+
+      if (
+        homegraph === true
+          ? rawData[homeId]?.source !== value.source || rawData[homeId]?.connection !== value.connection
+          : value?.value?.configuration_done?.deviceReady !== true ||
+            typeof rawData?.[value?.value?.device_info?.pairerId?.resourceId] !== 'object' ||
+            ['HEAT_LINK_CONNECTION_TYPE_ON_OFF', 'HEAT_LINK_CONNECTION_TYPE_OPENTHERM'].some(
+              (type) =>
+                value?.value?.heat_link_settings?.heatConnectionType === type ||
+                value?.value?.heat_link_settings?.hotWaterConnectionType === type,
+            ) !== true
+      ) {
+        return;
+      }
+
+      let candidate = contexts.get(serial) ?? {
+        context: createMappingContext(rawData, object_key),
+        fields: new Set(),
+        changed: changedData instanceof Map !== true,
+      };
+      candidate.context.sources[homegraph === true ? 'googlehome' : 'google'] = normaliseSourceContext(
+        homegraph === true ? 'googlehome' : 'google',
+        object_key,
+        value,
+        { homeUUID: homeId, parentUUID, parent: parentUUID === undefined ? undefined : parent },
+      );
+      for (let id of [object_key, ...relatedIds]) {
+        for (let field of Object.keys(rawData[id]?.value ?? {})) {
+          candidate.fields.add(field);
+        }
+        candidate.changed = candidate.changed === true || changedData?.has?.(id) === true;
+      }
+      contexts.set(serial, candidate);
+    } catch (error) {
+      log?.error?.('Error processing heat link data for "%s": %s', object_key, String(error));
+    }
+  });
 
   // Map each physical serial once, using field preferences for both full reads
   // and one-source deltas. Unknown HomeGraph capabilities keep new devices partial.
@@ -680,4 +671,31 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     }
   }
   return devices;
+}
+
+// Identify this plugin's physical devices before operational traits are ready.
+// Runtime uses the serial even if the display name has not arrived yet.
+// Operational readiness and related-device state remain in processRawData.
+export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEATLINK) {
+  let raw = rawData?.[objectKey];
+  if (
+    deviceType !== DEVICE_TYPE.HEATLINK ||
+    typeof objectKey !== 'string' ||
+    objectKey.startsWith('DEVICE_') !== true ||
+    (raw?.source === DATA_SOURCE.PROTOBUF
+      ? PROTOBUF_RESOURCES.THERMOSTAT.includes(raw?.value?.device_info?.typeName) !== true
+      : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
+        (raw?.value?.googleHome?.type === 'action.devices.types.SENSOR' &&
+          raw.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
+          GOOGLE_HOME_HEATLINK_MODEL.test(raw.value.googleHome.hardware?.model ?? '') === true) !== true)
+  ) {
+    return;
+  }
+  let source = raw.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google';
+  // Resolve the same home relationship used by runtime mapping, within this
+  // account/source view. Discovery needs its name for inherited exclusions.
+  let homeUUID =
+    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+  let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeUUID });
+  return buildDeviceIdentity(HEATLINK_FIELD_MAP, context, deviceType);
 }

@@ -16,6 +16,7 @@
 import HomeKitDevice from '../HomeKitDevice.js';
 import { getResourceKey, processSoftwareVersion, scaleValue, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
+import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
 import { DATA_SOURCE, DEVICE_TYPE, PROTOBUF_RESOURCES, LOW_BATTERY_LEVEL } from '../consts.js';
@@ -542,55 +543,47 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 
   let devices = {};
   let contexts = new Map();
-  Object.entries(rawData)
-    .filter(
-      ([key, value]) =>
-        key.startsWith('DEVICE_') === true &&
-        ((value?.source === DATA_SOURCE.PROTOBUF && PROTOBUF_RESOURCES.LOCK.includes(value?.value?.device_info?.typeName) === true) ||
-          (value?.source === DATA_SOURCE.HOMEGRAPH &&
-            value?.value?.googleHome?.type === 'action.devices.types.LOCK' &&
-            value.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true)),
-    )
-    .forEach(([object_key, value]) => {
-      try {
-        let isHomeGraph = value.source === DATA_SOURCE.HOMEGRAPH;
-        let homeId =
-          isHomeGraph === true
-            ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
-            : value.value?.device_info?.pairerId?.resourceId;
-        let home = rawData[homeId];
-        // Revisit cached lock traits when the device or its home changes, including late parent discovery.
-        let resourceKeys = [object_key, homeId];
-        let serial = isHomeGraph === true ? value.value.technicalInformation?.serialNumber : value.value.device_identity?.serialNumber;
-        if (typeof serial !== 'string' || serial.trim() === '') {
-          return;
-        }
-        serial = serial.trim().toUpperCase();
-        let candidate = contexts.get(serial) ?? {
-          context: createMappingContext(rawData, object_key),
-          fields: new Set(),
-          changed: changedData instanceof Map !== true,
-        };
-        contexts.set(serial, candidate);
-        candidate.changed = candidate.changed === true || resourceKeys.some((id) => changedData?.has?.(id) === true);
-        // Only process valid Google lock devices that are ready and linked to a known home object
-        if (
-          (isHomeGraph !== true && value?.value?.configuration_done?.deviceReady !== true) ||
-          home === undefined ||
-          (isHomeGraph === true && (home.source !== DATA_SOURCE.HOMEGRAPH || home.connection !== value.connection))
-        ) {
-          return;
-        }
-
-        let source = isHomeGraph === true ? 'googlehome' : 'google';
-        candidate.context.sources[source] = normaliseSourceContext(source, object_key, value, { homeId });
-        for (let field of Object.keys(value.value)) {
-          candidate.fields.add(field);
-        }
-      } catch (error) {
-        log?.error?.('Error processing lock data for "%s": %s', object_key, String(error));
+  Object.entries(rawData).forEach(([object_key, value]) => {
+    try {
+      let identity = identifyDevice(rawData, object_key);
+      if (identity === undefined) {
+        return;
       }
-    });
+
+      let serial = identity.serialNumber;
+      let isHomeGraph = value.source === DATA_SOURCE.HOMEGRAPH;
+      let homeId =
+        isHomeGraph === true
+          ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
+          : value.value?.device_info?.pairerId?.resourceId;
+      let home = rawData[homeId];
+      // Revisit cached lock traits when the device or its home changes, including late parent discovery.
+      let resourceKeys = [object_key, homeId];
+      let candidate = contexts.get(serial) ?? {
+        context: createMappingContext(rawData, object_key),
+        fields: new Set(),
+        changed: changedData instanceof Map !== true,
+      };
+      contexts.set(serial, candidate);
+      candidate.changed = candidate.changed === true || resourceKeys.some((id) => changedData?.has?.(id) === true);
+      // Only process valid Google lock devices that are ready and linked to a known home object
+      if (
+        (isHomeGraph !== true && value?.value?.configuration_done?.deviceReady !== true) ||
+        home === undefined ||
+        (isHomeGraph === true && (home.source !== DATA_SOURCE.HOMEGRAPH || home.connection !== value.connection))
+      ) {
+        return;
+      }
+
+      let source = isHomeGraph === true ? 'googlehome' : 'google';
+      candidate.context.sources[source] = normaliseSourceContext(source, object_key, value, { homeId });
+      for (let field of Object.keys(value.value)) {
+        candidate.fields.add(field);
+      }
+    } catch (error) {
+      log?.error?.('Error processing lock data for "%s": %s', object_key, String(error));
+    }
+  });
 
   for (let [serialNumber, candidate] of contexts) {
     if (candidate.changed !== true) {
@@ -639,4 +632,30 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     }
   }
   return devices;
+}
+
+// Identify this plugin's physical devices before operational traits are ready.
+// Runtime uses the serial even if the display name has not arrived yet.
+// Operational readiness and related-device state remain in processRawData.
+export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.LOCK) {
+  let raw = rawData?.[objectKey];
+  if (
+    deviceType !== DEVICE_TYPE.LOCK ||
+    typeof objectKey !== 'string' ||
+    objectKey.startsWith('DEVICE_') !== true ||
+    (raw?.source === DATA_SOURCE.PROTOBUF
+      ? PROTOBUF_RESOURCES.LOCK.includes(raw?.value?.device_info?.typeName) !== true
+      : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
+        (raw?.value?.googleHome?.type === 'action.devices.types.LOCK' &&
+          raw.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true) !== true)
+  ) {
+    return;
+  }
+  let source = raw.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google';
+  // Resolve the same home relationship used by runtime mapping, within this
+  // account/source view. Discovery needs its name for inherited exclusions.
+  let homeId =
+    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+  let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeId });
+  return buildDeviceIdentity(LOCK_FIELD_MAP, context, deviceType);
 }

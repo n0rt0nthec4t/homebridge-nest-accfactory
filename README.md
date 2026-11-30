@@ -31,21 +31,22 @@ Connect your supported Nest and Google Home devices to Apple Home through Homebr
 
 ### Requirements
 
-- **Homebridge 2.5 or later is recommended.** Homebridge 2.4 is the supported minimum.
-- **Node.js 22.13.0 or later within Node 22, Node 24 or Node 26 is required.** Node 22 support is retained until 30 April 2027. Check the Homebridge version in use when upgrading Node.js.
+- **Homebridge 2.4 or later** — Homebridge 2.5 or later is recommended.
+- **Node.js 22, 24 or 26** — Node.js 22 requires version 22.13.0 or later. Support for Node.js 22 ends on 30 April 2027. Ensure your Homebridge version supports your chosen Node.js version.
 - A Nest or Google account with access to the supported devices.
 - **FFmpeg 7.1 or later** for cameras and doorbells. See [FFmpeg setup](#ffmpeg) for a compatible build.
 
-[Supported devices](#supported-devices) · [Configuration](#configuration) · [Configuration reference](#configuration-reference) · [HomeKit Secure Video](#homekit-secure-video-hksv) · [Support](#support-policy)
+[Getting Started](#getting-started) · [Supported Devices](#supported-devices) · [Configuration](#configuration) · [FFmpeg](#ffmpeg) · [HomeKit Secure Video](#homekit-secure-video-hksv) · [Configuration Reference](#configuration-reference) · [Support](#support-policy)
 
 ## Supported Devices
 
 Supported device families include:
 
 - Nest Thermostats
-- Nest Protects
+- Nest Protect smoke and carbon monoxide alarms
 - Nest Temperature Sensors
-- Nest Cameras, including floodlight cameras
+- Nest Cameras
+- Nest Floodlight Cameras
 - Nest Doorbells
 - Nest Heat Links
 - Nest × Yale Locks
@@ -81,7 +82,7 @@ Advanced settings can also be configured directly in `config.json`. See the [con
 
 <a id="google-home-account"></a>
 
-### Google Home Account
+### Google Home
 
 Google Home authentication uses a Google Single Sign-On (SSO) Refresh Token to authenticate access to Google Home.
 
@@ -108,12 +109,13 @@ Keep the disk image mounted until the command finishes. One download includes na
 #### Connecting your account
 
 1. Open the plugin settings in Homebridge.
-2. Navigate to **Accounts → Google Home → Connect Account**.
-3. Enter your **Refresh Token** and **Device ID**.
-4. Check the connection to validate your credentials.
-5. Enter a name to identify your account.
-6. Select **Add to Accounts**.
-7. Select **Save** to apply your configuration.
+2. Under **Accounts**, select **Connect Account**.
+3. Select **Google Home** as the account type.
+4. Enter your **Refresh Token** and **Device ID**.
+5. Select **Check connection** to verify your credentials.
+6. Enter a name to identify your account.
+7. Select **Add account**.
+8. Select **Save** to apply your configuration.
 
 Although the Device ID is optional, it is recommended that you retain the original Device ID obtained alongside your Refresh Token. If omitted, the plugin will generate an account-specific Device ID.
 
@@ -121,15 +123,15 @@ Although the Device ID is optional, it is recommended that you retain the origin
 
 #### Reconnecting your account
 
-If your authentication credentials become invalid, obtain new credentials using the sign-in helper and select **Reconnect** for the existing account in the plugin settings.
+If your authentication credentials become invalid, obtain new credentials using the sign-in helper. Select **Edit** for the existing account, replace the credentials and select **Check connection** to verify them. Select **Apply account**, then **Save**.
 
-Replacement credentials are validated before the existing account is updated. Use **Edit** to modify stored account settings.
+Google Home accounts also offer **Use HomeGraph API (experimental)**. Leave this unchecked to use the default protobuf connection, or enable it to use the experimental HomeGraph API.
 
-> **Note:** Google Home authentication is currently experimental. Initial authentication and access to Google Home and Nest services have been validated. Session renewal after expiry and camera streaming are yet to be verified.
+> **Note:** Google Home authentication is currently experimental.
 
 <a id="nest-account"></a>
 
-### Nest Account
+### Nest (unmigrated)
 
 If you use an original Nest Account that has not been migrated to Google, you will need to obtain an Access Token from the Nest web app.
 
@@ -148,19 +150,19 @@ If you use an original Nest Account that has not been migrated to Google, you wi
 #### Connecting your account
 
 1. Open the plugin settings in Homebridge.
-2. Navigate to **Accounts → Nest → Connect Account**.
+2. Navigate to **Accounts → Connect Account**.
 3. Select **Nest** as the account type.
 4. Enter your **Access Token**.
-5. Check the connection to validate your credentials.
+5. Select **Check connection** to verify your credentials.
 6. Enter a name to identify your account.
-7. Select **Add to Accounts**.
+7. Select **Add account**.
 8. Select **Save** to apply your configuration.
 
 **Important:** Do not sign out of [home.nest.com](https://home.nest.com), as this will invalidate your authentication credentials.
 
 <a id="google-account"></a>
 
-### Google Account (Nest)
+### Google (Nest)
 
 If you use a Google Account to sign in to the Nest web app, you can authenticate using an Issue Token URL and Cookie.
 
@@ -169,7 +171,7 @@ This authentication method requires capturing credentials from the Nest web app 
 #### Obtaining your credentials
 
 1. Open Safari in a **Private Window**.
-2. Enable the Develop menu by navigating to **Safari → Settings → Advanced** and enabling *Show features for web developers*.
+2. Enable the Develop menu by navigating to **Safari → Settings → Advanced** and enabling **Show features for web developers**.
 3. Select **Develop → Show Web Inspector**, then open the **Network** tab.
 4. Enable **Preserve Log** or **Preserve Requests**.
 5. Enter `issueToken` in the filter box.
@@ -182,15 +184,15 @@ This authentication method requires capturing credentials from the Nest web app 
 #### Connecting your account
 
 1. Open the plugin settings in Homebridge.
-2. Navigate to **Accounts → Nest → Connect Account**.
+2. Navigate to **Accounts → Connect Account**.
 3. Select **Google (Nest)** as the account type.
 4. Enter your **Issue Token URL** and **Cookie**.
-5. Check the connection to validate your credentials.
+5. Select **Check connection** to verify your credentials.
 6. Enter a name to identify your account.
-7. Select **Add to Accounts**.
+7. Select **Add account**.
 8. Select **Save** to apply your configuration.
 
-If your credentials expire or become invalid, repeat the credential capture procedure and select **Reconnect** for the existing account in the plugin settings.
+If your credentials expire or become invalid, repeat the credential capture procedure and update your existing account using **Edit**, as described below.
 
 **Important:** Safari is the supported browser for this credential capture procedure. If credentials obtained using another browser fail, repeat the procedure using Safari.
 
@@ -198,11 +200,21 @@ Do not sign out of [home.nest.com](https://home.nest.com), as this will invalida
 
 ### Settings UI and connection checks
 
-The custom settings UI supports Google Home, Google (Nest) and unmigrated Nest accounts. Choose **Connect Account** in the appropriate section, select the account type where offered and enter the sign-in fields described above. A successful sign-in shows green **Connection successful** text. Add or update the account, then use **Save**. Existing accounts can be checked again with **Check connection**. This status reflects the last authentication check; the settings UI does not discover devices or start device subscriptions. Enter home names and device serial numbers manually for overrides.
+The custom settings UI supports Google Home, Google (Nest) and unmigrated Nest accounts.
+
+Under **Accounts**, select **Connect Account**, choose your account type and enter the sign-in details described above. Select **Check connection** to verify your credentials. A green check icon indicates a successful check. Select **Add account**, then **Save**.
+
+To update an existing account, select **Edit**, replace or update its credentials and use **Check connection** to verify them. Select **Apply account**, then **Save**. Checking the connection is recommended but is not required before applying changes.
+
+You can verify an existing account at any time by selecting **Check connection**. The connection status reflects the most recent check.
+
+Select **Discover homes and devices** to find homes and devices associated with your enabled accounts. These will become available for selection under **Home Settings** and **Device Settings**, making it easier to customise individual homes and devices.
+
+You can also add homes and devices manually before running discovery or if discovery is unsuccessful.
 
 ### Multiple Accounts
 
-Add an account entry in the plugin settings for each Nest or Google account you want to use. You can use both account types together. Each account needs its own sign-in details.
+Add an account entry in the plugin settings for each Nest or Google account you want to use. You can use all three account types together. Each account needs its own sign-in details.
 
 To temporarily skip an account, enable its `exclude` setting. Leave `fieldTest` off unless your account specifically uses Nest's test service.
 
@@ -213,6 +225,7 @@ Doorbell presses trigger alerts in Apple Home unless Quiet Time is active in the
 The physical indoor chime setting does not affect Apple Home notifications, Apple TV doorbell alerts or HomePod chimes.
 
 HomePod chimes must be enabled separately in Apple Home. Open the doorbell accessory's settings, select **Chime on HomePod** and enable the speakers you want to use.
+
 See [Apple's HomePod settings guide](https://support.apple.com/guide/homepod/apde6dc8093d/homepod) for more information.
 
 Physical indoor chime settings and Quiet Time are managed directly through the Nest or Google Home app.
@@ -265,20 +278,21 @@ Choose which events to save, such as people, animals, vehicles or packages, in A
 
 <a id="custom-homekit-characteristics"></a>
 
-## Extra Features in Other Home Apps
+## Additional HomeKit Features
 
-Some extra device information is available in compatible HomeKit apps such as [Eve](https://www.evehome.com/en-us/eve-app), even though Apple Home does not show it.
+Compatible HomeKit apps such as [Eve](https://www.evehome.com/en-us/eve-app) can display additional device information and historical data that are not shown in Apple Home.
 
-For example, you can view a Nest Protect's **Replace By Date** in a compatible app. The extra information and controls available, including support for scenes and automations, depend on your device and the app. Read-only values, such as the replacement date, cannot be changed.
+Examples include supported device history and a Nest Protect's **Replace By Date**. The extra information and controls available, including support for scenes and automations, depend on your device and the app. Read-only values, such as the replacement date, cannot be changed.
 
 ## Configuration Reference
 
 Most users can manage settings through the Homebridge UI. This section explains the options available there and the additional settings you can enter in `config.json`.
 
 <details>
+
 <summary>Example config.json entry for manual setup</summary>
 
-The example below is **one plugin entry**, placed inside Homebridge's `platforms` list. Include only the accounts you use and replace the placeholder sign-in details.
+The example below is **one plugin entry**, placed inside Homebridge's `platforms` list. This example shows Nest and Google (Nest) accounts only; Google Home accounts are omitted. Include only the accounts you use and replace the placeholder sign-in details.
 
 ```json
 {
@@ -326,7 +340,7 @@ The example below is **one plugin entry**, placed inside Homebridge's `platforms
 
 ### Global Options
 
-These settings apply to all devices unless you choose a different setting for an individual device. In `config.json`, place them under `"options"`.
+These settings apply to all devices. Most can be customised using device overrides; see the exceptions below. In `config.json`, place them under `"options"`.
 
 | Name                 | Description                                                                                    | Default             |
 | -------------------- | ---------------------------------------------------------------------------------------------- | ------------------- |
@@ -338,20 +352,32 @@ These settings apply to all devices unless you choose a different setting for an
 | ffmpegPath           | Where to find FFmpeg; leave unset to let the plugin find it automatically                     | Automatic detection |
 | ffmpegTranscode      | Re-encode live camera video for compatibility; uses more CPU                                   | false               |
 | logMotionEvents      | Enable logging of motion events for camera(s), doorbell(s) and Nest Protect device(s)          | true                |
-| maxStreams           | Maximum simultaneous live views per camera (1–4)                                              | 2                   |
+| maxStreams           | Maximum simultaneous live views per camera (1–4); HKSV recording is separate                                              | 2                   |
 | supportDump          | Log Nest/Google device data to help investigate a problem                                      | false               |
 
 Use `supportDump` when requested for troubleshooting. These dumps hide sign-in details, personal information, network addresses and camera URLs. Other logs can still include device names and identifiers, so check them before sharing.
 
 ### Device Overrides
 
-Use **Device Settings** in the Homebridge UI to change settings for one device. Some advanced options are only available by editing the `"devices"` list in `config.json`.
+Device overrides allow you to customise settings for individual devices rather than applying the same settings to every device.
 
-For most settings, a device's setting takes priority over the global setting. The camera options `ffmpegDebug`, `ffmpegHWAccel` and `ffmpegTranscode` work differently: if enabled globally, they stay enabled for every camera. To use one of these options for selected cameras only, turn it off globally and enable it on those devices.
+In **Accounts**, select **Discover homes and devices** to find homes and devices associated with your enabled accounts, including virtual Weather and Home/Away devices. Under **Device Settings → Device Overrides**, select a discovered device to customise its settings. The available options will depend on the type of device selected.
 
-Identify each device using the `serialNumber` shown in Nest or Google Home. Copy it as shown; upper- and lower-case letters are treated the same.
+Before discovery, or if discovery fails, you can manually add a device using its serial number. Serial numbers are not case-sensitive.
 
-The `"name"` field is optional and is only used to help identify the entry in the configuration. It does **not** rename the device in Apple Home.
+By default, devices inherit applicable home and global settings. Muted checkboxes indicate that the default setting is being used. Changing a setting creates an override for that device.
+
+Some device-specific options include:
+
+- **Cameras and doorbells:** Cooldown durations can be set between 0 and 300 seconds. Leave these blank to use the default.
+- **Thermostats:** Fan duration can be selected from supported Nest presets or left at the device default.
+- **Heat Links:** Hot-water boost duration offers 30 minutes, 1 hour or 2 hours. Temperature limits use Celsius in half-degree steps. Leave overrides blank to use the defaults: 30 minutes and 30–70°C. Temperature control requires a compatible Heat Link.
+
+Most device overrides take priority over global settings. However, camera debugging, hardware acceleration and transcoding remain enabled for all cameras when enabled globally. To enable these features for selected cameras only, leave them disabled globally and enable them individually.
+
+Device discovery may take a few moments, and some devices may not appear immediately. Existing overrides are retained even if a device is temporarily unavailable. Discovering devices does not change your saved configuration.
+
+Device names shown in the settings are provided by Nest or Google. You can also assign a description to an override for easier identification. This does not change the device's name in Apple Home.
 
 | Name                 | Description                                                                                    | Default                      |
 | -------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------- |
@@ -359,14 +385,15 @@ The `"name"` field is optional and is only used to help identify the entry in th
 | eveHistory           | Provide Eve history where supported                                                            | Inherits global setting      |
 | exclude              | Exclude this device; explicit `false` can include it despite a home/global exclusion           | Inherits home/global setting |
 | fanDuration          | Thermostat fan runtime, rounded to a supported Nest preset                                     | Device-reported duration     |
-| ffmpegDebug          | Collect camera troubleshooting details; also enable global `debug` to see the logs            | false                        |
-| ffmpegHWAccel        | Enable video hardware acceleration for camera(s) and doorbell(s) where supported               | false                        |
-| ffmpegTranscode      | Re-encode live camera video for compatibility; uses more CPU                                   | false                        |
+| ffmpegDebug          | Collect camera troubleshooting details; also enable global `debug` to see the logs            | Inherits global setting; global enable takes priority |
+| ffmpegHWAccel        | Enable video hardware acceleration for camera(s) and doorbell(s) where supported               | Inherits global setting; global enable takes priority |
+| ffmpegTranscode      | Re-encode live camera video for compatibility; uses more CPU                                   | Inherits global setting; global enable takes priority |
 | hotwaterBoostTime    | Heat Link hot-water boost duration, rounded to 30, 60 or 120 minutes                           | `30m`                        |
 | hotwaterMaxTemp      | Upper hot-water target limit in °C, where temperature control is supported                     | 70                           |
 | hotwaterMinTemp      | Lower hot-water target limit in °C, where temperature control is supported                     | 30                           |
 | humiditySensor       | Enable a separate humidity sensor for thermostat(s) where supported                            | false                        |
 | logMotionEvents      | Log supported camera, doorbell and Nest Protect motion events                                  | Inherits global setting      |
+| maxStreams           | Maximum simultaneous live views for this camera or doorbell (1–4); HKSV is separate           | Inherits global setting      |
 | motionCooldown       | How long motion remains active after the latest event                                           | 30s                          |
 | name                 | Optional label to help identify this device entry                                              |                              |
 | serialNumber         | Device serial number this configuration applies to                                             |                              |
@@ -375,7 +402,7 @@ Duration options accept strings such as `"60s"`, `"30m"` or `"1h"`. Plain numeri
 
 ### Home Settings
 
-Use **Home Settings** in the Homebridge UI to enable weather information or exclude devices in a particular home. If editing `config.json`, add an entry to `"homes"` using the home's name from Nest or Google Home. Upper- and lower-case letters and spaces at the start or end of the name are ignored.
+Use **Home Settings** in the Homebridge UI to enable weather information or exclude devices in a particular home. After discovery from **Accounts**, choose a home from the picker. Before discovery, or if discovery fails, you can enter its name manually. Homes with the same name share these settings, including across accounts. If editing `config.json`, add an entry to `"homes"` using the home's name from Nest or Google Home. Upper- and lower-case letters and spaces at the start or end of the name are ignored.
 
 | Name                 | Description                                                                                    | Default                 |
 | -------------------- | ---------------------------------------------------------------------------------------------- | ----------------------- |
@@ -412,6 +439,7 @@ Include:
 For camera problems, also include your FFmpeg version and whether the problem affects live view, recordings or two-way audio.
 
 <details>
+
 <summary>Collecting extra logs for troubleshooting</summary>
 
 For camera timing problems:

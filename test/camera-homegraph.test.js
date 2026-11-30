@@ -491,3 +491,34 @@ test('camera mapping honours a field-map preference override rather than source-
   assert.equal(result.data.online, true);
   assert.equal(result.data.nest_google_device_uuid, getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera'));
 });
+
+// A source may classify this serial differently. Keep its operational fallback
+// until field-map preference has selected the combined device's final type.
+test('doorbell identification retains protobuf camera fallback before combined classification', () => {
+  const raw = fixture(true);
+  const key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera');
+  raw.STRUCTURE_HOME = { source: DATA_SOURCE.PROTOBUF, value: {} };
+  raw.DEVICE_PROTO = { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value) };
+  raw.DEVICE_PROTO.value.device_identity.serialNumber = 'CAMERA';
+  delete raw[key].value['attributes.cameraStream.cameraStreamSupportedProtocols'];
+  const result = doorbell.processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL).CAMERA;
+  assert.equal(result.full, true);
+  assert.equal(result.data.type, DEVICE_TYPE.DOORBELL);
+  assert.equal(result.data.serialNumber, 'CAMERA');
+  assert.deepEqual(result.data.streaming_protocols, ['PROTOCOL_WEBRTC']);
+});
+
+test('HomeGraph cameras and doorbells honour the device live-view limit with global fallback', () => {
+  for (const legacy of [false, true]) {
+    const raw = fixture(legacy);
+    raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value['audioSettings.microphoneEnabled'] = { boolean: true };
+    const settings = { options: { ffmpeg: {}, maxStreams: 3 }, devices: [{ serialNumber: 'camera', maxStreams: 1 }] };
+    assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 1);
+    settings.devices[0].maxStreams = 4;
+    assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 4);
+    settings.devices[0].maxStreams = 5;
+    assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 3);
+    delete settings.devices[0].maxStreams;
+    assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 3);
+  }
+});

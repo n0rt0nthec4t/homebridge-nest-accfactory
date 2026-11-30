@@ -13,7 +13,8 @@
 // AccountSession (or getAccessToken()) owns OAuth. Retired work cannot commit data.
 // onData({ source, changes, isCurrent }) must accept the cache update before it is
 // committed; resource kinds and optional home bindings describe the mapping view.
-// System handles accessory delivery separately. poll:false disables polling.
+// System handles accessory delivery separately. poll:false disables polling;
+// discoveryOnly:true also omits push registration and weather enrichment.
 //
 // Code version 2026.11.30
 // Mark Hulskamp
@@ -290,7 +291,7 @@ export default class HomeGraphAPI {
           let previous = this.homes.get(home.uuid);
           if (previous?.weather !== undefined && isDeepStrictEqual(previous.address?.coordinates, home.address?.coordinates) === true) {
             home.weather = previous.weather;
-          } else {
+          } else if (this.#options.discoveryOnly !== true) {
             try {
               let weather = await this.#getWeather(home.uuid, home);
               if (weather !== undefined) {
@@ -455,7 +456,12 @@ export default class HomeGraphAPI {
   // reduces reads to reconciliation; failures retain the established retry backoff.
   #schedule(connection, succeeded = true) {
     clearTimeout(connection.timer);
-    if (this.#connection !== connection || this.#token() === undefined || this.#options.poll === false) {
+    if (
+      this.#connection !== connection ||
+      this.#token() === undefined ||
+      this.#options.poll === false ||
+      this.#options.discoveryOnly === true
+    ) {
       return;
     }
     connection.retryDelay = succeeded === true ? undefined : Math.min((connection.retryDelay ?? RETRY_INITIAL / 2) * 2, RETRY_MAX);
@@ -543,7 +549,17 @@ export default class HomeGraphAPI {
             changes.push({ resourceId: resourceId.slice(kind.length + 1), kind, remove: true, notify: true });
           }
         }
-        if (changes.length > 0 && (await this.#options.onData?.({ source: DATA_SOURCE.HOMEGRAPH, changes, isCurrent })) === false) {
+        // A full graph read confirms the snapshot boundary even for an empty
+        // account. Push deltas never claim to complete initial discovery.
+        if (
+          (changes.length > 0 || (next.id === undefined && connection.discoveryNotified !== true)) &&
+          (await this.#options.onData?.({
+            source: DATA_SOURCE.HOMEGRAPH,
+            changes,
+            isCurrent,
+            discoveryComplete: next.id === undefined,
+          })) === false
+        ) {
           throw new Error('HomeGraph resource batch was not accepted');
         }
         if (isCurrent() !== true) {
@@ -551,6 +567,9 @@ export default class HomeGraphAPI {
         }
         this.homes = next.homes;
         this.resources = next.resources;
+        if (next.id === undefined) {
+          connection.discoveryNotified = true;
+        }
         // Snapshot requests wait for accepted image updates from either push or polling.
         for (let [waiter, id] of connection.snapshotWaiters ?? []) {
           waiter(this.resources.get(id)?.traits);
@@ -589,6 +608,7 @@ export default class HomeGraphAPI {
     if (
       this.#connection !== connection ||
       connection.ready !== true ||
+      this.#options.discoveryOnly === true ||
       this.#token() === undefined ||
       ((this.#options.session?.account?.type !== ACCOUNT_TYPE.GOOGLE_HOME || this.#options.session?.account?.useHomeGraph !== true) &&
         typeof this.#options.registerPush !== 'function')

@@ -52,8 +52,15 @@ export default class GoogleProtobufAPI {
   // Authentication is shared; resource state and observation identity are local.
   // onData is optional. Consumers may return false or reject to retry delivery;
   // source data remains available through resources and get() independently.
+  // discoveryOnly skips forecast enrichment for a short-lived identity consumer.
   constructor(options = {}) {
-    this.#options = { session: options.session, uuid: options.uuid, log: options.log, onData: options.onData };
+    this.#options = {
+      session: options.session,
+      uuid: options.uuid,
+      log: options.log,
+      onData: options.onData,
+      discoveryOnly: options.discoveryOnly === true,
+    };
 
     options.session?.on('authorised', () => {
       if (this.#observation !== undefined) {
@@ -315,6 +322,7 @@ export default class GoogleProtobufAPI {
           for (let change of changes) {
             let location = change.value?.structure_location;
             if (
+              this.#options.discoveryOnly !== true &&
               change.kind === 'STRUCTURE' &&
               (location?.postalCode?.value?.trim?.() ?? '') !== '' &&
               (location?.countryCode?.value?.trim?.() ?? '') !== ''

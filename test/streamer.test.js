@@ -64,6 +64,9 @@ class Transport extends StreamTransport {
 
   async update(options) {
     this.calls.push(['update', options]);
+    if (options.uuid !== undefined) {
+      this.uuid = options.uuid;
+    }
   }
 }
 function setup(context, data = {}, options = {}) {
@@ -71,7 +74,7 @@ function setup(context, data = {}, options = {}) {
   hooks.prepare = undefined;
   hooks.close = undefined;
   hooks.send = undefined;
-  let transport = new Transport();
+  let transport = new Transport({ uuid: data.apiAccess?.resourceId ?? data.nest_google_device_uuid ?? 'DEVICE_CAMERA' });
   transport.video.codec = 'h264';
   Object.assign(transport.audio, { codec: 'opus', sampleRate: 48000, channels: 2 });
   let streamer = new Streamer(
@@ -2015,6 +2018,43 @@ for (let evicted of [false, true]) {
   });
 }
 
+for (let source of ['Protobuf', 'HomeGraph']) {
+  test('stream diagnostics use native device IDs for ' + source + ' across source updates', async (context) => {
+    let logs = [];
+    let routingId = 'DEVICE_' + JSON.stringify(['fabricated-account', source, 'native-camera']);
+    let { streamer, transport } = setup(
+      context,
+      { nest_google_device_uuid: routingId, apiAccess: { resourceId: 'native-camera' } },
+      { ffmpegDebug: true, log: { debug: (...args) => logs.push(args), info() {}, warn() {}, error() {}, success() {} } },
+    );
+
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'native-log' });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_RECORD, { sessionID: 'native-log' });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_BUFFER);
+    for (let prefix of [
+      'Started buffering',
+      'Stopped buffering',
+      'Started %s stream',
+      'Stopping %s stream',
+      'Media timing',
+      'Media delivery',
+    ]) {
+      let entry = logs.find((args) => args[0].startsWith(prefix));
+      assert.ok(entry, prefix);
+      assert.ok(entry.includes('native-camera'), prefix);
+    }
+    assert.equal(JSON.stringify(logs).includes('fabricated-account'), false);
+
+    logs.length = 0;
+    await streamer.onUpdate({ nest_google_device_uuid: routingId, apiAccess: { resourceId: 'replacement-camera' } });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+    assert.equal(logs.find((args) => args[0].startsWith('Started buffering'))[1], 'replacement-camera');
+    assert.equal(transport.calls.findLast((call) => call[0] === 'update')[1].uuid, 'replacement-camera');
+    assert.equal(streamer.nest_google_device_uuid, routingId);
+  });
+}
+
 test('camera cache routing IDs stay separate from native transport IDs across credential updates', async (context) => {
   let { streamer, transport } = setup(context);
   let routingId = 'DEVICE_["account","HomeGraph","native-camera"]';
@@ -2092,7 +2132,8 @@ test('source acquisition failure after live readiness expires stops the receiver
   };
   let closed = context.mock.fn();
   let starting = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
-    sessionID: 'late-failure', options: { waitForReady: 2000, onClose: closed },
+    sessionID: 'late-failure',
+    options: { waitForReady: 2000, onClose: closed },
   });
   await setImmediate();
   advance(context, 2000);
@@ -2128,7 +2169,8 @@ for (let action of ['stop', 'shutdown', 'replace']) {
     };
     let closed = context.mock.fn();
     let starting = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
-      sessionID: 'same', options: { waitForReady: 2000, onClose: closed },
+      sessionID: 'same',
+      options: { waitForReady: 2000, onClose: closed },
     });
     await setImmediate();
     advance(context, 2000);
@@ -2140,7 +2182,8 @@ for (let action of ['stop', 'shutdown', 'replace']) {
     let replacementClosed = context.mock.fn();
     if (action === 'replace') {
       let replacing = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
-        sessionID: 'same', options: { waitForReady: 2000, onClose: replacementClosed },
+        sessionID: 'same',
+        options: { waitForReady: 2000, onClose: replacementClosed },
       });
       await setImmediate();
       advance(context, 2000);
@@ -2179,7 +2222,8 @@ for (let failure of ['exception', 'closed']) {
     };
     let closed = context.mock.fn();
     let starting = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
-      sessionID: 'contained', options: { waitForReady: 2000, onClose: closed },
+      sessionID: 'contained',
+      options: { waitForReady: 2000, onClose: closed },
     });
     await setImmediate();
     advance(context, 2000);

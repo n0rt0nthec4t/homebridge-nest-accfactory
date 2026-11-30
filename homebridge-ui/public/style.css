@@ -87,20 +87,43 @@ body { margin: 0; }
 #accounts-settings .account-row { padding: 14px 16px; gap: 14px; border-color: #805089; border-radius: 10px;
   background: #26112d55; margin-bottom: 14px; }
 #accounts-settings .account-name { font-size: 17px; }
+/* Muted controls retain their layout while the active account owns editing focus. */
+#accounts-settings .account-row[inert],
+#accounts-settings #google-home-toolbar[inert],
+#accounts-settings #connection-toolbar[inert] { opacity: .45; }
+/* The expanded editor uses the existing card border and background. */
+#accounts-settings .account-row > #manual-account-editor { width: 100%; min-width: 0; border: 0; padding: 0; margin: 0; }
 #accounts-settings .account-status { font-size: 14px; margin-top: 6px; }
+/* A status mark, not an interactive checkbox. Reuse it beside the name and in the editor. */
+.nest-ui .account-verified, .nest-ui .account-error, .nest-ui .account-warning { display: inline-flex; align-items: center; gap: 7px; }
+.nest-ui .account-verified::before, .nest-ui .account-error::before, .nest-ui .account-warning::before { content: '✓'; display: inline-flex; align-items: center; justify-content: center;
+  width: 17px; height: 17px; border: 1.5px solid currentColor; border-radius: 3px; font-size: 14px; font-weight: 700; line-height: 1; }
+#accounts-settings .account-name > .account-status { display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; min-height: 0; margin: 0 0 0 9px; vertical-align: middle; }
+.nest-ui .account-error::before { content: '×'; }
+.nest-ui .account-warning { color: #ffab2b; }
+.nest-ui .account-warning::before { content: '?'; }
+#accounts-settings .account-pending::before { content: '…'; }
+/* The checking label must not change action wrapping while a request is pending. */
+#accounts-settings .account-connection .btn { min-width: 13em; }
+/* Keep the same block layout before and after an icon appears; inline-flex
+   participates in a text line and adds baseline space below populated feedback. */
+#accounts-settings #manual-account-editor > .account-status,
+#connection-panel #connection-status { display: flex; align-items: center; gap: 7px; min-height: 1.5em;
+  line-height: 1.5; margin: 8px 0 14px; }
+
 #accounts-settings .account-enabled { font-size: 14px; color: var(--accent); }
 #accounts-settings .account-excluded { background: #20102666; }
 #accounts-settings .account-actions { gap: 10px; }
 #accounts-settings .account-connection, #accounts-settings .account-removal { border: 0; padding-left: 0; margin-left: 0; }
-#accounts-settings .btn { padding: 9px 12px; text-transform: uppercase; font-size: 13px; border-radius: 7px; }
-#accounts-settings .btn-secondary { border-color: #c5a7ce; }
-#accounts-settings .btn-primary { background: #ff9800; border-color: #ff9800; color: #24102d; }
-#accounts-settings .btn-primary:hover { background: #ffab2b; border-color: #ffab2b; }
 #accounts-settings button:disabled { cursor: default; opacity: .45; }
 #accounts-settings .legacy-accounts { margin-top: 22px; padding-top: 14px; border-color: #9565a0; }
 #accounts-settings .legacy-accounts > summary { font-size: 21px; font-weight: 500; color: var(--muted);
   margin-bottom: 6px; min-height: 42px; line-height: 40px; }
-#accounts-settings #connection-toolbar { display: inline-flex; float: right; margin: 0 0 10px 14px; line-height: 1.5; }
+/* Heading actions stay beside the disclosure label and hide when collapsed. */
+.settings-card > summary .section-actions { display: none; float: right; margin: 0; }
+#accounts-settings[open] > summary, #device-settings[open] > summary { min-height: 72px; }
+.settings-card[open] > summary .section-actions { display: inline-flex; }
 .button-row, .section-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .section-actions { justify-content: flex-end; margin-bottom: 16px; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 24px; align-items: start; }
@@ -111,8 +134,11 @@ body { margin: 0; }
 .video-options > .field:nth-child(-n + 2) > input { margin-top: auto; }
 .field { margin-bottom: 16px; min-width: 0; }
 .field-grid > .field { margin-bottom: 0; }
-/* Keep the name above the two device checkboxes; the grid stacks them on small screens. */
-.device-override-fields > .field:first-child { grid-column: 1 / -1; }
+/* Only manual entries need a full-width configuration description. */
+.manual-device-fields > .field:first-child { grid-column: 1 / -1; }
+.device-option-fields { margin-top: 18px; }
+.device-identity { margin-bottom: 16px; padding-right: 28px; overflow-wrap: anywhere; }
+.nest-ui .device-identity h4 { margin: 0; font-weight: 650; }
 /* Elevation belongs below the Weather Station checkbox in the second column. */
 .home-override-fields > .field:nth-child(3) { grid-column: 2; }
 .nest-ui label, .nest-ui .form-label { display: block; margin: 0 0 7px; font-weight: 500; }
@@ -123,14 +149,26 @@ body { margin: 0; }
 .nest-ui input::placeholder { color: #aa92b2; }
 .nest-ui input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; flex-shrink: 0; }
 .nest-ui .checkbox-label { display: flex; align-items: center; gap: 10px; min-height: 40px; font-weight: 400; }
+.nest-ui .inherited-setting .checkbox-label { color: var(--muted); }
+.nest-ui .inherited-setting input[type=checkbox] { accent-color: #aa92b2; }
 .nest-ui input:focus-visible, .nest-ui select:focus-visible, .nest-ui button:focus-visible,
 .nest-ui a:focus-visible, .nest-ui summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.nest-ui .btn { display: inline-block; cursor: pointer; padding: 8px 13px; border: 1px solid; border-radius: 6px;
-  font: inherit; font-weight: 600; line-height: 1.3; text-decoration: none; white-space: normal; }
-.nest-ui .btn-primary { background: #faf5fc; color: #24102d; border-color: #faf5fc; }
-.nest-ui .btn-primary:hover { background: #e8d9ee; border-color: #e8d9ee; }
-.nest-ui .btn-secondary, .nest-ui .btn-outline-primary { background: transparent; color: var(--text); border-color: #ad8db7; }
-.nest-ui .btn-secondary:hover, .nest-ui .btn-outline-primary:hover { background: #3b2044; }
+/* Explicit sizing prevents summary and card heading fonts from enlarging actions. */
+.nest-ui .btn { display: inline-block; cursor: pointer; padding: 9px 12px; border: 1px solid #c5a7ce; border-radius: 7px;
+  background: transparent; color: var(--text); font: inherit; font-size: 13px; font-weight: 600; line-height: 1.3;
+  text-transform: uppercase; text-decoration: none; white-space: normal; }
+.nest-ui .btn:hover { background: #3b2044; border-color: #c5a7ce; color: var(--text); }
+/* Both labels occupy the same grid cell, reserving the larger width in either state. */
+#discover-devices { display: inline-grid; align-items: center; }
+#discover-devices > span { grid-area: 1 / 1; }
+.discovery-busy { display: inline-flex; align-items: center; justify-content: center; gap: 7px; visibility: hidden; }
+#discover-devices[aria-busy=true] .discovery-idle { visibility: hidden; }
+#discover-devices[aria-busy=true] .discovery-busy { visibility: visible; }
+.button-spinner { width: 1em; height: 1em; border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: button-working .8s linear infinite; }
+@keyframes button-working { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .button-spinner { animation: none; } }
+
 .nest-ui button:disabled { cursor: wait; opacity: .55; }
 .nest-ui .remove-button { font-size: 13px; padding: 6px 10px; }
 .nest-ui .text-danger { color: #ffb5b5 !important; }
@@ -144,7 +182,8 @@ body { margin: 0; }
 .nest-ui #connection-panel li { margin-bottom: 7px; }
 .nest-ui #connection-panel code { color: #9eeaf6; }
 .nest-ui .list-group-item { background: #1c0c23; color: var(--text); border: 1px solid var(--border); padding: 12px; }
-#connection-status:empty, #settings-status:empty { display: none; }
+/* Account forms reserve their status line even before a connection check. */
+#settings-status:empty, #device-discovery-status:empty { display: none; }
 #settings-status { margin: 0 0 16px; color: var(--muted); overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .nest-ui { padding: 16px; }
@@ -162,9 +201,19 @@ body { margin: 0; }
   .settings-footer .button-row { justify-content: flex-end; }
   .section-actions .btn { flex: 1; }
   #accounts-settings #google-home-heading { flex: 1 0 100%; }
-  #accounts-settings #connection-toolbar { display: flex; float: none; margin: 8px 0 12px; }
+  #accounts-settings #connection-toolbar { float: right; margin: 0; }
 }
 
 .override-row { position: relative; }
 .override-actions { position: absolute; top: 8px; right: 10px; }
 .nest-ui .override-actions .btn { border: 0; background: transparent; color: var(--muted); font-size: 23px; padding: 0 7px; }
+
+#connection-panel #connect { min-width: 13em; }
+
+/* Add uses the same field spacing as the inline account editor. */
+#connection-panel .form-control { margin-bottom: 16px; }
+
+/* Add chooses the account through its title rather than a second form field. */
+.nest-ui #account-type { width: auto; max-width: 100%; min-height: 0; padding: 0 28px 0 0; border: 0;
+  border-radius: 0; background-color: transparent; font-size: 19px; margin-bottom: 12px; }
+

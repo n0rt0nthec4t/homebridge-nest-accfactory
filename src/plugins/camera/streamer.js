@@ -89,7 +89,7 @@ export default class Streamer {
   audioEnabled = undefined; // Audio from camera enabled or not
   online = undefined; // Camera online or not
   migrating = undefined; // Device is transferring/migrating between APIs
-  nest_google_device_uuid = undefined; // Nest/Google UUID of the device connecting
+  nest_google_device_uuid = undefined; // Account/source routing identity used to detect source replacement
 
   // Internal data only for this class
   #transport = undefined; // Active protocol transport
@@ -297,7 +297,7 @@ export default class Streamer {
       // Buffering owns source demand without creating a receiver output.
       this.#timeline ??= new MediaTimeline(0, STREAMER_INITIAL_BUFFER_CAPACITY, STREAMER_MAX_BUFFER_CAPACITY);
       this.#bufferEnabled = true;
-      this.log?.debug?.('Started buffering from device uuid "%s"', this.nest_google_device_uuid);
+      this.log?.debug?.('Started buffering from device uuid "%s"', this.#transport?.uuid);
       this.#syncSchedulerState();
       await this.#doConnect(options ?? {});
       return;
@@ -309,7 +309,7 @@ export default class Streamer {
       }
 
       this.#bufferEnabled = false;
-      this.log?.debug?.('Stopped buffering from device uuid "%s"', this.nest_google_device_uuid);
+      this.log?.debug?.('Stopped buffering from device uuid "%s"', this.#transport?.uuid);
 
       // Live and preparing outputs retain source ownership after buffering stops.
       if (this.#outputs.size === 0) {
@@ -383,7 +383,7 @@ export default class Streamer {
     }
 
     if (stopped.length > 0) {
-      this?.log?.debug?.('Stopped %s from device uuid "%s"', stopped.join(', '), this.nest_google_device_uuid);
+      this?.log?.debug?.('Stopped %s from device uuid "%s"', stopped.join(', '), this.#transport?.uuid);
     }
 
     // Detach every owner before any close can yield or finish pending setup.
@@ -457,7 +457,7 @@ export default class Streamer {
         // receiver. Keep the batch together so its complete-unit bounds survive.
         data = RTPMuxer.normalizeAudio(data, codec);
       } catch (error) {
-        this.log?.debug?.('Invalid source audio for device uuid "%s": %s', this.nest_google_device_uuid, String(error));
+        this.log?.debug?.('Invalid source audio for device uuid "%s": %s', this.#transport?.uuid, String(error));
         for (let output of this.#outputs.values()) {
           if (output.muxer?.hasAudio === true) {
             this.#stopOutput(output.sessionID, output.type, output, error).catch((failure) =>
@@ -519,7 +519,7 @@ export default class Streamer {
       if (existing.type !== type) {
         this?.log?.warn?.(
           'Cannot start output for device uuid "%s" and session id "%s" as it is already in use for "%s"',
-          this.nest_google_device_uuid,
+          this.#transport?.uuid,
           sessionID,
           existing.type,
         );
@@ -746,7 +746,7 @@ export default class Streamer {
       }
     }
 
-    this?.log?.debug?.('Started %s stream from device uuid "%s" and session id "%s"', type, this.nest_google_device_uuid, sessionID);
+    this?.log?.debug?.('Started %s stream from device uuid "%s" and session id "%s"', type, this.#transport?.uuid, sessionID);
 
     return Object.freeze({
       start: (manager, requirements) => {
@@ -805,7 +805,7 @@ export default class Streamer {
     if (output.type !== type) {
       this?.log?.warn?.(
         'Cannot stop stream for device uuid "%s" and session id "%s" as it is type "%s" not "%s"',
-        this.nest_google_device_uuid,
+        this.#transport?.uuid,
         output.sessionID,
         output.type,
         type,
@@ -834,12 +834,7 @@ export default class Streamer {
     output.closing = Promise.resolve().then(async () => {
       let closingOutput = this.#cleanupOutput(output);
       output.callback?.(error);
-      this?.log?.debug?.(
-        'Stopping %s stream from device uuid "%s" and session id "%s"',
-        type,
-        this.nest_google_device_uuid,
-        output.sessionID,
-      );
+      this?.log?.debug?.('Stopping %s stream from device uuid "%s" and session id "%s"', type, this.#transport?.uuid, output.sessionID);
       let results = await Promise.all([closingOutput, closingSource]);
       if (wasActive === true && output.stats !== undefined) {
         this.#outputStats(output, Date.now(), results[0].slice(1), error);
@@ -908,7 +903,7 @@ export default class Streamer {
     this.#lifecycleQueue = run.catch((error) => {
       this?.log?.debug?.(
         'Streamer lifecycle queue task failed for device uuid "%s": %s',
-        this.nest_google_device_uuid,
+        this.#transport?.uuid,
         error?.message || String(error),
       );
     });
@@ -1077,7 +1072,7 @@ export default class Streamer {
 
           this?.log?.debug?.(
             'Streamer output audio write gap for device uuid "%s": session="%s" type="%s" gapMs=%s keyframeAgeMs=%s ' + 'keyframeBytes=%s',
-            this.nest_google_device_uuid,
+            this.#transport?.uuid,
             output?.sessionID ?? '-',
             output?.type ?? '-',
             Math.round(gapMs),
@@ -1295,7 +1290,7 @@ export default class Streamer {
     // recordings. Process outcomes are final because cleanup awaited pipe closure.
     this.log?.debug?.(
       'Media stream summary for device uuid "%s": session="%s" type="%s" %j',
-      this.nest_google_device_uuid,
+      this.#transport?.uuid,
       output.sessionID,
       output.type,
       {
@@ -1310,7 +1305,7 @@ export default class Streamer {
     );
     // Source-clock gaps and encoded sample duration are distinct from delivery
     // pauses. Comparing both helps locate A/V drift without a full support dump.
-    this.log?.debug?.('Media timing for device uuid "%s": session="%s" %j', this.nest_google_device_uuid, output.sessionID, {
+    this.log?.debug?.('Media timing for device uuid "%s": session="%s" %j', this.#transport?.uuid, output.sessionID, {
       video: output.muxer.videoTiming,
       audio: output.muxer.audioTiming,
       maxVideoWriteGapMs: diagnostics.maxVideoWriteGapMs,
@@ -1319,7 +1314,7 @@ export default class Streamer {
       audioWriteGapsOver250Ms: diagnostics.audioWriteGapsOver250Ms,
       audioWriteGapsOver500Ms: diagnostics.audioWriteGapsOver500Ms,
     });
-    this.log?.debug?.('Media delivery for device uuid "%s": session="%s" %j', this.nest_google_device_uuid, output.sessionID, {
+    this.log?.debug?.('Media delivery for device uuid "%s": session="%s" %j', this.#transport?.uuid, output.sessionID, {
       sharedRetention: this.#timeline?.stats,
       writes: stats.writes,
       drops: stats.drops,

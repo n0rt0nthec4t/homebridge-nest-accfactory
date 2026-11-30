@@ -30,6 +30,7 @@ import WebRTC from './camera/webrtc.js';
 import FFmpeg from './camera/ffmpeg.js';
 import { getResourceKey, processSoftwareVersion, parseDurationToSeconds, scaleValue, buildDeviceDescription, UDPPorts } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
+import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
 import {
@@ -500,7 +501,12 @@ export default class NestCamera extends HomeKitDevice {
             let received = Date.now();
             this.log.debug(
               'Motion event timing for "%s": start=%s end=%s received=%s startAgeMs=%s continuation=%s',
-              deviceData.description, start, end, received, received - start, this.#motionCooldownActive,
+              deviceData.description,
+              start,
+              end,
+              received,
+              received - start,
+              this.#motionCooldownActive,
             );
           }
 
@@ -1715,24 +1721,13 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
   let fieldMap = { ...CAMERA_FIELD_MAP, ...(extraFieldMap?.constructor === Object ? extraFieldMap : {}) };
   for (let [objectKey, raw] of Object.entries(rawData)) {
     let homeGraph = raw?.source === DATA_SOURCE.HOMEGRAPH;
-    let device = raw?.value?.googleHome;
-    if (
-      homeGraph === true
-        ? ['action.devices.types.CAMERA', 'action.devices.types.DOORBELL'].includes(device?.type) !== true ||
-          device.id?.thirdPartyId?.idType?.startsWith('nest') !== true
-        : raw?.source !== DATA_SOURCE.PROTOBUF ||
-          objectKey.startsWith('DEVICE_') !== true ||
-          [...PROTOBUF_RESOURCES.CAMERA, ...PROTOBUF_RESOURCES.DOORBELL, ...PROTOBUF_RESOURCES.FLOODLIGHT].includes(
-            raw?.value?.device_info?.typeName,
-          ) !== true
-    ) {
+    // Keep every recognised source for this serial. Classification is selected
+    // after combining sources, so one source cannot discard another's fallback.
+    let identity = identifyDevice(rawData, objectKey);
+    if (identity === undefined) {
       continue;
     }
-    let serial = homeGraph === true ? raw.value.technicalInformation?.serialNumber : raw.value.device_identity?.serialNumber;
-    if (typeof serial !== 'string' || serial.trim() === '') {
-      continue;
-    }
-    serial = serial.trim().toUpperCase();
+    let serial = identity.serialNumber;
     let homeId =
       homeGraph === true
         ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE')
@@ -1838,8 +1833,16 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           transcode:
             (deviceOptions?.ffmpegTranscode === true || config.options?.ffmpegTranscode === true) && config.options.ffmpeg.valid === true,
         };
-        // Live-view capacity comes from normalized configuration, independently of HKSV recording.
-        tempDevice.maxStreams = config.options?.maxStreams ?? 2;
+        // A device may override the global live-view capacity. Invalid overrides
+        // inherit the global limit; HKSV recording uses its separate session.
+        let maxStreams = deviceOptions?.maxStreams;
+        tempDevice.maxStreams =
+          ['number', 'string'].includes(typeof maxStreams) === true &&
+          Number.isInteger(Number(maxStreams)) === true &&
+          Number(maxStreams) >= 1 &&
+          Number(maxStreams) <= 4
+            ? Number(maxStreams)
+            : (config.options?.maxStreams ?? 2);
         tempDevice.logMotionEvents =
           deviceOptions?.logMotionEvents !== undefined
             ? deviceOptions.logMotionEvents === true
@@ -1859,4 +1862,60 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     }
   }
   return devices;
+}
+
+// Identify this plugin's physical devices before operational traits are ready.
+// Runtime retains incomplete family classification until sources are combined;
+// discovery requests an explicit type and only receives a matching identity.
+export function identifyDevice(rawData, objectKey, deviceType = undefined) {
+  let raw = rawData?.[objectKey];
+  if (
+    typeof objectKey !== 'string' ||
+    objectKey.startsWith('DEVICE_') !== true ||
+    (raw?.source === DATA_SOURCE.PROTOBUF
+      ? [...PROTOBUF_RESOURCES.CAMERA, ...PROTOBUF_RESOURCES.DOORBELL, ...PROTOBUF_RESOURCES.FLOODLIGHT].includes(
+          raw?.value?.device_info?.typeName,
+        ) !== true
+      : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
+        (['action.devices.types.CAMERA', 'action.devices.types.DOORBELL'].includes(raw?.value?.googleHome?.type) === true &&
+          raw.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true) !== true)
+  ) {
+    return;
+  }
+  // Floodlight classification uses only an explicitly linked light from the
+  // same account/source/home, as in the operational mapper.
+  let lightId = typeof raw.value.floodlightId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.floodlightId) : undefined;
+  let light = rawData[lightId];
+  if (
+    light?.source !== raw.source ||
+    light?.connection !== raw.connection ||
+    light?.value?.structureId !== raw.value.structureId ||
+    light?.value?.googleHome?.type !== 'action.devices.types.LIGHT' ||
+    light.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') !== true
+  ) {
+    light = undefined;
+  }
+  let source = raw.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google';
+  // Resolve the same home relationship used by runtime mapping, within this
+  // account/source view. Discovery needs its name for inherited exclusions.
+  let homeId =
+    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+  let context = createMappingContext(rawData, objectKey, { [source]: raw }, { light, homeId });
+  let identity = buildDeviceIdentity(CAMERA_FIELD_MAP, context);
+  if (identity === undefined) {
+    return;
+  }
+
+  // Shared protobuf families need additional traits to distinguish their type.
+  // Keep the serial for runtime merging, but do not publish a guessed discovery type.
+  if (
+    raw.source === DATA_SOURCE.PROTOBUF &&
+    ((PROTOBUF_RESOURCES.DOORBELL.includes(raw.value.device_info.typeName) === true &&
+      raw.value.doorbell_indoor_chime_settings?.chimeType === undefined &&
+      raw.value.configuration_done?.deviceReady !== true) ||
+      (PROTOBUF_RESOURCES.FLOODLIGHT.includes(raw.value.device_info.typeName) === true && raw.value.related_resources === undefined))
+  ) {
+    identity.type = undefined;
+  }
+  return deviceType === undefined || identity.type === deviceType ? identity : undefined;
 }

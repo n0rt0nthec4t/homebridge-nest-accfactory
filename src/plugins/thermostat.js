@@ -28,6 +28,7 @@ import {
   buildDeviceDescription,
 } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
+import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
 import {
@@ -2507,97 +2508,89 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 
   let devices = {};
   let contexts = new Map();
-  Object.entries(rawData)
-    .filter(
-      ([key, value]) =>
-        key.startsWith('DEVICE_') === true &&
-        ((value?.source === DATA_SOURCE.PROTOBUF && PROTOBUF_RESOURCES.THERMOSTAT.includes(value?.value?.device_info?.typeName) === true) ||
-          (value?.source === DATA_SOURCE.HOMEGRAPH &&
-            value.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' &&
-            value.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true)),
-    )
-    .forEach(([object_key, value]) => {
-      try {
-        let isHomeGraph = value.source === DATA_SOURCE.HOMEGRAPH;
-        let homeId =
-          isHomeGraph === true
-            ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
-            : value.value?.device_info?.pairerId?.resourceId;
-        // Sensor temperatures and selection belong to this thermostat's account/home.
-        let temperatureSetting = {};
-        if (isHomeGraph === true) {
-          for (let [key, scalar] of Object.entries(value.value)) {
-            if (key.startsWith('temperatureSetting.') === true) {
-              temperatureSetting[key.slice('temperatureSetting.'.length)] = scalar;
-            }
+  Object.entries(rawData).forEach(([object_key, value]) => {
+    try {
+      let identity = identifyDevice(rawData, object_key);
+      if (identity === undefined) {
+        return;
+      }
+
+      let serial = identity.serialNumber;
+      let isHomeGraph = value.source === DATA_SOURCE.HOMEGRAPH;
+      let homeId =
+        isHomeGraph === true
+          ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
+          : value.value?.device_info?.pairerId?.resourceId;
+      // Sensor temperatures and selection belong to this thermostat's account/home.
+      let temperatureSetting = {};
+      if (isHomeGraph === true) {
+        for (let [key, scalar] of Object.entries(value.value)) {
+          if (key.startsWith('temperatureSetting.') === true) {
+            temperatureSetting[key.slice('temperatureSetting.'.length)] = scalar;
           }
         }
-        let modes = value.value['attributes.temperatureSetting.availableThermostatModes']?.array?.values?.map((mode) => mode.text);
-        let fanSpeeds = value.value['attributes.fanSpeed.availableFanSpeeds']?.properties?.properties
-          ?.find((property) => property.name === 'speeds')
-          ?.value?.array?.values?.map(
-            (speed) => speed.properties?.properties?.find((property) => property.name === 'speed_name')?.value?.text,
-          );
-        let knownSensors = temperatureSetting.knownThermostatTemperatureSensors?.array?.values
-          ?.map((sensor) => sensor.properties?.properties?.find((property) => property.name === 'sensorId')?.value?.text)
-          ?.filter((id) => typeof id === 'string' && id !== '')
-          ?.map((id) => getResourceKey(value.connection, value.source, id));
-        let linkedSensors = knownSensors?.filter(
-          (id) =>
-            rawData[id]?.source === DATA_SOURCE.HOMEGRAPH &&
-            rawData[id]?.connection === value.connection &&
-            rawData[id]?.value?.structureId === value.value.structureId,
-        );
-        let selected = temperatureSetting.activeThermostatTemperatureSensors?.array?.values;
-        let activeSensor =
-          Array.isArray(selected) === true && selected.length === 1
-            ? selected[0]?.text === value.value.googleHome?.id?.googleUuid
-              ? ''
-              : linkedSensors?.find((id) => rawData[id]?.value?.googleHome?.id?.googleUuid === selected[0]?.text)
-            : undefined;
-        let relatedIds = [
-          homeId,
-          ...(knownSensors ?? []),
-          ...(value.value?.remote_comfort_sensing_settings?.associatedRcsSensors ?? []).map((sensor) => sensor?.deviceId?.resourceId),
-        ];
-
-        let serial = isHomeGraph === true ? value.value.technicalInformation?.serialNumber : value.value.device_identity?.serialNumber;
-        if (typeof serial !== 'string' || serial.trim() === '') {
-          return;
-        }
-        serial = serial.trim().toUpperCase();
-        let candidate = contexts.get(serial) ?? {
-          context: createMappingContext(rawData, object_key),
-          fields: new Set(),
-          changed: changedData instanceof Map !== true,
-        };
-        contexts.set(serial, candidate);
-        candidate.changed = candidate.changed === true || [object_key, ...relatedIds].some((id) => changedData?.has?.(id) === true);
-        if (
-          (isHomeGraph !== true && value?.value?.configuration_done?.deviceReady !== true) ||
-          typeof rawData[homeId] !== 'object' ||
-          (isHomeGraph === true && (rawData[homeId].source !== DATA_SOURCE.HOMEGRAPH || rawData[homeId].connection !== value.connection))
-        ) {
-          return;
-        }
-
-        for (let id of [object_key, ...relatedIds]) {
-          Object.keys(rawData[id]?.value ?? {}).forEach((field) => candidate.fields.add(field));
-        }
-
-        let source = isHomeGraph === true ? 'googlehome' : 'google';
-        candidate.context.sources[source] = normaliseSourceContext(source, object_key, value, {
-          homeId,
-          temperatureSetting,
-          modes,
-          fanSpeeds,
-          linkedSensors,
-          activeSensor,
-        });
-      } catch (error) {
-        log?.error?.('Error processing thermostat data for "%s": %s', object_key, String(error));
       }
-    });
+      let modes = value.value['attributes.temperatureSetting.availableThermostatModes']?.array?.values?.map((mode) => mode.text);
+      let fanSpeeds = value.value['attributes.fanSpeed.availableFanSpeeds']?.properties?.properties
+        ?.find((property) => property.name === 'speeds')
+        ?.value?.array?.values?.map(
+          (speed) => speed.properties?.properties?.find((property) => property.name === 'speed_name')?.value?.text,
+        );
+      let knownSensors = temperatureSetting.knownThermostatTemperatureSensors?.array?.values
+        ?.map((sensor) => sensor.properties?.properties?.find((property) => property.name === 'sensorId')?.value?.text)
+        ?.filter((id) => typeof id === 'string' && id !== '')
+        ?.map((id) => getResourceKey(value.connection, value.source, id));
+      let linkedSensors = knownSensors?.filter(
+        (id) =>
+          rawData[id]?.source === DATA_SOURCE.HOMEGRAPH &&
+          rawData[id]?.connection === value.connection &&
+          rawData[id]?.value?.structureId === value.value.structureId,
+      );
+      let selected = temperatureSetting.activeThermostatTemperatureSensors?.array?.values;
+      let activeSensor =
+        Array.isArray(selected) === true && selected.length === 1
+          ? selected[0]?.text === value.value.googleHome?.id?.googleUuid
+            ? ''
+            : linkedSensors?.find((id) => rawData[id]?.value?.googleHome?.id?.googleUuid === selected[0]?.text)
+          : undefined;
+      let relatedIds = [
+        homeId,
+        ...(knownSensors ?? []),
+        ...(value.value?.remote_comfort_sensing_settings?.associatedRcsSensors ?? []).map((sensor) => sensor?.deviceId?.resourceId),
+      ];
+
+      let candidate = contexts.get(serial) ?? {
+        context: createMappingContext(rawData, object_key),
+        fields: new Set(),
+        changed: changedData instanceof Map !== true,
+      };
+      contexts.set(serial, candidate);
+      candidate.changed = candidate.changed === true || [object_key, ...relatedIds].some((id) => changedData?.has?.(id) === true);
+      if (
+        (isHomeGraph !== true && value?.value?.configuration_done?.deviceReady !== true) ||
+        typeof rawData[homeId] !== 'object' ||
+        (isHomeGraph === true && (rawData[homeId].source !== DATA_SOURCE.HOMEGRAPH || rawData[homeId].connection !== value.connection))
+      ) {
+        return;
+      }
+
+      for (let id of [object_key, ...relatedIds]) {
+        Object.keys(rawData[id]?.value ?? {}).forEach((field) => candidate.fields.add(field));
+      }
+
+      let source = isHomeGraph === true ? 'googlehome' : 'google';
+      candidate.context.sources[source] = normaliseSourceContext(source, object_key, value, {
+        homeId,
+        temperatureSetting,
+        modes,
+        fanSpeeds,
+        linkedSensors,
+        activeSensor,
+      });
+    } catch (error) {
+      log?.error?.('Error processing thermostat data for "%s": %s', object_key, String(error));
+    }
+  });
 
   for (let [serialNumber, candidate] of contexts) {
     if (candidate.changed !== true) {
@@ -2673,4 +2666,30 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     }
   }
   return devices;
+}
+
+// Identify this plugin's physical devices before operational traits are ready.
+// Runtime uses the serial even if the display name has not arrived yet.
+// Operational readiness and related-device state remain in processRawData.
+export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.THERMOSTAT) {
+  let raw = rawData?.[objectKey];
+  if (
+    deviceType !== DEVICE_TYPE.THERMOSTAT ||
+    typeof objectKey !== 'string' ||
+    objectKey.startsWith('DEVICE_') !== true ||
+    (raw?.source === DATA_SOURCE.PROTOBUF
+      ? PROTOBUF_RESOURCES.THERMOSTAT.includes(raw?.value?.device_info?.typeName) !== true
+      : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
+        (raw?.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' &&
+          raw.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true) !== true)
+  ) {
+    return;
+  }
+  let source = raw.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google';
+  // Resolve the same home relationship used by runtime mapping, within this
+  // account/source view. Discovery needs its name for inherited exclusions.
+  let homeId =
+    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+  let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeId });
+  return buildDeviceIdentity(THERMOSTAT_FIELD_MAP, context, deviceType);
 }

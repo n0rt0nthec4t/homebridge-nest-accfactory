@@ -3028,3 +3028,38 @@ for (let useHomeGraph of [undefined, false]) {
     assert.equal(flow.pushes.length, 0);
   });
 }
+
+test('empty full discovery publishes its completion once per connection without ordinary unchanged notifications', async (context) => {
+  const batches = [];
+  const flow = setup(context, { onData: (batch) => batches.push(batch) });
+  flow.graph = { homes: [], unassignedDevices: [] };
+  flow.traits = [];
+  await flow.client.connect();
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].discoveryComplete, true);
+  assert.deepEqual(batches[0].changes, []);
+  await flow.client.refresh();
+  assert.equal(batches.length, 1);
+  flow.client.disconnect();
+  await flow.client.connect();
+  assert.equal(batches.length, 2);
+  assert.equal(batches[1].discoveryComplete, true);
+});
+
+test('identity-only discovery skips weather, push registration and polling', async (context) => {
+  const flow = setup(context, { discoveryOnly: true, poll: true });
+  flow.session.account.type = ACCOUNT_TYPE.GOOGLE_HOME;
+  flow.session.account.useHomeGraph = true;
+  flow.graph.homes[0].address = { coordinates: { latitude: 1, longitude: 2 } };
+  await flow.client.connect();
+  assert.equal(flow.client.resources.size, 3);
+  assert.equal(flow.pushes.length, 0);
+  assert.equal(
+    flow.transports[0].command.mock.calls.some((call) => call.arguments[2] === 'GetOutdoorWeatherInfo'),
+    false,
+  );
+  const calls = flow.transports[0].command.mock.callCount();
+  context.mock.timers.tick(600000);
+  await setImmediate();
+  assert.equal(flow.transports[0].command.mock.callCount(), calls);
+});

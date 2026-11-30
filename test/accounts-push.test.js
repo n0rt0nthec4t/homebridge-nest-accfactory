@@ -64,3 +64,24 @@ test('Google Home account factory wires private registration while other account
     assert.equal(other.googleProtobufAPI.options.registerPush, undefined);
   }
 });
+
+test('temporary discovery mode reaches both account-owned clients without changing source selection', (context) => {
+  const manager = Accounts.fromConfig(
+    {
+      accounts: [
+        { name: 'Home', type: 'googlehome', refreshToken: 'fabricated-refresh', useHomeGraph: true },
+        { name: 'Google', type: 'google', issueToken: 'https://accounts.google.com/token', cookie: 'fabricated-cookie' },
+      ],
+    },
+    { discoveryOnly: true },
+  );
+  context.after(() => manager.shutdown());
+  const entries = [...manager.entries()].map(([, account]) => account);
+  assert.equal(entries[0].primarySource, DATA_SOURCE.HOMEGRAPH);
+  assert.equal(entries[1].primarySource, DATA_SOURCE.PROTOBUF);
+  for (const account of entries) {
+    for (const source of account.sources.values()) {
+      assert.equal(source.api.options.discoveryOnly, true);
+    }
+  }
+});

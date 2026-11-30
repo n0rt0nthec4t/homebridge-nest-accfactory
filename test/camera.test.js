@@ -82,9 +82,34 @@ test('Protobuf cameras default to two live viewers and forward configured counts
       assert.equal(camera.generateControllerOptions().cameraStreamCount, maxStreams ?? 2);
     }
   }
-  for (let [motionCooldown, expected] of [[0, 0], [60, 60], ['45s', 45]]) {
+  for (let [motionCooldown, expected] of [
+    [0, 0],
+    [60, 60],
+    ['45s', 45],
+  ]) {
     let config = processConfig({ devices: [{ serialNumber: 'CAMERA', motionCooldown }] }, log, {});
     assert.equal(processRawData(log, raw, config, undefined, changed).CAMERA.data.motionCooldown, expected);
+  }
+  for (const [maxStreams, expected] of [
+    [1, 1],
+    [2, 2],
+    [3, 3],
+    [4, 4],
+    ['2', 2],
+    [undefined, 3],
+    [0, 3],
+    [5, 3],
+    [1.5, 3],
+    [NaN, 3],
+    [true, 3],
+    [null, 3],
+    [{}, 3],
+  ]) {
+    const config = processConfig({ options: { maxStreams: 3 }, devices: [{ serialNumber: 'CAMERA', maxStreams }] }, log, {});
+    const result = processRawData(log, raw, config, undefined, changed).CAMERA;
+    assert.equal(result.data.maxStreams, expected);
+    const camera = new Camera(undefined, { hap }, result.data);
+    assert.equal(camera.generateControllerOptions().cameraStreamCount, expected);
   }
   // Protobuf ratios must not invent a value when metadata is absent or invalid.
   for (let [width, height, expected] of [
@@ -1062,8 +1087,13 @@ test('camera routes commands only to its current streamer after transport replac
     }
   }
   let data = {
-    serialNumber: 'camera-routing', description: 'Camera', manufacturer: 'Nest', model: 'Camera',
-    softwareVersion: '1.0', online: true, streaming_enabled: true,
+    serialNumber: 'camera-routing',
+    description: 'Camera',
+    manufacturer: 'Nest',
+    model: 'Camera',
+    softwareVersion: '1.0',
+    online: true,
+    streaming_enabled: true,
   };
   let camera = new Receiver(undefined, { hap, version: 2.5, on() {} }, data);
   let firstTransport = new StreamTransport();

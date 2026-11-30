@@ -116,6 +116,7 @@ test('maxStreams preserves integer counts from one to four and defaults invalid 
   assert.equal(Object.hasOwn(schema.schema.properties.options.properties, 'useNestAPI'), false);
   assert.equal(Object.hasOwn(schema.schema.properties.options.properties, 'useGoogleAPI'), false);
   assert.deepEqual(schema.schema.properties.options.properties.maxStreams, { type: 'integer', default: 2, minimum: 1, maximum: 4 });
+  assert.deepEqual(schema.schema.properties.devices.items.properties.maxStreams, { type: 'integer', minimum: 1, maximum: 4 });
   for (let [value, expected] of [
     [1, 1],
     [2, 2],
