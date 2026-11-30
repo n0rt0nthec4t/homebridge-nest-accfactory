@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Apple Home live stream negotiation for the Nest Doorbell (battery) in portrait mode.
+
 ## [1.0.0-beta.8] - 2026-11-30
 
 ### Added

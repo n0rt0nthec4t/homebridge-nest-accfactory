@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.11.29
+// Code version 2026.11.30
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -368,6 +368,30 @@ for (let ratio of [4 / 3, 16 / 9, undefined, 1, 3 / 4, 0, NaN, 100]) {
     assert.doesNotThrow(() => new hap.CameraController(options));
   });
 }
+
+test('portrait battery doorbells advertise Apple Home live modes while preserving recording options', (context) => {
+  let { camera } = setup(context);
+  camera.hap = hap;
+  camera.deviceData.aspect_ratio = 3 / 4;
+  let originalOptions = camera.generateControllerOptions();
+  camera.deviceData.model = 'Doorbell (2nd gen, battery)';
+
+  let options = camera.generateControllerOptions();
+  assert.deepEqual(options.streamingOptions.video.resolutions, [
+    [960, 1280, 30],
+    [768, 1024, 30],
+    [480, 640, 30],
+    [360, 480, 30],
+    [240, 320, 30],
+    [320, 240, 30],
+    [320, 240, 15],
+  ]);
+  assert.deepEqual(options.streamingOptions.video.codec.profiles, [hap.H264Profile.BASELINE, hap.H264Profile.MAIN, hap.H264Profile.HIGH]);
+  assert.ok(options.streamingOptions.video.codec.levels.includes(hap.H264Level.LEVEL4_0));
+  assert.deepEqual(options.streamingOptions.audio, originalOptions.streamingOptions.audio);
+  assert.deepEqual(options.recording.options, originalOptions.recording.options);
+  assert.doesNotThrow(() => new hap.DoorbellController(options));
+});
 
 test('late completion after requested stop cannot tear down a replacement live session', async (t) => {
   let { camera, handles, processes, prepare, start } = setup(t);

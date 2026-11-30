@@ -1061,8 +1061,8 @@ export default class NestCamera extends HomeKitDevice {
     // Google's per-model source resolutions and quality settings:
     // https://support.google.com/googlehome/answer/9245832
     // Advertised HomeKit sizes are independent of the camera quality setting.
-    // One height ladder supplies both lists; even widths suit H264. Fall back
-    // to 16:9 if metadata is missing, invalid or produces no recording choices.
+    // Derive the default live and recording sizes from the camera aspect ratio.
+    // Fall back to 16:9 if the camera metadata yields no recording sizes.
     let resolutions = [];
     let recordingResolutions = [];
     for (let aspectRatio of [this.deviceData.aspect_ratio, 16 / 9]) {
@@ -1081,6 +1081,20 @@ export default class NestCamera extends HomeKitDevice {
         ]);
         break;
       }
+    }
+
+    // Apple Home's local live tiers require specific combinations of size,
+    // profile and level. Use its standard portrait sizes for the battery doorbell.
+    let portraitBatteryDoorbell = this.deviceData.model === 'Doorbell (2nd gen, battery)' && this.deviceData.aspect_ratio === 3 / 4;
+    if (portraitBatteryDoorbell === true) {
+      resolutions = [
+        [960, 1280, 30],
+        [768, 1024, 30],
+        [480, 640, 30],
+        [360, 480, 30],
+        [240, 320, 30],
+        [320, 240, 30],
+      ];
     }
 
     // Apple Watch needs this live option even when the camera has another ratio.
@@ -1103,7 +1117,7 @@ export default class NestCamera extends HomeKitDevice {
                 resolutions,
                 codec: {
                   type: videoType,
-                  profiles,
+                  profiles: portraitBatteryDoorbell === true ? [...profiles, this.hap.H264Profile.HIGH] : profiles,
                   levels,
                 },
               },
