@@ -31,7 +31,7 @@ export class Accounts {
   static fromConfig(config, options) {
     runtime.options = options;
     runtime.config = config;
-    return runtime.manager;
+    return runtime.createManager?.(config, options) ?? runtime.manager;
   }
 }
 export async function loadDeviceModules() {

@@ -350,7 +350,7 @@
             },
             {
               "key": "homes[].weather",
-              "title": "Enable Weather Station"
+              "title": "Weather Station"
             },
             {
               "key": "homes[].elevation",
@@ -380,7 +380,7 @@
         },
         {
           "key": "options.eveHistory",
-          "title": "Enable Eve History for All Devices"
+          "title": "Eve History for All Devices"
         },
         {
           "type": "array",
@@ -405,7 +405,7 @@
             },
             {
               "key": "devices[].eveHistory",
-              "title": "Enable Eve History"
+              "title": "Eve History"
             }
           ]
         }
@@ -423,11 +423,11 @@
         },
         {
           "key": "options.ffmpegHWAccel",
-          "title": "Enable Video Hardware Acceleration"
+          "title": "Video Hardware Acceleration"
         },
         {
           "key": "options.ffmpegTranscode",
-          "title": "Enable Live Video Transcoding"
+          "title": "Live Video Transcoding"
         },
         {
           "key": "options.maxStreams",
@@ -435,19 +435,19 @@
         },
         {
           "key": "options.debug",
-          "title": "Enable Verbose Logging"
+          "title": "Verbose Logging"
         },
         {
           "key": "options.logMotionEvents",
-          "title": "Enable Motion Event Logging"
+          "title": "Motion Event Logging"
         },
         {
           "key": "options.ffmpegDebug",
-          "title": "Enable FFmpeg Debug Logging"
+          "title": "FFmpeg Debug Logging"
         },
         {
           "key": "options.supportDump",
-          "title": "Enable Support Dump Logging",
+          "title": "Support Dump Logging",
           "description": "Enable detailed device data logging for troubleshooting. Only enable when requested as it may produce large logs."
         }
       ]

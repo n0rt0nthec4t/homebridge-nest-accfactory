@@ -1,4 +1,4 @@
-// The settings server checks authentication through the shared quiet helper only.
+// Settings checks share bounded discovery at startup and use authentication-only checks on demand.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -206,4 +206,382 @@ test('shared discovery projects home names, merges matching names and honours re
   context.mock.timers.tick(0);
   assert.deepEqual(await pending, { status: 'success', devices: [], homes: [{ name: 'Lawson' }] });
   assert.equal(fixture.closed, 2);
+});
+
+for (const outcome of ['empty', 'devices', 'partial', 'inventory-failure', 'timeout', 'auth-failure']) {
+  test('startup shares one session for verification and discovery: ' + outcome, async (context) => {
+    setup();
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    const fixture = discoveryFixture(context);
+    const account = fixture.entries.get('account-0');
+    account.sources.get('Fixture').priority = 1;
+    const disconnect = account.session.disconnect;
+    account.session.disconnect = () => {
+      account.authorised = false;
+      disconnect();
+    };
+    fake.runtime.start = async (uuid) => {
+      account.authorised = outcome !== 'auth-failure' && outcome !== 'timeout';
+      if (outcome === 'inventory-failure' || outcome === 'auth-failure') {
+        throw new Error('private-token');
+      }
+      if (outcome !== 'timeout') {
+        fixture.send(uuid, outcome === 'empty' ? [] : [identityChange()], outcome !== 'partial');
+      }
+    };
+    const pending = check({ discover: true, name: 'Startup', type: 'nest', access_token: 'private-token' });
+    await new Promise((resolve) => setImmediate(resolve));
+    context.mock.timers.tick(outcome === 'timeout' ? 20000 : outcome === 'partial' ? 3000 : 0);
+    const reply = await pending;
+    assert.equal(reply.status, outcome === 'timeout' ? 'timeout' : outcome === 'auth-failure' ? 'failed' : 'success');
+    assert.equal(
+      reply.discoveryStatus,
+      ['inventory-failure', 'auth-failure'].includes(outcome) === true
+        ? 'failed'
+        : outcome === 'timeout'
+          ? 'timeout'
+          : outcome === 'partial'
+            ? 'partial'
+            : 'success',
+    );
+    assert.equal(reply.devices.length, ['devices', 'partial'].includes(outcome) === true ? 1 : 0);
+    assert.equal(reply.priority, 1);
+    assert.equal(fake.runtime.calls.length, 0, 'no separate authentication-only session');
+    assert.equal(fixture.closed, 1);
+    assert.equal(fixture.stopped, 1);
+    assert.equal(fixture.shutdown.mock.callCount(), 1);
+    assert.doesNotMatch(JSON.stringify(reply), /private-|secret/);
+    assert.equal(fixture.send('account-0', [identityChange('LATE')]), false);
+  });
+}
+
+for (const empty of [false, true]) {
+  test('empty discovery heartbeats do not extend the three-second partial snapshot wait: initialEmpty=' + empty, async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    const fixture = discoveryFixture(context);
+    fake.runtime.start = async (uuid) => fixture.send(uuid, empty === true ? [] : [identityChange()]);
+    const pending = discover({ accounts: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    for (let elapsed = 0; elapsed < 3; elapsed += 1) {
+      context.mock.timers.tick(1000);
+      fixture.send('account-0', []);
+    }
+    const reply = await pending;
+    assert.equal(reply.status, 'partial');
+    assert.equal(reply.devices.length, empty === true ? 0 : 1);
+    assert.equal(fixture.closed, 1);
+    assert.equal(fixture.stopped, 1);
+  });
+}
+
+test('new discovery identities still extend the quiet interval and are retained', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const fixture = discoveryFixture(context);
+  fake.runtime.start = async (uuid) => fixture.send(uuid, [identityChange('FIRST')]);
+  let finished = false;
+  const pending = discover({ accounts: [] }).then((reply) => {
+    finished = true;
+    return reply;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  context.mock.timers.tick(2000);
+  fixture.send('account-0', [{ ...identityChange('SECOND'), resourceId: 'second-device' }]);
+  context.mock.timers.tick(1000);
+  fixture.send('account-0', []);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(finished, false, 'a new identity keeps the snapshot open');
+  context.mock.timers.tick(2000);
+  assert.deepEqual(
+    (await pending).devices.map((device) => device.serialNumber),
+    ['FIRST', 'SECOND'],
+  );
+});
+
+test('parallel startup checks are capped, return fast accounts independently and retire only their own sessions', async (context) => {
+  setup();
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const runs = new Map();
+  fake.runtime.createManager = (config, options) => {
+    const name = config.accounts[0].name;
+    const run = { closed: 0, stopped: 0, shutdown: 0, options };
+    const account = {
+      authorised: true,
+      primarySource: 'Fixture',
+      session: {
+        disconnect: () => {
+          run.closed += 1;
+          account.authorised = false;
+        },
+      },
+      sources: new Map([
+        [
+          'Fixture',
+          {
+            priority: 0,
+            api: {
+              connect: async () => {},
+              disconnect: () => {
+                run.stopped += 1;
+              },
+            },
+          },
+        ],
+      ]),
+    };
+    runs.set(name, run);
+    return {
+      size: 1,
+      entries: () => [[name, account]].values(),
+      get: (uuid) => (uuid === name ? account : undefined),
+      shutdown: () => {
+        run.shutdown += 1;
+      },
+    };
+  };
+  context.after(() => {
+    fake.runtime.createManager = undefined;
+  });
+  const payload = (name) => ({ name, type: 'nest', access_token: 'fabricated-' + name, discover: true });
+  const slow = check(payload('Slow'));
+  const fast = check(payload('Fast'));
+  const silent = check(payload('Silent'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(runs.size, 3);
+  await assert.rejects(check(payload('Excess')), /already in progress/);
+  await assert.rejects(check({ type: 'nest', access_token: 'fabricated-manual' }), /already in progress/);
+  await assert.rejects(discover({ accounts: [] }), /already in progress/);
+  const send = (name, changes) =>
+    runs.get(name).options.onData(name, {
+      source: 'Fixture',
+      changes,
+      discoveryComplete: true,
+      isCurrent: () => runs.get(name).closed === 0,
+    });
+  send('Fast', [identityChange('FAST')]);
+  context.mock.timers.tick(0);
+  assert.deepEqual(
+    (await fast).devices.map((device) => device.serialNumber),
+    ['FAST'],
+  );
+  assert.equal(runs.get('Slow').closed, 0, 'fast completion leaves the slow account connected');
+  const replacement = check(payload('Replacement'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(runs.size, 4, 'completed checks release a slot');
+  send('Replacement', [identityChange('REPLACEMENT')]);
+  context.mock.timers.tick(0);
+  assert.deepEqual(
+    (await replacement).devices.map((device) => device.serialNumber),
+    ['REPLACEMENT'],
+  );
+  context.mock.timers.tick(20000);
+  await Promise.all([slow, silent]);
+  for (const run of runs.values()) {
+    assert.equal(run.closed, 1);
+    assert.equal(run.stopped, 1);
+    assert.equal(run.shutdown, 1);
+  }
+  assert.equal(send('Fast', [identityChange('LATE')]), false);
+  assert.deepEqual(await check({ type: 'nest', access_token: 'fabricated-manual' }), { status: 'success' });
+});
+
+for (const repeated of ['activity', 'same-identity', 'home-metadata']) {
+  test('operational updates do not restart discovery after identity settles: ' + repeated, async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    const fixture = discoveryFixture(context);
+    fake.runtime.start = async (uuid) => {
+      fixture.send(uuid, [
+        identityChange(),
+        {
+          resourceId: 'home',
+          kind: 'STRUCTURE',
+          value: {},
+          home: { name: 'Lawson', values: { secret: 'private-route' } },
+        },
+      ]);
+    };
+    const pending = discover({ accounts: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    for (let elapsed = 0; elapsed < 2; elapsed += 1) {
+      context.mock.timers.tick(1000);
+      fixture.send('account-0', [
+        repeated === 'activity'
+          ? { resourceId: 'device', kind: 'DEVICE', value: { activity: elapsed, temperature: 20 + elapsed } }
+          : repeated === 'same-identity'
+            ? identityChange()
+            : {
+                resourceId: 'home',
+                kind: 'STRUCTURE',
+                home: { name: 'Lawson', values: { secret: 'private-new-route' } },
+                value: { temperature: elapsed },
+              },
+      ]);
+    }
+    context.mock.timers.tick(1000);
+    const result = await pending;
+    assert.equal(result.status, 'partial');
+    assert.deepEqual(result.devices, [{ serialNumber: 'SERIAL', name: 'Camera', type: 'Camera' }]);
+    assert.deepEqual(result.homes, [{ name: 'Lawson' }]);
+    assert.equal(fixture.closed, 1, 'finishes after three seconds rather than waiting for the 20-second deadline');
+    assert.doesNotMatch(JSON.stringify(result), /private-|activity|temperature|secret/);
+  });
+}
+
+for (const change of ['rename', 'remove', 'new-resource', 'home-name', 'home-association']) {
+  test('inventory changes keep discovery open for late identity data: ' + change, async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    const fixture = discoveryFixture(context);
+    fake.runtime.start = async (uuid) => fixture.send(uuid, [identityChange()]);
+    let finished = false;
+    const pending = discover({ accounts: [] }).then((reply) => {
+      finished = true;
+      return reply;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    context.mock.timers.tick(2000);
+    fixture.send('account-0', [
+      change === 'rename'
+        ? identityChange('SERIAL', 'Renamed')
+        : change === 'remove'
+          ? { resourceId: 'device', kind: 'DEVICE', remove: true }
+          : change === 'new-resource'
+            ? { resourceId: 'late', kind: 'DEVICE', value: { temperature: 21 } }
+            : change === 'home-name'
+              ? { resourceId: 'home', kind: 'STRUCTURE', value: {}, home: { name: 'New home' } }
+              : {
+                  ...identityChange(),
+                  value: { identity: { serialNumber: 'SERIAL', name: 'Camera', type: 'Camera', homeName: 'New home' } },
+                },
+    ]);
+    context.mock.timers.tick(1000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(finished, false);
+    if (change === 'new-resource') {
+      fixture.send('account-0', [{ ...identityChange('LATE', 'Late device'), resourceId: 'late' }]);
+    }
+    context.mock.timers.tick(3000);
+    const result = await pending;
+    assert.equal(result.status, 'partial');
+    if (change === 'rename') {
+      assert.equal(result.devices[0].name, 'Renamed');
+    }
+    if (change === 'remove') {
+      assert.equal(result.devices.length, 0);
+    }
+    if (change === 'new-resource') {
+      assert.equal(
+        result.devices.some((device) => device.serialNumber === 'LATE'),
+        true,
+      );
+    }
+    if (change === 'home-name') {
+      assert.deepEqual(result.homes, [{ name: 'New home' }]);
+    }
+    if (change === 'home-association') {
+      assert.equal(result.devices[0].homeName, 'New home');
+    }
+  });
+}
+
+test('scoped refresh results keep input indexes, source preference and a three-session bound', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const gate = Promise.withResolvers();
+  const runs = new Map();
+  let active = 0;
+  let maximum = 0;
+  fake.runtime.createManager = (config, options) => {
+    const input = config.accounts[0];
+    const name = input.name;
+    const run = { closed: 0, stopped: 0, shutdown: 0, send: undefined };
+    runs.set(name, run);
+    if (name === 'Invalid') {
+      return {
+        size: 0,
+        shutdown: () => {
+          run.shutdown += 1;
+        },
+      };
+    }
+    active += 1;
+    maximum = Math.max(maximum, active);
+    const account = {
+      authorised: true,
+      primarySource: 'Fixture',
+      session: {
+        disconnect: () => {
+          account.authorised = false;
+          run.closed += 1;
+          active -= 1;
+        },
+      },
+      sources: new Map([
+        [
+          'Fixture',
+          {
+            priority: name === 'Preferred' ? 1 : 0,
+            api: {
+              connect: async () => {
+                await gate.promise;
+                if (name === 'Failed') {
+                  throw new Error('private-token');
+                }
+                run.send = (changes) =>
+                  options.onData(name, { source: 'Fixture', changes, discoveryComplete: true, isCurrent: () => run.closed === 0 });
+                run.send([identityChange('SHARED', name)]);
+              },
+              disconnect: () => {
+                run.stopped += 1;
+              },
+            },
+          },
+        ],
+      ]),
+    };
+    return {
+      size: 1,
+      entries: () => [[name, account]].values(),
+      get: (uuid) => (uuid === name ? account : undefined),
+      shutdown: () => {
+        run.shutdown += 1;
+      },
+    };
+  };
+  context.after(() => {
+    fake.runtime.createManager = undefined;
+  });
+  const pending = discover({
+    accountResults: true,
+    accounts: ['Invalid', 'First', 'Preferred', 'Last', 'Failed'].map((name) => ({ name, type: 'nest', access_token: 'private-' + name })),
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(active, 3);
+  await assert.rejects(discover({ accounts: [] }), /already in progress/);
+  await assert.rejects(check({ discover: true, name: 'Other', type: 'nest', access_token: 'private-other' }), /already in progress/);
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  context.mock.timers.tick(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  context.mock.timers.tick(0);
+  const reply = await pending;
+  assert.equal(reply.status, 'partial');
+  assert.deepEqual(reply.devices, [{ serialNumber: 'SHARED', name: 'Preferred', type: 'Camera' }]);
+  assert.deepEqual(
+    reply.accounts.map((account) => account.index),
+    [0, 1, 2, 3, 4],
+  );
+  assert.deepEqual(
+    reply.accounts.map((account) => account.status),
+    ['failed', 'success', 'success', 'success', 'failed'],
+  );
+  assert.equal(reply.accounts[1].devices[0].name, 'First');
+  assert.equal(reply.accounts[2].priority, 1);
+  assert.equal(maximum, 3);
+  assert.equal(active, 0);
+  for (const [name, run] of runs) {
+    assert.equal(run.shutdown, 1);
+    assert.equal(run.closed, name === 'Invalid' ? 0 : 1);
+    assert.equal(run.stopped, name === 'Invalid' ? 0 : 1);
+  }
+  assert.doesNotMatch(JSON.stringify(reply), /private-|access_token|secret|connection/);
+  assert.equal(runs.get('First').send([identityChange('LATE')]), false);
+  assert.deepEqual(await discover({ accountResults: true, accounts: [] }), { status: 'failed', devices: [], homes: [], accounts: [] });
 });

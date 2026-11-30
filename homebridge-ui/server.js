@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.11.30
+// Code version 2026.12.01
 // Mark Hulskamp
 'use strict';
 
@@ -17,6 +17,7 @@ import { HomebridgePluginUiServer, RequestError } from '@homebridge/plugin-ui-ut
 
 // Define node.js modules
 import { setTimeout, clearTimeout } from 'node:timers';
+import { isDeepStrictEqual } from 'node:util';
 
 // Define our modules
 import AccountSession from '../dist/accountsession.js';
@@ -37,6 +38,7 @@ uiConsole.log = (...args) => {
 export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
   #checking = false;
   #discovering = false;
+  #startupChecks = 0;
 
   constructor() {
     super();
@@ -47,105 +49,149 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
 
   // The UI supplies its current accounts, never a device routing ID or backend URL.
   // Return only projected identities; raw traits and credentials stay in this process.
-  async #discoverDevices(payload) {
-    if (this.#discovering === true) {
+  async #discoverDevices(payload, isolated = false) {
+    if (isolated === false && (this.#discovering === true || this.#startupChecks > 0)) {
       throw new RequestError('Device discovery is already in progress.');
     }
     if (Array.isArray(payload?.accounts) !== true || payload.accounts.length > 20) {
       return { status: 'failed', devices: [], homes: [] };
     }
-    this.#discovering = true;
+    if (isolated === false) {
+      this.#discovering = true;
+    }
     let manager;
     const pending = new Map();
     try {
-      const modules = await loadDeviceModules(undefined, 'plugins');
-      manager = Accounts.fromConfig(
-        { accounts: payload.accounts },
-        {
-          discoveryOnly: true,
-          onData: (uuid, batch) => pending.get(uuid)?.accept(batch) ?? false,
-        },
-      );
-      if (manager.size === 0) {
-        return { status: 'failed', devices: [], homes: [] };
-      }
+      let results;
+      if (payload.accountResults === true) {
+        // Correlate each projected result to its input position without sending
+        // credentials or runtime routing IDs back to the browser. Isolated
+        // registries keep skipped/invalid rows from shifting account ownership.
+        results = new Array(payload.accounts.length);
+        let next = 0;
+        await Promise.all(
+          Array.from({ length: Math.min(3, payload.accounts.length) }, async () => {
+            while (next < payload.accounts.length) {
+              const index = next++;
+              const result = await this.#discoverDevices({ accounts: [payload.accounts[index]], verifyConnection: true }, true);
+              results[index] = { ...result, index, priority: result.priority ?? 0 };
+            }
+          }),
+        );
+      } else {
+        const modules = await loadDeviceModules(undefined, 'plugins');
+        manager = Accounts.fromConfig(
+          { accounts: payload.accounts },
+          {
+            discoveryOnly: true,
+            onData: (uuid, batch) => pending.get(uuid)?.accept(batch) ?? false,
+          },
+        );
+        if (manager.size === 0) {
+          return { status: 'failed', devices: [], homes: [] };
+        }
 
-      // Each account owns its deadline and quiet interval. A complete snapshot
-      // finishes immediately; streamed identities remain explicitly partial.
-      const results = await Promise.all(
-        [...manager.entries()].map(
-          ([uuid, account]) =>
-            new Promise((resolve) => {
-              const raw = Object.create(null);
-              let active = true;
-              let settle;
-              let deadline;
-              const finish = (status) => {
-                if (active !== true) {
-                  return;
-                }
-                active = false;
-                clearTimeout(settle);
-                clearTimeout(deadline);
-                for (const source of account.sources.values()) {
-                  source.api.disconnect();
-                }
-                account.session.disconnect();
-                const devices = discoverDevices(raw, modules, manager);
-                // Home configuration matches names, not account-specific resource IDs.
-                // Project only names; addresses, traits and routing IDs remain private.
-                const homes = Object.values(raw)
-                  .filter((resource) => typeof resource.home?.name === 'string' && resource.home.name.trim() !== '')
-                  .map((resource) => ({ name: resource.home.name.trim() }));
-                resolve({
-                  status: status !== 'success' && (devices.length > 0 || homes.length > 0) ? 'partial' : status,
-                  devices,
-                  homes,
-                  priority: account.sources.get(account.primarySource).priority,
-                });
-              };
-              pending.set(uuid, {
-                finish,
-                accept: (batch) => {
-                  if (active !== true || batch.source !== account.primarySource || batch.isCurrent() !== true) {
-                    return false;
+        // Each account owns its deadline and quiet interval. A complete snapshot
+        // finishes immediately; streamed identities remain explicitly partial.
+        results = await Promise.all(
+          [...manager.entries()].map(
+            ([uuid, account]) =>
+              new Promise((resolve) => {
+                const raw = Object.create(null);
+                let inventory = { devices: new Map(), homes: new Map() };
+                let active = true;
+                let settle;
+                let deadline;
+                const finish = (status) => {
+                  if (active !== true) {
+                    return;
                   }
-                  for (const change of batch.changes) {
-                    const key = getResourceKey(uuid, batch.source, change.resourceId, change.kind);
-                    if (change.remove === true) {
-                      delete raw[key];
-                    } else {
-                      raw[key] = {
-                        connection: uuid,
-                        source: batch.source,
-                        mappingId: change.mappingId ?? key,
-                        value: { ...raw[key]?.value, ...change.value },
-                        home: change.home ?? raw[key]?.home,
-                      };
-                    }
-                  }
+                  active = false;
+                  // Capture authentication before disconnect clears session state.
+                  // A failed inventory read does not invalidate a successful login.
+                  const verification = account.authorised === true ? 'success' : status === 'timeout' ? 'timeout' : 'failed';
                   clearTimeout(settle);
-                  // Recheck source ownership when this callback runs; a retired read
-                  // cannot confirm completion or finish a newer subscription's result.
-                  settle = setTimeout(
-                    () => {
-                      if (batch.isCurrent() === true) {
-                        finish(batch.discoveryComplete === true ? 'success' : 'partial');
+                  clearTimeout(deadline);
+                  for (const source of account.sources.values()) {
+                    source.api.disconnect();
+                  }
+                  account.session.disconnect();
+                  const devices = [...inventory.devices.values()];
+                  const homes = [...inventory.homes.values()];
+                  resolve({
+                    status: status !== 'success' && (devices.length > 0 || homes.length > 0) ? 'partial' : status,
+                    devices,
+                    homes,
+                    priority: account.sources.get(account.primarySource).priority,
+                    verification,
+                  });
+                };
+                pending.set(uuid, {
+                  finish,
+                  accept: (batch) => {
+                    if (active !== true || batch.source !== account.primarySource || batch.isCurrent() !== true) {
+                      return false;
+                    }
+                    let topologyChanged = false;
+                    for (const change of batch.changes) {
+                      const key = getResourceKey(uuid, batch.source, change.resourceId, change.kind);
+                      topologyChanged ||= change.remove === true ? raw[key] !== undefined : raw[key] === undefined;
+                      if (change.remove === true) {
+                        delete raw[key];
+                      } else {
+                        raw[key] = {
+                          connection: uuid,
+                          source: batch.source,
+                          mappingId: change.mappingId ?? key,
+                          value: { ...raw[key]?.value, ...change.value },
+                          home: change.home ?? raw[key]?.home,
+                        };
                       }
-                    },
-                    batch.discoveryComplete === true ? 0 : 3000,
-                  );
-                  return true;
-                },
-              });
-              deadline = setTimeout(() => finish('timeout'), 20000);
-              account.sources
-                .get(account.primarySource)
-                .api.connect()
-                .catch(() => finish('failed'));
-            }),
-        ),
-      );
+                    }
+                    let identityChanged = false;
+                    if (batch.changes.length > 0) {
+                      // Only projected identities affect readiness. Live temperatures,
+                      // activity and repeated trait snapshots must not keep discovery
+                      // open until its deadline. Maps compare independent of arrival order.
+                      const next = {
+                        devices: new Map(discoverDevices(raw, modules, manager).map((device) => [device.serialNumber, device])),
+                        homes: new Map(
+                          Object.values(raw)
+                            .filter((resource) => typeof resource.home?.name === 'string' && resource.home.name.trim() !== '')
+                            .map((resource) => [resource.home.name.trim().toUpperCase(), { name: resource.home.name.trim() }]),
+                        ),
+                      };
+                      identityChanged = isDeepStrictEqual(inventory, next) === false;
+                      inventory = next;
+                    }
+                    // New or removed resources retain their quiet interval even if
+                    // their identifying traits have not arrived. Streamed results are
+                    // still partial; only an explicit source snapshot confirms success.
+                    if (settle === undefined || topologyChanged === true || identityChanged === true || batch.discoveryComplete === true) {
+                      clearTimeout(settle);
+                      // Recheck source ownership when this callback runs; a retired read
+                      // cannot confirm completion or finish a newer subscription's result.
+                      settle = setTimeout(
+                        () => {
+                          if (batch.isCurrent() === true) {
+                            finish(batch.discoveryComplete === true ? 'success' : 'partial');
+                          }
+                        },
+                        batch.discoveryComplete === true ? 0 : 3000,
+                      );
+                    }
+                    return true;
+                  },
+                });
+                deadline = setTimeout(() => finish('timeout'), 20000);
+                account.sources
+                  .get(account.primarySource)
+                  .api.connect()
+                  .catch(() => finish('failed'));
+              }),
+          ),
+        );
+      }
       // Serial identity is independent of the account that discovered it. Keep
       // only one entry per serial without persisting account associations in overrides.
       const identities = new Map();
@@ -167,14 +213,32 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
       const devices = [...identities.values()].map((entry) => entry.device);
       const homes = [...homeNames.values()];
       const status =
-        results.every((result) => result.status === 'success') === true
+        results.length > 0 && results.every((result) => result.status === 'success') === true
           ? 'success'
           : devices.length > 0 || homes.length > 0 || results.some((result) => result.status === 'partial') === true
             ? 'partial'
             : results.some((result) => result.status === 'timeout') === true
               ? 'timeout'
               : 'failed';
-      return { status, devices, homes };
+      return {
+        status,
+        devices,
+        homes,
+        ...(payload.accountResults === true
+          ? {
+              accounts: results.map((result) => ({
+                index: result.index,
+                status: result.status,
+                devices: result.devices,
+                homes: result.homes,
+                priority: result.priority,
+              })),
+            }
+          : {}),
+        ...(payload.verifyConnection === true && results.length === 1
+          ? { verification: results[0].verification, priority: results[0].priority }
+          : {}),
+      };
     } catch {
       return { status: 'failed', devices: [], homes: [] };
     } finally {
@@ -182,16 +246,40 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
         run.finish('failed');
       }
       manager?.shutdown();
-      this.#discovering = false;
+      if (isolated === false) {
+        this.#discovering = false;
+      }
     }
   }
 
   async #testConnection(payload) {
-    if (this.#checking === true) {
+    const discovery = payload?.discover === true;
+    // Startup owns up to three isolated sessions. Manual checks and full refresh
+    // remain exclusive so they cannot multiply work while those sessions run.
+    if (
+      this.#checking === true ||
+      (discovery === true ? this.#startupChecks >= 3 || this.#discovering === true : this.#startupChecks > 0)
+    ) {
       throw new RequestError('An account connection check is already in progress.');
     }
-    this.#checking = true;
+    if (discovery === true) {
+      this.#startupChecks += 1;
+    } else {
+      this.#checking = true;
+    }
     try {
+      if (payload?.discover === true) {
+        // Saved enabled accounts verify and discover through one isolated session.
+        // Disabled accounts and credential drafts retain authentication-only checks.
+        const result = await this.#discoverDevices({ accounts: [payload], verifyConnection: true }, true);
+        return {
+          status: result.verification ?? 'failed',
+          discoveryStatus: result.status,
+          devices: result.devices,
+          homes: result.homes,
+          priority: result.priority ?? 0,
+        };
+      }
       // The shared helper validates account fields and the Google cookie destination,
       // uses a 15-second deadline, and returns only success, failed or timeout.
       return { status: await AccountSession.testConnection(payload) };
@@ -199,7 +287,11 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
       // IPC errors must never expose backend error bodies or supplied credentials.
       return { status: 'failed' };
     } finally {
-      this.#checking = false;
+      if (discovery === true) {
+        this.#startupChecks -= 1;
+      } else {
+        this.#checking = false;
+      }
     }
   }
 }

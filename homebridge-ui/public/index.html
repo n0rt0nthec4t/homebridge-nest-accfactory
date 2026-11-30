@@ -1,57 +1,71 @@
 <link rel="stylesheet" href="style.css">
 <main class="nest-ui">
   <header class="project-header">
-    <img src="logo-transparent.png" class="project-logo" width="104" height="104" alt="Nest Accfactory project logo">
+    <img src="icons/logo-transparent.png" class="project-logo" width="104" height="104" alt="Nest Accfactory project logo">
     <div class="project-title"><h1>Nest Accfactory</h1><p><a class="project-website" href="https://n0rt0nthec4t.dev/homebridge-nest-accfactory" target="_blank" rel="noopener noreferrer" aria-label="Your Nest devices. In Apple Home. Project website (opens in a new tab)">Your Nest devices. In Apple Home.</a></p></div>
   </header>
   <p id="settings-status" role="status" aria-live="polite"></p>
   <section id="settings-form" aria-label="Plugin settings">
     <fieldset id="settings-fields">
-      <details id="accounts-settings" class="settings-card" open>
-        <summary><span>Accounts</span>
-          <span id="connection-toolbar" class="section-actions">
-            <button id="discover-devices" type="button" class="btn btn-secondary" aria-label="Discover homes and devices" aria-busy="false">
-              <span class="discovery-idle" aria-hidden="true">Discover homes and devices</span>
+      <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
+        <button id="tab-accounts" type="button" role="tab" aria-controls="accounts-settings" aria-selected="true" tabindex="0"><img src="icons/accounts.png" alt="" width="26" height="26"><span>Accounts</span></button>
+        <button id="tab-homes" type="button" role="tab" aria-controls="homes-settings" aria-selected="false" tabindex="-1"><img src="icons/homes.png" alt="" width="26" height="26"><span>Homes</span></button>
+        <button id="tab-devices" type="button" role="tab" aria-controls="devices-settings" aria-selected="false" tabindex="-1"><img src="icons/devices.png" alt="" width="26" height="26"><span>Devices</span></button>
+        <button id="tab-options" type="button" role="tab" aria-controls="options-settings" aria-selected="false" tabindex="-1"><img src="icons/options.png" alt="" width="26" height="26"><span>Options</span></button>
+      </nav>
+      <section id="accounts-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-accounts">
+        <div id="connection-toolbar" class="section-actions">
+          <button id="discover-devices" type="button" class="btn btn-secondary" aria-label="Discover homes and devices" aria-busy="false">
+              <span class="discovery-idle" aria-hidden="true"><img class="toolbar-icon" src="icons/discover.png" alt="" width="22" height="22"><span>Discover</span></span>
               <span class="discovery-busy" aria-hidden="true"><span class="button-spinner"></span>Discovering…</span>
             </button>
-            <button id="open-connection" type="button" class="btn btn-secondary">+ Connect Account</button>
-          </span>
-        </summary>
+            <button id="open-connection" type="button" class="btn btn-secondary"><img class="toolbar-icon" src="icons/add-account.png" alt="" width="22" height="22"><span>Connect account</span></button>
+        </div>
         <div class="card-content">
-          <p id="device-discovery-status" class="section-description" role="status" aria-live="polite"></p>
-          <div id="google-home-toolbar" class="section-actions">
-            <h3 id="google-home-heading">Google Home</h3>
-          </div>
-          <p id="google-home-description" class="section-description">Connect your Google account to access devices through Google Home.</p>
-          <div id="accounts-list"></div>
+        <p id="device-discovery-status" class="section-description" role="status" aria-live="polite"></p>
+          <div id="account-gallery" class="device-grid"></div>
+          <div id="account-list-host"><div id="accounts-list"></div></div>
           <div id="manual-account-editor" class="editor-panel" hidden></div>
         </div>
-      </details>
-      <details class="settings-card">
-        <summary><span>Home Settings</span></summary>
+      </section>
+      <section id="homes-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-homes" hidden>
         <div class="card-content">
-          <p class="section-description">Choose a discovered home, or enter its name as it appears in Nest or Google Home.</p>
+          <p class="section-description">Manage device inclusion and weather settings for each home.</p>
+          <p id="home-discovery-progress" class="section-description" role="status" hidden>Loading homes…</p>
+          <div id="home-gallery" class="device-grid"></div>
+          <details id="home-tools" class="device-tools"><summary>More home settings</summary>
           <div id="home-picker-field" class="field" hidden><label for="home-picker">Add a discovered home</label><select id="home-picker" class="form-control" disabled><option value="">Select a home</option></select></div>
-          <div id="homes-list"></div>
+          </details>
+          <div id="home-list-host"><div id="homes-list"></div></div>
           <div class="section-actions"><button id="add-home" type="button" class="btn btn-secondary">+ Add home</button></div>
         </div>
-      </details>
-      <details id="device-settings" class="settings-card">
-        <summary><span>Device Settings</span></summary>
+      </section>
+      <section id="devices-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-devices" hidden>
+        <p class="section-description">Manage discovered devices and overrides.</p>
+        <p id="device-discovery-progress" class="section-description" role="status" hidden>Loading devices…</p>
+        <div id="device-gallery"></div>
+        <details id="unmatched-overrides" class="device-tools" hidden>
+          <summary>Unmatched overrides</summary>
+          <p class="section-description">Saved overrides not found in this discovery. These devices may still be available.</p>
+          <div id="unmatched-gallery" class="device-grid"></div>
+        </details>
         <div class="card-content">
-          <p class="section-description">Global settings apply unless overridden below.</p>
-          <div id="global-device-settings" class="field-grid"></div>
-          <hr><h3>Device Overrides</h3>
-          <p class="section-description">Discover devices to choose their settings, or enter a serial number manually.</p>
+          <div id="device-list-host"><div id="devices-list"></div></div>
+          <details id="device-tools" class="device-tools"><summary>More device settings</summary>
+          <section class="global-defaults" aria-labelledby="global-defaults-heading">
+            <h3 id="global-defaults-heading">Global defaults</h3>
+            <p class="section-description">Applies unless overridden for a home or device.</p>
+            <div id="global-device-settings" class="field-grid"></div>
+          </section>
+          <p class="section-description">Choose a tile above to edit its settings. You can also manage overrides here.</p>
           <div id="device-picker-field" class="field" hidden><label for="device-picker">Add a discovered device</label><select id="device-picker" class="form-control" disabled><option value="">Select a device</option></select></div>
-          <div id="devices-list"></div>
-          <div class="section-actions"><button id="add-device" type="button" class="btn btn-secondary">+ Add device override</button></div>
+          </details>
+          <div class="section-actions"><button id="add-device" type="button" class="btn btn-secondary">+ Add manual device override</button></div>
         </div>
-      </details>
-      <details class="settings-card" open>
-        <summary><span>Options</span></summary>
+      </section>
+      <section id="options-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-options" hidden>
         <div id="options-fields" class="card-content"></div>
-      </details>
+      </section>
       <footer class="settings-footer">
         <div class="button-row">
           <button id="cancel-settings" type="button" class="btn btn-secondary">Cancel</button>

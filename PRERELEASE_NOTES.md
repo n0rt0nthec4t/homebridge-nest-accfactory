@@ -8,9 +8,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.9] - 2026-12-01
+
+### Changed
+
+- Redesigned settings with Accounts, Homes, Devices and Options tabs, square tiles, compact icon action buttons, website artwork and inline home/device editors that close on tab changes. Added parallel startup discovery, inventory merging after enabled-account checks, manual refresh, global defaults and collapsible unmatched overrides. Preserved account priority, inherited settings and discovered tiles when enabling accounts, while improving discovery completion, focus, dialog sizing and controls.
+
 ### Fixed
 
-- Fixed Apple Home live negotiation for 3:4 portrait cameras and enabled H.264 High profile for live streaming.
+- Fixed Apple Home live negotiation for 3:4 portrait cameras and enabled H.264 High profile for live streaming. Thanks to [@ZacBytes](https://github.com/ZacBytes) for [#362](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/362).
 
 ## [1.0.0-beta.8] - 2026-11-30
 
@@ -1511,7 +1517,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.8...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.9...HEAD
+[1.0.0-beta.9]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.8...v1.0.0-beta.9
 [1.0.0-beta.8]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.7...v1.0.0-beta.8
 [1.0.0-beta.7]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.6...v1.0.0-beta.7
 [1.0.0-beta.6]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.5...v1.0.0-beta.6
