@@ -304,7 +304,14 @@ test('an unrequested successful live process exit also releases camera resources
   );
 });
 
-for (let ratio of [4 / 3, 16 / 9, undefined, 1, 3 / 4, 0, NaN, 100]) {
+const defaultVideoHeights = [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180];
+const defaultVideoWidths = new Map([
+  [4 / 3, [1920, 1600, 1440, 1280, 1152, 1024, 960, 720, 640, 512, 480, 320, 240]],
+  [16 / 9, [2560, 2134, 1920, 1706, 1536, 1366, 1280, 960, 854, 682, 640, 426, 320]],
+  [1, defaultVideoHeights],
+]);
+
+for (let ratio of [4 / 3, 16 / 9, undefined, 1, 0, NaN, 100]) {
   test('live and recording capabilities use camera aspect ratio ' + ratio, (context) => {
     let { camera } = setup(context);
     camera.hap = hap;
@@ -313,7 +320,7 @@ for (let ratio of [4 / 3, 16 / 9, undefined, 1, 3 / 4, 0, NaN, 100]) {
     let options = camera.generateControllerOptions();
     let live = options.streamingOptions.video.resolutions;
     let recording = options.recording.options.video.resolutions;
-    let expectedRatio = [4 / 3, 16 / 9, 1, 3 / 4].includes(ratio) === true ? ratio : 16 / 9;
+    let expectedRatio = defaultVideoWidths.has(ratio) === true ? ratio : 16 / 9;
     assert.equal(setupDetail.mock.callCount(), 0, 'Controller options must not emit setup details');
     assert.ok(recording.length > 0);
     assert.equal(
@@ -325,72 +332,62 @@ for (let ratio of [4 / 3, 16 / 9, undefined, 1, 3 / 4, 0, NaN, 100]) {
       recording.every(([width, height, fps]) => Math.abs(width - height * expectedRatio) <= 1 && fps === 30),
       true,
     );
-    assert.equal(
-      live.every(([width, height]) => width <= 2560 && height <= 1440 && width % 2 === 0),
-      true,
-    );
-    assert.equal(
-      live.some(([width, height, fps]) => width === 320 && height === 240 && fps === 15),
-      true,
-    );
-    assert.deepEqual(live[0], [Math.round((1440 * expectedRatio) / 2) * 2, 1440, 30]);
-    assert.equal(
-      live.every(
-        ([width, height, fps]) => Math.abs(width - height * expectedRatio) <= 1 || (width === 320 && height === 240 && fps === 15),
-      ),
-      true,
-    );
-    for (let fps of [15, 30]) {
-      assert.equal(
-        live.some(([width, height, rate]) => width === 1152 && height === 864 && rate === fps),
-        ratio === 4 / 3,
-      );
-      assert.equal(
-        live.some(([width, height, rate]) => width === 512 && height === 384 && rate === fps),
-        ratio === 4 / 3,
-      );
+    let expectedLive = defaultVideoWidths.get(expectedRatio).flatMap((width, index) => [
+      [width, defaultVideoHeights[index], 30],
+      [width, defaultVideoHeights[index], 15],
+    ]);
+    if (expectedRatio !== 4 / 3) {
+      expectedLive.push([320, 240, 15]);
     }
+    assert.deepEqual(live, expectedLive);
+    assert.deepEqual(options.streamingOptions.video.codec.profiles, [hap.H264Profile.BASELINE, hap.H264Profile.MAIN, hap.H264Profile.HIGH]);
+    assert.deepEqual(options.recording.options.video.parameters.profiles, [hap.H264Profile.BASELINE, hap.H264Profile.MAIN]);
     if (ratio === 4 / 3) {
-      assert.equal(
-        live.some(([width, height]) => width === 1600 && height === 1200),
-        true,
-      );
-      assert.equal(
-        recording.some(([width, height]) => width === 1152 && height === 864),
-        true,
-      );
-      assert.equal(
-        recording.some(([width, height]) => width === 512 && height === 384),
-        true,
-      );
+      assert.ok(recording.some(([width, height]) => width === 1152 && height === 864));
+      assert.ok(recording.some(([width, height]) => width === 512 && height === 384));
     }
     // Exercise the installed HAP API, not just the shape of our options object.
     assert.doesNotThrow(() => new hap.CameraController(options));
   });
 }
 
-test('portrait battery doorbells advertise Apple Home live modes while preserving recording options', (context) => {
+test('3:4 cameras use Home portrait live modes regardless of model', (context) => {
   let { camera } = setup(context);
   camera.hap = hap;
+  camera.deviceData.model = 'Camera (unknown)';
   camera.deviceData.aspect_ratio = 3 / 4;
-  let originalOptions = camera.generateControllerOptions();
-  camera.deviceData.model = 'Doorbell (2nd gen, battery)';
 
   let options = camera.generateControllerOptions();
   assert.deepEqual(options.streamingOptions.video.resolutions, [
     [960, 1280, 30],
+    [960, 1280, 15],
     [768, 1024, 30],
+    [768, 1024, 15],
     [480, 640, 30],
+    [480, 640, 15],
     [360, 480, 30],
+    [360, 480, 15],
     [240, 320, 30],
+    [240, 320, 15],
     [320, 240, 30],
     [320, 240, 15],
   ]);
-  assert.deepEqual(options.streamingOptions.video.codec.profiles, [hap.H264Profile.BASELINE, hap.H264Profile.MAIN, hap.H264Profile.HIGH]);
+  assert.deepEqual(options.recording.options.video.resolutions, [
+    [810, 1080, 30],
+    [720, 960, 30],
+    [648, 864, 30],
+    [576, 768, 30],
+    [540, 720, 30],
+    [406, 540, 30],
+    [360, 480, 30],
+    [288, 384, 30],
+    [270, 360, 30],
+    [180, 240, 30],
+    [136, 180, 30],
+  ]);
+  assert.deepEqual(options.recording.options.video.parameters.profiles, [hap.H264Profile.BASELINE, hap.H264Profile.MAIN]);
   assert.ok(options.streamingOptions.video.codec.levels.includes(hap.H264Level.LEVEL4_0));
-  assert.deepEqual(options.streamingOptions.audio, originalOptions.streamingOptions.audio);
-  assert.deepEqual(options.recording.options, originalOptions.recording.options);
-  assert.doesNotThrow(() => new hap.DoorbellController(options));
+  assert.doesNotThrow(() => new hap.CameraController(options));
 });
 
 test('late completion after requested stop cannot tear down a replacement live session', async (t) => {
@@ -508,7 +505,7 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
     };
     t.mock.method(camera.ffmpeg, 'getH264EncoderOptions', () => encoding);
     camera.deviceData.ffmpeg = { hwaccel: true, transcode: true };
-    start.video = { ...start.video, profile: 1, level: 1, max_bit_rate: 2000 };
+    start.video = { ...start.video, profile: camera.hap.H264Profile.HIGH, level: 1, max_bit_rate: 2000 };
     await camera.prepareStream(prepare, () => {});
     await camera.handleStreamRequest(start, () => {});
     camera.updateRecordingConfiguration({
@@ -537,7 +534,8 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
       } else {
         assert.equal(args.includes('-preset'), false);
       }
-      assert.equal(args[args.indexOf('-profile:v') + 1], codec === 'h264_v4l2m2m' ? '77' : 'main');
+      let profiles = codec === 'h264_v4l2m2m' ? ['100', '77'] : ['high', 'main'];
+      assert.equal(args[args.indexOf('-profile:v') + 1], profiles[index]);
       if (encoding.outputArguments.length > 0) {
         let position = args.indexOf(encoding.outputArguments[0]);
         assert.ok(position > args.indexOf('-i'));

@@ -1075,7 +1075,19 @@ export default class NestCamera extends HomeKitDevice {
       });
       recordingResolutions = sizes.filter(([width, height]) => width <= 1920 && height <= 1080);
       if (recordingResolutions.length > 0) {
-        resolutions = sizes.flatMap(([width, height]) => [
+        // Home's 3:4 live tiers use specific dimensions. Recording keeps the generated ladder.
+        let liveSizes =
+          aspectRatio === 3 / 4
+            ? [
+                [960, 1280],
+                [768, 1024],
+                [480, 640],
+                [360, 480],
+                [240, 320],
+                [320, 240],
+              ]
+            : sizes;
+        resolutions = liveSizes.flatMap(([width, height]) => [
           [width, height, 30],
           [width, height, 15],
         ]);
@@ -1083,26 +1095,12 @@ export default class NestCamera extends HomeKitDevice {
       }
     }
 
-    // Apple Home's local live tiers require specific combinations of size,
-    // profile and level. Use its standard portrait sizes for the battery doorbell.
-    let portraitBatteryDoorbell = this.deviceData.model === 'Doorbell (2nd gen, battery)' && this.deviceData.aspect_ratio === 3 / 4;
-    if (portraitBatteryDoorbell === true) {
-      resolutions = [
-        [960, 1280, 30],
-        [768, 1024, 30],
-        [480, 640, 30],
-        [360, 480, 30],
-        [240, 320, 30],
-        [320, 240, 30],
-      ];
-    }
-
     // Apple Watch needs this live option even when the camera has another ratio.
     if (resolutions.some(([width, height, fps]) => width === 320 && height === 240 && fps === 15) === false) {
       resolutions.push([320, 240, 15]);
     }
 
-    let profiles = [this.hap.H264Profile.BASELINE, this.hap.H264Profile.MAIN];
+    let recordingProfiles = [this.hap.H264Profile.BASELINE, this.hap.H264Profile.MAIN];
     let levels = [this.hap.H264Level.LEVEL3_1, this.hap.H264Level.LEVEL3_2, this.hap.H264Level.LEVEL4_0];
     let videoType = this.hap.VideoCodecType.H264;
 
@@ -1117,7 +1115,7 @@ export default class NestCamera extends HomeKitDevice {
                 resolutions,
                 codec: {
                   type: videoType,
-                  profiles: portraitBatteryDoorbell === true ? [...profiles, this.hap.H264Profile.HIGH] : profiles,
+                  profiles: [...recordingProfiles, this.hap.H264Profile.HIGH],
                   levels,
                 },
               },
@@ -1167,7 +1165,7 @@ export default class NestCamera extends HomeKitDevice {
                 video: {
                   resolutions: recordingResolutions,
                   parameters: {
-                    profiles,
+                    profiles: recordingProfiles,
                     levels,
                   },
                   type: videoType,
