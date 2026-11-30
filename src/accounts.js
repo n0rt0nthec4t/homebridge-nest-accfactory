@@ -1,23 +1,15 @@
 // Accounts
 // Part of homebridge-nest-accfactory
 //
-// Registers configured accounts, each with one shared AccountSession and a
-// Google protobuf API client and a HomeGraph client. Account type selects the login
-// flow; Google Home accounts opt into HomeGraph as their primary source.
+// Registers one shared AccountSession and two API clients per configured account.
+// Startup selects protobuf unless a Google Home account opts into HomeGraph.
 //
-// Responsibilities:
-// - Assign runtime account identities and create their sessions and API clients
-// - Start the account’s primary API client and shut down shared account sessions
-// - Serialize resource notifications to System through one queue per account
-// - Forward optional consumer notifications without owning either source cache
+// AccountSession owns authentication and refresh; API clients own source caches,
+// subscriptions and transports. Notifications are serialized per account and
+// acknowledge System cache commits independently of HomeKit delivery. System owns
+// the combined resource view and accessories.
 //
-// Ownership:
-// - AccountSession owns authentication, token refresh and auth retry scheduling
-// - API clients own source subscriptions, request retries and transport cleanup
-// - Each client owns its source cache; System owns the combined view and HomeKit devices
-// - Notification acknowledgement confirms System received a batch, independently of HomeKit delivery
-//
-// Code version 2026.11.29
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 
@@ -26,11 +18,12 @@ import crypto from 'node:crypto';
 
 // Define our modules
 import AccountSession from './accountsession.js';
+import { accountCredentials } from './credentials.js';
 import GoogleProtobufAPI from './api/protobuf.js';
 import HomeGraphAPI from './api/homegraph.js';
 
 // Define constants
-import { ACCOUNT_TYPE } from './consts.js';
+import { ACCOUNT_TYPE, DATA_SOURCE } from './consts.js';
 
 export default class Accounts {
   #accounts = new Map(); // Stable account objects, keyed by their runtime UUID.
@@ -45,7 +38,7 @@ export default class Accounts {
   static fromConfig(config = {}, options = {}) {
     let manager = new Accounts(options);
 
-    // Configuration processing handles legacy formats and defaults. Build fresh
+    // Configuration processing supplies defaults. Build fresh
     // runtime state here so timers, credentials and API clients stay out of config.
     for (let account of config.accounts || []) {
       if (account?.exclude === true) {
@@ -61,16 +54,11 @@ export default class Accounts {
       // Keep configured credentials separate from the short-lived session token
       // installed after login. Refresh must repeat the original account's auth flow.
       let type = typeof account.type === 'string' ? account.type.trim().toLowerCase() : undefined;
-      let fields =
-        type === ACCOUNT_TYPE.NEST
-          ? ['access_token']
-          : type === ACCOUNT_TYPE.GOOGLE
-            ? ['issueToken', 'cookie']
-            : type === ACCOUNT_TYPE.GOOGLE_HOME
-              ? ['refreshToken']
-              : undefined;
-
-      if (fields === undefined || fields.some((field) => typeof account[field] !== 'string' || account[field].trim() === '')) {
+      let credentials;
+      try {
+        credentials = accountCredentials(type, { ...account, type });
+      } catch {
+        // Incomplete or invalid rows must not allocate sessions or API clients.
         continue;
       }
 
@@ -80,8 +68,8 @@ export default class Accounts {
           name: account.name.trim(),
           type,
           fieldTest: account.fieldTest === true,
-          ...Object.fromEntries(fields.map((field) => [field, account[field].trim()])),
-          ...(type === ACCOUNT_TYPE.GOOGLE_HOME ? { deviceId: account.deviceId, useHomeGraph: account.useHomeGraph === true } : {}),
+          ...credentials,
+          ...(type === ACCOUNT_TYPE.GOOGLE_HOME ? { useHomeGraph: account.useHomeGraph === true } : {}),
         },
         {
           uuid,
@@ -102,7 +90,7 @@ export default class Accounts {
     return manager;
   }
 
-  #createAPIClients(uuid, account, { onData, storagePath }) {
+  #createAPIClients(uuid, account, { onData }) {
     let dataQueue = Promise.resolve(); // Serialize notifications to System for this account.
     let options = {
       uuid,
@@ -133,8 +121,15 @@ export default class Accounts {
 
     // Clients survive session refresh; each owns its subscription identity and retry timer.
     account.googleProtobufAPI = new GoogleProtobufAPI(options);
-    // Existing accounts keep HomeGraph on demand; Google Home accounts start it as their primary source.
-    account.homegraphAPI = new HomeGraphAPI({ ...options, storagePath });
+    // HomeGraph is available on demand or as the primary source for opted-in Google Home accounts.
+    account.homegraphAPI = new HomeGraphAPI(options);
+
+    // Declare source ownership and preference once; System consumes this registry
+    // without interpreting protocol names or choosing a client implementation.
+    account.sources = new Map([
+      [DATA_SOURCE.PROTOBUF, { api: account.googleProtobufAPI, priority: 0 }],
+      [DATA_SOURCE.HOMEGRAPH, { api: account.homegraphAPI, priority: 1 }],
+    ]);
   }
 
   // Start authentication and the primary API. Session and subscription retry
@@ -147,16 +142,14 @@ export default class Accounts {
     }
 
     if (account.allowRetry !== false) {
-      for (let api of [
-        account.type === ACCOUNT_TYPE.GOOGLE_HOME && account.useHomeGraph === true ? account.homegraphAPI : account.googleProtobufAPI,
-      ]) {
-        api.connect().catch((error) => {
-          // Authentication already reports account failures. Log API startup failures separately.
-          if (account.authorised === true) {
-            this.#log?.debug?.('Unable to connect API for account "%s": %s', account.name, String(error));
-          }
-        });
-      }
+      let api =
+        account.type === ACCOUNT_TYPE.GOOGLE_HOME && account.useHomeGraph === true ? account.homegraphAPI : account.googleProtobufAPI;
+      api.connect().catch((error) => {
+        // Authentication already reports account failures. Log API startup failures separately.
+        if (account.authorised === true) {
+          this.#log?.debug?.('Unable to connect API for account "%s": %s', account.name, String(error));
+        }
+      });
     }
 
     return true;

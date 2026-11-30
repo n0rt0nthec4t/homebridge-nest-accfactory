@@ -1,20 +1,14 @@
 // Nest Accfactory settings server
 // Part of homebridge-nest-accfactory
 //
-// Provides isolated Google, Nest and Google Home account connection checks for the custom
-// Homebridge settings UI without starting device subscriptions or discovery.
+// Serves /accounts/test with one isolated Nest, Google or Google Home connection
+// check at a time. AccountSession owns validation, deadlines and cleanup; replies
+// contain only success/failed/timeout, without starting discovery or subscriptions.
 //
-// Responsibilities:
-// - Register the Homebridge UI /accounts/test route for Google, Nest and Google Home accounts
-// - Run one isolated authentication check at a time through AccountSession
-// - Return only success, failed or timeout status without exposing credentials
+// The UI owns configuration saving. Only routine IPC route notices are suppressed;
+// other console output is preserved.
 //
-// Notes:
-// - AccountSession owns validation, request deadlines and authentication cleanup
-// - Configuration is saved by the UI; this server only reports connection status
-// - Routine IPC route notices are suppressed; other console output is preserved
-//
-// Code version 2026.11.27
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

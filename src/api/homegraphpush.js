@@ -7,14 +7,14 @@
 //
 // connect(deviceIds) enrolls this receiver, logs into MCS and subscribes through
 // the borrowed Foyer transport. This client owns all retry/renewal timers, its TLS
-// socket, bounded delivery queue and private receiver storage. disconnect() retires
+// socket, bounded delivery queue and in-memory receiver registration. disconnect() retires
 // that work without releasing the shared transport or logging the account out.
 //
 // onData(state, isCurrent) delivers partial traits; false/rejection triggers recovery.
 // onRefresh(isCurrent) requests reconciliation; onStatus(ready) controls fallback polling.
 // OAuth refresh belongs to AccountSession. Receiver secrets never enter device data.
 //
-// Code version 2026.11.27
+// Code version 2026.11.30
 // Mark Hulskamp
 
 // Define node.js modules
@@ -22,8 +22,6 @@ import { setTimeout, clearTimeout } from 'node:timers';
 import { Buffer } from 'node:buffer';
 import tls from 'node:tls';
 import path from 'node:path';
-import fs from 'node:fs/promises';
-import { constants } from 'node:fs';
 import crypto from 'node:crypto';
 
 // Define external modules
@@ -70,22 +68,9 @@ export default class GoogleHomePush {
   #connection = undefined; // Current MCS socket, subscription timers and pending state delivery.
 
   #state; // Private receiver enrollment reused by MCS reconnects.
-  #binding; // Account binding for persisted receiver credentials.
-  #file; // Optional private Homebridge storage file.
 
   constructor(options = {}) {
     this.#options = options;
-    if (typeof options.account?.refreshToken === 'string') {
-      this.#binding = crypto.createHash('sha256').update(options.account.refreshToken).digest('hex');
-      // Keep names and credentials out of filenames; duplicate accounts own separate receivers.
-      let key = crypto
-        .createHash('sha256')
-        .update(this.#binding + '\0' + options.account.name)
-        .digest('hex');
-      if (typeof options.storagePath === 'string' && options.storagePath !== '') {
-        this.#file = path.join(options.storagePath, 'nest-accfactory', 'push-' + key + '.json');
-      }
-    }
   }
 
   // Replace the requested device subscription and wait for MCS login and Foyer acceptance.
@@ -495,7 +480,10 @@ export default class GoogleHomePush {
     try {
       current();
       if (this.#state === undefined) {
-        await this.#load();
+        // Keep enrollment private to this receiver; a new instance registers afresh.
+        let bytes = crypto.randomBytes(17);
+        bytes[0] = 0x70 | (bytes[0] & 0x0f);
+        this.#state = { fid: bytes.toString('base64url').slice(0, 22) };
       }
       current();
       let state = this.#state;
@@ -531,7 +519,6 @@ export default class GoogleHomePush {
         }
         state.fis = renew === true ? { ...state.fis, authToken: auth } : response;
         state.fisExpires = Date.now() + Math.min(Number(auth.expiresIn.slice(0, -1)), 604800) * 1000;
-        await this.#save(signal);
       }
       if (state.checkin === undefined) {
         let body = CHECKIN.encode({
@@ -580,7 +567,6 @@ export default class GoogleHomePush {
           throw new Error('Invalid checkin');
         }
         state.checkin = checkin;
-        await this.#save(signal);
       }
       if (state.gcmToken === undefined) {
         let form = new URLSearchParams({
@@ -628,7 +614,6 @@ export default class GoogleHomePush {
           throw new Error('Invalid GCM registration');
         }
         state.gcmToken = response.slice(6);
-        await this.#save(signal);
       }
       current();
       // Construct uint64 from exact bits; fromObject would coerce the ID to Number.
@@ -711,70 +696,5 @@ export default class GoogleHomePush {
       (key) =>
         typeof value?.[key] === 'string' && /^[1-9][0-9]{0,19}$/.test(value[key]) === true && BigInt(value[key]) <= 0xffffffffffffffffn,
     );
-  }
-
-  async #load() {
-    try {
-      if (this.#file !== undefined) {
-        if ((await fs.lstat(this.#file)).isSymbolicLink() === true) {
-          throw new Error('Invalid receiver file');
-        }
-        let file = await fs.open(this.#file, constants.O_RDONLY | constants.O_NOFOLLOW);
-        try {
-          let stat = await file.stat();
-          if (stat.isFile() !== true || stat.size > 65536 || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) {
-            throw new Error('Invalid receiver file');
-          }
-          let value = JSON.parse(await file.readFile('utf8'));
-          if (
-            value.version !== 1 ||
-            value.binding !== this.#binding ||
-            /^[cdef][A-Za-z0-9_-]{21}$/.test(value.fid ?? '') !== true ||
-            (value.checkin !== undefined && this.#validCheckin(value.checkin) !== true) ||
-            (value.gcmToken !== undefined && (typeof value.gcmToken !== 'string' || /^\S{1,65536}$/.test(value.gcmToken) !== true)) ||
-            (value.fis !== undefined &&
-              (typeof value.fis.refreshToken !== 'string' ||
-                value.fis.refreshToken === '' ||
-                typeof value.fis.authToken?.token !== 'string' ||
-                value.fis.authToken.token === '' ||
-                Number.isFinite(value.fisExpires) !== true))
-          ) {
-            throw new Error('Invalid receiver state');
-          }
-          this.#state = value;
-        } finally {
-          await file.close();
-        }
-      }
-    } catch (error) {
-      if (error.code !== 'ENOENT') {
-        throw error;
-      }
-    }
-    if (this.#state === undefined) {
-      let bytes = crypto.randomBytes(17);
-      bytes[0] = 0x70 | (bytes[0] & 0x0f);
-      this.#state = { version: 1, binding: this.#binding, fid: bytes.toString('base64url').slice(0, 22) };
-    }
-  }
-
-  async #save(signal) {
-    signal.throwIfAborted();
-    if (this.#file === undefined) {
-      return;
-    }
-    let data = JSON.stringify(this.#state);
-    if (data.length > 65536) {
-      throw new Error('Oversized receiver state');
-    }
-    await fs.mkdir(path.dirname(this.#file), { recursive: true, mode: 0o700 });
-    let temporary = this.#file + '.' + crypto.randomUUID() + '.tmp';
-    try {
-      await fs.writeFile(temporary, data, { flag: 'wx', mode: 0o600 });
-      signal.throwIfAborted();
-      await fs.rename(temporary, this.#file);
-    } finally {
-      await fs.rm(temporary, { force: true });
-    }
   }
 }

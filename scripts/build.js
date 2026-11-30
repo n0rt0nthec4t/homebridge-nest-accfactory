@@ -1,6 +1,6 @@
 // Copy the distributable, including API classes and nested camera modules, preserving resource paths
 // and flattening the shared HomeKit modules.
-import { copyFileSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ACCOUNT_TYPE } from '../src/consts.js';
@@ -38,4 +38,12 @@ writeFileSync(
       .map(([key, value]) => '  ' + key + ': \'' + value + '\',')
       .join('\n') +
     '\n};\n\nexport { ACCOUNT_TYPE };\n',
+);
+
+// Publish one validator implementation to both environments. Only its account-type
+// import changes: the browser receives the generated constants, never Node modules.
+writeFileSync(
+  join(root, 'homebridge-ui/public/credentials.js'),
+  '// Generated from src/credentials.js by scripts/build.js. Do not edit directly.\n' +
+    readFileSync(join(root, 'src/credentials.js'), 'utf8').replace('from \'./consts.js\'', 'from \'./constants.js\''),
 );

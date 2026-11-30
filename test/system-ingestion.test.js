@@ -162,9 +162,10 @@ test('slow accessory delivery coalesces state notifications while every source p
   });
   await flow.send('DEVICE_TEST', { fixture: { state: 1 } });
   await entered.promise;
+  context.after(() => release.resolve());
   for (let state = 2; state <= 20; state++) {
     await flow.send('DEVICE_TEST', { fixture: { state } });
-    assert.equal(flow.raw.DEVICE_TEST.value.fixture.state, state);
+    assert.equal(flow.connection.googleProtobufAPI.resources.get('DEVICE_TEST').value.fixture.state, state);
   }
   assert.deepEqual(delivered, [1]);
   release.resolve();
@@ -184,8 +185,9 @@ test('resource removal during initial ADD cannot leave a newly published stale a
     },
   });
   await entered.promise;
+  context.after(() => release.resolve());
   await flow.consume({ resourceMetas: [{ resourceId: 'DEVICE_TEST', status: 'REMOVED' }] });
-  assert.equal(flow.raw.DEVICE_TEST, undefined);
+  assert.equal(flow.connection.googleProtobufAPI.resources.has('DEVICE_TEST'), false);
   release.resolve();
   await setImmediate();
   assert.equal(flow.removed.length, 1);

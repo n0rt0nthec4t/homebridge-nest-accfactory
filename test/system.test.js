@@ -52,8 +52,14 @@ for (let type of [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIG
         await flow.authorise(owner, account, { wasAuthorised });
         assert.equal(runtime.messages.length, type === DEVICE_TYPE.THERMOSTAT ? 0 : 1);
         if (type !== DEVICE_TYPE.THERMOSTAT) {
-          assert.equal(runtime.messages[0].nest_google_device_uuid, owner === 'account' ? 'DEVICE_TEST' : 'DEVICE_OTHER');
-          assert.deepEqual(runtime.messages[0].apiAccess, account.cameraAuth);
+          assert.equal(
+            runtime.messages[0].nest_google_device_uuid,
+            getResourceKey(owner, DATA_SOURCE.PROTOBUF, owner === 'account' ? 'DEVICE_TEST' : 'DEVICE_OTHER'),
+          );
+          assert.deepEqual(runtime.messages[0].apiAccess, {
+            ...account.cameraAuth,
+            resourceId: owner === 'account' ? 'DEVICE_TEST' : 'DEVICE_OTHER',
+          });
         }
       }
     }
@@ -79,21 +85,36 @@ test('camera credential refresh follows the resource owner across protobuf resou
   };
   flow.accounts.set('other', other);
   await flow.authorise('other', other);
+  let previous = ['DEVICE_OLD', 'account'];
   for (let [resource, owner] of [
     ['DEVICE_OLD', 'account'],
     ['DEVICE_GOOGLE', 'other'],
     ['DEVICE_OLD', 'account'],
   ]) {
     selected = resource;
-    await flow.send('DEVICE_GOOGLE', { fixture: { selected: resource } });
-    assert.equal(flow.device.deviceData.nest_google_device_uuid, resource);
+    await flow.sendBatch(
+      {
+        source: DATA_SOURCE.PROTOBUF,
+        isCurrent: () => true,
+        changes: [{ resourceId: resource, value: { fixture: { selected: resource } }, fields: new Set(['fixture']) }],
+      },
+      owner,
+    );
+    if (previous[1] !== owner) {
+      await flow.sendBatch(
+        { source: DATA_SOURCE.PROTOBUF, isCurrent: () => true, changes: [{ resourceId: previous[0], remove: true, notify: true }] },
+        previous[1],
+      );
+    }
+    previous = [resource, owner];
+    assert.equal(flow.device.deviceData.nest_google_device_uuid, getResourceKey(owner, DATA_SOURCE.PROTOBUF, resource));
     for (let [id, account] of flow.accounts) {
       runtime.messages.length = 0;
       account.cameraAuth = { token: id + '-refreshed-' + resource };
       await flow.authorise(id, account, { wasAuthorised: true });
       assert.equal(runtime.messages.length, owner === id ? 1 : 0);
       if (owner === id) {
-        assert.deepEqual(flow.device.deviceData.apiAccess, account.cameraAuth);
+        assert.deepEqual(flow.device.deviceData.apiAccess, { ...account.cameraAuth, resourceId: resource });
       }
     }
   }
@@ -147,7 +168,7 @@ test('enabled support dumps redact secrets without changing raw or accessory dat
   assert.equal(lines.includes('PRIVATE_SERIAL0001'), false);
   assert.equal(lines.includes('**REDACTED_'), true);
   assert.equal(flow.raw.DEVICE_TEST.value.fixture.access_token, 'Private Account Token');
-  assert.equal(flow.device.deviceData.nest_google_device_uuid, 'DEVICE_TEST');
+  assert.equal(flow.device.deviceData.nest_google_device_uuid, getResourceKey('account', DATA_SOURCE.PROTOBUF, 'DEVICE_TEST'));
 });
 
 for (let source of [DATA_SOURCE.HOMEGRAPH, DATA_SOURCE.PROTOBUF]) {

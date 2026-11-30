@@ -1,34 +1,21 @@
 // FFmpeg
 // Part of homebridge-nest-accfactory
 //
-// FFmpeg capability discovery, media command construction and process ownership.
-// Camera supplies HomeKit requirements; Streamer outputs own the returned handles.
+// Owns FFmpeg capability discovery, media command construction and child processes.
+// Camera supplies HomeKit requirements; Streamer owns the returned output handles.
+// Successful capability probes are shared, hardware encoders are validated, and
+// software fallback remains available.
 //
-// Responsibilities:
-// - Share successful binary capability discovery across camera instances
-// - Validate hardware encoders with bounded probes and retain software fallback
-// - Build live, talkback and recording commands from normalised requirements
-// - Keep encoder-specific profiles, tuning and input options in one place
-// - Own child processes and connected pipes without owning caller streams
-// - Supply finite talkback SDP on stdin and optionally pipe stdout to its destination
-// - Read bounded MP4 initialisation segments and fragments through an async iterator
-// - Retain bounded stderr diagnostics after process completion
+// A replacement starts successfully before the older session is stopped. Retiring
+// processes remain tracked until closure so shutdown can await them. STARTED means
+// spawned; finished and COMPLETE follow process and pipe closure. Graceful stop can
+// escalate to SIGKILL; expected EPIPE is distinguished from other pipe failures.
 //
-// Session lifecycle:
-// - Emit STARTED, STATE_CHANGED and COMPLETE on this manager
-// - STARTED confirms spawn; finished and COMPLETE follow process/pipe closure
-// - Replace an older session only after its replacement successfully spawns
-// - Retain stopping/replaced processes until closure so shutdown can await them
-// - Escalate graceful termination to SIGKILL after two seconds by default
-// - Keep expected EPIPE errors silent and report other pipe failures to the caller
+// The bounded MP4 iterator reads stdout with backpressure and drains complete output
+// after exit; requested stop may discard an incomplete tail. Camera owns the HKSV
+// generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Recording:
-// - Read stdout with backpressure rather than a separate MP4 event queue
-// - Support split and extended box headers with bounded segment accumulation
-// - Drain complete output after exit; requested stop may discard an incomplete tail
-// - Camera retains the HomeKit generator adapter and isLast workaround
-//
-// Code version 2026.11.23
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

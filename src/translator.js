@@ -1,88 +1,15 @@
 // Translation Engine - generic field-map data normalisation
 // Part of homebridge-nest-accfactory
 //
-// Provides a lightweight translation layer for converting raw source data
-// into a unified internal device model.
+// Resolves device field maps from source-specific contexts into shared device state.
+// Device modules own schema interpretation, relationships and configuration; this
+// module applies resolvers, source preference, custom merges and defaults.
 //
-// Responsibilities:
-// - Map source-specific data to canonical device fields
-// - Resolve values using configurable field maps (string paths or functions)
-// - Support source preference and fallback handling
-// - Allow custom merge logic for complex field resolution
-// - Support partial (delta) updates and full object construction
-// - Provide reusable helpers for mapping, merging, and context construction
+// buildMappedObject() includes fields by declared dependencies and reports whether
+// its result contains every required field. Callers supply the relevant changed
+// field names, including dependencies on related resources.
 //
-// Features:
-// - Field map definitions supporting:
-//   - String-based path extraction
-//   - Function-based value resolution
-//   - Object-based source config with:
-//       - translate: value resolver
-//       - fields: raw fields on the current object this mapping depends on
-//       - related: raw fields on related objects (via rawData) this mapping depends on
-//   - required: marks fields needed for a minimum viable (full) object
-// - Generic source handling (not tied to Nest / Google)
-// - Automatic fallback and default value support
-// - Custom merge functions per field
-// - Safe value resolution with error handling
-//
-// Delta / inclusion behaviour:
-// - buildMappedObject() requires a Set of raw field names to include
-// - A mapped field is included if any of its declared dependencies match:
-//     fields ∪ related
-// - fields and related are treated equally for inclusion decisions
-// - If no dependencies are declared, the field is always included
-//
-// Output model:
-// - buildMappedObject() returns:
-//     {
-//       data: <mapped fields>,
-//       hasRequired: <true if all required fields are present>
-//     }
-// - hasRequired indicates whether the result is a complete "minimum viable"
-//   object (e.g. safe to construct a device) or a partial update
-//
-// Notes:
-// - Designed to isolate raw source differences from device implementations
-// - Each device module defines its own FIELD_MAP using this engine
-// - Missing or invalid values resolve to undefined (not placeholder defaults)
-// - Related data is resolved via rawData during translation; callers are
-//   responsible for including relevant changed field names in delta updates
-//
-// Data flow:
-// - createMappingContext() builds a source-aware context object
-// - buildMappedObject() resolves all fields using the field map
-// - resolveMappedField() applies preference, merge logic, and fallbacks
-// - mergeMappedObjects() combines mapped results when required
-//
-// Basic usage:
-// - Define a FIELD_MAP in a device module:
-//     const FIELD_MAP = {
-//       online: {
-//         required: true,
-//         google: {
-//           fields: ['liveness'],
-//           translate: ({ raw }) => raw?.value === 'LIVENESS_DEVICE_STATUS_ONLINE',
-//         },
-//         nest: 'online',
-//         prefer: 'google',
-//         defaultValue: false,
-//       },
-//     };
-//
-// - Build a source-aware context:
-//     let context = createMappingContext(rawData, objectKey, {
-//       google: googleRawObject,
-//       nest: nestRawObject,
-//     });
-//
-// - Build a mapped object:
-//     let result = buildMappedObject(FIELD_MAP, context, new Set(['liveness']));
-//
-// - Use result.data for device updates and result.hasRequired to determine
-//   whether the mapped result is complete enough to create a new device.
-//
-// Code version 2026.10.26
+// Code version 2026.11.30
 // Mark Hulskamp
 
 // Safely read a dot-separated path from an object

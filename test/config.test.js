@@ -1,111 +1,95 @@
-// Verify configuration normalization, viewer limits and protected migration without probing a real executable.
+// Verify current configuration formats, viewer limits and FFmpeg requirements without probing a real executable.
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
-import path from 'node:path';
-import process from 'node:process';
 import test from 'node:test';
 import { URL } from 'node:url';
 import { processConfig } from '../src/config.js';
 import { ACCOUNT_TYPE } from '../src/consts.js';
 
-for (let mode of [0o600, 0o640, 0o400]) {
-  for (let existing of [false, true]) {
+for (let legacy of [
+  { nest: { access_token: 'fixture-private-nest' } },
+  { google: { issuetoken: 'fixture-private-url', cookie: 'fixture-private-cookie' } },
+  { nest: { access_token: 'fixture-private-nest' }, google: { issuetoken: 'fixture-private-url', cookie: 'fixture-private-cookie' } },
+]) {
+  for (let current of [false, true]) {
     test(
-      'migration preserves mode ' + mode.toString(8) + ' with existing sidecars=' + existing,
-      {
-        skip: process.platform === 'win32' ? 'POSIX permission bits are not Windows ACLs' : false,
-      },
-      (t) => {
-        t.mock.method(child_process, 'spawnSync', () => ({ error: new Error('No test FFmpeg') }));
-        let directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-config-permissions-'));
-        t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-        let configPath = path.join(directory, 'config.json');
-        let platform = { platform: 'NestAccfactory', nest: { access_token: 'synthetic-migration-token' }, devices: {} };
-        let original = JSON.stringify({ platforms: [platform], bridge: { name: 'Unchanged' } });
-        fs.writeFileSync(configPath, original, { mode });
-        // chmod makes the fixture independent of the process umask.
-        fs.chmodSync(configPath, mode);
-        if (existing === true) {
-          for (let suffix of ['.bak', '.tmp']) {
-            fs.writeFileSync(configPath + suffix, 'old contents to replace completely');
-            fs.chmodSync(configPath + suffix, 0o666);
-          }
+      'obsolete account blocks are ignored without exposing credentials; current accounts=' + current + ', blocks=' + Object.keys(legacy),
+      (context) => {
+        context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+        let accounts = current === true ? [{ name: 'Current', type: ACCOUNT_TYPE.NEST, access_token: 'fixture-current' }] : [];
+        let input = { ...structuredClone(legacy), ...(current === true ? { accounts: structuredClone(accounts) } : {}) };
+        let warnings = [];
+        let result = processConfig(input, { warn: (...args) => warnings.push(args), info() {} });
+        assert.deepEqual(result.accounts, accounts);
+        for (let key of Object.keys(legacy)) {
+          assert.deepEqual(result[key], legacy[key], 'Obsolete input is not rewritten');
         }
-        let securedWrites = [];
-        let writeFileSync = fs.writeFileSync;
-        t.mock.method(fs, 'writeFileSync', (descriptor, ...args) => {
-          assert.equal(typeof descriptor, 'number');
-          securedWrites.push(fs.fstatSync(descriptor).mode & 0o777);
-          return writeFileSync(descriptor, ...args);
-        });
-        processConfig(structuredClone(platform), { warn() {}, info() {}, debug() {} }, { user: { configPath: () => configPath } });
-        assert.deepEqual(securedWrites, [mode & 0o600, mode], 'permissions must be set before either credential write');
-        assert.equal(fs.statSync(configPath).mode & 0o777, mode);
-        assert.equal(fs.statSync(configPath + '.bak').mode & 0o777, mode & 0o600);
-        assert.equal(fs.readFileSync(configPath + '.bak', 'utf8'), original);
-        assert.equal(fs.existsSync(configPath + '.tmp'), false);
-        let migrated = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-        assert.equal(migrated.platforms[0].accounts[0].access_token, 'synthetic-migration-token');
-        assert.equal(migrated.platforms[0].nest, undefined);
-        assert.deepEqual(migrated.platforms[0].devices, []);
-        assert.deepEqual(migrated.bridge, { name: 'Unchanged' });
+        assert.equal(
+          warnings.some((entry) => entry[0].includes('no longer supported')),
+          true,
+        );
+        assert.equal(JSON.stringify(warnings).includes('fixture-private'), false);
       },
     );
   }
 }
 
-for (let [operation, failureAt] of [
-  ['fchmodSync', 1],
-  ['fchmodSync', 2],
-  ['writeFileSync', 1],
-  ['writeFileSync', 2],
-  ['renameSync', 1],
-]) {
-  test('migration keeps the original config after ' + operation + ' call ' + failureAt + ' fails', (t) => {
-    t.mock.method(child_process, 'spawnSync', () => ({ error: new Error('No test FFmpeg') }));
-    let directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-config-failure-'));
-    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    let configPath = path.join(directory, 'config.json');
-    let platform = { platform: 'NestAccfactory', nest: { access_token: 'synthetic-migration-token' }, devices: {} };
-    let original = JSON.stringify({ platforms: [platform] });
-    fs.writeFileSync(configPath, original, { mode: 0o600 });
-    fs.writeFileSync(configPath + '.bak', 'existing backup');
+for (let devices of [{ SERIAL: { exclude: true } }, { SERIAL: null }, {}, null, 'invalid']) {
+  test('non-array device overrides are ignored with a format warning: ' + JSON.stringify(devices), (context) => {
+    context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
     let warnings = [];
-    let originalOperation = fs[operation];
-    let calls = 0;
-    t.mock.method(fs, operation, (...args) => {
-      calls++;
-      if (calls === failureAt) {
-        throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
-      }
-      return originalOperation(...args);
-    });
-    let runtime = processConfig(
-      structuredClone(platform),
-      { warn: (...args) => warnings.push(args), info() {}, debug() {} },
-      { user: { configPath: () => configPath } },
-    );
-    assert.equal(fs.readFileSync(configPath, 'utf8'), original);
-    if (process.platform !== 'win32') {
-      assert.equal(fs.statSync(configPath).mode & 0o777, 0o600);
-    }
-    assert.equal(fs.existsSync(configPath + '.tmp'), false);
-    assert.equal(runtime.accounts[0].access_token, 'synthetic-migration-token');
+    let result = processConfig({ devices }, { warn: (...args) => warnings.push(args), info() {} });
+    assert.deepEqual(result.devices, []);
     assert.equal(
-      warnings.some((entry) => String(entry[0]).includes('permission denied') === true),
+      warnings.some((entry) => entry[0].includes('"devices" array')),
       true,
     );
-    if (operation === 'fchmodSync' && failureAt === 1) {
-      assert.equal(fs.readFileSync(configPath + '.bak', 'utf8'), 'existing backup');
-    }
-    if (failureAt === 2 || operation === 'renameSync') {
-      assert.equal(fs.readFileSync(configPath + '.bak', 'utf8'), original);
-    }
+    assert.equal(JSON.stringify(warnings).includes('SERIAL'), false);
   });
 }
+
+test('current arrays retain credentials and overrides while discarding placeholder rows', (context) => {
+  context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+  let accounts = [
+    { name: 'Nest', type: ACCOUNT_TYPE.NEST, access_token: 'fixture-nest', fieldTest: true },
+    { name: 'Google', type: ACCOUNT_TYPE.GOOGLE, issueToken: 'fixture-url', cookie: 'fixture-cookie' },
+    { name: 'Home', type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture-refresh', deviceId: 'fixture-id', useHomeGraph: true },
+  ];
+  let result = processConfig(
+    {
+      accounts: structuredClone(accounts),
+      devices: [{ serialNumber: '' }, null, { serialNumber: 'SERIAL', exclude: true, motionCooldown: 45 }],
+      homes: [null, { name: '' }, { name: 'Home', elevation: 602 }],
+    },
+    { warn() {}, info() {} },
+  );
+  assert.deepEqual(result.accounts, accounts);
+  assert.deepEqual(result.devices, [{ serialNumber: 'SERIAL', exclude: true, motionCooldown: 45 }]);
+  assert.deepEqual(result.homes, [{ name: 'Home', elevation: 602 }]);
+});
+
+test('configuration processing does not access Homebridge persistence or write credential files', (context) => {
+  context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+  for (let operation of ['writeFileSync', 'renameSync', 'fchmodSync', 'ftruncateSync', 'unlinkSync']) {
+    context.mock.method(fs, operation, () => assert.fail('Configuration processing attempted ' + operation));
+  }
+  let configPath = context.mock.fn(() => assert.fail('Configuration processing requested config.json'));
+  let result = processConfig(
+    {
+      accounts: [{ name: 'Current', type: 'NEST', access_token: 'fixture-current' }],
+      nest: { access_token: 'fixture-private-old' },
+      devices: { SERIAL: { exclude: true } },
+    },
+    { warn() {}, info() {} },
+    { user: { configPath } },
+  );
+  assert.equal(result.accounts[0].type, ACCOUNT_TYPE.NEST);
+  assert.deepEqual(result.devices, []);
+  assert.equal(configPath.mock.callCount(), 0);
+});
 
 test('missing, null and malformed options receive defaults while valid settings are preserved', (t) => {
   t.mock.method(child_process, 'spawnSync', () => ({ error: new Error('No test FFmpeg') }));
@@ -236,132 +220,6 @@ for (let [label, version, missing, valid] of [
   });
 }
 
-test('legacy Google/Nest accounts migrate together and malformed placeholder overrides are discarded', (context) => {
-  context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
-  let config = processConfig(
-    {
-      nest: { access_token: ' fixture-nest ', fieldTest: true },
-      google: { issuetoken: ' fixture-issue ', cookie: ' fixture-cookie ', fieldTest: false },
-      devices: [{ serialNumber: '' }, null, { serialNumber: 'SERIAL' }],
-      homes: [null, { name: '' }, { name: 'Home' }],
-    },
-    { warn() {}, info() {}, debug() {} },
-    {},
-  );
-  assert.deepEqual(config.accounts, [
-    { name: 'Nest', type: 'nest', access_token: 'fixture-nest', fieldTest: true },
-    { name: 'Google', type: 'google', issueToken: 'fixture-issue', cookie: 'fixture-cookie', fieldTest: false },
-  ]);
-  assert.deepEqual(config.devices, [{ serialNumber: 'SERIAL' }]);
-  assert.deepEqual(config.homes, [{ name: 'Home' }]);
-});
-for (let [label, contents] of [
-  ['malformed JSON', 'not JSON'],
-  ['no platforms', '{}'],
-  ['no matching legacy platform', JSON.stringify({ platforms: [{ platform: 'Other' }] })],
-  [
-    'ambiguous platforms',
-    JSON.stringify({
-      platforms: [
-        { platform: 'NestAccfactory', nest: { access_token: 'one' } },
-        { platform: 'NestAccfactory', nest: { access_token: 'two' } },
-      ],
-    }),
-  ],
-]) {
-  test('unsafe migration keeps the original config intact: ' + label, (context) => {
-    context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
-    let directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-config-validation-'));
-    context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    let file = path.join(directory, 'config.json');
-    fs.writeFileSync(file, contents);
-    let warnings = [];
-    let migrated = processConfig(
-      { nest: { access_token: 'fixture-nest' } },
-      { warn: (...args) => warnings.push(args), info() {}, debug() {} },
-      { user: { configPath: () => file } },
-    );
-    assert.equal(migrated.accounts[0].access_token, 'fixture-nest');
-    assert.equal(fs.readFileSync(file, 'utf8'), contents);
-    assert.equal(fs.existsSync(file + '.bak'), false);
-    assert.ok(warnings.length > 0);
-  });
-}
-
-for (let failure of ['backup disappears', 'temporary file cleanup fails']) {
-  test('migration preserves startup and the original config when ' + failure, (context) => {
-    context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
-    let directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-config-recovery-'));
-    context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    let file = path.join(directory, 'config.json');
-    let platform = { platform: 'NestAccfactory', nest: { access_token: 'fixture-token' } };
-    let original = JSON.stringify({ platforms: [platform] });
-    fs.writeFileSync(file, original);
-    if (failure === 'backup disappears') {
-      let exists = fs.existsSync;
-      context.mock.method(fs, 'existsSync', (target) => (target === file + '.bak' ? false : exists(target)));
-    } else {
-      context.mock.method(fs, 'renameSync', () => {
-        throw new Error('Fixture rename failed');
-      });
-      context.mock.method(fs, 'unlinkSync', () => {
-        throw new Error('Fixture cleanup failed');
-      });
-    }
-    let warnings = [];
-    let config = processConfig(
-      structuredClone(platform),
-      { warn: (...args) => warnings.push(args), info() {} },
-      { user: { configPath: () => file } },
-    );
-    assert.equal(config.accounts[0].access_token, 'fixture-token');
-    assert.equal(fs.readFileSync(file, 'utf8'), original);
-    assert.equal(fs.readFileSync(file + '.bak', 'utf8'), original);
-    assert.equal(fs.existsSync(file + '.tmp'), failure === 'temporary file cleanup fails');
-    assert.equal(
-      warnings.some((entry) =>
-        entry.includes(failure === 'backup disappears' ? 'unable to verify config backup was created' : 'Fixture rename failed'),
-      ),
-      true,
-    );
-    assert.equal(
-      warnings.some((entry) => String(entry[0]).includes('migrated in memory')),
-      true,
-    );
-  });
-}
-
-test('migration updates only the legacy platform and preserves an already migrated platform', (context) => {
-  context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
-  let directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-config-platforms-'));
-  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  let file = path.join(directory, 'config.json');
-  let current = { platform: 'NestAccfactory', accounts: [{ name: 'Existing', type: 'nest', access_token: 'existing' }], devices: [] };
-  let legacy = { platform: 'NestAccfactory', google: { issuetoken: 'issue', cookie: 'cookie' }, devices: { SERIAL: { exclude: true } } };
-  fs.writeFileSync(file, JSON.stringify({ platforms: [current, legacy] }));
-  let result = processConfig(structuredClone(legacy), { warn() {}, info() {} }, { user: { configPath: () => file } });
-  let saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.deepEqual(saved.platforms[0], current);
-  assert.deepEqual(saved.platforms[1], {
-    platform: 'NestAccfactory',
-    accounts: result.accounts,
-    devices: [{ serialNumber: 'SERIAL', exclude: true }],
-  });
-});
-
-for (let devices of [{ SERIAL: null }, { SERIAL: [] }, { SERIAL: false }]) {
-  test('invalid legacy device entries do not trigger a partial migration: ' + JSON.stringify(devices), (context) => {
-    context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
-    let config = processConfig(
-      { devices },
-      { warn() {}, info() {} },
-      { user: { configPath: () => assert.fail('invalid device entries must not trigger persistence') } },
-    );
-    assert.equal(config.devices, devices);
-    assert.deepEqual(config.accounts, []);
-  });
-}
-
 test('explicit configuration flags preserve disabled features and route debug parameters to the logger', (context) => {
   context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
   let messages = [];
@@ -389,27 +247,6 @@ test('explicit configuration flags preserve disabled features and route debug pa
   assert.equal(messages.length, 1);
   assert.equal(messages[0][0].replace(/\u001b\[[0-9;]*m/g, ''), 'Fixture %s');
   assert.equal(messages[0][1], 'parameter');
-});
-
-test('migration reports non-Error failures without losing the in-memory configuration', (context) => {
-  context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
-  let warnings = [];
-  let config = processConfig(
-    { nest: { access_token: 'fixture-token' } },
-    { warn: (...args) => warnings.push(args), info() {} },
-    {
-      user: {
-        configPath: () => {
-          throw 'Fixture config path unavailable';
-        },
-      },
-    },
-  );
-  assert.equal(config.accounts[0].access_token, 'fixture-token');
-  assert.equal(
-    warnings.some((entry) => entry[1] === 'Fixture config path unavailable'),
-    true,
-  );
 });
 
 test('configuration publishes a successfully probed hardware encoder and debug details', (context) => {

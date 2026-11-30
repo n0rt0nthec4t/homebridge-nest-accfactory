@@ -94,7 +94,7 @@ for (let type of [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIG
     assert.deepEqual(flow.device.deviceData.apiAccess, before);
     flow.connection.cameraAuth = { token: 'refreshed-owner-token' };
     await flow.authorise('account', flow.connection, { wasAuthorised: true });
-    assert.deepEqual(flow.device.deviceData.apiAccess, flow.connection.cameraAuth);
+    assert.deepEqual(flow.device.deviceData.apiAccess, { ...flow.connection.cameraAuth, resourceId: 'DEVICE_TEST' });
     assert.equal(flow.registered.length, 1);
   });
 }
@@ -161,7 +161,7 @@ for (let type of [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIG
       accessory.services.map((service) => [service.UUID, service.subtype]),
       services,
     );
-    assert.equal(flow.device.deviceData.nest_google_device_uuid, selected);
+    assert.equal(flow.device.deviceData.nest_google_device_uuid, getResourceKey('account', DATA_SOURCE.PROTOBUF, selected));
     assert.equal(flow.registered.length, 1);
   });
 }
@@ -222,7 +222,7 @@ test('HomeGraph native IDs are scoped by account/source/kind and routed without 
   await flow.sendBatch(batch('STRUCTURE'));
   assert.equal(flow.raw.DEVICE_TEST.source, DATA_SOURCE.PROTOBUF);
   assert.equal(flow.raw[primary].connection, 'account');
-  assert.equal(flow.raw[foreign].connection, 'other');
+  assert.equal(flow.raw[foreign], undefined, 'another account is absent from the selected mapping view');
   assert.equal(flow.raw[home].source, DATA_SOURCE.HOMEGRAPH);
   assert.equal(flow.raw[primary].resourceId, nativeId);
   assert.equal(flow.device.deviceData.apiAccess.resourceId, nativeId);
@@ -246,8 +246,7 @@ test('HomeGraph native IDs are scoped by account/source/kind and routed without 
     'other',
   );
   assert.equal(flow.raw[foreign], undefined);
-  assert.notEqual(flow.raw[primary], undefined);
-  assert.notEqual(flow.raw.DEVICE_TEST, undefined);
+  assert.equal((await flow.device.get({ uuid: primary, camera_snapshot: true })).camera_snapshot, 'reading');
   assert.equal(flow.removed.length, 0);
 });
 
@@ -269,24 +268,36 @@ for (let fallback of ['complete', 'partial', 'absent']) {
       technicalInformation: { serialNumber: 'LOCKTEST' },
       googleHome: {
         id: { googleUuid: 'lock', thirdPartyId: { idType: 'nest-home-assistant-prod' } },
-        type: 'action.devices.types.LOCK', displayName: 'Front Door', hardware: { softwareVersion: '1.2.3' },
+        type: 'action.devices.types.LOCK',
+        displayName: 'Front Door',
+        hardware: { softwareVersion: '1.2.3' },
       },
       'deviceStatus.online': { boolean: true },
       'lockUnlock.isLocked': { boolean: true },
       'charging.capacityRemainingPercentage': { number: 80 },
     };
-    await flow.sendBatch({ source: DATA_SOURCE.HOMEGRAPH, isCurrent: () => true, changes: [
-      { resourceId: 'home', kind: 'STRUCTURE', value: { home: { uuid: 'home', name: 'Test' } }, fields: new Set(['home']) },
-      { resourceId: 'lock', kind: 'DEVICE', value: device, fields: new Set(Object.keys(device)) },
-    ] });
+    await flow.sendBatch({
+      source: DATA_SOURCE.HOMEGRAPH,
+      isCurrent: () => true,
+      changes: [
+        { resourceId: 'home', kind: 'STRUCTURE', value: { home: { uuid: 'home', name: 'Test' } }, fields: new Set(['home']) },
+        { resourceId: 'lock', kind: 'DEVICE', value: device, fields: new Set(Object.keys(device)) },
+      ],
+    });
     assert.equal(flow.device.deviceData.nest_google_device_uuid, getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'lock'));
     if (fallback === 'partial') {
       delete flow.raw.DEVICE_TEST.value.battery_power_source;
     } else if (fallback === 'absent') {
-      delete flow.raw.DEVICE_TEST;
+      await flow.sendBatch({
+        source: DATA_SOURCE.PROTOBUF,
+        isCurrent: () => true,
+        changes: [{ resourceId: 'DEVICE_TEST', remove: true, notify: false }],
+      });
     }
     let set = context.mock.method(flow.connection.googleProtobufAPI, 'set', async () => {});
-    await flow.sendBatch({ source: DATA_SOURCE.HOMEGRAPH, isCurrent: () => true,
+    await flow.sendBatch({
+      source: DATA_SOURCE.HOMEGRAPH,
+      isCurrent: () => true,
       changes: [{ resourceId: 'lock', kind: 'DEVICE', remove: true, notify: true }],
     });
     assert.equal(flow.registered.length, 1);
@@ -294,7 +305,7 @@ for (let fallback of ['complete', 'partial', 'absent']) {
       assert.equal(flow.removed.length, 0);
       assert.equal(flow.device.accessory, accessory);
       assert.equal(accessory.getService(hap.Service.LockMechanism), service);
-      assert.equal(flow.device.deviceData.nest_google_device_uuid, 'DEVICE_TEST');
+      assert.equal(flow.device.deviceData.nest_google_device_uuid, getResourceKey('account', DATA_SOURCE.PROTOBUF, 'DEVICE_TEST'));
       await flow.device.set({ uuid: 'DEVICE_TEST', bolt_lock: false });
       assert.deepEqual(set.mock.calls[0].arguments, ['DEVICE_TEST', { bolt_lock: false }]);
     } else {
@@ -307,9 +318,12 @@ for (let fallback of ['complete', 'partial', 'absent']) {
 for (let restored of [false, true]) {
   test('coalesced removal survives pending delivery; restored=' + restored, async (context) => {
     let flow = await platformHarness(context, {
-      map: (raw) => raw.DEVICE_TEST === undefined ? {} : {
-        FIXTURE: { full: true, data: { ...data, reading: raw.DEVICE_TEST.value.fixture?.reading } },
-      },
+      map: (raw) =>
+        raw.DEVICE_TEST === undefined
+          ? {}
+          : {
+              FIXTURE: { full: true, data: { ...data, reading: raw.DEVICE_TEST.value.fixture?.reading } },
+            },
     });
     let accessory = flow.device.accessory;
     let release = Promise.withResolvers();
@@ -327,15 +341,21 @@ for (let restored of [false, true]) {
     });
     await flow.send('DEVICE_TEST', { fixture: { reading: 'busy' } });
     await started.promise;
-    await flow.sendBatch({ source: DATA_SOURCE.PROTOBUF, isCurrent: () => true,
+    await flow.sendBatch({
+      source: DATA_SOURCE.PROTOBUF,
+      isCurrent: () => true,
       changes: [{ resourceId: 'DEVICE_TEST', remove: true, notify: true }],
     });
     // Another queued batch must not discard the removal marker for this resource.
-    await flow.sendBatch({ source: DATA_SOURCE.PROTOBUF, isCurrent: () => true, changes: [
-      restored === true
-        ? { resourceId: 'DEVICE_TEST', value: { fixture: { reading: 'restored' } }, fields: new Set(['fixture']) }
-        : { resourceId: 'DEVICE_TEST', remove: true, notify: false },
-    ] });
+    await flow.sendBatch({
+      source: DATA_SOURCE.PROTOBUF,
+      isCurrent: () => true,
+      changes: [
+        restored === true
+          ? { resourceId: 'DEVICE_TEST', value: { fixture: { reading: 'restored' } }, fields: new Set(['fixture']) }
+          : { resourceId: 'DEVICE_TEST', remove: true, notify: false },
+      ],
+    });
     assert.equal(flow.removed.length, 0, 'removal belongs to the existing delivery worker');
     release.resolve();
     await setImmediate();
@@ -351,7 +371,10 @@ for (let restored of [false, true]) {
   });
 }
 
-for (let [type, removedSource] of [[DEVICE_TYPE.CAMERA, DATA_SOURCE.PROTOBUF], [DEVICE_TYPE.THERMOSTAT, DATA_SOURCE.HOMEGRAPH]]) {
+for (let [type, removedSource] of [
+  [DEVICE_TYPE.CAMERA, DATA_SOURCE.PROTOBUF],
+  [DEVICE_TYPE.THERMOSTAT, DATA_SOURCE.HOMEGRAPH],
+]) {
   test('cached ' + type + ' keeps its services when ' + removedSource + ' disappears', async (context) => {
     let uuid = HomeKitDevice.generateUUID('platform-harness', { version: 2.7, hap }, 'FIXTURE');
     let cached = new hap.Accessory('Cached fixture', uuid);
@@ -373,17 +396,26 @@ for (let [type, removedSource] of [[DEVICE_TYPE.CAMERA, DATA_SOURCE.PROTOBUF], [
     });
     let homegraph = { set: context.mock.fn(async () => {}) };
     flow.connection.homegraphAPI = homegraph;
-    await flow.sendBatch({ source: DATA_SOURCE.HOMEGRAPH, isCurrent: () => true, changes: [
-      { resourceId: 'alternate', kind: 'DEVICE', value: { fixture: {} }, fields: new Set(['fixture']) },
-    ] });
+    await flow.sendBatch({
+      source: DATA_SOURCE.HOMEGRAPH,
+      isCurrent: () => true,
+      changes: [{ resourceId: 'alternate', kind: 'DEVICE', value: { fixture: {} }, fields: new Set(['fixture']) }],
+    });
     let services = cached.services.map((item) => [item.UUID, item.subtype]);
-    await flow.sendBatch({ source: removedSource, isCurrent: () => true, changes: [
-      { resourceId: removedSource === DATA_SOURCE.PROTOBUF ? 'DEVICE_TEST' : 'alternate', kind: 'DEVICE', remove: true, notify: true },
-    ] });
+    await flow.sendBatch({
+      source: removedSource,
+      isCurrent: () => true,
+      changes: [
+        { resourceId: removedSource === DATA_SOURCE.PROTOBUF ? 'DEVICE_TEST' : 'alternate', kind: 'DEVICE', remove: true, notify: true },
+      ],
+    });
     assert.equal(flow.device.accessory, cached);
     assert.equal(cached.UUID, uuid);
     assert.equal(cached.getService(serviceType), service);
-    assert.deepEqual(cached.services.map((item) => [item.UUID, item.subtype]), services);
+    assert.deepEqual(
+      cached.services.map((item) => [item.UUID, item.subtype]),
+      services,
+    );
     assert.equal(flow.removed.length, 0);
     assert.equal(flow.registered.length, 0, 'the cached accessory must not be registered again');
     if (removedSource === DATA_SOURCE.PROTOBUF) {
@@ -392,7 +424,31 @@ for (let [type, removedSource] of [[DEVICE_TYPE.CAMERA, DATA_SOURCE.PROTOBUF], [
       await flow.device.set({ uuid: homegraphId, streaming_enabled: true });
       assert.deepEqual(homegraph.set.mock.calls[0].arguments, ['alternate', { streaming_enabled: true }]);
     } else {
-      assert.equal(flow.device.deviceData.nest_google_device_uuid, 'DEVICE_TEST');
+      assert.equal(flow.device.deviceData.nest_google_device_uuid, getResourceKey('account', DATA_SOURCE.PROTOBUF, 'DEVICE_TEST'));
     }
   });
 }
+
+test('camera registration reads refreshed credentials after asynchronous ADD', async (context) => {
+  let entered = Promise.withResolvers();
+  let release = Promise.withResolvers();
+  context.after(() => release.resolve());
+  let flow = await platformHarness(context, {
+    type: DEVICE_TYPE.CAMERA,
+    onAdd: async () => {
+      entered.resolve();
+      await release.promise;
+    },
+  });
+  await entered.promise;
+  flow.connection.cameraAuth = { token: 'fabricated-refreshed-during-add' };
+  await flow.authorise('account', flow.connection, { wasAuthorised: true });
+  release.resolve();
+  await setImmediate();
+  assert.deepEqual(flow.device.deviceData.apiAccess, {
+    token: 'fabricated-refreshed-during-add',
+    resourceId: 'DEVICE_TEST',
+  });
+  assert.equal(flow.registered.length, 1);
+  assert.equal(flow.removed.length, 0);
+});

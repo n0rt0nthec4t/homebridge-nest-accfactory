@@ -1,10 +1,7 @@
-// Verify account-bound push registration, private persistence and exact 64-bit
+// Verify account-bound push registration, in-memory reuse and exact 64-bit
 // credentials using fabricated network replies; no Google endpoints are contacted.
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { importSource } from './helpers/import-source.js';
@@ -21,14 +18,10 @@ checkinBytes.writeBigUInt64LE(18446744073709551613n, 10);
 const checkin = { androidId: '18446744073709551614', securityToken: '18446744073709551613' };
 const install = { refreshToken: 'fixture-fis-refresh', authToken: { token: 'fixture-fis-token', expiresIn: '3600s' } };
 
-async function setup(t, storage = false) {
-  let storagePath = storage === true ? await fs.mkdtemp(path.join(os.tmpdir(), 'homegraph-registration-')) : undefined;
-  if (storagePath !== undefined) {
-    t.after(() => fs.rm(storagePath, { recursive: true, force: true }));
-  }
+async function setup(t) {
   let account = { name: 'Fixture', refreshToken: 'fixture-sso-secret', authorised: true, oauth2: 'fixture-oauth' };
   let requests = [];
-  let flow = { account, requests, storagePath };
+  let flow = { account, requests };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     requests.push({ url, options });
     if (flow.respond !== undefined) {
@@ -52,15 +45,14 @@ async function setup(t, storage = false) {
     assert.equal(url, 'https://notifications-pa.googleapis.com/v1/storetarget');
     return new Response(null, { status: 204 });
   });
-  flow.options = { uuid: 'account', account, storagePath };
+  flow.options = { uuid: 'account', account };
   flow.registration = new Registration(flow.options);
   flow.signal = new AbortController().signal;
-  flow.file = async () => path.join(storagePath, 'nest-accfactory', (await fs.readdir(path.join(storagePath, 'nest-accfactory')))[0]);
   return flow;
 }
 
 test('registration installs once, preserves uint64 identities, and rebinds after OAuth refresh', async (t) => {
-  let flow = await setup(t, true);
+  let flow = await setup(t);
   assert.deepEqual(await flow.registration.register(flow.signal), { uuid: 'account', ...checkin });
   assert.equal(flow.requests.length, 4);
   let request = proto.lookupType('homebridge.nest.push.CheckinRequest').decode(flow.requests[1].options.body);
@@ -80,14 +72,6 @@ test('registration installs once, preserves uint64 identities, and rebinds after
   for (let { options } of flow.requests) {
     assert.equal(options.redirect, 'error');
   }
-  let file = await flow.file();
-  if (process.platform !== 'win32') {
-    assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
-  }
-  let saved = JSON.parse(await fs.readFile(file, 'utf8'));
-  assert.deepEqual(saved.checkin, checkin);
-  assert.equal(JSON.stringify(saved).includes(flow.account.refreshToken), false);
-  assert.equal(JSON.stringify(saved).includes(flow.account.oauth2), false);
   assert.deepEqual(await flow.registration.register(flow.signal), { uuid: 'account', ...checkin });
   assert.equal(flow.requests.length, 5);
   flow.account.oauth2 = 'replacement-oauth';
@@ -95,19 +79,17 @@ test('registration installs once, preserves uint64 identities, and rebinds after
   assert.equal(flow.requests.at(-1).options.headers.Authorization, 'Bearer replacement-oauth');
   let restored = new Registration(flow.options);
   await restored.register(flow.signal);
-  assert.equal(flow.requests.length, 7, 'restart reuses enrollment and only rebinds its account target');
-  assert.equal((await fs.readdir(path.dirname(file))).length, 1, 'no temporary credentials remain');
+  assert.equal(flow.requests.length, 10, 'a new receiver repeats enrollment instead of restoring disk state');
+  assert.notEqual(JSON.parse(flow.requests[0].options.body).fid, JSON.parse(flow.requests[6].options.body).fid);
 });
 
 test('expired Firebase installation credentials renew without repeating checkin or GCM enrollment', async (t) => {
-  let flow = await setup(t, true);
+  let flow = await setup(t);
   await flow.registration.register(flow.signal);
-  let file = await flow.file();
-  let saved = JSON.parse(await fs.readFile(file, 'utf8'));
-  saved.fisExpires = 0;
-  await fs.writeFile(file, JSON.stringify(saved));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now + 3600000);
   flow.requests.length = 0;
-  await new Registration(flow.options).register(flow.signal);
+  await flow.registration.register(flow.signal);
   assert.equal(flow.requests.length, 2);
   assert.equal(flow.requests[0].url.endsWith('/authTokens:generate'), true);
   assert.equal(flow.requests[0].options.headers.Authorization, 'FIS_v2 fixture-fis-refresh');
@@ -168,57 +150,4 @@ test('already aborted or unavailable sessions cannot start registration', async 
   flow.account.oauth2 = undefined;
   await assert.rejects(flow.registration.register(flow.signal), /Google Home push registration failed/);
   assert.equal(flow.requests.length, 0);
-});
-
-for (let invalid of ['binding', 'version', 'fid', 'checkin', 'gcmToken', 'fis', 'permissions', 'size', 'symlink', 'json']) {
-  test(
-    'invalid private receiver storage cannot be used: ' + invalid,
-    {
-      skip: process.platform === 'win32' && ['permissions', 'symlink'].includes(invalid),
-    },
-    async (t) => {
-      let flow = await setup(t, true);
-      await flow.registration.register(flow.signal);
-      let file = await flow.file();
-      let value = JSON.parse(await fs.readFile(file, 'utf8'));
-      if (invalid === 'permissions') {
-        await fs.chmod(file, 0o644);
-      } else if (invalid === 'size') {
-        await fs.writeFile(file, Buffer.alloc(65537));
-      } else if (invalid === 'symlink') {
-        await fs.rename(file, file + '.original');
-        await fs.symlink(file + '.original', file);
-      } else if (invalid === 'json') {
-        await fs.writeFile(file, 'invalid-json');
-      } else {
-        value[invalid] =
-          invalid === 'binding'
-            ? 'another-account'
-            : invalid === 'checkin'
-              ? { androidId: '18446744073709551616', securityToken: '1' }
-              : invalid === 'fis'
-                ? {}
-                : invalid === 'gcmToken'
-                  ? 'bad value'
-                  : 'invalid';
-        await fs.writeFile(file, JSON.stringify(value));
-      }
-      flow.requests.length = 0;
-      await assert.rejects(new Registration(flow.options).register(flow.signal), /^Error: Google Home push registration failed$/);
-      assert.equal(flow.requests.length, 0);
-    },
-  );
-}
-
-test('failed private persistence never reports successful registration', async (t) => {
-  let flow = await setup(t, true);
-  // Fail the actual save consistently: blocked parent paths can report ENOENT
-  // on Windows but ENOTDIR on Unix, stopping registration at different stages.
-  t.mock.method(fs, 'writeFile', async () => {
-    throw Object.assign(new Error('Fixture persistence failure'), { code: 'EACCES' });
-  });
-  await assert.rejects(flow.registration.register(flow.signal), /Google Home push registration failed/);
-  assert.equal(flow.requests.length, 1, 'Failed enrollment persistence must stop before checkin, GCM and target registration');
-  assert.equal(flow.requests[0].url.endsWith('/installations'), true);
-  assert.deepEqual(await fs.readdir(path.join(flow.storagePath, 'nest-accfactory')), [], 'No partial receiver file remains');
 });

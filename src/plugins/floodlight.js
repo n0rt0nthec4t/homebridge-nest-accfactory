@@ -1,38 +1,12 @@
 // Nest Cam with Floodlight - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// HomeKit accessory implementation for Nest Cam with Floodlight.
-// Extends NestCamera to add floodlight-specific behaviour and light control
-// while reusing camera streaming, snapshots, motion handling, and HKSV support.
+// Extends NestCamera with capability-driven HomeKit light service management,
+// on/off and brightness controls. Streaming, recording and motion remain owned by
+// the camera base class.
 //
-// Responsibilities:
-// - Extend camera functionality with floodlight control
-// - Manage HomeKit light service creation and removal
-// - Synchronise floodlight on/off and brightness state with HomeKit
-// - Route light control changes to the upstream API
-//
-// Inherits from NestCamera:
-// - Video streaming (WebRTC / NexusTalk with HKSV support)
-// - Motion detection and smart alerts
-// - Snapshot handling and recording (HKSV)
-// - Two-way audio when supported
-// - Event processing and history integration
-//
-// Services:
-// - CameraController (via NestCamera)
-// - Lightbulb (optional, when floodlight support is available)
-//
-// Features:
-// - Combined camera and controllable floodlight accessory
-// - Dynamic light service creation based on device capabilities
-// - Floodlight on/off control
-// - Brightness control in 10% increments
-// - Real-time light state synchronisation
-//
-// Notes:
-// - Streaming and recording are handled entirely by NestCamera
-// - This module only adds floodlight-specific light control behaviour
-// - Camera and floodlight states are managed independently
+// Additional field mappings resolve the linked light and its independent state;
+// source clients validate and route light commands to that relationship.
 //
 // Mark Hulskamp
 'use strict';
@@ -44,7 +18,7 @@ import { DEVICE_TYPE } from '../consts.js';
 
 export default class NestFloodlight extends NestCamera {
   static TYPE = DEVICE_TYPE.FLOODLIGHT;
-  static VERSION = '2026.11.27'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   lightService = undefined; // HomeKit light
 

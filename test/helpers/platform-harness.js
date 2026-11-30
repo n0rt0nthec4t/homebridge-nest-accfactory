@@ -6,7 +6,8 @@ import hap from './homebridge-hap.js';
 import { setImmediate } from 'node:timers/promises';
 import HomeKitDevice from '../../src/HomeKitDevice/HomeKitDevice.js';
 import { importSource } from './import-source.js';
-import { ACCOUNT_TYPE } from '../../src/consts.js';
+import { ACCOUNT_TYPE, DATA_SOURCE } from '../../src/consts.js';
+import { getResourceKey } from '../../src/utils.js';
 import { runtime, resetRuntime, clearTimers } from './platform-runtime.js';
 
 let location = new URL('../../src/system.js', import.meta.url);
@@ -63,7 +64,33 @@ export async function platformHarness(context, options = {}) {
       },
     },
   };
-  let accounts = new Map([['account', connection]]);
+  let accounts = new Map();
+  // Match Accounts' public interface rather than accidentally allowing Map-only APIs.
+  accounts.keys = undefined;
+  accounts.set = function (uuid, account) {
+    account.sources = new Map([
+      [
+        DATA_SOURCE.PROTOBUF,
+        {
+          get api() {
+            return account.googleProtobufAPI;
+          },
+          priority: 0,
+        },
+      ],
+      [
+        DATA_SOURCE.HOMEGRAPH,
+        {
+          get api() {
+            return account.homegraphAPI;
+          },
+          priority: 1,
+        },
+      ],
+    ]);
+    return Map.prototype.set.call(this, uuid, account);
+  };
+  accounts.set('account', connection);
   accounts.start = () => {};
   accounts.shutdown = () => {
     for (let account of accounts.values()) {
@@ -175,7 +202,20 @@ export async function platformHarness(context, options = {}) {
     logs,
     send,
     async sendBatch(batch, uuid = 'account') {
-      await receiveBatch(uuid, batch);
+      // Hand-built batches emulate the metadata supplied by each source client.
+      let changes = batch.changes.map((change) => ({
+        ...change,
+        kind: change.kind ?? (batch.source === DATA_SOURCE.PROTOBUF ? change.resourceId.split('_', 1)[0] : 'DEVICE'),
+        mappingId:
+          change.mappingId ??
+          (batch.source === DATA_SOURCE.PROTOBUF ? change.resourceId : getResourceKey(uuid, batch.source, change.resourceId, change.kind)),
+        ...(batch.source === DATA_SOURCE.HOMEGRAPH && change.home !== undefined
+          ? {
+              home: { ...change.home, values: { homegraph_home_uuid: getResourceKey(uuid, batch.source, change.resourceId, change.kind) } },
+            }
+          : {}),
+      }));
+      await receiveBatch(uuid, { ...batch, changes });
       await setImmediate();
     },
     consume,

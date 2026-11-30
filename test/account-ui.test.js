@@ -4,7 +4,8 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { ACCOUNT_TYPE } from '../src/consts.js';
 import { ACCOUNT_TYPE as UI_ACCOUNT_TYPE } from '../homebridge-ui/public/constants.js';
-import { stageAccount, googleHomeCredentials } from '../homebridge-ui/public/config.js';
+import { stageAccount } from '../homebridge-ui/public/accounts.js';
+import { accountCredentials } from '../homebridge-ui/public/credentials.js';
 import { startSetup } from '../homebridge-ui/public/main.js';
 
 const credentials = { issueToken: 'https://accounts.google.com/token', cookie: 'SIDCC=fabricated-cookie' };
@@ -576,7 +577,7 @@ test('Reconnect opens the named card directly and updates only that target', asy
 
 test('Google Home imports only validated persistent fields and rejects master-token or malformed results', () => {
   assert.deepEqual(
-    googleHomeCredentials({
+    accountCredentials(UI_ACCOUNT_TYPE.GOOGLE_HOME, {
       type: 'googlehome',
       ...homeCredentials,
       name: 'Untrusted',
@@ -596,7 +597,7 @@ test('Google Home imports only validated persistent fields and rejects master-to
     { ...homeCredentials, refreshToken: 'x'.repeat(8193) },
     { ...homeCredentials, deviceId: 'bad-device' },
   ]) {
-    assert.throws(() => googleHomeCredentials(value), { message: 'Invalid Google Home sign-in result' });
+    assert.throws(() => accountCredentials(UI_ACCOUNT_TYPE.GOOGLE_HOME, value), { message: 'Invalid Google Home sign-in result' });
   }
 });
 

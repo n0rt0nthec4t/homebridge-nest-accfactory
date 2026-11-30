@@ -1,38 +1,22 @@
 // Streamer
 // Part of homebridge-nest-accfactory
 //
-// Shared media retention, scheduling and output ownership for cameras and doorbells.
-// WebRTC and NexusTalk provide complete source frames; each live or recording
-// receiver has its own RTPMuxer, FFmpeg handles, track cursors and decoder state.
+// Owns shared media retention and per-output scheduling for live viewing and HKSV.
+// Source transports supply complete frames; each output owns its muxer, FFmpeg
+// handles, track cursors and decoder state. FFmpeg owns command construction and
+// bounded recording-fragment reads.
 //
-// Responsibilities:
-// - Connect or retire the source according to output and prebuffer demand
-// - Retain raw H264 NAL groups and native encoded audio once in MediaTimeline
-// - Keep preparing and active outputs in one registry with exact-owner cancellation
-// - Schedule each receiver with a fresh work budget and fixed 300 ms A/V headroom
-// - Wake delivery on incoming media, RTSP PLAY and socket drain
-// - Bootstrap video from an IDR and its matching SPS/PPS configuration
-// - Own output FFmpeg processes, RTP endpoints and optional talkback forwarding
-// - Supply fallback video while offline, disabled or migrating
-// - Collect output diagnostics only when FFmpeg debugging is enabled
+// Bounded MediaTimeline tracks retain source timestamps independently of delivery
+// deadlines. Live outputs attach at the live edge; recordings drain their captured
+// startup range in A/V order. Video starts or recovers at an IDR with matching SPS/PPS;
+// lagging outputs cannot retain expired media. Source generations reset retained state.
 //
-// Retention and timing:
-// - MediaTimeline holds independent bounded video/audio rings with stable indexes
-// - Outputs cannot protect expired media; lagging video recovers at the next IDR
-// - Live outputs attach at the live edge; recordings seek the requested source time
-// - A recording drains its captured startup range in A/V source-time order
-// - Fractional source timestamps remain independent of delivery deadlines
-// - Source generations reset retained state and seed RTPMuxer's common A/V offset
-// - Accepted writes advance their cursors even when the receiver then blocks
+// Media, PLAY and drain events wake bounded per-output delivery with fixed A/V
+// headroom. Accepted writes advance cursors even if the receiver then blocks.
+// STOP, abort and shutdown retire the exact output; late completion cannot close a
+// replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Ownership:
-// - STOP, abort and shutdown close the exact output's endpoints and processes
-// - Late completion cannot tear down a replacement or another viewer/recording
-// - The source remains connected while outputs or prebuffering still need it
-// - Protocol signalling, packet reordering and frame assembly remain in the source
-// - FFmpeg owns command construction and the bounded MP4 fragment reader
-//
-// Code version 2026.11.29
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

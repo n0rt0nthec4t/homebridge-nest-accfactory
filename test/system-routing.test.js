@@ -195,7 +195,11 @@ for (let unavailable of ['account', 'authorisation', 'transport', 'resource']) {
       flow.connection.googleProtobufAPI.disconnect();
     }
     if (unavailable === 'resource') {
-      delete flow.raw.DEVICE_TEST;
+      await flow.sendBatch({
+        source: DATA_SOURCE.PROTOBUF,
+        isCurrent: () => true,
+        changes: [{ resourceId: 'DEVICE_TEST', remove: true, notify: false }],
+      });
     }
     await assert.rejects(flow.device.set({ uuid: 'DEVICE_TEST', temperature_scale: 'F' }));
     assert.deepEqual(flow.commands, []);
@@ -442,7 +446,7 @@ test('HomeGraph device requests cannot trigger account discovery or protobuf fal
 
 for (let sameAccount of [true, false]) {
   test('related resource access stays within the accessory account: sameAccount=' + sameAccount, async (context) => {
-    let flow = await platformHarness(context);
+    let flow = await platformHarness(context, { relatedResources: ['DEVICE_RELATED'] });
     let get = context.mock.method(flow.connection.googleProtobufAPI, 'get', async () => 'owned-reading');
     let set = context.mock.method(flow.connection.googleProtobufAPI, 'set', async () => undefined);
     let other = {
@@ -451,7 +455,14 @@ for (let sameAccount of [true, false]) {
       disconnect() {},
     };
     flow.accounts.set('other-account', { authorised: true, googleProtobufAPI: other });
-    flow.raw.DEVICE_RELATED = { connection: sameAccount === true ? 'account' : 'other-account', source: DATA_SOURCE.PROTOBUF, value: {} };
+    await flow.sendBatch(
+      {
+        source: DATA_SOURCE.PROTOBUF,
+        isCurrent: () => true,
+        changes: [{ resourceId: 'DEVICE_RELATED', value: {}, fields: new Set(['fixture']) }],
+      },
+      sameAccount === true ? 'account' : 'other-account',
+    );
     if (sameAccount === true) {
       await flow.device.set({ uuid: 'DEVICE_RELATED', target_temperature: 21 });
       assert.equal((await flow.device.get({ uuid: 'DEVICE_RELATED', sample: true })).sample, 'owned-reading');

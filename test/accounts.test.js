@@ -6,6 +6,7 @@ import { setImmediate } from 'node:timers/promises';
 import { URL } from 'node:url';
 import test from 'node:test';
 import { ACCOUNT_TYPE, DATA_SOURCE } from '../src/consts.js';
+import { stageAccount } from '../homebridge-ui/public/accounts.js';
 
 let networkModule =
   'data:text/javascript,' +
@@ -85,7 +86,7 @@ function setup(t, accounts = [account], options = {}, runtimeOptions = {}) {
 
 test('Account startup leaves HomeGraph discovery and preferences on demand', async (context) => {
   let { manager, uuid, connection } = setup(context, [
-    { name: 'Google', type: ACCOUNT_TYPE.GOOGLE, issueToken: 'https://accounts.example/token', cookie: 'fixture-cookie' },
+    { name: 'Google', type: ACCOUNT_TYPE.GOOGLE, issueToken: 'https://accounts.google.com/token', cookie: 'fixture-cookie' },
   ]);
   let protobuf = context.mock.method(connection.googleProtobufAPI, 'connect', async () => undefined);
   let discovery = context.mock.method(connection.homegraphAPI, 'get');
@@ -155,7 +156,7 @@ test('Accounts Google auth exchanges OAuth and JWT then applies expiry safety ma
     {
       name: 'Google',
       type: 'google',
-      issueToken: 'https://accounts.example/token',
+      issueToken: 'https://accounts.google.com/token',
       cookie: 'cookie',
     },
   ]);
@@ -290,7 +291,7 @@ for (let [label, replies, retry] of [
 ]) {
   test('Google account rejects ' + label + ' with the expected retry policy', async (context) => {
     let { manager, uuid, connection } = setup(context, [
-      { name: 'Google', type: 'google', issueToken: 'https://accounts.example/token', cookie: 'fixture' },
+      { name: 'Google', type: 'google', issueToken: 'https://accounts.google.com/token', cookie: 'fixture' },
     ]);
     context.mock.method(network, 'request', async () => response(replies.shift()));
     await startAndAuthenticate(manager, uuid);
@@ -306,7 +307,7 @@ for (let [expires, delay] of [
 ]) {
   test('Google account expiry ' + expires + ' uses a bounded refresh delay', async (context) => {
     let { manager, uuid, connection } = setup(context, [
-      { name: 'Google', type: 'google', issueToken: 'https://accounts.example/token', cookie: 'fixture' },
+      { name: 'Google', type: 'google', issueToken: 'https://accounts.google.com/token', cookie: 'fixture' },
     ]);
     let replies = [{ access_token: 'oauth', token_type: 'Bearer', expires_in: expires }, { jwt: 'jwt' }, session];
     context.mock.method(network, 'request', async () => response(replies.shift()));
@@ -414,14 +415,14 @@ test('Accounts validates partial account records and logs only explicitly exclud
       { ...account, type: 'unknown' },
       { name: 'Google', type: 'google', issueToken: '', cookie: 'cookie' },
       { name: 'Google', type: 'google', issueToken: 'issue', cookie: '' },
-      { name: ' Google ', type: 'google', issueToken: ' issue ', cookie: ' cookie ' },
+      { name: ' Google ', type: 'google', issueToken: ' https://accounts.google.com/token ', cookie: ' cookie ' },
     ],
     { log: { warn: (...args) => warnings.push(args) } },
   );
   assert.equal(manager.size, 1);
   let connection = [...manager.entries()][0][1];
   assert.equal(connection.name, 'Google');
-  assert.equal(connection.issueToken, 'issue');
+  assert.equal(connection.issueToken, 'https://accounts.google.com/token');
   assert.equal(connection.cookie, 'cookie');
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0][1], account.name);
@@ -456,7 +457,7 @@ for (let [failure, retry] of [
     let diagnostic = logs.find((entry) => entry[0] === 'debug');
     assert.equal(diagnostic[2], 'Nest');
     assert.equal(diagnostic[4], retry === true ? 'will retry' : 'will not retry');
-    assert.equal(diagnostic[5], String(failure));
+    assert.equal(diagnostic[5], failure?.code ?? failure?.status ?? 'unavailable');
     assert.equal(logs.at(-1)[0], 'error');
     context.mock.timers.tick(15000);
     await setImmediate();
@@ -499,7 +500,7 @@ test('Google refresh retains field-test endpoints and reports retry success at d
   let logs = [];
   let { manager, uuid, connection } = setup(
     context,
-    [{ name: 'Google', type: 'google', issueToken: 'https://accounts.example/token', cookie: 'fixture', fieldTest: true }],
+    [{ name: 'Google', type: 'google', issueToken: 'https://accounts.google.com/token', cookie: 'fixture', fieldTest: true }],
     { log: { debug: (...args) => logs.push(args), info: (...args) => logs.push(args) } },
   );
   let requests = context.mock.method(network, 'request', async (method, url) =>
@@ -593,7 +594,7 @@ for (let reply of [{ error: 'TEMPORARY' }, { error: '' }]) {
     let logs = [];
     let { manager, uuid, connection } = setup(
       context,
-      [{ name: 'Google', type: 'google', issueToken: 'https://accounts.example/token', cookie: 'fixture' }],
+      [{ name: 'Google', type: 'google', issueToken: 'https://accounts.google.com/token', cookie: 'fixture' }],
       { log: { debug: (...args) => logs.push(args) } },
     );
     let requests = context.mock.method(network, 'request', async () => response(reply));
@@ -602,7 +603,7 @@ for (let reply of [{ error: 'TEMPORARY' }, { error: '' }]) {
     assert.equal(connection.allowRetry, true);
     assert.equal(requests.mock.callCount(), 1);
     let diagnostic = logs.find((entry) => entry[0].startsWith('Failed to connect using'));
-    assert.equal(diagnostic[4], reply.error === '' ? '' : ' (TEMPORARY)');
+    assert.equal(diagnostic[4], 'unavailable');
   });
 }
 
@@ -614,7 +615,7 @@ for (let [label, replies] of [
     let logs = [];
     let { manager, uuid, connection } = setup(
       context,
-      [{ name: 'Google', type: 'google', issueToken: 'https://accounts.example/token', cookie: 'fixture' }],
+      [{ name: 'Google', type: 'google', issueToken: 'https://accounts.google.com/token', cookie: 'fixture' }],
       { log: { debug: (...args) => logs.push(args) } },
     );
     context.mock.method(network, 'request', async () => response(replies.shift()));
@@ -623,7 +624,7 @@ for (let [label, replies] of [
     assert.equal(connection.allowRetry, true);
     let diagnostic = logs.find((entry) => entry[0].startsWith('Failed to connect using'));
     assert.equal(diagnostic[0].includes('response object'), false);
-    assert.equal(diagnostic[4], 'Missing ' + (label === 'JWT' ? 'jwt in JWT' : 'access_token in session') + ' response');
+    assert.equal(diagnostic[4], 'unavailable');
   });
 }
 
@@ -761,6 +762,106 @@ test('googleProtobufAPI reconnect during pending login retires the earlier conne
 let googleTestAccount = { type: 'google', issueToken: 'https://accounts.google.com/token', cookie: 'SIDCC=fake-cookie' };
 let googleTestReplies = [{ access_token: 'fake-oauth', token_type: 'Bearer', expires_in: 3600 }, { jwt: 'fake-jwt' }, session];
 let nestTestReplies = [{ items: [{ session_token: 'fake-camera-cookie' }] }, session];
+
+for (let credentials of [
+  { ...googleTestAccount, issueToken: 'https://untrusted.invalid/token' },
+  { ...googleTestAccount, cookie: 'fixture\r\nprivate' },
+  { type: ACCOUNT_TYPE.NEST, access_token: 'fixture\r\nprivate' },
+  { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture private' },
+  { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'x'.repeat(8193) },
+  { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture', deviceId: '------------------------------------' },
+  { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture', deviceId: null },
+]) {
+  test(
+    'setup, connection check and runtime share invalid credential rules: ' + credentials.type + '/' + Object.keys(credentials),
+    async (context) => {
+      let requests = context.mock.method(network, 'request', () => assert.fail('Invalid credentials reached HTTP'));
+      assert.throws(() => stageAccount([], { name: 'Fixture', type: credentials.type, credentials }));
+      assert.equal(await AccountSession.testConnection(credentials), 'failed');
+      let runtime = new AccountSession({ ...credentials, name: 'Fixture' });
+      try {
+        assert.equal(await runtime.connect(), false);
+        assert.equal(runtime.account.allowRetry, false);
+        assert.equal(requests.mock.callCount(), 0);
+      } finally {
+        runtime.disconnect();
+      }
+    },
+  );
+}
+
+for (let url of [
+  'invalid',
+  'http://accounts.google.com/token',
+  'https://untrusted.example/token',
+  'https://accounts.google.com.untrusted.example/token',
+  'https://user:password@accounts.google.com/token',
+  'https://accounts.google.com:8443/token',
+]) {
+  test('runtime Google login rejects unsafe cookie destination: ' + url, async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    let connection = { session: new AccountSession({ ...googleTestAccount, name: 'Fixture', issueToken: url }) };
+    context.after(() => connection.session.disconnect());
+    let requests = context.mock.method(network, 'request', () => assert.fail('Unsafe cookie request'));
+    assert.equal(await connection.session.connect(), false);
+    assert.equal(connection.session.account.allowRetry, false);
+    assert.equal(requests.mock.callCount(), 0);
+    context.mock.timers.tick(60000);
+    await setImmediate();
+    assert.equal(requests.mock.callCount(), 0);
+  });
+}
+
+for (let [credentials, replies] of [
+  [googleTestAccount, googleTestReplies],
+  [account, nestTestReplies],
+]) {
+  test('runtime ' + credentials.type + ' authentication rejects redirects at every HTTP step', async (context) => {
+    let { connection } = setup(context, [{ ...credentials, name: 'Fixture' }]);
+    let index = 0;
+    let requests = context.mock.method(network, 'request', async (method, url, options) => {
+      assert.equal(options.redirect, 'error');
+      return response(replies[index++]);
+    });
+    assert.equal(await connection.session.connect(), true);
+    assert.equal(requests.mock.callCount(), replies.length);
+  });
+}
+
+for (let failure of ['transport', 'backend', 'backend-code', 'nest-backend']) {
+  test('runtime authentication logs withhold sensitive ' + failure + ' diagnostics', async (context) => {
+    let logs = [];
+    let secret = 'fixture-private-error-value';
+    let credentials =
+      failure === 'nest-backend'
+        ? account
+        : {
+            ...googleTestAccount,
+            issueToken: googleTestAccount.issueToken + '?opaque=' + secret,
+          };
+    let { connection } = setup(context, [{ ...credentials, name: 'Fixture' }], {
+      log: { debug: (...args) => logs.push(args), error: (...args) => logs.push(args) },
+    });
+    context.mock.method(network, 'request', async () => {
+      if (failure === 'transport') {
+        throw Object.assign(new Error('GET ' + credentials.issueToken + ' ' + secret), { status: 503 });
+      }
+      return response(
+        failure === 'nest-backend'
+          ? { status: 403, status_description: secret }
+          : { error: failure === 'backend-code' ? secret : 'USER_LOGGED_OUT', detail: secret },
+      );
+    });
+    assert.equal(await connection.session.connect(), false);
+    assert.equal(JSON.stringify(logs).includes(secret), false);
+    let diagnostic = logs.find((entry) => entry[0].startsWith('Failed to connect using'));
+    assert.equal(
+      diagnostic[4],
+      failure === 'transport' ? 503 : failure === 'nest-backend' ? 403 : failure === 'backend' ? 'USER_LOGGED_OUT' : 'unavailable',
+    );
+    assert.equal(connection.allowRetry, ['transport', 'backend-code'].includes(failure));
+  });
+}
 
 for (let [credentials, replies] of [
   [googleTestAccount, googleTestReplies],
@@ -943,6 +1044,124 @@ const homeAccount = {
   deviceId: '11111111-2222-3333-4444-555555555555',
 };
 
+for (let [credentials, replies] of [
+  [googleTestAccount, googleTestReplies],
+  [account, nestTestReplies],
+  [{ ...homeAccount, useHomeGraph: false }, [{ token: 'fixture-oauth', expiresIn: 3600 }, { jwt: 'fixture-jwt' }]],
+  [homeAccount, [{ token: 'fixture-oauth', expiresIn: 3600 }]],
+]) {
+  for (let stalled = 0; stalled < replies.length; stalled++) {
+    for (let outcome of ['deadline', 'shutdown']) {
+      test('runtime auth ' + outcome + ' cancels ' + credentials.type + ' step ' + stalled + '/' + replies.length, async (context) => {
+        let notices = [];
+        let { manager, connection } = setup(context, [{ ...credentials, name: 'Fixture' }], {
+          onAuthorised: (...args) => notices.push(args),
+        });
+        let signals = [];
+        let retryIndex = 0;
+        let requests = context.mock.method(network, 'request', async (method, url, options) => {
+          signals.push(options.signal);
+          if (options.signal !== signals[0]) {
+            return response(replies[retryIndex++]);
+          }
+          if (signals.length - 1 === stalled) {
+            return await new Promise((resolve, reject) => {
+              options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+            });
+          }
+          return response(replies[signals.length - 1]);
+        });
+        let first = connection.session.connect();
+        let concurrent = connection.session.connect();
+        await setImmediate();
+        assert.equal(requests.mock.callCount(), stalled + 1, 'Concurrent callers share the attempt');
+        if (outcome === 'deadline') {
+          context.mock.timers.tick(14999);
+          assert.equal(signals[0].aborted, false);
+          context.mock.timers.tick(1);
+        } else {
+          manager.shutdown();
+        }
+        assert.equal(await first, false);
+        assert.equal(await concurrent, false);
+        assert.equal(
+          signals.every((signal) => signal === signals[0] && signal.aborted === true),
+          true,
+        );
+        assert.equal(connection.authorised, false);
+        assert.equal(notices.length, 0);
+        context.mock.timers.tick(14999);
+        await setImmediate();
+        assert.equal(requests.mock.callCount(), stalled + 1);
+        context.mock.timers.tick(1);
+        await setImmediate();
+        assert.equal(requests.mock.callCount(), outcome === 'deadline' ? stalled + 1 + replies.length : stalled + 1);
+        if (outcome === 'deadline') {
+          assert.notEqual(signals.at(-1), signals[0], 'Retry owns a fresh controller');
+        }
+      });
+    }
+  }
+}
+
+test('runtime authentication deadline spans HTTP steps and a pending response body', async (context) => {
+  let { connection } = setup(context);
+  let first = Promise.withResolvers();
+  let requests = context.mock.method(network, 'request', async (method, url, options) => {
+    if (url.endsWith('/session') !== true) {
+      return first.promise;
+    }
+    return {
+      json: () =>
+        new Promise((resolve, reject) => {
+          options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+        }),
+    };
+  });
+  let pending = connection.session.connect();
+  context.mock.timers.tick(10000);
+  first.resolve(response(nestTestReplies[0]));
+  await setImmediate();
+  assert.equal(requests.mock.callCount(), 2);
+  context.mock.timers.tick(5000);
+  assert.equal(await pending, false);
+  assert.equal(connection.authorised, false);
+  assert.equal(connection.allowRetry, true);
+});
+
+test('runtime authentication cannot install a late successful response after its deadline', async (context) => {
+  let notices = [];
+  let { connection } = setup(context, [account], { onAuthorised: (...args) => notices.push(args) });
+  let last = Promise.withResolvers();
+  context.mock.method(network, 'request', async (method, url) =>
+    url.endsWith('/session') === true ? last.promise : response(nestTestReplies[0]),
+  );
+  let pending = connection.session.connect();
+  await setImmediate();
+  context.mock.timers.tick(15000);
+  last.resolve(response(session));
+  assert.equal(await pending, false);
+  assert.equal(connection.token, undefined);
+  assert.equal(notices.length, 0);
+});
+
+test('successful runtime authentication clears its deadline before scheduling renewal', async (context) => {
+  let { connection } = setup(context);
+  let signals = [];
+  let replies = [...nestTestReplies];
+  context.mock.method(network, 'request', async (method, url, options) => {
+    signals.push(options.signal);
+    return response(replies.shift());
+  });
+  assert.equal(await connection.session.connect(), true);
+  context.mock.timers.tick(15000);
+  assert.equal(
+    signals.every((signal) => signal === signals[0] && signal.aborted === false),
+    true,
+  );
+  assert.equal(connection.authorised, true);
+});
+
 test('Google Home accounts start only HomeGraph and renew SSO credentials without Nest login', async (context) => {
   let { manager, uuid, connection } = setup(context, [homeAccount]);
   let graph = context.mock.method(connection.homegraphAPI, 'connect', async () => true);
@@ -1031,11 +1250,10 @@ test('Google Home shutdown retires a late token reply and clears the installed O
 });
 
 for (let invalid of [{ deviceId: 'invalid' }, { refreshToken: 'fixture\r\nsecret' }]) {
-  test('Google Home rejects malformed enrollment context before network work: ' + Object.keys(invalid)[0], async (context) => {
-    let { connection } = setup(context, [{ ...homeAccount, ...invalid }]);
+  test('account registry rejects malformed enrollment before allocating a session: ' + Object.keys(invalid)[0], (context) => {
+    let { manager } = setup(context, [{ ...homeAccount, ...invalid }]);
     let request = context.mock.method(network, 'request');
-    assert.equal(await connection.session.connect(), false);
-    assert.equal(connection.allowRetry, false);
+    assert.equal(manager.size, 0);
     assert.equal(request.mock.callCount(), 0);
   });
 }

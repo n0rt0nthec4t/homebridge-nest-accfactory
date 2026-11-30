@@ -1,32 +1,17 @@
 // Support Dump Writer
 // Part of homebridge-nest-accfactory
 //
-// Prepares Protobuf and HomeGraph data for support logging without exposing
-// credentials, personal details, or the original device and home identifiers.
-// Keeps the raw API cache available for normal device processing and commands.
+// Builds bounded, redacted protobuf/HomeGraph diagnostics for one connection
+// without changing live data. Rules cover legacy/current field names, addresses,
+// URLs and credential fields; opaque binary or unsafe payloads are omitted.
+// Firmware versions resembling IPv4 addresses remain readable.
 //
-// Responsibilities:
-// - Select full resource data or changed fields for the requested connection
-// - Apply redaction rules across legacy and current device field names
-// - Replace identifiers in object keys, values, and references with aliases
-// - Format redacted data into separate Protobuf and HomeGraph support-dump blocks
-// - Bound identifier storage, traversal, and diagnostic output
+// System creates the writer only when supportDump is enabled. Missing changedData
+// requests a full dump; an empty map emits nothing. Identifier aliases stay stable
+// across full/delta dumps until platform shutdown. Ordinary logs and streaming
+// diagnostics remain outside this writer's redaction boundary.
 //
-// Features:
-// - Shared rules for snake_case, camelCase, and dotted property names
-// - Stable aliases across full and delta dumps within one platform instance
-// - Address and URL detection outside the named redaction fields
-// - Firmware version preservation when values resemble IPv4 addresses
-// - Safe omission of binary data and unsafe or oversized dump payloads
-//
-// Notes:
-// - system.js creates the writer only when supportDump is enabled
-// - An absent changed-field map requests a full dump; an empty map logs nothing
-// - Redaction builds diagnostic copies and does not change live API values
-// - Aliases remain private to the writer and are released on platform shutdown
-// - Normal plugin logs and streaming debug messages are outside this module
-//
-// Code version 2026.11.24
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

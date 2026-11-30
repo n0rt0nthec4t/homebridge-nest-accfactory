@@ -1,40 +1,13 @@
 // Nest HeatLink - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// HomeKit accessory implementation for Nest Heat Link devices.
-// Provides hot water temperature control and/or boost heating control
-// depending on device capabilities and configuration.
+// Exposes verified Heat Link hot-water temperature and boost controls through
+// HomeKit, with Eve history. Services follow reported capabilities and configuration;
+// commands target the associated thermostat through a declared relationship.
 //
-// Responsibilities:
-// - Expose hot water temperature control via Thermostat service (when supported)
-// - Expose hot water boost control via Switch service (when supported)
-// - Synchronise temperature, heating state, and boost state with HomeKit
-// - Route control changes to the associated Nest thermostat device
-// - Record heating activity and temperature history for Eve Home integration
-//
-// Services:
-// - Thermostat (optional, for hot water temperature control)
-// - Switch (optional, for hot water boost control)
-//
-// Features:
-// - Configurable temperature range (min/max per device)
-// - Hot water boost with configurable duration (mapped to Nest presets)
-// - Real-time water temperature monitoring
-// - Heating active state reporting (HEAT / OFF)
-// - Temperature unit synchronisation (Celsius / Fahrenheit)
-// - Online/offline status reporting
-// - Eve Home history integration (temperature, target, heating state)
-//
-// Notes:
-// - Heat Link devices are controlled via their associated thermostat
-// - Not all devices support both temperature control and boost control
-// - Services are created or removed dynamically based on device capabilities
-// - Temperature values are normalised via shared utility helpers
-//
-// Data Translation:
-// - Protobuf thermostat data and verified HomeGraph identity fields use HEATLINK_FIELD_MAP
-// - HomeGraph mappings stay partial until physical identity and control capabilities are known
-// - processRawData() builds device objects and applies configuration overrides
+// HEATLINK_FIELD_MAP resolves identity, parent association and control state.
+// HomeGraph mappings remain partial until identity and capabilities are known;
+// unsupported controls and unreported readings are not inferred.
 //
 // Mark Hulskamp
 'use strict';
@@ -57,7 +30,7 @@ import {
 
 export default class NestHeatlink extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HEATLINK;
-  static VERSION = '2026.11.26'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   thermostatService = undefined; // Hotwater temperature control
   switchService = undefined; // Hotwater heating boost control
@@ -696,9 +669,11 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           (deviceOptions?.exclude !== false &&
             (homeOptions?.exclude === true || (homeOptions?.exclude !== false && config?.options?.exclude === true)));
 
-        devices[serialNumber] = { full: true, data: tempDevice };
+        // Parent commands are the only requests this accessory may route away
+        // from its own resource; System also checks account and source ownership.
+        devices[serialNumber] = { full: true, data: tempDevice, relatedResources: [tempDevice.associated_thermostat] };
       } else if (Object.keys(mappedResult.data).length > 0) {
-        devices[serialNumber] = { full: false, data: mappedResult.data };
+        devices[serialNumber] = { full: false, data: mappedResult.data, relatedResources: [mappedResult.data.associated_thermostat] };
       }
     } catch (error) {
       log?.error?.('Error processing heat link data for "%s": %s', serialNumber, String(error));

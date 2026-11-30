@@ -1,29 +1,21 @@
 // Nest Accfactory settings UI
 // Part of homebridge-nest-accfactory
 //
-// Renders branded account, home, device and plugin settings inside Homebridge.
+// startSettings() loads the configuration/schema and binds account, home, device
+// and plugin editors. This iframe owns the draft and temporary connection status;
+// the connection controller stages through that same draft.
 //
-// Entry points:
-// - startSettings() loads the current configuration and schema, then binds the UI
+// Edits preserve unknown fields/defaults and stage writes in order. Homebridge owns
+// persistence through explicit Save and the surrounding settings dialog. Popup
+// sizing stays local to this UI rather than changing other dialogs.
 //
-// Responsibilities:
-// - Edit existing configuration fields while preserving unknown fields and defaults
-// - Check account connections and edit home/device overrides manually
-// - Stage draft updates in order and persist only through the explicit Save action
-// - Fit the custom UI into its own settings popup without changing other dialogs
-//
-// Ownership:
-// - This iframe owns the local draft and temporary connection status
-// - The guided connection controller stages accounts through this host's draft facade
-// - Homebridge owns configuration persistence and the surrounding settings dialog
-//
-// Code version 2026.11.29
+// Code version 2026.11.30
 // Mark Hulskamp
 
 // Define our modules
 import { ACCOUNT_TYPE } from './constants.js';
 import { startSetup } from './main.js';
-import { googleHomeCredentials } from './config.js';
+import { accountCredentials } from './credentials.js';
 
 // Define popup lifecycle state. The fallback form must restore the host layout.
 let restoreSettingsWindow = () => {};
@@ -533,39 +525,23 @@ export async function startSettings(homebridge, document) {
         button(
           'Apply account',
           () => {
-            const required = [
-              'name',
-              ...(usingSso === true ? ['refreshToken'] : draft.type === ACCOUNT_TYPE.GOOGLE ? ['issueToken', 'cookie'] : ['access_token']),
-            ];
-
-            if (
-              required.some(
-                (key) =>
-                  typeof draft[key] !== 'string' ||
-                  draft[key].trim() === '' ||
-                  (definitions[key].pattern !== undefined && new RegExp(definitions[key].pattern).test(draft[key].trim()) !== true),
-              )
-            ) {
+            if (typeof draft.name !== 'string' || draft.name.trim() === '') {
               feedback.textContent = 'Complete the account name and valid sign-in fields.';
-
               return;
             }
-
-            for (const key of required) {
-              draft[key] = draft[key].trim();
-            }
-            if (usingSso === true) {
-              try {
-                const checked = googleHomeCredentials({
-                  refreshToken: draft.refreshToken,
-                  ...(typeof draft.deviceId === 'string' && draft.deviceId.trim() !== '' ? { deviceId: draft.deviceId } : {}),
-                });
+            try {
+              const checked = accountCredentials(draft.type, {
+                ...draft,
+                ...(usingSso === true && typeof draft.deviceId === 'string' && draft.deviceId.trim() === '' ? { deviceId: undefined } : {}),
+              });
+              if (usingSso === true) {
                 delete draft.deviceId;
-                Object.assign(draft, checked);
-              } catch {
-                feedback.textContent = 'Enter a valid refresh token and, if supplied, its device ID.';
-                return;
               }
+              draft.name = draft.name.trim();
+              Object.assign(draft, checked);
+            } catch (error) {
+              feedback.textContent = error.message;
+              return;
             }
 
             block().accounts ??= [];

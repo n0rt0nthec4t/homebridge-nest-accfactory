@@ -1,31 +1,20 @@
 // GoogleProtobufAPI
 // Part of homebridge-nest-accfactory
 //
-// Handles protobuf Observe, queries and device commands for one account, using
-// credentials from the shared AccountSession and a client-owned gRPC transport.
+// Owns one account's protobuf Observe/query/command transport and source cache.
+// AccountSession supplies authentication and refresh; disconnect() retires this API
+// without logging the account out. Observe resolves ACCEPTED/CONFIRMED precedence
+// and rejects callbacks from replaced runs or transports.
 //
-// Entry points:
-// - connect() ensures account authentication and starts resource ingestion
-// - disconnect() retires this API without logging the shared account out
-// - get(resourceId, key, values = {}) reads source fields, camera snapshots or event history
-// - set(resourceId, values) sends supported protobuf settings and commands
+// get() serves fields, weather, camera events and bounded snapshot refresh/download;
+// set() validates device settings and commands. Snapshot waiters retire with the
+// transport. Ingestion can run without a consumer; optional onData acknowledges
+// cache changes independently of System's HomeKit delivery. Changes supply their
+// resource kind, mapping identity and optional home bindings; location changes are
+// enriched here before notifying consumers. Camera Foyer signalling
+// belongs to the WebRTC transport, not this account transport.
 //
-// Responsibilities:
-// - Build Observe streams and resolve ACCEPTED/CONFIRMED trait precedence
-// - Maintain source resources and report updates, removals and discovered home identifiers
-// - Validate settings and execute protobuf updates and commands
-// - Request fresh camera images, await committed references and download image buffers
-// - Bound snapshot deadlines and release image waiters with the protobuf transport
-// - Own Observe retries and reject callbacks from retired runs or replaced transports
-//
-// Ownership:
-// - AccountSession owns login, token refresh and authentication retry scheduling
-// - Either legacy Nest or Google account authentication may use this API
-// - This client owns source resources; System maintains its combined HomeKit view
-// - connect() starts ingestion without a consumer; onData optionally reports committed changes
-// - Google Home Foyer media signalling belongs to the WebRTC camera transport
-//
-// Code version 2026.11.29
+// Code version 2026.11.30
 // Mark Hulskamp
 
 // Define node.js modules
@@ -265,6 +254,7 @@ export default class GoogleProtobufAPI {
                 }
 
                 let change = { resourceId, value: { [traitLabel]: patchValues }, fields: new Set([traitLabel]) };
+
                 changes.push(change);
 
                 // Associate configured homes with their protobuf resource IDs.
@@ -289,6 +279,10 @@ export default class GoogleProtobufAPI {
           // Commit source state before notifying consumers. Standalone clients do
           // not require System or a listener to maintain discovery and command data.
           for (let change of changes) {
+            // Mappers consume native trait relationships; only notification metadata
+            // describes their view identity and resource kind to the coordinator.
+            change.kind = change.resourceId.split('_', 1)[0];
+            change.mappingId = change.resourceId;
             if (change.remove === true) {
               this.resources.delete(change.resourceId);
             } else {
@@ -310,6 +304,30 @@ export default class GoogleProtobufAPI {
                 if (deviceId === change.resourceId && waiter(image) !== false) {
                   this.#snapshotWaiters.delete(waiter);
                 }
+              }
+            }
+          }
+
+          // Enrich structure changes after committing source traits and resolving
+          // snapshot waiters. Weather I/O must not hold up an image in this frame.
+          // Observe callbacks are serialized by GrpcTransport; retired runs cannot
+          // publish or attach a late forecast to a replacement subscription.
+          for (let change of changes) {
+            let location = change.value?.structure_location;
+            if (
+              change.kind === 'STRUCTURE' &&
+              (location?.postalCode?.value?.trim?.() ?? '') !== '' &&
+              (location?.countryCode?.value?.trim?.() ?? '') !== ''
+            ) {
+              let weather = await this.#getWeather(change.resourceId, location.postalCode.value, location.countryCode.value);
+              if (isCurrent() !== true) {
+                return;
+              }
+              if (weather !== undefined) {
+                change.value.weather = weather;
+                change.fields.add('weather');
+                let resource = this.resources.get(change.resourceId);
+                resource.value = { ...resource.value, weather };
               }
             }
           }
@@ -1299,16 +1317,24 @@ export default class GoogleProtobufAPI {
           return await this.#getCameraSnapshot(resourceId, signal, refreshUntil, false);
         }
 
-        // Preserve visibility of unexpected HTTP/body failures while suppressing timeouts.
+        // Never log HTTP error text: it can include the signed image URL. Keep
+        // unexpected failures visible by HTTP status, while suppressing cancellation/timeouts.
+        let status = error?.status;
+        let code = error?.code ?? error?.cause?.code;
         if (
-          error?.cause === undefined ||
-          (error.cause?.message?.toUpperCase?.()?.includes('TIMEOUT') === false &&
-            error.cause?.code?.toUpperCase?.()?.includes('TIMEOUT') === false)
+          signal.aborted !== true &&
+          ['AbortError', 'TimeoutError'].includes(error?.name) !== true &&
+          ['ABORT_ERR', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT'].includes(code) !== true
         ) {
+          let diagnostic =
+            ['Untrusted snapshot image reference', 'Snapshot exceeds image size limit'].includes(error?.message) === true
+              ? error.message
+              : 'Snapshot request failed';
           this.#options.log?.debug?.(
-            'Snapshot fetch failed for device uuid "%s". Error was "%s"',
+            'Snapshot fetch failed for device uuid "%s": %s (HTTP status=%s)',
             resourceId,
-            typeof error?.message === 'string' ? error.message : String(error),
+            diagnostic,
+            Number.isInteger(status) === true && status >= 100 && status <= 599 ? status : 'unavailable',
           );
         }
       }

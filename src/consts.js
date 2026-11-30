@@ -1,33 +1,11 @@
 // Shared Constants and Definitions
 // Part of homebridge-nest-accfactory
 //
-// Defines shared constants used across the plugin, including device types,
-// API mappings, timing values, resource paths, and configuration limits.
+// Defines shared account/device types, protobuf mappings, operational limits,
+// minimum runtime/FFmpeg versions and fallback camera media. Values are created
+// once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Responsibilities:
-// - Provide centralised constant definitions for all modules
-// - Define supported device types and account types
-// - Expose protobuf resource mappings and device data source names
-// - Define timing intervals and operational limits
-// - Provide fallback media resources for camera streaming
-// - Specify minimum runtime and FFmpeg requirements
-//
-// Features:
-// - Device type definitions used for module loading and HomeKit mapping
-// - Protobuf resource mappings for device identification
-// - Timer intervals for polling, cooldowns, and timeouts
-// - FFmpeg minimum version requirement for streaming support
-// - Resource paths and fallback H264 frames for offline states
-// - Temperature, elevation, and duration constraints
-// - Logging levels and shared redaction text
-// - Stable UUID namespace for plugin-owned custom HomeKit types
-//
-// Notes:
-// - Values, including deterministic custom UUIDs, are defined once at module load
-// - Imported throughout the codebase for consistency and reuse
-// - Changes here may affect multiple subsystems (devices, streaming, APIs)
-//
-// Code version 2026.11.27
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

@@ -41,7 +41,7 @@ export async function loadDeviceModules() {
         processRawData(log, raw, config, type, changed) {
           runtime.raw = raw;
           if (typeof runtime.map === 'function') {
-            return runtime.map(raw, changed);
+            return runtime.map(raw, changed, config);
           }
           let id = runtime.id ?? 'DEVICE_TEST';
           return raw[id] === undefined
@@ -49,6 +49,7 @@ export async function loadDeviceModules() {
             : {
                 FIXTURE: {
                   full: true,
+                  relatedResources: runtime.relatedResources,
                   data: {
                     serialNumber: 'FIXTURE',
                     manufacturer: 'Nest',

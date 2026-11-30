@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import hap from './helpers/homebridge-hap.js';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
-import { ACCOUNT_TYPE } from '../src/consts.js';
+import { ACCOUNT_TYPE, DATA_SOURCE } from '../src/consts.js';
 import { importSource } from './helpers/import-source.js';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
 let transportModule =
@@ -65,6 +65,7 @@ async function setup(context, options = {}) {
     },
   };
   let accounts = new Map([['account', connection]]);
+  accounts.keys = undefined;
   accounts.start = () => {};
   accounts.shutdown = () => {
     connection.googleProtobufAPI?.disconnect();
@@ -94,6 +95,7 @@ async function setup(context, options = {}) {
       };
       grpcRuntime.transport = account.grpcTransport;
       account.googleProtobufAPI = new GoogleProtobufAPI(options);
+      account.sources = new Map([[DATA_SOURCE.PROTOBUF, { api: account.googleProtobufAPI, priority: 0 }]]);
       await supplied.onAuthorised(uuid, account);
       await account.googleProtobufAPI.connect();
     };

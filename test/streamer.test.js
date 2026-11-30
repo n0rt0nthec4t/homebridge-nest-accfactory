@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
+import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { importSource } from './helpers/import-source.js';
@@ -1247,6 +1248,9 @@ test('close summaries await the exact FFmpeg process while a same-id replacement
 
 test('fixed live playout spaces 200 ms audio batches without changing RTP timing', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  // This test measures packet pacing, not processing cost. Host scheduling must
+  // not exhaust the real monotonic work budget while the delivery clock is mocked.
+  context.mock.method(performance, 'now', () => 0);
   let { streamer, transport } = setup(context);
   let writes = [];
   hooks.send = (muxer, data, metadata) => {

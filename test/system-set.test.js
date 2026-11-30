@@ -152,7 +152,11 @@ for (let reason of ['missing resource', 'missing connection', 'unauthorised conn
   test('unavailable connection or transport rejects SET: ' + reason, async (context) => {
     let flow = await setup(context, DATA_SOURCE.PROTOBUF, {});
     if (reason === 'missing resource') {
-      delete flow.raw[flow.id];
+      await flow.sendBatch({
+        source: DATA_SOURCE.PROTOBUF,
+        isCurrent: () => true,
+        changes: [{ resourceId: flow.id, remove: true, notify: false }],
+      });
     } else if (reason === 'missing connection') {
       flow.accounts.delete('account');
     } else if (reason === 'unauthorised connection') {

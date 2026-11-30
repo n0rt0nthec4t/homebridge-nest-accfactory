@@ -1,46 +1,13 @@
 // Nest × Yale Lock - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// HomeKit accessory implementation for Nest × Yale Lock devices.
-// Provides secure lock control, battery monitoring, auto-relock configuration,
-// tamper reporting, activity tracking, and structured state synchronisation
-// using Google protobuf and HomeGraph API data.
+// Maps Nest × Yale lock state to HomeKit lock controls, battery/fault reporting
+// and Eve activity history. Optional tamper and auto-relock characteristics follow
+// reported fields and capabilities.
 //
-// Responsibilities:
-// - Expose lock state and control via HomeKit LockMechanism service
-// - Synchronise current and target lock state with HomeKit
-// - Support auto-relock timeout control
-// - Report tamper, fault, and battery status
-// - Record lock activity history for Eve Home integration
-// - Track lock action source and transitional lock states
-//
-// Services:
-// - LockMechanism (primary service)
-// - Battery (hidden, for battery level and low battery alerts)
-//
-// Features:
-// - Real-time lock state synchronisation with HomeKit
-// - Remote lock and unlock control
-// - Configurable auto-relock timeout
-// - Lock action source tracking (physical, keypad, remote, voice, implicit)
-// - Transitional lock state handling (locking/unlocking)
-// - Structured logging for HomeKit and external lock state changes
-// - Tamper detection support
-// - Battery monitoring with low battery alerts
-// - Eve Home history integration
-//
-// Notes:
-// - Tamper and auto-relock characteristics depend on reported optional fields
-// - HomeGraph lock/unlock uses the shared device setting keys
-// - Nest REST API is not used for lock devices
-// - Lock state and actor details are normalised before presentation to HomeKit
-// - Transitional lock packets may temporarily report empty actor details
-// - Final lock state updates are used to synchronise HomeKit current/target state
-//
-// Data Translation:
-// - Raw Google lock data is mapped using LOCK_FIELD_MAP
-// - processRawData() builds device objects and applies configuration overrides
-// - Field mapping keeps upstream API changes separate from HomeKit presentation
+// LOCK_FIELD_MAP normalises source-specific state and actor details. Transitional
+// updates may omit the actor; the final state synchronises current and target lock
+// state without inventing an action source.
 //
 // Mark Hulskamp
 'use strict';
@@ -55,7 +22,7 @@ import { DATA_SOURCE, DEVICE_TYPE, PROTOBUF_RESOURCES, LOW_BATTERY_LEVEL } from 
 
 export default class NestLock extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.LOCK;
-  static VERSION = '2026.11.26'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   // Define lock bolt states
   static STATE = {

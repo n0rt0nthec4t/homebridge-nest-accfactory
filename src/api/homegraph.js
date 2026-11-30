@@ -12,9 +12,10 @@
 // GoogleHomePush owns receiver registration and retries; unavailable push uses polling.
 // AccountSession (or getAccessToken()) owns OAuth. Retired work cannot commit data.
 // onData({ source, changes, isCurrent }) must accept the cache update before it is
-// committed; System handles accessory delivery separately. poll:false disables polling.
+// committed; resource kinds and optional home bindings describe the mapping view.
+// System handles accessory delivery separately. poll:false disables polling.
 //
-// Code version 2026.11.29
+// Code version 2026.11.30
 // Mark Hulskamp
 
 // Define node.js modules
@@ -28,7 +29,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { fetchWrapper } from '../fetchWrapper.js';
 import GrpcTransport from '../grpctransport.js';
 import { getProtoType } from '../protobuf.js';
-import { adjustTemperature } from '../utils.js';
+import { adjustTemperature, getResourceKey } from '../utils.js';
 import GoogleHomePush from './homegraphpush.js';
 
 // Define constants
@@ -330,7 +331,17 @@ export default class HomeGraphAPI {
             }
             seen.add(id);
             let previous = this.#isDeviceCurrent(id, resources.get(id)) === true ? this.resources.get(id).traits : [];
-            resources.get(id).traits = this.#mergeTraits(previous, state.category ?? [], true);
+            // An error-only reply supplies no replacement state. Preserve this
+            // identity's traits while publishing that error.
+            let categories = state.category ?? [];
+            let errorOnly =
+              categories.length === 1 &&
+              categories[0]?.name === 'deviceStatus' &&
+              categories[0].traits?.length === 1 &&
+              categories[0].traits[0]?.name === 'error' &&
+              typeof categories[0].traits[0].value?.text === 'string' &&
+              categories[0].traits[0].value.text !== '';
+            resources.get(id).traits = this.#mergeTraits(previous, categories, errorOnly === false);
           }
           if (seen.size !== resources.size) {
             throw new Error('Incomplete HomeGraph trait response');
@@ -381,6 +392,20 @@ export default class HomeGraphAPI {
             resource.value.googleHome.parentDevice = device.parentDevice;
           }
         }
+        // Physical identity belongs to discovery, before consumers establish their
+        // initial device baseline. Reuse accepted metadata for unchanged ownership.
+        for (let resource of resources.values()) {
+          if (this.#isDeviceCurrent(resource.id, resource) === true) {
+            let value = this.resources.get(resource.id).value;
+            if (value.technicalInformation !== undefined) {
+              resource.value.technicalInformation = value.technicalInformation;
+            }
+            if (value.floodlightId !== undefined) {
+              resource.value.floodlightId = value.floodlightId;
+            }
+          }
+        }
+        await this.#refreshDeviceInformation(connection, resources);
         let accepted = await this.#commit(
           connection,
           () => {
@@ -389,19 +414,6 @@ export default class HomeGraphAPI {
               let current = this.homes.get(id);
               if (current?.weather !== undefined && isDeepStrictEqual(current.address?.coordinates, home.address?.coordinates) === true) {
                 home.weather = current.weather;
-              }
-            }
-            // Metadata may finish while this poll is in flight. Reuse only the
-            // latest accepted identity for the same cloud device and home.
-            for (let resource of resources.values()) {
-              if (this.#isDeviceCurrent(resource.id, resource) === true) {
-                let value = this.resources.get(resource.id).value;
-                if (value.technicalInformation !== undefined) {
-                  resource.value.technicalInformation = value.technicalInformation;
-                }
-                if (value.floodlightId !== undefined) {
-                  resource.value.floodlightId = value.floodlightId;
-                }
               }
             }
             // Apply push deltas accepted while this read was in flight. Only those
@@ -423,7 +435,6 @@ export default class HomeGraphAPI {
         connection.ready = true;
         connection.retryDelay = undefined;
         succeeded = true;
-        this.#refreshDeviceInformation(connection);
       } finally {
         if (connection.readUpdates === updates) {
           connection.readUpdates = undefined;
@@ -513,7 +524,10 @@ export default class HomeGraphAPI {
             // Use the existing home notification contract to resolve configured
             // exclusions by name, without source-specific handling in System.
             if (resourceId.startsWith('STRUCTURE_') === true && typeof value.home?.name === 'string') {
-              change.home = { name: value.home.name, values: { homegraph_home_uuid: nativeId } };
+              change.home = {
+                name: value.home.name,
+                values: { homegraph_home_uuid: getResourceKey(this.#options.uuid, DATA_SOURCE.HOMEGRAPH, nativeId, 'STRUCTURE') },
+              };
             }
             changes.push(change);
           } else if (resourceId.startsWith(devicePrefix) === true) {
@@ -601,7 +615,6 @@ export default class HomeGraphAPI {
       log: this.#options.log,
       transport: connection.transport,
       account: this.#options.session?.account,
-      storagePath: this.#options.storagePath,
       register: this.#options.registerPush,
       onStatus: (ready) => {
         if (isCurrent() === true) {
@@ -1626,6 +1639,12 @@ export default class HomeGraphAPI {
     let { traits, ...result } = value;
     for (let category of traits ?? []) {
       for (let trait of category.traits ?? []) {
+        // Push can supply this default while GetTraits omits it. Compare both
+        // representations as absent; real online values and detail reasons remain
+        // observable, including a meaningful reason being cleared back to default.
+        if (category.name === 'deviceStatus' && trait.name === 'onlineStateDetails' && trait.value?.text === 'stateUnspecified') {
+          continue;
+        }
         result[category.name + '.' + trait.name] = trait.value;
       }
       for (let property of category.attributes?.properties ?? []) {
@@ -1635,82 +1654,66 @@ export default class HomeGraphAPI {
     return result;
   }
 
-  // Preferences enrich accepted discovery in the background. A single pass
-  // prevents duplicate reads; each result merges into the latest device state.
-  #refreshDeviceInformation(connection) {
-    if (connection.technicalPending !== undefined) {
-      return;
-    }
+  // Fetch missing identity before publishing discovery. Refresh already coalesces
+  // reads; failures retain per-device backoff without rejecting other devices.
+  async #refreshDeviceInformation(connection, resources) {
     let token = this.#token();
     let isCurrent = () => this.#connection === connection && this.#token() === token;
-    connection.technicalPending = (async () => {
-      for (let resource of this.resources.values()) {
-        if (isCurrent() !== true) {
-          return;
-        }
-        let model = resource.device.hardware?.model;
-        if (
-          ((resource.metadata.type === DEVICE_TYPE.TEMPSENSOR && model === 'Nest Temperature Sensor') ||
-            (resource.metadata.type === DEVICE_TYPE.THERMOSTAT && typeof model === 'string') ||
-            (resource.metadata.type === DEVICE_TYPE.PROTECT && model === 'Nest Protect') ||
-            (resource.metadata.type === DEVICE_TYPE.LOCK && typeof model === 'string') ||
-            [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.HEATLINK].includes(resource.metadata.type) === true) !== true ||
-          resource.value.technicalInformation !== undefined ||
-          typeof resource.structureId !== 'string' ||
-          (connection.technicalRetry?.get(resource.id) ?? 0) > Date.now()
-        ) {
+    for (let resource of resources.values()) {
+      if (isCurrent() !== true) {
+        return;
+      }
+      let model = resource.device.hardware?.model;
+      if (
+        ((resource.metadata.type === DEVICE_TYPE.TEMPSENSOR && model === 'Nest Temperature Sensor') ||
+          (resource.metadata.type === DEVICE_TYPE.THERMOSTAT && typeof model === 'string') ||
+          (resource.metadata.type === DEVICE_TYPE.PROTECT && model === 'Nest Protect') ||
+          (resource.metadata.type === DEVICE_TYPE.LOCK && typeof model === 'string') ||
+          [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.HEATLINK].includes(resource.metadata.type) === true) !== true ||
+        resource.value.technicalInformation !== undefined ||
+        typeof resource.structureId !== 'string' ||
+        (connection.technicalRetry?.get(resource.id) ?? 0) > Date.now()
+      ) {
+        continue;
+      }
+      try {
+        let response = await this.#request(
+          connection,
+          'UsersService',
+          'GetUserPreferences',
+          {
+            structureId: resource.structureId,
+            pageCode: [resource.metadata.type === DEVICE_TYPE.THERMOSTAT ? 18 : resource.metadata.type === DEVICE_TYPE.LOCK ? 11 : 25],
+            uuid: { value: resource.id },
+            field5Proto: '',
+          },
+          isCurrent,
+        );
+        if (response === undefined || isCurrent() !== true) {
           continue;
         }
-        try {
-          let response = await this.#request(
-            connection,
-            'UsersService',
-            'GetUserPreferences',
-            {
-              structureId: resource.structureId,
-              pageCode: [resource.metadata.type === DEVICE_TYPE.THERMOSTAT ? 18 : resource.metadata.type === DEVICE_TYPE.LOCK ? 11 : 25],
-              uuid: { value: resource.id },
-              field5Proto: '',
-            },
-            () => this.#isDeviceCurrent(resource.id, resource),
-          );
-          if (response === undefined || isCurrent() !== true || this.#isDeviceCurrent(resource.id, resource) !== true) {
-            continue;
-          }
-          let returnedId = response.item?.itemRef?.associatedId?.value;
-          if (returnedId !== undefined && returnedId !== resource.id) {
-            throw new Error('Unexpected technical-information device');
-          }
-          let details = this.#readDeviceInformation(response);
-          if (resource.metadata.type !== DEVICE_TYPE.CAMERA) {
-            delete details.floodlightId;
-          }
-          if (details.technicalInformation !== undefined) {
-            await this.#commit(
-              connection,
-              () => {
-                let current = this.resources.get(resource.id);
-                let resources = new Map(this.resources);
-                resources.set(resource.id, { ...current, value: { ...current.value, ...details } });
-                return { homes: this.homes, resources, graph: connection.graph, id: resource.id };
-              },
-              () => isCurrent() === true && this.#isDeviceCurrent(resource.id, resource) === true,
-            );
-            connection.technicalRetry?.delete(resource.id);
-            continue;
-          }
-        } catch {
-          if (isCurrent() === true) {
-            this.#options.log?.debug?.('HomeGraph device technical information unavailable; retrying later');
-          }
+        let returnedId = response.item?.itemRef?.associatedId?.value;
+        if (returnedId !== undefined && returnedId !== resource.id) {
+          throw new Error('Unexpected technical-information device');
         }
-        if (isCurrent() === true && this.#isDeviceCurrent(resource.id, resource) === true) {
-          (connection.technicalRetry ??= new Map()).set(resource.id, Date.now() + 60000);
+        let details = this.#readDeviceInformation(response);
+        if (resource.metadata.type !== DEVICE_TYPE.CAMERA) {
+          delete details.floodlightId;
+        }
+        if (details.technicalInformation !== undefined) {
+          resource.value = { ...resource.value, ...details };
+          connection.technicalRetry?.delete(resource.id);
+          continue;
+        }
+      } catch {
+        if (isCurrent() === true) {
+          this.#options.log?.debug?.('HomeGraph device technical information unavailable; retrying later');
         }
       }
-    })().finally(() => {
-      connection.technicalPending = undefined;
-    });
+      if (isCurrent() === true) {
+        (connection.technicalRetry ??= new Map()).set(resource.id, Date.now() + 60000);
+      }
+    }
   }
 
   // Preference item 238 (1360 on other settings pages) contains the captured HTML

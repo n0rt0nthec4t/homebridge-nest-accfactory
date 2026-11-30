@@ -1,41 +1,20 @@
 // StreamTransport
 // Part of homebridge-nest-accfactory
 //
-// Shared lifecycle and complete-frame boundary for protocol-specific camera sources.
-// WebRTC and NexusTalk own their authentication, signalling, packet assembly and
-// reconnect behaviour. Streamer owns retention, output scheduling and FFmpeg wiring.
+// Complete-frame and lifecycle boundary for camera source transports. Subclasses
+// own signalling, authentication, packet assembly and reconnects; Streamer owns
+// retention, output scheduling and FFmpeg wiring.
 //
-// Responsibilities:
-// - Wrap source open, close, update and optional talkback operations
-// - Publish lifecycle state and source metadata/statistics
-// - Validate complete H264 NAL groups and encoded audio before consumer delivery
-// - Cache frame-specific SPS/PPS configuration and changed SPS metadata
-// - Preserve fractional source timestamps until output RTP packetization
-// - Provide bounded jitter and decoder-recovery helpers where sources need them
+// Subclasses implement doOpen(), doClose(), doUpdate() and optional doSendAudio().
+// They publish complete encoded media through emitMedia() and transitions through
+// setState(). Fragment assembly, loss recovery and decoder-safe readiness remain
+// source responsibilities.
 //
-// Source implementations:
-// - Implement doOpen(), doClose(), doUpdate() and optionally doSendAudio()
-// - Emit complete media through emitMedia() and report transitions through setState()
-// - Keep partial fragments, protocol ordering and loss recovery below this boundary
-// - Supply raw video NAL buffers or a complete Annex-B buffer to parse once
-// - Supply complete encoded audio payloads with source presentation timestamps
+// Validates H264 NAL groups and encoded audio, caches matching SPS/PPS configuration
+// and preserves fractional source timestamps. Shared jitter/recovery utilities are
+// bounded and handle RTP rollover; parameter-set reuse avoids repeated SPS parsing.
 //
-// Jitter and recovery:
-// - Grouped video uses a bounded ring; reordered groups use a temporary sorted view
-// - Ungrouped audio uses one bounded array, sorted and released in place
-// - Sequence/timestamp comparisons account for RTP rollover
-// - Sources decide when to use recovery state and when a frame is decoder-safe
-//
-// Frame metadata:
-// - Video keeps NALs, byte count, keyframe flag and its cached configuration reference
-// - Equal parameter sets reuse the configuration rather than reparsing each frame
-// - Audio retains its supplied payload; production sources keep it compressed
-// - Source metadata logging is rate-limited independently of output diagnostics
-//
-// Lifecycle states:
-// - CONNECTING, CONNECTED, READY, RECONNECTING, CLOSING and CLOSED
-//
-// Code version 2026.11.29
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

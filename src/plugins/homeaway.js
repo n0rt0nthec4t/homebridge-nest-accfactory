@@ -1,37 +1,11 @@
 // Nest Home/Away Sensor - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// Virtual HomeKit accessory representing Nest structure home/away status.
-// Provides a single occupancy sensor that reflects whether the structure
-// is currently marked as Home or Away by protobuf or Google Home.
+// Virtual occupancy accessory for a discovered home. HOMEAWAY_FIELD_MAP translates
+// structure mode or area presence into HomeKit occupancy and applies configuration.
 //
-// Responsibilities:
-// - Create a virtual Home/Away accessory per structure/home
-// - Expose structure occupancy state via HomeKit OccupancySensor service
-// - Translate protobuf structure mode or Google Home area presence into HomeKit occupancy
-// - Update HomeKit occupancy status when upstream structure mode changes
-//
-// Services:
-// - OccupancySensor
-//
-// Features:
-// - Structure-level virtual accessory (not tied to a physical Nest device)
-// - Real-time HomeKit characteristic updates
-// - Uses protobuf or HomeGraph structure data
-// - Stable synthetic serial number derived from structure identity
-//
-// Notes:
-// - This is a virtual device (not a physical Nest device)
-// - One Home/Away accessory is created per structure/home
-// - Occupancy detected = structure is Home
-// - Occupancy not detected = structure is Away
-// - REST structure data is ignored
-//
-// Data Translation:
-// - Raw data is mapped using HOMEAWAY_FIELD_MAP
-// - processRawData() builds virtual devices from structure-level data
-// - Structure data is normalised into a source-independent HomeKit model
-// - Serial number is derived from structure ID with a virtual device type prefix
+// Home means occupancy detected; Away means no occupancy. Synthetic serial numbers
+// are derived from structure identity and the virtual device type.
 //
 // Mark Hulskamp
 'use strict';
@@ -46,7 +20,7 @@ import { DATA_SOURCE, DEVICE_TYPE, NESTLABS_MAC_PREFIX } from '../consts.js';
 
 export default class NestHomeAway extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HOMEAWAY;
-  static VERSION = '2026.11.25'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   occupancyService = undefined;
 

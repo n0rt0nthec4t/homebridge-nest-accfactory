@@ -1,5 +1,6 @@
 // Exercise native Foyer ingestion and commands through a fabricated, account-scoped boundary.
 import assert from 'node:assert/strict';
+import { getResourceKey } from '../src/utils.js';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
@@ -1436,7 +1437,7 @@ test('production Google Home accounts start their own receiver without registrat
   assert.equal(flow.pushes.length, 1);
   assert.equal(flow.pushes[0].options.register, undefined);
   assert.equal(flow.pushes[0].options.account, flow.session.account);
-  assert.equal(flow.pushes[0].options.storagePath, '/fixture/private-storage');
+  assert.equal(Object.hasOwn(flow.pushes[0].options, 'storagePath'), false);
   assert.equal(flow.pushes[0].options.transport, flow.transports[0]);
 });
 
@@ -1796,6 +1797,110 @@ test('full polling reads produce named trait deltas and ignore array reordering'
   assert.equal(batches.length, 3);
 });
 
+for (let error of ['function_not_supported', 'other_failure']) {
+  test('error-only reads preserve state and reconcile recovery: ' + error, async (context) => {
+    let batches = [];
+    let flow = setup(context, { onData: (batch) => batches.push(batch) });
+    await flow.client.connect();
+    flow.traits[0].category = [category('deviceStatus', { error: { text: error } })];
+    flow.traits[1].category = [category('temperatureSetting', { ambientAirTemperatureC: { number: 21.5 } })];
+    await flow.client.refresh();
+    let failed = batches[1].changes.find((change) => change.resourceId === 'thermostat');
+    assert.deepEqual(failed.value, { 'deviceStatus.error': { text: error } });
+    assert.equal(traitValue(flow.client, 'thermostat', 'temperatureSetting', 'mode').text, 'cool');
+    assert.equal(traitValue(flow.client, 'thermostat', 'fanSettings', 'fanTimerEndTimestampSec').number, 0);
+    assert.equal(traitValue(flow.client, 'sensor', 'temperatureSetting', 'ambientAirTemperatureC').number, 21.5);
+    await flow.client.refresh();
+    assert.equal(batches.length, 2, 'repeated failures must not emit unchanged state');
+    flow.traits[0].category = [category('fanSettings', { fanTimerEndTimestampSec: { number: 0 } })];
+    await flow.client.refresh();
+    let recovered = batches[2].changes[0];
+    assert.equal(recovered.fields.has('deviceStatus.error'), true);
+    assert.equal(recovered.value['deviceStatus.error'], undefined);
+    assert.equal(recovered.fields.has('temperatureSetting.mode'), true, 'successful reads still remove absent traits');
+    assert.equal(recovered.fields.has('fanSettings.fanTimerEndTimestampSec'), false);
+    assert.equal(traitValue(flow.client, 'thermostat', 'temperatureSetting', 'mode'), undefined);
+  });
+}
+
+for (let value of [{ text: '' }, { nullValue: 0 }]) {
+  test('cleared device errors do not prevent full reconciliation: ' + JSON.stringify(value), async (context) => {
+    let flow = setup(context);
+    await flow.client.connect();
+    flow.traits[0].category = [category('deviceStatus', { error: value })];
+    await flow.client.refresh();
+    assert.equal(traitValue(flow.client, 'thermostat', 'temperatureSetting', 'mode'), undefined);
+  });
+}
+
+for (let [name, categories] of [
+  ['challenge', [category('deviceStatus', { challenge: { text: 'function_not_supported' } })]],
+  ['status data', [category('deviceStatus', { error: { text: 'function_not_supported' }, online: { boolean: false } })]],
+  [
+    'device data',
+    [
+      category('deviceStatus', { error: { text: 'function_not_supported' } }),
+      category('temperatureSetting', { ambientAirTemperatureC: { number: 21.5 } }),
+    ],
+  ],
+]) {
+  test('error-only exception does not apply to ' + name, async (context) => {
+    let flow = setup(context);
+    await flow.client.connect();
+    flow.traits[0].category = categories;
+    await flow.client.refresh();
+    assert.equal(traitValue(flow.client, 'thermostat', 'temperatureSetting', 'mode'), undefined);
+  });
+}
+
+test('failed reads cannot inherit cached traits from a replaced device identity', async (context) => {
+  let flow = setup(context);
+  await flow.client.connect();
+  flow.graph.homes[0].devices[0].id.thirdPartyId.id = 'replacement-provider';
+  flow.traits[0].category = [category('deviceStatus', { error: { text: 'function_not_supported' } })];
+  await flow.client.refresh();
+  assert.equal(traitValue(flow.client, 'thermostat', 'temperatureSetting', 'mode'), undefined);
+  assert.equal(traitValue(flow.client, 'thermostat', 'deviceStatus', 'error').text, 'function_not_supported');
+});
+
+for (let initialDetails of [false, true]) {
+  test('unspecified online details do not oscillate between push and polling; initial=' + initialDetails, async (context) => {
+    let batches = [];
+    let flow = setup(context, { registerPush: pushRegistration, onData: (batch) => batches.push(batch) });
+    let status = { online: { boolean: true } };
+    if (initialDetails === true) {
+      status.onlineStateDetails = { text: 'stateUnspecified' };
+    }
+    flow.traits[1].category = [category('deviceStatus', status)];
+    await flow.client.connect();
+    let first = batches[0].changes.find((change) => change.resourceId === 'sensor');
+    assert.equal(first.fields.has('deviceStatus.onlineStateDetails'), false);
+    await flow.pushes[0].options.onData(pushed('sensor', 'deviceStatus', { onlineStateDetails: { text: 'stateUnspecified' } }), () => true);
+    flow.traits[1].category = [category('deviceStatus', { online: { boolean: true } })];
+    await flow.client.refresh();
+    assert.equal(batches.length, 1, 'default detail acquisition/removal must not produce changes');
+    await flow.pushes[0].options.onData(
+      pushed('sensor', 'deviceStatus', { online: { boolean: false }, onlineStateDetails: { text: 'fixtureOfflineReason' } }),
+      () => true,
+    );
+    assert.equal(batches.length, 2);
+    assert.deepEqual(batches[1].changes[0].value, {
+      'deviceStatus.online': { boolean: false },
+      'deviceStatus.onlineStateDetails': { text: 'fixtureOfflineReason' },
+    });
+    await flow.pushes[0].options.onData(
+      pushed('sensor', 'deviceStatus', { online: { boolean: true }, onlineStateDetails: { text: 'stateUnspecified' } }),
+      () => true,
+    );
+    assert.deepEqual(batches[2].changes[0].value, {
+      'deviceStatus.online': { boolean: true },
+      'deviceStatus.onlineStateDetails': undefined,
+    });
+    await flow.client.refresh();
+    assert.equal(batches.length, 3, 'clearing a real reason is delivered once');
+  });
+}
+
 test('rejected polling deltas are retried against the last accepted trait state', async (context) => {
   let batches = [];
   let reject = false;
@@ -1918,7 +2023,10 @@ test('HomeGraph home notifications resolve configured home identity through the 
   ];
   await flow.client.connect();
   let home = batches[0].changes.find((change) => change.kind === 'STRUCTURE');
-  assert.deepEqual(home.home, { name: 'Fixture', values: { homegraph_home_uuid: 'home' } });
+  assert.deepEqual(home.home, {
+    name: 'Fixture',
+    values: { homegraph_home_uuid: getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE') },
+  });
   flow.graph.homes[0].traits[0].fields.presenceState.stringValue = 'PRESENCE_STATE_VACANT';
   await flow.client.refresh();
   assert.equal(batches[1].changes.length, 1);
@@ -2059,10 +2167,9 @@ test('retired technical-information requests cannot commit sensor identities', a
   await flushPush();
   flow.client.disconnect();
   reply.resolve({ status: 0, data: [{ item: { itemRef: { id: 238 }, subtitle: 'Serial no.: 22AALATE123' } }] });
-  assert.equal(await pending, true);
+  assert.equal(await pending, false);
   await flushPush();
-  assert.equal(flow.client.resources.size, 3);
-  assert.equal(flow.client.resources.get('sensor').value.technicalInformation, undefined);
+  assert.equal(flow.client.resources.size, 0);
 });
 
 test('removed sensors discard technical-info retry bookkeeping before a later rediscovery', async (context) => {
@@ -2478,7 +2585,7 @@ test('camera preferences retain only the associated floodlight ID and reuse it w
   await flushPush();
   assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 1);
   assert.equal(flow.client.resources.get('camera').value.floodlightId, 'light');
-  assert.equal(batches.length, 2);
+  assert.equal(batches.length, 1);
 });
 
 for (let [key, value, name, scalar] of [
@@ -2696,7 +2803,7 @@ test('a full poll preserves a newer image while still removing other absent trai
   assert.equal(traitValue(flow.client, 'camera', 'transient', 'temporary'), undefined);
 });
 
-test('slow technical information does not block discovery, push or ordinary telemetry', async (context) => {
+test('initial discovery publishes identity and traits together without a later metadata-only change', async (context) => {
   let response = Promise.withResolvers();
   let batches = [];
   let flow = setup(context, { registerPush: pushRegistration, onData: (batch) => batches.push(batch) });
@@ -2708,36 +2815,37 @@ test('slow technical information does not block discovery, push or ordinary tele
     transport.command = context.mock.fn((...args) => (args[2] === 'GetUserPreferences' ? response.promise : command(...args)));
     return transport;
   };
-  assert.equal(await flow.client.connect(), true);
-  assert.equal(flow.pushes.length, 1);
-  assert.equal(batches.length, 1);
-  await flow.client.refresh();
-  assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 1);
-  await flow.pushes[0].options.onData(pushed('sensor', 'temperatureSetting', { ambientAirTemperatureC: { number: 22.5 } }), () => true);
-  response.resolve({ status: 0, data: [{ item: { itemRef: { id: 238 }, subtitle: 'Serial no.: FIXTURE123' } }] });
+  let connect = flow.client.connect();
   await flushPush();
-  assert.equal(flow.client.resources.get('sensor').value.technicalInformation.serialNumber, 'FIXTURE123');
-  assert.equal(traitValue(flow.client, 'sensor', 'temperatureSetting', 'ambientAirTemperatureC').number, 22.5);
-  assert.deepEqual([...batches.at(-1).changes[0].fields], ['technicalInformation']);
+  assert.equal(batches.length, 0, 'discovery must not publish an incomplete identity baseline');
+  response.resolve({ status: 0, data: [{ item: { itemRef: { id: 238 }, subtitle: 'Serial no.: FIXTURE123' } }] });
+  assert.equal(await connect, true);
+  assert.equal(batches.length, 1);
+  let sensor = batches[0].changes.find((change) => change.resourceId === 'sensor');
+  assert.deepEqual(sensor.value.technicalInformation, { serialNumber: 'FIXTURE123' });
+  assert.equal(sensor.fields.has('googleHome'), true);
+  await flow.client.refresh();
+  assert.equal(batches.length, 1, 'unchanged reconciliation must not emit identity again');
+  assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 1);
 });
 
-test('metadata committed during a full read survives that read without being fetched again', async (context) => {
-  let preference = Promise.withResolvers();
-  let flow = sensorPreferences(context, () => preference.promise);
+test('accepted metadata is reused while push telemetry survives a concurrent discovery read', async (context) => {
+  let flow = setup(context, { registerPush: pushRegistration });
   await flow.client.connect();
   let transport = flow.transports[0];
   let command = transport.command;
-  let traits = Promise.withResolvers();
-  transport.command = context.mock.fn((...args) => (args[2] === 'GetTraits' ? traits.promise : command(...args)));
+  let preference = Promise.withResolvers();
+  transport.command = context.mock.fn((...args) => (args[2] === 'GetUserPreferences' ? preference.promise : command(...args)));
+  flow.graph.homes[0].devices[1].hardware = { model: 'Nest Temperature Sensor' };
   let refresh = flow.client.refresh();
   await flushPush();
+  await flow.pushes[0].options.onData(pushed('sensor', 'temperatureSetting', { ambientAirTemperatureC: { number: 22.5 } }), () => true);
   preference.resolve({ status: 0, data: [{ item: { itemRef: { id: 238 }, subtitle: 'Serial no.: OVERLAP123' } }] });
-  await flushPush();
-  traits.resolve({ status: 0, data: [{ device: flow.traits }] });
   await refresh;
-  await flushPush();
   assert.equal(flow.client.resources.get('sensor').value.technicalInformation.serialNumber, 'OVERLAP123');
-  assert.equal(command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 1);
+  assert.equal(traitValue(flow.client, 'sensor', 'temperatureSetting', 'ambientAirTemperatureC').number, 22.5);
+  await flow.client.refresh();
+  assert.equal(transport.command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 1);
 });
 
 for (let type of ['CAMERA', 'DOORBELL']) {

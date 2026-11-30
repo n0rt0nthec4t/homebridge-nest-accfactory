@@ -1,31 +1,14 @@
 // Utility Helpers - shared functions and data processing
 // Part of homebridge-nest-accfactory
 //
-// Provides shared helper functions used across the plugin for data normalisation,
-// transformation, metadata handling, and general utility operations.
+// Shared temperature, numeric, duration, CRC24 and device-description helpers.
+// Description processing normalises protobuf/HomeGraph metadata; data helpers
+// return undefined for invalid inputs where appropriate.
 //
-// Responsibilities:
-// - Perform temperature conversion and normalisation
-// - Provide hashing utilities for device identity (CRC24)
-// - Validate numeric command values and scale between ranges
-// - Parse duration strings into normalised seconds
-// - Select and track UDP ports shared by camera endpoints and FFmpeg
-// - Build normalised device descriptions from protobuf and HomeGraph metadata
+// Camera UDP allocation rejects socket failures. Endpoint owners must release
+// port reservations during teardown.
 //
-// Features:
-// - Temperature conversion with optional rounding (Celsius / Fahrenheit)
-// - CRC24 hashing for stable device identifiers
-// - Numeric validation with type/range checks and value scaling
-// - Shared protobuf/HomeGraph device description normalisation helper
-// - Flexible duration parsing (e.g. "1w3d2h15m30s")
-//
-// Notes:
-// - Used by all device and system modules
-// - Shared helpers centralise common protobuf and HomeGraph data processing
-// - Data helpers return undefined for invalid inputs where appropriate
-// - UDP allocation rejects socket failures; owners release reservations on teardown
-//
-// Code version 2026.11.28
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

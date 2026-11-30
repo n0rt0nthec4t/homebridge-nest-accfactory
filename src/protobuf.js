@@ -1,26 +1,11 @@
 // Protobuf
 // Part of homebridge-nest-accfactory
 //
-// Shared protobuf loading and type lookup helpers.
+// Loads protobuf schemas and caches roots by resolved file path and types by
+// path/name. Callers choose the schemas; load and lookup failures can be logged.
+// Long support remains disabled to preserve plain number/object behaviour.
 //
-// Responsibilities:
-// - Load protobuf schema roots once per proto file
-// - Cache protobuf type lookups for reuse across modules
-// - Configure protobufjs consistently for this plugin
-// - Avoid repeated protobuf schema parsing in transport and streamer modules
-//
-// Features:
-// - Shared root cache keyed by resolved proto file path
-// - Shared type cache keyed by proto file path and type name
-// - Safe missing-file handling
-// - Optional logging for load and lookup failures
-//
-// Notes:
-// - This module does not know about Nest, Google, Foyer, WebRTC, or NexusTalk specifics
-// - Callers decide which protobuf file and type names they need
-// - protobufjs Long support is disabled to preserve existing plain number/object behaviour
-//
-// Code version 2026.11.27
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

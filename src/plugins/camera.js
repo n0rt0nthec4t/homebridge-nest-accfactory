@@ -1,48 +1,17 @@
 // Nest Cameras and Doorbells - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// HomeKit accessory implementation for Nest Cameras, Doorbells, and Floodlight Cameras.
-// Integrates camera streaming, HomeKit Secure Video (HKSV), motion events, and snapshots
-// into HomeKit using HAP-NodeJS controllers.
+// Owns HomeKit camera and doorbell controllers, live/recording session identity,
+// port reservations and the live RTCP watchdog. Handles motion, device controls,
+// Eve history and the recording generator used by HomeKit Secure Video.
 //
-// Responsibilities:
-// - Configure HomeKit CameraController or DoorbellController services
-// - Manage HomeKit live streaming and recording session requests
-// - Select and initialise the appropriate streaming backend (WebRTC or NexusTalk)
-// - Translate HomeKit media requirements for Streamer-owned live and recording outputs
-// - Supply HomeKit return-audio routing to the Streamer-owned RTPMuxer
-// - Adapt bounded FFmpeg recording fragments to the HomeKit async generator
-// - Retain HomeKit session identity, port reservations and the live RTCP watchdog
-// - Handle motion events, cooldown timing, and Eve history integration
-// - Request snapshot buffers through the selected API and provide HomeKit fallback images
-// - Translate Nest / Google camera data into HomeKit-facing state
+// Streamer owns retained media, output scheduling, transport lifecycle and fallback
+// video. Source transports own signalling and frame assembly; FFmpeg owns commands,
+// processes and bounded recording-fragment reads. Camera adapts their outputs to
+// HomeKit requirements and return audio.
 //
-// Services:
-// - CameraController or DoorbellController (primary streaming service)
-// - MotionSensor (motion detection with eventSnapshot support)
-// - RecordingManagement (HomeKit Secure Video configuration and recording state)
-// - Battery (optional, for battery-powered models)
-//
-// Features:
-// - Streaming via WebRTC and NexusTalk protocols
-// - RTP/RTSP media input for WebRTC and NexusTalk live view and HKSV
-// - HomeKit Secure Video live streaming and recording support
-// - Stream copy or transcoding via ffmpeg (configurable per device)
-// - Motion-triggered recording with prebuffer support
-// - Two-way audio support where available and supported by ffmpeg
-// - Snapshot handling with fallback support for offline or unavailable states
-// - Night vision, status LED, microphone, speaker, and image rotation controls
-// - Battery level monitoring for supported models
-// - Eve Home activity history integration when enabled
-//
-// Notes:
-// - Streamer owns source retention, transport/output lifecycle, pacing, and fallback video
-// - Protocol-specific media transport is handled by StreamTransport implementations
-// - FFmpeg owns command construction, process lifecycle and MP4 fragment reading
-// - Recording keeps isLast false for the existing HAP-NodeJS workaround
-// - Motion events trigger HKSV recording and HomeKit automations
-// - API clients own snapshot refresh, URL construction, authentication and image download
-// - This module selects fallback images for offline, disabled, migration or failed snapshots
+// API clients acquire snapshots; this module selects fallback images. Camera field
+// maps normalise source state and apply device/home configuration.
 //
 // Mark Hulskamp
 'use strict';
@@ -91,7 +60,7 @@ const PREBUFFER_LENGTH = 4000;
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.11.29'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream

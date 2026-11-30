@@ -8,6 +8,28 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.7] - 2026-11-30
+
+### Removed
+
+- **Removed automatic migration of old configuration formats.** Accounts must use `accounts[]` and device overrides must use `devices[]`. Top-level `nest`/`google` blocks and serial-keyed device objects now produce startup warnings; the plugin no longer rewrites `config.json` or creates migration backups. Nest and Google authentication remain supported with the current configuration format.
+
+### Changed
+
+- Consolidated credential validation across account setup, connection checks and runtime authentication.
+- Kept HomeGraph push registration in memory, eliminating account-specific registration files. Registration is recreated after restart.
+- Simplified account startup and device reconciliation while preserving accessory identity and lifecycle ordering.
+
+### Fixed
+
+- Prevented overlapping accounts from mixing device state or removing each other's resources. Account failover preserves existing accessories and updates command routing and camera credentials.
+- Scoped home configuration bindings and accessory requests to the correct account, data source and permitted related devices.
+- Restricted Google cookie requests to validated destinations, rejected authentication redirects and cancelled authentication requests on timeout or shutdown. Removed signed image URLs and backend authentication details from debug errors.
+- Preserved known HomeGraph device traits when a read returns only an error, while retaining the error diagnostic.
+- Prevented equivalent HomeGraph online-state reports from causing unnecessary updates and empty support-dump blocks.
+- Included HomeGraph serial and model information in initial discovery.
+- Stabilised the batched-audio timing regression test against host scheduling delays.
+
 ## [1.0.0-beta.6] - 2026-11-29 
 
 ### Changed
@@ -1468,7 +1490,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.6...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.7...HEAD
+[1.0.0-beta.7]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.6...v1.0.0-beta.7
 [1.0.0-beta.6]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.5...v1.0.0-beta.6
 [1.0.0-beta.5]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.4...v1.0.0-beta.5
 [1.0.0-beta.4]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.3...v1.0.0-beta.4

@@ -8,15 +8,86 @@ import { platformHarness } from './helpers/platform-harness.js';
 import { getProtoType } from '../src/protobuf.js';
 import { DATA_SOURCE } from '../src/consts.js';
 import { getResourceKey } from '../src/utils.js';
+import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
 
 const SNAPSHOT_URL = 'https://nest-camera-media.googleapis.com/download/thumbnails/fixture/account/devices/DEVICE_TEST/id/';
 
+for (let failure of ['HTTP', 'transport', 'unknown code']) {
+  test('protobuf snapshot withholds signed URLs and remote errors: ' + failure, async (context) => {
+    let secret = 'fixture-private-snapshot-value';
+    let flow = await platformHarness(context, {
+      value: {
+        device_info: { typeName: 'google.resource.SpencerResource' },
+        upload_live_image: { liveImageUrl: SNAPSHOT_URL + 'capture?signature=' + secret },
+      },
+      // Exercise the real HTTP error wrapper as well as the API logging boundary.
+      fetch: (method, url, options) =>
+        fetchWrapper(method, url, options, undefined, {
+          fetch: async () => {
+            if (failure === 'HTTP') {
+              return new Response(secret, { status: 403, statusText: secret });
+            }
+            throw Object.assign(new Error(secret), { code: failure === 'transport' ? 'ECONNRESET' : secret });
+          },
+          delay: async () => {},
+        }),
+    });
+    flow.connection.grpcTransport.command = async () => ({ status: 14 });
+    assert.equal((await flow.device.get({ uuid: 'DEVICE_TEST', camera_snapshot: true })).camera_snapshot, undefined);
+    assert.equal(JSON.stringify(flow.logs).includes(secret), false);
+    let diagnostic = flow.logs.find((entry) => entry[1].includes('Snapshot fetch failed'));
+    assert.equal(diagnostic.at(-1), failure === 'HTTP' ? 403 : 'unavailable');
+  });
+}
+
+for (let failure of ['AbortError', 'TimeoutError', 'ETIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT']) {
+  test('protobuf snapshot suppresses expected cancellation or timeout: ' + failure, async (context) => {
+    let flow = await platformHarness(context, {
+      value: {
+        device_info: { typeName: 'google.resource.SpencerResource' },
+        upload_live_image: { liveImageUrl: SNAPSHOT_URL + 'capture' },
+      },
+      fetch: async () => {
+        throw Object.assign(new Error('fixture-private-timeout'), { name: failure, cause: { code: failure } });
+      },
+    });
+    flow.connection.grpcTransport.command = async () => ({ status: 14 });
+    assert.equal((await flow.device.get({ uuid: 'DEVICE_TEST', camera_snapshot: true })).camera_snapshot, undefined);
+    assert.equal(JSON.stringify(flow.logs).includes('Snapshot fetch failed'), false);
+    assert.equal(JSON.stringify(flow.logs).includes('fixture-private-timeout'), false);
+  });
+}
+
 for (let source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
   test('query failure logs the native device ID for ' + source, async (context) => {
-    let flow = await platformHarness(context);
+    let selected = 'DEVICE_TEST';
+    let flow = await platformHarness(context, {
+      map: (raw) =>
+        raw[selected] === undefined
+          ? {}
+          : {
+              FIXTURE: {
+                full: true,
+                data: {
+                  serialNumber: 'FIXTURE',
+                  manufacturer: 'Nest',
+                  model: 'Fixture',
+                  softwareVersion: '1',
+                  description: 'Fixture',
+                  excluded: false,
+                  nest_google_device_uuid: selected,
+                },
+              },
+            },
+    });
     let nativeId = source === DATA_SOURCE.HOMEGRAPH ? 'camera-fixture' : 'DEVICE_TEST';
     let routingId = getResourceKey('account', source, nativeId);
-    flow.raw[routingId] = { ...flow.raw.DEVICE_TEST, source, resourceId: nativeId };
+    selected = source === DATA_SOURCE.HOMEGRAPH ? routingId : nativeId;
+    await flow.sendBatch({
+      source,
+      isCurrent: () => true,
+      changes: [{ resourceId: nativeId, value: { fixture: {} }, fields: new Set(['fixture']) }],
+    });
     let reject = async () => {
       throw new Error('Fixture query failure');
     };
@@ -298,7 +369,11 @@ test('snapshot command rejection cleans its waiter and GET degrades safely', asy
     throw new Error('Fixture command failure');
   };
   assert.equal((await flow.device.get({ uuid: 'DEVICE_TEST', camera_snapshot: true })).camera_snapshot, undefined);
-  delete flow.raw.DEVICE_TEST;
+  await flow.sendBatch({
+    source: DATA_SOURCE.PROTOBUF,
+    isCurrent: () => true,
+    changes: [{ resourceId: 'DEVICE_TEST', remove: true, notify: false }],
+  });
   assert.equal(await flow.device.get({ uuid: 'DEVICE_TEST', unknown: true }), undefined);
 });
 
@@ -579,7 +654,7 @@ test('Google snapshot fetches its accepted image even if a later cache update re
   assert.equal(flow.requests.at(-1)[1], SNAPSHOT_URL + 'new.jpg');
 });
 
-test('System enriches a new protobuf structure and refreshes its weather location', async (context) => {
+test('protobuf source enriches its structure before publication and refreshes weather location', async (context) => {
   let location = { postalCode: { value: '2000' }, countryCode: { value: 'AU' } };
   let flow = await platformHarness(context, {
     id: 'STRUCTURE_HOME',
@@ -587,6 +662,11 @@ test('System enriches a new protobuf structure and refreshes its weather locatio
     fetch: async () => ({ json: async () => weather }),
   });
   assert.deepEqual(flow.raw.STRUCTURE_HOME.value.structure_location, location);
+  assert.deepEqual(
+    flow.connection.googleProtobufAPI.resources.get('STRUCTURE_HOME').value.weather,
+    flow.raw.STRUCTURE_HOME.value.weather,
+    'the source owns the enriched forecast',
+  );
   assert.partialDeepStrictEqual(flow.raw.STRUCTURE_HOME.value.weather, {
     postal_code: '2000',
     country_code: 'AU',

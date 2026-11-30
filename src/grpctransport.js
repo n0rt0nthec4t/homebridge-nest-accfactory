@@ -1,28 +1,15 @@
 // GrpcTransport
 // Part of homebridge-nest-accfactory
 //
-// Handles protobuf-based gRPC communication with Google endpoints over HTTP/2.
+// Encodes protobuf requests and incrementally decodes uncompressed gRPC frames
+// over HTTP/2, including unary/streaming responses, deadlines, trailers and cleanup.
+// Authentication is read dynamically through getAuthHeader().
 //
-// Responsibilities:
-// - Load and manage protobuf schema definitions
-// - Encode request messages and frame them using gRPC wire format
-// - Parse and decode streaming gRPC responses (5-byte framed messages)
-// - Manage pooled HTTP/2 sessions with keepalive (ping)
-// - Handle request lifecycle including timeouts, errors, trailers, and cleanup
+// Pooled sessions use endpoint + logical connection UUID, or endpoint + auth identity
+// when no UUID is supplied. Different logical connections must remain isolated;
+// keepalive and release manage the lifetime of each shared HTTP/2 session.
 //
-// Scope:
-// - Designed for Google Home / Foyer / Gateway style APIs using protobuf + gRPC
-// - Supports unary requests and streaming-style responses via incremental frame parsing
-//
-// Notes:
-// - Compression is not supported. Only uncompressed gRPC frames are accepted
-// - Authentication is supplied dynamically via getAuthHeader()
-// - HTTP/2 sessions are pooled and reused by either:
-//   - endpoint + logical connection uuid, when uuid is supplied
-//   - endpoint + auth identity, when uuid is not supplied
-// - Different logical connections must not accidentally share the same session
-//
-// Code version 2026.11.27
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

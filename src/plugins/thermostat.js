@@ -1,47 +1,13 @@
 // Nest Thermostat - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// HomeKit accessory implementation for Nest Thermostat devices.
-// Provides thermostat control, fan control,
-// optional humidity services, and Eve Home integration using
-// translated protobuf API data.
+// Maps thermostat state and capabilities to HomeKit heating/cooling, fan and
+// optional humidity services, with Eve history/schedules and external automation
+// hooks. Services and permitted settings follow reported device capabilities.
 //
-// Responsibilities:
-// - Expose thermostat control via HomeKit Thermostat service
-// - Synchronise HVAC mode, target temperatures, humidity, and device status
-// - Manage optional fan, humidity sensor, battery, and humidifier/dehumidifier services
-// - Support linked remote temperature sensors and active sensor reporting
-// - Record thermostat activity and schedule state for Eve Home integration
-// - Optionally integrate external automation modules for climate control actions
-//
-// Services:
-// - Thermostat (primary service)
-// - Fanv2 (optional, when fan support is available)
-// - Battery (hidden, for battery-powered models)
-// - HumiditySensor (optional, when separately exposed)
-// - HumidifierDehumidifier (optional, when supported)
-//
-// Features:
-// - Heat, cool, auto/range, and off modes
-// - Dynamic mode validation based on thermostat capabilities
-// - Target temperature and threshold control with 0.5° increments
-// - Fan control with optional variable speed and duration-based runtime
-// - Humidifier and dehumidifier support when available
-// - Battery monitoring and filter replacement reporting
-// - Linked remote temperature sensor support
-// - Eve Home history and schedule payload integration
-// - Optional external module hooks for custom HVAC automation
-//
-// Notes:
-// - Translate protobuf data for supported devices
-// - Eco modes are normalised to standard HomeKit-compatible mode presentation
-// - Some advanced thermostat behaviour is exposed through Eve Home custom payloads
-// - External module support is intended for advanced custom integrations
-//
-// Data Translation:
-// - Raw thermostat data is mapped using THERMOSTAT_FIELD_MAP
-// - processRawData() builds device objects and applies configuration overrides
-// - Source-specific buckets and traits are normalised into the same HomeKit-facing model
+// THERMOSTAT_FIELD_MAP normalises source-specific modes, targets and linked sensor
+// state. Eco presentation uses HomeKit-compatible modes; sensor selection and its
+// readings must remain tied to the selected account and data source.
 //
 // Mark Hulskamp
 'use strict';
@@ -80,7 +46,7 @@ import {
 
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.11.26'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;

@@ -1,41 +1,13 @@
 // Nest Weather Station - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// Virtual HomeKit accessory representing weather data for a protobuf or HomeGraph structure.
-// Provides temperature, humidity, and optional environmental data using
-// location-based weather information from upstream APIs.
+// Virtual weather accessory for a discovered home with a usable temperature
+// reading. Exposes available environmental readings, configured elevation and
+// Eve history; refreshes weather through the selected source client.
 //
-// Responsibilities:
-// - Create a virtual weather accessory per structure with available weather data
-// - Expose temperature and humidity via HomeKit services
-// - Optionally expose air pressure and elevation (Eve Home support)
-// - Poll and refresh weather data at regular intervals
-// - Record environmental history for Eve Home integration
-//
-// Services:
-// - TemperatureSensor (primary service with Eve characteristics)
-// - HumiditySensor
-// - Battery (hidden, required for Eve Home support)
-// - EveAirPressureSensor (optional, when supported by HAP)
-//
-// Features:
-// - Periodic polling through the selected weather API
-// - Real-time HomeKit characteristic updates
-// - Eve Home custom characteristics (forecast, condition, wind, sunrise/sunset)
-// - Temperature normalisation and unit handling
-// - History recording for temperature and humidity trends
-//
-// Notes:
-// - This is a virtual device (not a physical Nest device)
-// - One weather accessory is created per structure/home
-// - Requires location and a current temperature reading
-// - Protobuf weather uses Nest REST; HomeGraph supplies current temperature and conditions
-//
-// Data Translation:
-// - Raw data is mapped using WEATHER_FIELD_MAP
-// - processRawData() builds virtual devices from structure-level data
-// - Protobuf and HomeGraph structures are used for accessory discovery and configuration
-// - Serial number is derived from structure ID for consistent deduplication
+// WEATHER_FIELD_MAP owns source-specific weather translation and synthetic serial
+// identity. Optional services and characteristics follow available data. Protobuf
+// forecasts come from Nest REST; HomeGraph supplies its reported weather fields.
 //
 // Mark Hulskamp
 'use strict';
@@ -50,7 +22,7 @@ import { DATA_SOURCE, DEVICE_TYPE, MAX_ELEVATION, MIN_ELEVATION, NESTLABS_MAC_PR
 
 export default class NestWeather extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.WEATHER;
-  static VERSION = '2026.11.29'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   batteryService = undefined;
   airPressureService = undefined;

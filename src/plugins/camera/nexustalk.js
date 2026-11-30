@@ -1,50 +1,20 @@
 // NexusTalk
 // Part of homebridge-nest-accfactory
 //
-// Protocol-specific StreamTransport for Nest legacy NexusTalk streams.
+// StreamTransport implementation for legacy Nest NexusTalk over TLS. Owns socket
+// authentication, protobuf framing, playback sessions, bounded control queues,
+// redirect/reconnect recovery and runtime credential/host changes.
 //
-// Manages bidirectional media transport over secure TLS connections using
-// Nest's proprietary protobuf-based NexusTalk protocol.
+// Emits complete timestamp-grouped H264 NALs and native AAC frames; talkback uses
+// Speex. Ordered TLS delivery does not require RTP jitter buffering. Source media
+// timestamps remain separate from Streamer output pacing.
 //
-// NexusTalk owns:
-// - TLS connection/session lifecycle
-// - Nexus authentication and authorisation
-// - Protobuf message framing and parsing
-// - Playback session control
-// - Complete H264 timestamp-group assembly
-// - Direct AAC audio frame emission
-// - Speex talkback/audio send handling
-// - Redirect, reconnect, stall, host-change, and backend-closure recovery
-// - Queued outbound control messages while socket/auth state is unavailable
-// - Transport-level runtime updates for auth, host, and device availability
-//
-// NexusTalk receives normalised transport options from the parent camera device
-// and emits complete media frames plus transport state transitions to the
-// configured media consumer. It does not own device raw-data processing,
-// buffering, output pacing, HomeKit live/record sessions, fallback frames,
-// or ffmpeg process handling.
-//
-// Features:
-// - TLS-encrypted Nexus backend connection management
-// - Shared protobuf schema/type caching via protobuf.js helper module
-// - Protobuf message serialization for proprietary NexusTalk protocol
-// - Multiplexed media and control messages over a single connection
-// - Buffered outbound control-message queue using RingBuffer
-// - Complete H264 timestamp-group assembly before media emission
-// - Direct AAC audio frame emission with Nexus-derived media timing
-// - Two-way audio/talkback support via Speex
-// - Buffered packet parsing with bounded memory protection
-//
-// Notes:
-// - Video is emitted as complete timestamp groups of raw H264 NAL buffers
-// - Audio is delivered as AAC frames and emitted directly
-// - NexusTalk media is delivered over ordered TLS, so playback packets are not RTP-jitter buffered
-// - Emitted timestamps are source media timeline values; Streamer owns output playout timing
-// - Protobuf schemas and message types are shared/cached globally to avoid repeated protobufjs parsing across multiple camera instances
+// Streamer owns media retention, HomeKit outputs, fallback video and FFmpeg wiring.
+// Shared protobuf schemas avoid reparsing types for each camera instance.
 //
 // Note: Based on foundational work from https://github.com/Brandawg93/homebridge-nest-cam
 //
-// Code version 2026.11.23
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

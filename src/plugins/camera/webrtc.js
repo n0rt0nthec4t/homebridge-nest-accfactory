@@ -1,56 +1,19 @@
 // WebRTC
 // Part of homebridge-nest-accfactory
 //
-// Implements WebRTC-based streaming for Google Nest cameras using Google Home
-// Foyer/gRPC signaling and control.
-// Handles peer connection setup, RTP media processing, talkback audio,
-// and integration with the Streamer pipeline for HomeKit live streaming
-// and recording.
+// StreamTransport implementation for Google Nest WebRTC streams. Owns its Werift
+// peer, Foyer signalling, ICE/DTLS-SRTP lifecycle, RTP frame assembly and recovery,
+// plus Opus talkback. Account Observe traffic has a separate transport.
 //
-// Responsibilities:
-// - Establish and manage RTCPeerConnection using the werift library
-// - Use Google Home Foyer gRPC transport for signaling and stream control
-// - Handle ICE negotiation and connection state lifecycle
-// - Receive and process RTP media streams (H264 video, Opus audio, RTX)
-// - Track RTP timing, sequence continuity, and stream health
-// - Reorder bounded RTP queues, releasing held audio at its deadline without owning output pacing
-// - Parse H264 RTP payloads including:
-//   - Single NAL units
-//   - STAP-A aggregation packets
-//   - FU-A fragmented NAL reassembly
-//   - RTX retransmission recovery
-// - Assemble each complete jitter group independently and retain raw NAL buffers
-// - Retain SPS/PPS so each complete frame keeps its matching decoder configuration
-// - Preserve ordered native Opus audio for downstream Streamer outputs
-// - Inject media into Streamer for live streaming and HKSV recording
-// - Support two-way audio (talkback) via outbound RTP/Opus pipeline
-// - Detect stream stalls and perform automatic reconnect handling
+// Emits complete H264 groups with matching SPS/PPS and compressed Opus frames.
+// Jitter queues and synchronous recovery work stay bounded. Streamer owns retained
+// media and output pacing; source timestamps are not delivery deadlines.
 //
-// Features:
-// - Secure media transport over DTLS-SRTP
-// - Google Home Foyer gRPC signaling and stream lifecycle control
-// - RTCP feedback support (PLI/NACK/FIR) for video recovery
-// - Codec negotiation (H264 video, Opus audio, RTX retransmissions)
-// - Source RTP clock mapping with paired RTCP sender-report synchronization
-// - Bounded synchronous jitter draining so bad media bursts cannot monopolise the Node.js event loop
-// - Stream health monitoring with recovery/suppression logic
-// - Startup timing and stream diagnostics logging
-// - Automatic handling of packet loss, corruption, and stalled playback
+// ICE connectivity does not establish media readiness: a decodable keyframe does.
+// Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
+// both reports exist, and synchronisation must never rewind either track.
 //
-// Notes:
-// - This transport owns its Google Home Foyer gRPC client and stream signalling
-// - GoogleProtobufAPI owns the separate account Observe/query/command transport
-// - ICE "connected" indicates transport readiness, not media availability
-// - Stream readiness is determined by successful video frame delivery
-//   (first decodable keyframe), not connection state
-// - Startup delays may occur due to upstream (Google) keyframe delivery behaviour
-// - Audio remains compressed until FFmpeg performs the HomeKit codec conversion
-// - Emitted timestamps preserve RTP intervals; paired sender reports establish the A/V relationship
-// - Arrival time is an estimate until both sender reports are available; synchronization never rewinds either track
-// - Streamer owns retention and delivery pacing; source timestamps are not playout deadlines
-// - Incomplete keyframes and pathological access units are dropped/recovered locally rather than blocking the plugin process
-//
-// Code version 2026.11.28
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

@@ -1,35 +1,11 @@
 // Nest Doorbell - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// HomeKit accessory implementation for Nest Doorbells.
-// Extends NestCamera to add doorbell-specific behaviour including
-// doorbell press handling and Quiet Time suppression.
+// Extends NestCamera with doorbell press handling, cooldowns and Quiet Time.
+// Streaming, snapshots, recording and motion remain owned by the camera base class.
 //
-// Responsibilities:
-// - Extend camera functionality with doorbell event handling
-// - Process doorbell press events and trigger HomeKit doorbell service
-// - Apply cooldown logic to prevent repeated doorbell triggers
-//
-// Inherits from NestCamera:
-// - Video streaming (WebRTC / NexusTalk with HKSV support)
-// - Motion detection and smart alerts
-// - Snapshot handling and recording (HKSV)
-// - Two-way audio (talkback)
-// - Event processing and history integration
-//
-// Services:
-// - DoorbellController (via NestCamera)
-//
-// Features:
-// - Doorbell press detection with cooldown protection
-// - Two-way audio support
-// - Full HomeKit Secure Video support
-// - Eve Home activity history integration
-//
-// Notes:
-// - Streaming and recording are handled entirely by NestCamera
-// - This module only adds doorbell-specific behaviour and services
-// - Quiet Time suppresses HomeKit rings independently of the physical indoor chime
+// Quiet Time suppresses HomeKit rings independently of the physical indoor chime;
+// expiry is checked on each press because it may not arrive as a state update.
 //
 // Mark Hulskamp
 'use strict';
@@ -42,7 +18,7 @@ import { DEVICE_TYPE, TIMERS } from '../consts.js';
 
 export default class NestDoorbell extends NestCamera {
   static TYPE = DEVICE_TYPE.DOORBELL;
-  static VERSION = '2026.11.27'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   // Internal data only for this class
   #doorbellCooldownActive = false; // Flag to track if doorbell cooldown is active

@@ -1,26 +1,21 @@
 // Google/Nest guided connection UI
 // Part of homebridge-nest-accfactory
 //
-// Guides Google/Nest sign-in, connection checks and account reconnection without device discovery.
+// startSetup() binds account connection/reconnection controls and returns open().
+// Input credentials are cleared when checking starts; cancellation ignores late
+// replies and reconnects reject changed targets. Credentials are staged only after
+// the user accepts the review.
 //
-// Entry points:
-// - startSetup() binds the connection controls and returns an open() action
+// The settings host owns the draft and final Save/Cancel actions. The UI server
+// owns network requests and temporary account sessions; setup starts no discovery.
 //
-// Responsibilities:
-// - Clear the sign-in fields from the input as soon as a request starts
-// - Ignore late replies after cancellation and reject stale reconnect targets
-// - Stage the account credentials only after the user accepts the review
-//
-// Ownership:
-// - The settings host owns the surrounding draft and final Save/Cancel actions
-// - The UI server owns network requests and temporary API clients
-//
-// Code version 2026.11.29
+// Code version 2026.11.30
 // Mark Hulskamp
 
 // Define our modules
 import { ACCOUNT_TYPE } from './constants.js';
-import { stageAccount, googleHomeCredentials } from './config.js';
+import { stageAccount } from './accounts.js';
+import { accountCredentials } from './credentials.js';
 
 export async function startSetup(homebridge, document) {
   // Define DOM access and wizard state. Pending credentials exist only during
@@ -158,16 +153,10 @@ export async function startSetup(homebridge, document) {
               cookie: element('account-cookie').value.trim(),
             }
           : { access_token: element('access-token').value.trim() };
-    if (usingSso === true) {
-      try {
-        credentials = googleHomeCredentials(credentials);
-      } catch {
-        status('Enter a valid refresh token and, if supplied, its device ID.', true);
-        return;
-      }
-    }
-    if (Object.values(credentials).some((value) => value === '')) {
-      status('Complete the sign-in fields.', true);
+    try {
+      credentials = accountCredentials(type, credentials);
+    } catch (error) {
+      status(error.message, true);
       return;
     }
 

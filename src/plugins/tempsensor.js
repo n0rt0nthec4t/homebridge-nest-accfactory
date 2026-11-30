@@ -1,38 +1,12 @@
 // Nest Temperature Sensor - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// HomeKit accessory implementation for Nest Temperature Sensor devices.
-// Provides temperature monitoring, battery status, online/offline detection,
-// and integration with thermostat remote sensing.
+// Maps thermostat-linked temperature sensors to HomeKit temperature, battery and
+// availability state, with Eve temperature history and active-sensor selection.
 //
-// Responsibilities:
-// - Expose current temperature via HomeKit TemperatureSensor service
-// - Synchronise sensor availability and active status with HomeKit
-// - Monitor battery level and low battery conditions
-// - Determine online/offline state based on last update timestamps
-// - Record temperature history for Eve Home integration
-//
-// Services:
-// - TemperatureSensor (primary service)
-// - Battery (hidden, linked to temperature service)
-//
-// Features:
-// - Real-time temperature updates with HomeKit synchronisation
-// - Active sensor indication when paired with thermostat (RCS support)
-// - Battery monitoring with low battery alerts
-// - Online/offline detection using timestamp-based validation (4-hour threshold)
-// - Eve Home history integration (5-minute interval recording)
-//
-// Notes:
-// - Translate protobuf and HomeGraph sensor data using the normal field map
-// - Physical serial numbers preserve accessory identity across resource updates
-// - Temperature values are normalised before HomeKit presentation
-//
-// Data Translation:
-// - Raw data is mapped using TEMPSENSOR_FIELD_MAP
-// - processRawData() builds device objects from thermostat-linked sensors
-// - Physical serial numbers keep sensor accessory identity independent of source
-// - Field mapping isolates upstream API differences from HomeKit representation
+// TEMPSENSOR_FIELD_MAP and discovery resolve explicit parent relationships within
+// the account/home. Physical serial numbers preserve accessory identity across
+// sources; source-specific timestamps or status determine availability.
 //
 // Mark Hulskamp
 'use strict';
@@ -47,7 +21,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.11.26'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;

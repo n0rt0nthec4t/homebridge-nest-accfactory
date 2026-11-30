@@ -1,25 +1,16 @@
 // AccountSession
 // Part of homebridge-nest-accfactory
 //
-// Authenticates one Nest, Google or Google Home account and maintains the credential
-// record shared by its API and camera clients.
+// Authenticates one Nest, Google or Google Home account against production or
+// field-test endpoints and maintains credentials shared by its API/camera clients.
+// Concurrent callers share one attempt; this session owns authentication deadlines,
+// refresh/backoff timers and shutdown cancellation. Terminal auth failures stop retries.
 //
-// Responsibilities:
-// - Select production or field-test endpoints and perform the account login flow
-// - Share one pending authentication attempt across concurrent API connects
-// - Maintain session tokens and camera authentication details
-// - Schedule token refresh and bounded retries, stopping on terminal auth failures
-// - Notify clients when authentication is replaced or invalidated
-// - Retire timers and late authentication replies on account shutdown
+// Accounts starts the primary API. Clients retire their own transports on session
+// events; credential refresh notifies cameras before ingestion resumes. This class
+// owns no resource cache or accessories, and retired replies cannot restore a session.
 //
-// Ownership:
-// - Accounts registers the account and starts its primary API client
-// - API clients retire their own subscriptions and transports on session events
-// - Successful refresh replaces active source transports
-// - Camera credential notification completes before clients resume ingestion
-// - This session does not own resource data, API transports or HomeKit accessories
-//
-// Code version 2026.11.29
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 
@@ -31,11 +22,13 @@ import { setTimeout, clearTimeout } from 'node:timers';
 import { URL } from 'node:url';
 import { fetchWrapper } from './fetchWrapper.js';
 import { ACCOUNT_TYPE, USER_AGENT } from './consts.js';
+import { accountCredentials } from './credentials.js';
 
 // Define constants
 const AUTH_RETRY_INITIAL = 15000;
 const AUTH_RETRY_MAX = 60000;
 const AUTH_REFRESH_FALLBACK = 3600;
+const AUTH_TIMEOUT = 15000;
 // Client context used when enrolling the experimental Google Home SSO credential.
 // Each session reuses its account-specific device ID for token renewal.
 const GOOGLE_HOME_SSO_CLIENT_ID = '498579633514-hhlrn8mcjv1427j0s19dgfoe5cqaba4l.apps.googleusercontent.com';
@@ -46,6 +39,7 @@ export default class AccountSession extends EventEmitter {
   #uuid = undefined;
   #active = true; // False permanently retires this session, including late login replies.
   #pending = undefined; // Shared login/refresh promise for the protobuf client and the auth scheduler.
+  #controller = undefined; // Cancels this session's in-flight authentication requests on shutdown.
   #log = undefined;
   #onAuthorised = undefined;
 
@@ -75,8 +69,7 @@ export default class AccountSession extends EventEmitter {
     // Google accepts a generated device ID with the stored SSO credential. Keep
     // it stable for this account's retries and renewals without changing config.
     if (account.type === ACCOUNT_TYPE.GOOGLE_HOME) {
-      this.#account.deviceId = typeof account.deviceId === 'string' ? account.deviceId.trim() : account.deviceId;
-      this.#account.deviceId ??= randomUUID();
+      this.#account.deviceId = account.deviceId === undefined ? randomUUID() : account.deviceId;
       this.#account.useHomeGraph = account.useHomeGraph === true;
     }
     this.#log = log;
@@ -90,23 +83,11 @@ export default class AccountSession extends EventEmitter {
   static async testConnection(account) {
     // Static so supplied credentials are checked in a fresh session, without reusing or changing a running session.
     // Validate credentials before testing; Google cookies must only be sent to its HTTPS account endpoint.
-    let fields =
-      account?.type === ACCOUNT_TYPE.GOOGLE
-        ? ['issueToken', 'cookie']
-        : account?.type === ACCOUNT_TYPE.NEST
-          ? ['access_token']
-          : account?.type === ACCOUNT_TYPE.GOOGLE_HOME
-            ? ['refreshToken']
-            : undefined;
-    if (fields === undefined || fields.some((field) => typeof account[field] !== 'string' || account[field].trim() === '')) {
+    let credentials;
+    try {
+      credentials = accountCredentials(account?.type, account);
+    } catch {
       return 'failed';
-    }
-    let credentials = Object.fromEntries(fields.map((field) => [field, account[field].trim()]));
-    if (account.type === ACCOUNT_TYPE.GOOGLE) {
-      let url = URL.parse(credentials.issueToken);
-      if (url?.origin !== 'https://accounts.google.com' || url.username !== '' || url.password !== '') {
-        return 'failed';
-      }
     }
 
     // Use an isolated, quiet session with a 15-second deadline for the complete authentication exchange.
@@ -114,10 +95,10 @@ export default class AccountSession extends EventEmitter {
       type: account.type,
       fieldTest: account.fieldTest === true,
       ...credentials,
-      ...(account.type === ACCOUNT_TYPE.GOOGLE_HOME ? { deviceId: account.deviceId, useHomeGraph: account.useHomeGraph === true } : {}),
+      ...(account.type === ACCOUNT_TYPE.GOOGLE_HOME ? { useHomeGraph: account.useHomeGraph === true } : {}),
     });
     let controller = new AbortController();
-    let timer = setTimeout(() => controller.abort(), 15000);
+    let timer = setTimeout(() => controller.abort(), AUTH_TIMEOUT);
     try {
       // Bypass connect()'s scheduler; the same login exchange runs without a logger or API clients.
       let authorised = await session.#authenticate(controller.signal);
@@ -146,7 +127,14 @@ export default class AccountSession extends EventEmitter {
       // the same promise instead of exchanging the account credentials again.
       clearTimeout(this.#account.timer);
       this.#account.timer = undefined;
-      this.#pending = this.#authenticate().finally(() => {
+      // One deadline covers every HTTP step, including response bodies. Callers
+      // share this controller with the pending attempt; shutdown aborts it too.
+      let controller = new AbortController();
+      let timer = setTimeout(() => controller.abort(), AUTH_TIMEOUT);
+      this.#controller = controller;
+      this.#pending = this.#authenticate(controller.signal).finally(() => {
+        clearTimeout(timer);
+        this.#controller = undefined;
         this.#pending = undefined;
 
         // API connect() calls share this scheduler, so standalone clients also
@@ -179,12 +167,17 @@ export default class AccountSession extends EventEmitter {
     }
 
     try {
+      Object.assign(account, accountCredentials(account.type, account));
       let session =
         account.type === ACCOUNT_TYPE.GOOGLE_HOME
           ? await this.#connectGoogleHome(account, signal)
           : account.type === ACCOUNT_TYPE.GOOGLE
             ? await this.#connectGoogle(account, signal)
             : await this.#connectNest(account, signal);
+
+      // A reply that arrives after cancellation must not install credentials,
+      // even if its request implementation completed despite the abort.
+      signal?.throwIfAborted();
 
       // Authentication can finish after shutdown; only its original account may adopt the session.
       if (this.#active === true) {
@@ -300,8 +293,11 @@ export default class AccountSession extends EventEmitter {
   async #connectGoogle(account, signal) {
     // Google login has three steps: browser credentials -> OAuth token -> Nest JWT
     // -> Nest session. The resulting session is used by protobuf and camera authentication.
+    // #authenticate validates the cookie destination through the shared rules.
+    // Reject redirects here so that validation also applies to the actual request.
     let tokenResponse = await fetchWrapper('get', account.issueToken, {
       signal,
+      redirect: 'error',
       headers: {
         Referer: 'https://accounts.google.com/',
         Cookie: account.cookie,
@@ -315,12 +311,9 @@ export default class AccountSession extends EventEmitter {
     let tokenData = await tokenResponse.json();
 
     if (typeof tokenData?.error === 'string') {
-      let error = new Error(
-        (tokenData?.detail ? String(tokenData.detail) : '') + (tokenData?.error ? ' (' + String(tokenData.error) + ')' : ''),
-      );
+      let error = new Error('Google OAuth request rejected');
       error.name = 'GoogleAuthError';
       error.code = tokenData.error;
-      error.statusText = tokenData.detail || 'OAuth error';
       throw error;
     }
 
@@ -390,10 +383,6 @@ export default class AccountSession extends EventEmitter {
   async #connectGoogleHome(account, signal, notifications = account.useHomeGraph === true) {
     // Enrollment is separate from runtime renewal. Exchange only this account's
     // stored SSO credential; never use Nest cookies or a proprietary runtime here.
-    if (/^[A-Fa-f0-9-]{36}$/.test(account.deviceId ?? '') !== true || /[\r\n]/.test(account.refreshToken) === true) {
-      throw Object.assign(new Error('Invalid Google Home enrollment credentials'), { code: 401 });
-    }
-
     let data;
     try {
       let response = await fetchWrapper(
@@ -494,6 +483,7 @@ export default class AccountSession extends EventEmitter {
       new URL('/api/v1/login.login_nest', 'https://webapi.' + account.cameraAPIHost).href,
       {
         signal,
+        redirect: 'error',
         withCredentials: true,
         headers: {
           Referer: 'https://' + account.referer,
@@ -510,7 +500,7 @@ export default class AccountSession extends EventEmitter {
     let loginData = await loginResponse.json();
 
     if ((loginData?.items?.[0]?.session_token?.trim?.() ?? '') === '') {
-      let error = new Error(loginData?.status_description || 'Error');
+      let error = new Error('Nest camera login rejected');
       error.name = 'NestAuthError';
       error.code = loginData.status;
       throw error;
@@ -535,6 +525,7 @@ export default class AccountSession extends EventEmitter {
     // endpoint for the access token and service URLs used by runtime APIs.
     let response = await fetchWrapper('get', new URL('/session', 'https://' + account.restAPIHost).href, {
       signal,
+      redirect: 'error',
       headers: {
         Referer: 'https://' + account.referer,
         Origin: 'https://' + account.referer,
@@ -628,13 +619,31 @@ export default class AccountSession extends EventEmitter {
     // Treat anything other than explicit false as retryable.
     let retryState = account.allowRetry === false ? 'will not retry' : 'will retry';
 
-    // Debug log keeps exact failure detail available without making normal logs noisy.
+    // HTTP helpers include URLs in errors, and backend descriptions may contain
+    // credentials. Retain only bounded HTTP status or known retry diagnostics.
+    let diagnostic =
+      Number.isInteger(statusCode) === true && statusCode >= 100 && statusCode <= 599
+        ? statusCode
+        : [
+            'ERR_INVALID_URL',
+            'USER_LOGGED_OUT',
+            'ECONNRESET',
+            'ECONNREFUSED',
+            'ENOTFOUND',
+            'EAI_AGAIN',
+            'UND_ERR_CONNECT_TIMEOUT',
+            'UND_ERR_HEADERS_TIMEOUT',
+            'ETIMEDOUT',
+            'ABORT_ERR',
+          ].includes(statusCode) === true
+            ? statusCode
+            : 'unavailable';
     this.#log?.debug?.(
-      'Failed to connect using %s credentials for account "%s" %s: Error was "%s"',
+      'Failed to connect using %s credentials for account "%s" %s: status=%s',
       accountLabel,
       account.name,
       retryState,
-      typeof error?.message === 'string' ? error.message : String(error),
+      diagnostic,
     );
 
     this.#log?.error?.(
@@ -649,6 +658,7 @@ export default class AccountSession extends EventEmitter {
   // clients so an in-flight login cannot restore credentials during their cleanup.
   disconnect() {
     this.#active = false;
+    this.#controller?.abort();
     let account = this.#account;
     clearTimeout(account.timer);
     account.timer = undefined;

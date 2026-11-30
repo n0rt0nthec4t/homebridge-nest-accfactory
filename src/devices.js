@@ -1,32 +1,15 @@
 // Device Module Loader
 // Part of homebridge-nest-accfactory
 //
-// Loads and registers device support modules used by the platform.
-// Discovers HomeKitDevice-based device classes, collects any additional
-// exported helpers (such as processRawData), and builds a device registry
-// for use by the main system module.
+// Loads HomeKitDevice subclasses from the device directory and builds the
+// registry consumed by System. Classes must supply static TYPE and VERSION;
+// additional named exports, including processRawData(), stay with each entry.
+// Mapping results are keyed by serial and contain { full, data }. Optional
+// relatedResources names the additional targets that accessory may address;
+// System restricts those relationships to the selected account and data source.
+// getDeviceHKCategory() maps supported device types to HomeKit categories.
 //
-// Responsibilities:
-// - Discover device support modules from the device directory
-// - Load HomeKitDevice subclasses dynamically
-// - Validate required module metadata (TYPE and VERSION)
-// - Register optional helper exports alongside each device class
-// - Provide HomeKit accessory category mapping for supported device types
-//
-// Features:
-// - Dynamic module loading from the plugin devices directory
-// - Automatic registration of HomeKitDevice subclasses
-// - Support for additional exported helpers such as processRawData()
-// - Version logging for loaded device modules
-// - HomeKit category resolution via getDeviceHKCategory()
-//
-// Notes:
-// - Device modules must export a class extending HomeKitDevice
-// - Device classes must provide static TYPE and VERSION properties
-// - Additional named exports are attached to the module entry when present
-// - Used by the main system module to create and manage device instances
-//
-// Code version 2026.11.23
+// Code version 2026.11.30
 // Mark Hulskamp
 'use strict';
 

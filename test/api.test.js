@@ -214,7 +214,13 @@ test('Google Observe favours ACCEPTED patches and removes resources through the 
   assert.ok(callerCache.DEVICE_OLD, 'The caller cache is independent of API-owned resources');
   assert.equal(flow.api.resources.has('DEVICE_OLD'), false);
   assert.deepEqual(flow.api.resources.get('DEVICE_NEW').value.fixture, { enabled: true });
-  assert.deepEqual(flow.changed[0].changes[0], { resourceId: 'DEVICE_OLD', remove: true, notify: true });
+  assert.deepEqual(flow.changed[0].changes[0], {
+    resourceId: 'DEVICE_OLD',
+    kind: 'DEVICE',
+    mappingId: 'DEVICE_OLD',
+    remove: true,
+    notify: true,
+  });
   assert.deepEqual(flow.changed[0].changes[1].value.fixture, { enabled: true });
   assert.deepEqual([...flow.changed[0].changes[1].fields], ['fixture']);
 });
@@ -238,9 +244,9 @@ test('google retirement during awaited ingestion cannot mutate a replacement sub
   callback = flow.observations[0][4]({
     traitStates: [
       {
-        traitId: { resourceId: 'STRUCTURE_HOME', traitLabel: 'structure_location' },
+        traitId: { resourceId: 'STRUCTURE_HOME', traitLabel: 'fixture' },
         stateTypes: ['ACCEPTED'],
-        patch: { values: { postalCode: { value: '2000' }, countryCode: { value: 'AU' } } },
+        patch: { values: { enabled: true } },
       },
     ],
   });
@@ -363,23 +369,55 @@ for (let key of ['camera_snapshot', 'camera_events']) {
   }
 }
 
-test('Google publishes structure location without fetching or adding REST weather', async (context) => {
+test('Google enriches structure location in its own cache before publishing notification metadata', async (context) => {
   let flow = setup(context);
   let location = { postalCode: { value: '2000' }, countryCode: { value: 'AU' } };
   await flow.api.connect();
-  await flow.observations[0][4]({
+  let callback = flow.observations[0][4]({
     traitStates: [
       {
         traitId: { resourceId: 'STRUCTURE_HOME', traitLabel: 'structure_location' },
         stateTypes: ['ACCEPTED'],
         patch: { values: location },
       },
+      {
+        traitId: { resourceId: 'DEVICE_CAMERA', traitLabel: 'upload_live_image' },
+        stateTypes: ['ACCEPTED'],
+        patch: { values: { liveImageUrl: 'https://fixture.invalid/image' } },
+      },
     ],
   });
-  assert.deepEqual(flow.changed[0].changes[0].value, { structure_location: location });
-  assert.deepEqual([...flow.changed[0].changes[0].fields], ['structure_location']);
-  assert.equal(flow.requests.length, 0);
+  assert.equal(flow.changed.length, 0);
+  assert.deepEqual(flow.api.resources.get('STRUCTURE_HOME').value.structure_location, location);
   assert.equal(flow.api.resources.get('STRUCTURE_HOME').value.weather, undefined);
+  assert.equal(flow.requests.length, 1);
+  assert.equal(
+    flow.api.resources.get('DEVICE_CAMERA').value.upload_live_image.liveImageUrl,
+    'https://fixture.invalid/image',
+    'source image state is available while the forecast is pending',
+  );
+  flow.pending.at(-1).resolve({
+    json: async () => ({
+      now: {
+        current_temperature: 21,
+        current_humidity: 50,
+        conditions: 'Sunny',
+        wind_direction: 'N',
+        current_wind: 2,
+        sunrise: 100,
+        sunset: 200,
+      },
+      forecast: { daily: [{ conditions: 'Fine' }] },
+    }),
+  });
+  await callback;
+  let change = flow.changed[0].changes[0];
+  assert.deepEqual(change.value.structure_location, location);
+  assert.equal(change.value.weather.current_temperature, 21);
+  assert.deepEqual([...change.fields], ['structure_location', 'weather']);
+  assert.equal(change.kind, 'STRUCTURE');
+  assert.equal(change.mappingId, 'STRUCTURE_HOME');
+  assert.deepEqual(flow.api.resources.get('STRUCTURE_HOME').value.weather, change.value.weather);
 });
 
 test('google client connects, stores data, reads values and sends settings without System or notification callbacks', async (context) => {

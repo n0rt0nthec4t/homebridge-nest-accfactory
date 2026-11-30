@@ -1,39 +1,12 @@
 // Nest Protect - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// HomeKit accessory implementation for Nest Protect devices.
-// Provides smoke and carbon monoxide detection, battery monitoring,
-// alarm state handling, and activity tracking using protobuf and HomeGraph APIs.
+// Maps Nest Protect alarms, battery and availability to HomeKit smoke and carbon
+// monoxide services, with Eve event history and a read-only replacement date.
 //
-// Responsibilities:
-// - Expose smoke and carbon monoxide detection via HomeKit services
-// - Synchronise alarm states with HomeKit (smoke, CO, test events)
-// - Monitor battery status and low battery conditions
-// - Report device status (online/offline, fault conditions)
-// - Record event history for Eve Home integration
-// - Expose the reported replacement date as a read-only, locally formatted string
-//
-// Services:
-// - SmokeSensor
-// - CarbonMonoxideSensor
-// - Battery (hidden, for battery level and low battery alerts)
-//
-// Features:
-// - Real-time smoke and CO alarm state synchronisation
-// - Support for alarm test events
-// - Battery monitoring with low battery alerts
-// - Device online/offline state tracking
-// - Eve Home history integration
-//
-// Notes:
-// - Supports protobuf and HomeGraph data through the shared field map
-// - Alarm states are normalised before presentation to HomeKit
-// - HomeKit does not differentiate alarm sources beyond service type
-//
-// Data Translation:
-// - Raw API data is mapped using PROTECT_FIELD_MAP
-// - processRawData() builds device objects and applies configuration overrides
-// - Field mapping isolates upstream API differences from HomeKit representation
+// PROTECT_FIELD_MAP normalises source-specific alarm/test states and applies
+// configuration. HomeKit presentation follows the alarm service type; replacement
+// dates are formatted locally from the reported timestamp.
 //
 // Mark Hulskamp
 'use strict';
@@ -60,7 +33,7 @@ function hasSafetySummaryFailure(raw, failureType) {
 
 export default class NestProtect extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.PROTECT;
-  static VERSION = '2026.11.26'; // Code version
+  static VERSION = '2026.11.30'; // Code version
 
   batteryService = undefined;
   smokeService = undefined;
