@@ -77,8 +77,8 @@ test(
   },
 );
 
-for (let [sourceFps, fps] of [[30, 15], [15, 24]]) {
-  test('3:4 HKSV recording fits a 720p frame at ' + fps + ' fps',
+for (let [width, height, sourceFps, fps] of [[96, 128, 30, 15], [96, 128, 15, 24], [128, 96, 30, 24], [96, 96, 30, 15]]) {
+  test(width + 'x' + height + ' HKSV recording fits a 720p frame at ' + fps + ' fps',
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false }, (context) => {
       let manager = new FFmpeg(binary);
       let args;
@@ -86,11 +86,11 @@ for (let [sourceFps, fps] of [[30, 15], [15, 24]]) {
         args = settings.args;
       });
       manager.startRecording({
-        id: 'portrait', input: { url: 'rtsp://127.0.0.1/fixture' }, includeAudio: false,
+        id: 'doorbell', input: { url: 'rtsp://127.0.0.1/fixture' }, includeAudio: false,
         video: { profile: 'main', level: '3.1', width: 1280, height: 720, fps, convertFrameRate: true, iFrameInterval: 4000, bitRate: 700 },
       });
       let encoded = spawnSync(binary, [
-        '-v', 'error', '-f', 'lavfi', '-i', 'color=white:size=96x128:rate=' + sourceFps + ':duration=1',
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=white:size=' + width + 'x' + height + ':rate=' + sourceFps + ':duration=1',
         ...args.slice(args.indexOf('-i') + 2),
       ], { timeout: 10000 });
       assert.equal(encoded.status, 0, encoded.stderr?.toString());
@@ -104,9 +104,10 @@ for (let [sourceFps, fps] of [[30, 15], [15, 24]]) {
       for (let [index, pts] of timestamps.entries()) {
         assert.ok(Math.abs(pts - index / fps) < 0.001);
       }
-      // In the downscaled frame the 3:4 picture spans the middle 54 of 128 pixels.
+      // Check both edges of the active picture after downscaling to 128×72.
       let row = decoded.stdout.subarray(36 * 128, 37 * 128);
-      assert.ok(row[35] < 24 && row[39] > 220 && row[88] > 220 && row[92] < 24);
+      let left = (128 - (72 * width) / height) / 2;
+      assert.ok(row[left - 2] < 24 && row[left + 2] > 220 && row[127 - left - 2] > 220 && row[127 - left + 2] < 24);
     });
 }
 

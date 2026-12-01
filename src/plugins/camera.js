@@ -58,6 +58,7 @@ const TRANSPORTS = {
 };
 
 const PREBUFFER_LENGTH = 4000;
+const HKSV_720P_FRAME_RATES = [24, 15];
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
@@ -726,7 +727,8 @@ export default class NestCamera extends HomeKitDevice {
           width: config.resolution[0],
           height: config.resolution[1],
           fps: config.resolution[2],
-          convertFrameRate: this.deviceData.aspect_ratio === 3 / 4 && config.resolution[0] === 1280 && config.resolution[1] === 720,
+          convertFrameRate:
+            config.resolution[0] === 1280 && config.resolution[1] === 720 && HKSV_720P_FRAME_RATES.includes(config.resolution[2]),
           iFrameInterval: config.parameters.iFrameInterval,
           bitRate: config.parameters.bitRate,
         },
@@ -1074,11 +1076,11 @@ export default class NestCamera extends HomeKitDevice {
         return width > 0 && width <= 2560 ? [[width, height, 30]] : [];
       });
       recordingResolutions = sizes.filter(([width, height]) => width <= 1920 && height <= 1080);
-      if (aspectRatio === 3 / 4) {
-        // Home hubs can select a conventional 720p recording with the portrait picture letterboxed.
-        recordingResolutions.push([1280, 720, 24], [1280, 720, 15]);
-      }
       if (recordingResolutions.length > 0) {
+        // Offer a conventional Home hub recording mode alongside the native sizes.
+        if (this.deviceData.type === DEVICE_TYPE.DOORBELL || aspectRatio === 3 / 4) {
+          recordingResolutions.push(...HKSV_720P_FRAME_RATES.map((fps) => [1280, 720, fps]));
+        }
         // Home's 3:4 live tiers use specific dimensions.
         let liveSizes =
           aspectRatio === 3 / 4

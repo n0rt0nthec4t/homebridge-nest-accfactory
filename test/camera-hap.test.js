@@ -329,18 +329,30 @@ test('camera motion watermark survives source changes between epoch seconds and 
   assert.equal(motion.value, true, 'returning to seconds must still accept a newer episode');
 });
 
-test('a person-only doorbell event raises HomeKit motion once for the episode', async (context) => {
-  let { device } = await setup(context, 'doorbell');
-  let motion = device.motionService.getCharacteristic(C.MotionDetected);
-  let event = { start_time: 1700000000000, end_time: 1700000001000, types: ['person'] };
-  await device.update({ events: [{ ...event, types: ['person-talking'] }] });
-  assert.equal(motion.value, false);
-  await device.update({ events: [event] });
-  assert.equal(motion.value, true);
-  await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
-  await device.update({ events: [{ ...event, types: ['person', 'motion'] }] });
-  assert.equal(motion.value, false);
-});
+for (let [model, ratio] of [
+  ['Doorbell (1st gen, wired)', 4 / 3],
+  ['Doorbell (2nd gen, battery)', 3 / 4],
+  ['Doorbell (2nd gen, wired)', 3 / 4],
+  ['Doorbell (3rd gen, wired)', 1],
+  ['Unrecognised doorbell', undefined],
+]) {
+  test(model + ' offers 720p recording and raises HomeKit motion once per person episode', async (context) => {
+    let { device } = await setup(context, 'doorbell', { model, aspect_ratio: ratio });
+    let resolutions = device.generateControllerOptions().recording.options.video.resolutions;
+    for (let fps of [24, 15]) {
+      assert.equal(resolutions.filter(([w, h, rate]) => w === 1280 && h === 720 && rate === fps).length, 1);
+    }
+    let motion = device.motionService.getCharacteristic(C.MotionDetected);
+    let event = { start_time: 1700000000000, end_time: 1700000001000, types: ['person'] };
+    await device.update({ events: [{ ...event, types: ['person-talking'] }] });
+    assert.equal(motion.value, false);
+    await device.update({ events: [event] });
+    assert.equal(motion.value, true);
+    await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+    await device.update({ events: [{ ...event, types: ['person', 'motion'] }] });
+    assert.equal(motion.value, false);
+  });
+}
 
 test('motion events, cooldown and shutdown retain the same HomeKit service', async (context) => {
   let flow = await setup(context);

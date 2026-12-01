@@ -395,6 +395,8 @@ test('3:4 cameras use Home portrait live modes regardless of model', (context) =
 for (let [aspectRatio, resolution, expectedFps] of [
   [3 / 4, [1280, 720, 24], ['fps=24']],
   [3 / 4, [1280, 720, 15], ['fps=15']],
+  [4 / 3, [1280, 720, 24], ['fps=24']],
+  [1, [1280, 720, 15], ['fps=15']],
   [3 / 4, [810, 1080, 30], []],
   [16 / 9, [1280, 720, 30], []],
 ]) {
