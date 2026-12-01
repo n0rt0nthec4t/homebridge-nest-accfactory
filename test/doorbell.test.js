@@ -218,3 +218,51 @@ test('retired physical chime fields do not participate in discovery', () => {
   let result = buildMappedObject(map, createMappingContext({}, 'device', { googlehome: { value: {} } }), new Set(['quietTime.endTime']));
   assert.equal(result.hasRequired, true);
 });
+
+test('zero cooldown delivers out-of-order presses once across overlapping history reads', (t) => {
+  let device = setup(t, { doorbellCooldown: 0 });
+  let press = (id, start_time) => ({ id, start_time, types: ['doorbell'] });
+  let update = (...events) => device.onUpdate({ ...device.deviceData, events });
+  let time = 1795640000000;
+  let newer = press('new', time + 5000);
+  let older = press('old', time);
+  update(newer, older);
+  update(newer, older);
+  update(press('later arrival', time + 2000), press('new', time + 5000));
+  update(press(undefined, time / 1000));
+  // The upstream history ID can be reused minutes later for a fresh physical press.
+  let later = press('old', time + 780000);
+  update(later);
+  update({ ...later, id: 'revised', end_time: later.start_time + 20000 });
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 4);
+  assert.equal(device.addTimer.mock.callCount(), 0);
+  device.onUpdate({ ...device.deviceData, quiet_time_ends: Date.now() / 1000 + 60, events: [press('quiet', time + 785000)] });
+  update(press('quiet', time + 785000));
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 4);
+});
+
+test('zero cooldown discards expired and evicted press starts without replay', (t) => {
+  let device = setup(t, { doorbellCooldown: 0 });
+  let start = 1795640000000;
+  let update = (time) => device.onUpdate({ ...device.deviceData, events: [{ start_time: time, types: ['doorbell'] }] });
+  for (let i = 0; i < 130; i++) {
+    update(start + i * 10);
+  }
+  update(start);
+  update(start + 10);
+  update(start - 60000);
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 130);
+});
+
+test('disabling an active cooldown immediately delivers fresh presses and consumes suppressed history', (t) => {
+  let device = setup(t);
+  let start = 1795640000000;
+  let update = (time) => device.onUpdate({ ...device.deviceData, events: [{ start_time: time, types: ['doorbell'] }] });
+  update(start);
+  update(start + 1000);
+  device.deviceData.doorbellCooldown = 0;
+  update(start + 1000);
+  update(start + 2000);
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 2);
+  assert.equal(device.addTimer.mock.callCount(), 1);
+});

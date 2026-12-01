@@ -10,8 +10,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- Offer 1280×720 at 24 and 15 fps for HomeKit Secure Video on 3:4 cameras. The recording keeps the full portrait picture with padding at the sides.
+- Offer 1280×720 at 24 and 15 fps for HomeKit Secure Video on Nest doorbells and other cameras reporting a 3:4 aspect ratio. Recordings retain the full picture.
 - Trigger the existing HomeKit motion sensor when Nest reports a person without a separate motion event.
+- Deliver distinct doorbell presses once when the configured cooldown is zero, including presses returned out of order or with a reused track ID.
 
 ## [1.0.0-beta.9] - 2026-12-01
 

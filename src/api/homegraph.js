@@ -16,7 +16,7 @@
 // System handles accessory delivery separately. poll:false disables polling;
 // discoveryOnly:true also omits push registration and weather enrichment.
 //
-// Code version 2026.11.30
+// Code version 2026.12.02
 // Mark Hulskamp
 
 // Define node.js modules
@@ -1583,8 +1583,10 @@ export default class HomeGraphAPI {
               .filter((type) => type !== undefined && type !== 'unspecified'),
           ),
         ];
-        if (types.length > 0 && (events.get(track.trackId)?.end_time ?? -1) <= end) {
-          events.set(track.trackId, {
+        // A track ID can be reused for separate presses. Revisions keep the same start.
+        let episode = JSON.stringify([track.trackId, types.includes('doorbell') === true ? start : null]);
+        if (types.length > 0 && (events.get(episode)?.end_time ?? -1) <= end) {
+          events.set(episode, {
             id: track.trackId,
             playback_time: start,
             start_time: start,

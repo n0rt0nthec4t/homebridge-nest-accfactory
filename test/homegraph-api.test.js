@@ -2382,6 +2382,27 @@ test('camera event GET uses one camera-scoped timeline RPC and returns the proto
   assert.equal(flow.eventCalls().length, 4);
 });
 
+test('timeline preserves separate doorbell presses with a reused track ID and merges revisions of the same press', async (context) => {
+  let flow = await cameraEventSetup(context);
+  let press = (start, end) =>
+    flow.track('shared', { eventTypes: ['EVENT_TYPE_DOORBELL'], startTime: flow.time(start), endTime: flow.time(end) });
+  flow.timelines.bell.periods = [flow.period([press(-2000, -1000), press(-5000, -5000)]), flow.period([press(-5000, -3000)], 'noVideo')];
+  let events = await flow.client.get('bell', 'camera_events');
+  assert.deepEqual(
+    events.map(({ start_time, end_time }) => [start_time - flow.now, end_time - flow.now]),
+    [[-2000, -1000], [-5000, -3000]],
+  );
+});
+
+test('non-doorbell track revisions still coalesce by ID when their start moves', async (context) => {
+  let flow = await cameraEventSetup(context);
+  let motion = (start, end) =>
+    flow.track('shared', { eventTypes: ['EVENT_TYPE_MOTION'], startTime: flow.time(start), endTime: flow.time(end) });
+  flow.timelines.camera.periods = [flow.period([motion(-5000, -3000), motion(-6000, -1000)])];
+  let events = await flow.client.get('camera', 'camera_events');
+  assert.deepEqual(events.map((event) => event.end_time), [flow.now - 1000]);
+});
+
 test('same-camera timeline reads coalesce while an RPC is pending', async (context) => {
   let flow = await cameraEventSetup(context);
   let transport = flow.transports[0];

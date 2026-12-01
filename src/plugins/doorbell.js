@@ -16,12 +16,18 @@ import NestCamera, { processRawData as processCameraRawData } from './camera.js'
 // Define constants
 import { DEVICE_TYPE, TIMERS } from '../consts.js';
 
+// HomeGraph reads the previous minute. Bound replay tracking even if a source floods that window.
+const PRESS_HISTORY_MS = 60000;
+const MAX_RECENT_PRESSES = 128;
+
 export default class NestDoorbell extends NestCamera {
   static TYPE = DEVICE_TYPE.DOORBELL;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.02'; // Code version
 
   // Internal data only for this class
   #doorbellCooldownActive = false; // Flag to track if doorbell cooldown is active
+  #recentPressTimes = new Set();
+  #retiredThrough = 0;
   #lastDoorbellTime = 0; // Latest observed press, including suppressed presses.
 
   // Class functions
@@ -52,24 +58,43 @@ export default class NestDoorbell extends NestCamera {
       // History can repeat or extend an event after cooldown. Its start identifies
       // the press; consume suppressed presses too so they cannot ring later.
       let eventTime = event.start_time;
-      if (Number.isFinite(eventTime) !== true) {
+      if (Number.isFinite(eventTime) !== true || eventTime <= 0) {
         continue;
       }
       eventTime = eventTime < 1e12 ? eventTime * 1000 : eventTime;
-      if (eventTime <= this.#lastDoorbellTime) {
-        continue;
+      let cooldownDisabled = this.deviceData.doorbellCooldown === 0;
+      if (cooldownDisabled === true) {
+        // Polls overlap and arrive newest first. An unseen, slightly older press can still be new to HomeKit.
+        if (
+          eventTime <= this.#retiredThrough ||
+          eventTime < this.#lastDoorbellTime - PRESS_HISTORY_MS ||
+          this.#recentPressTimes.has(eventTime)
+        ) {
+          continue;
+        }
+        this.#recentPressTimes.add(eventTime);
+        if (this.#recentPressTimes.size > MAX_RECENT_PRESSES) {
+          this.#retiredThrough = Math.min(...this.#recentPressTimes);
+          this.#recentPressTimes.delete(this.#retiredThrough);
+        }
+      } else {
+        if (eventTime <= this.#lastDoorbellTime) {
+          continue;
+        }
+        this.#retiredThrough = eventTime;
+        this.#recentPressTimes.clear();
       }
-      this.#lastDoorbellTime = eventTime;
+      this.#lastDoorbellTime = Math.max(this.#lastDoorbellTime, eventTime);
 
       // Handle doorbell event, should always be handled first
-      if (this.#doorbellCooldownActive === false) {
-        // Cooldown for doorbell button being pressed (filters out constant pressing for time period)
-        // Start the cooldown timer only when event occurs
-        this.addTimer(TIMERS.DOORBELL_COOLDOWN.name, {
-          delay: this.deviceData.doorbellCooldown * 1000,
-          reset: true,
-        });
-        this.#doorbellCooldownActive = true;
+      if (cooldownDisabled === true || this.#doorbellCooldownActive === false) {
+        if (cooldownDisabled === false) {
+          this.addTimer(TIMERS.DOORBELL_COOLDOWN.name, {
+            delay: this.deviceData.doorbellCooldown * 1000,
+            reset: true,
+          });
+          this.#doorbellCooldownActive = true;
+        }
 
         if (quietTimeActive === true) {
           // Quiet Time suppresses HomeKit rings as well as upstream visitor announcements.
