@@ -8,6 +8,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Offer 1280×720 at 24 and 15 fps for HomeKit Secure Video on 3:4 cameras. The recording keeps the full portrait picture with padding at the sides.
+- Trigger the existing HomeKit motion sensor when Nest reports a person without a separate motion event.
+
 ## [1.0.0-beta.9] - 2026-12-01
 
 ### Changed

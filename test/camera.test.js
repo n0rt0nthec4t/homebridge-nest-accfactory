@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.11.30
+// Code version 2026.12.02
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -384,11 +384,39 @@ test('3:4 cameras use Home portrait live modes regardless of model', (context) =
     [270, 360, 30],
     [180, 240, 30],
     [136, 180, 30],
+    [1280, 720, 24],
+    [1280, 720, 15],
   ]);
   assert.deepEqual(options.recording.options.video.parameters.profiles, [hap.H264Profile.BASELINE, hap.H264Profile.MAIN]);
   assert.ok(options.streamingOptions.video.codec.levels.includes(hap.H264Level.LEVEL4_0));
   assert.doesNotThrow(() => new hap.CameraController(options));
 });
+
+for (let [aspectRatio, resolution, expectedFps] of [
+  [3 / 4, [1280, 720, 24], ['fps=24']],
+  [3 / 4, [1280, 720, 15], ['fps=15']],
+  [3 / 4, [810, 1080, 30], []],
+  [16 / 9, [1280, 720, 30], []],
+]) {
+  test('recording filter for aspect ratio ' + aspectRatio + ' and resolution ' + resolution.join('x'), async (context) => {
+    let { camera, processes } = setup(context);
+    camera.deviceData.aspect_ratio = aspectRatio;
+    camera.updateRecordingConfiguration({
+      videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution },
+    });
+    let recording = camera.handleRecordingStreamRequest('recording');
+    let pending = recording.next();
+    await setImmediate();
+    try {
+      let args = processes[0].args;
+      let filters = args[args.indexOf('-filter:v') + 1].split(',');
+      assert.deepEqual(filters.filter((filter) => filter.startsWith('fps=')), expectedFps);
+    } finally {
+      await camera.closeRecordingStream('recording', 0);
+      await pending;
+    }
+  });
+}
 
 test('late completion after requested stop cannot tear down a replacement live session', async (t) => {
   let { camera, handles, processes, prepare, start } = setup(t);

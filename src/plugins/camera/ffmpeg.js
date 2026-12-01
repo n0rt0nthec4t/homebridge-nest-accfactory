@@ -15,7 +15,7 @@
 // after exit; requested stop may discard an incomplete tail. Camera owns the HKSV
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.11.30
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -354,11 +354,12 @@ export default class FFmpeg extends EventEmitter {
       ...(encoding.codec === 'h264_v4l2m2m' ? ['-num_capture_buffers', '32'] : []),
       '-filter:v',
       // Keep negotiated dimensions across source changes without stretching the picture.
-      'scale=w=' + video.width + ':h=' + video.height +
+      (video.convertFrameRate === true ? 'fps=' + video.fps + ',' : '') +
+        'scale=w=' + video.width + ':h=' + video.height +
         ':flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
         'pad=' + video.width + ':' + video.height + ':(ow-iw)/2:(oh-ih)/2,setsar=1,' +
         encoding.filter,
-      // Preserve source cadence and timestamp precision. A frame-count GOP alone
+      // Preserve the filter output timestamps. A frame-count GOP alone
       // cannot bound fragment duration when the camera's frame rate changes.
       '-fps_mode',
       'passthrough',

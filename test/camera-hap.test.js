@@ -329,6 +329,19 @@ test('camera motion watermark survives source changes between epoch seconds and 
   assert.equal(motion.value, true, 'returning to seconds must still accept a newer episode');
 });
 
+test('a person-only doorbell event raises HomeKit motion once for the episode', async (context) => {
+  let { device } = await setup(context, 'doorbell');
+  let motion = device.motionService.getCharacteristic(C.MotionDetected);
+  let event = { start_time: 1700000000000, end_time: 1700000001000, types: ['person'] };
+  await device.update({ events: [{ ...event, types: ['person-talking'] }] });
+  assert.equal(motion.value, false);
+  await device.update({ events: [event] });
+  assert.equal(motion.value, true);
+  await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+  await device.update({ events: [{ ...event, types: ['person', 'motion'] }] });
+  assert.equal(motion.value, false);
+});
+
 test('motion events, cooldown and shutdown retain the same HomeKit service', async (context) => {
   let flow = await setup(context);
   let device = flow.device;

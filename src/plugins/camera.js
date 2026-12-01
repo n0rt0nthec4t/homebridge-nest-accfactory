@@ -61,7 +61,7 @@ const PREBUFFER_LENGTH = 4000;
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.02'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -474,9 +474,8 @@ export default class NestCamera extends HomeKitDevice {
         // We're configured to handle camera events
         // https://github.com/Supereg/secure-video-specification?tab=readme-ov-file#33-homekitcameraactive
 
-        // Handle motion event
-        // We will use this to trigger the starting of the HKSV recording if the camera is active
-        if (event.types.includes('motion') === true) {
+        // Nest can report a person without a separate motion label for the same episode.
+        if (event.types.includes('motion') === true || event.types.includes('person') === true) {
           // The start identifies an episode; its end can advance when Google
           // revises retained history. Extend active motion, but never rearm an
           // expired episode solely because its reported end changed.
@@ -727,6 +726,7 @@ export default class NestCamera extends HomeKitDevice {
           width: config.resolution[0],
           height: config.resolution[1],
           fps: config.resolution[2],
+          convertFrameRate: this.deviceData.aspect_ratio === 3 / 4 && config.resolution[0] === 1280 && config.resolution[1] === 720,
           iFrameInterval: config.parameters.iFrameInterval,
           bitRate: config.parameters.bitRate,
         },
@@ -1074,8 +1074,12 @@ export default class NestCamera extends HomeKitDevice {
         return width > 0 && width <= 2560 ? [[width, height, 30]] : [];
       });
       recordingResolutions = sizes.filter(([width, height]) => width <= 1920 && height <= 1080);
+      if (aspectRatio === 3 / 4) {
+        // Home hubs can select a conventional 720p recording with the portrait picture letterboxed.
+        recordingResolutions.push([1280, 720, 24], [1280, 720, 15]);
+      }
       if (recordingResolutions.length > 0) {
-        // Home's 3:4 live tiers use specific dimensions. Recording keeps the generated ladder.
+        // Home's 3:4 live tiers use specific dimensions.
         let liveSizes =
           aspectRatio === 3 / 4
             ? [
