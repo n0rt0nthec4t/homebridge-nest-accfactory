@@ -1594,6 +1594,9 @@ test('retained IDRs bootstrap with their own configuration and update it at the 
 
 test('one receiver failure retires its FFmpeg process without stopping concurrent live or recording outputs', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  // Verify receiver isolation independently of host scheduling consuming the
+  // monotonic work budget while the playback clock advances synchronously.
+  context.mock.method(performance, 'now', () => 0);
   let { streamer, transport } = setup(context);
   let closed = [];
   let failed = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
