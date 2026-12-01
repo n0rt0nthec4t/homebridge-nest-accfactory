@@ -1220,12 +1220,14 @@ function aacFrames(markers = false, markerTime = 4) {
   return packets;
 }
 
-for (let sourceAudio of ['opus', 'aac']) {
+for (let [sourceAudio, videoDelay] of [['opus', 0], ['opus', 800], ['aac', 0]]) {
   test(
-    'HomeKit live AAC-ELD uses 480-sample RTP blocks and managed talkback from ' + sourceAudio + ' input',
+    'HomeKit live AAC-ELD uses 480-sample RTP blocks and managed talkback from ' +
+      sourceAudio + ' input, video offset ' + videoDelay + ' ms',
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false, timeout: 15000 },
     async (context) => {
       let timestamps = [];
+      let videoTimestamps = new Set();
       let talkback = new PassThrough();
       let talkbackBytes = 0;
       talkback.on('data', (data) => {
@@ -1243,6 +1245,11 @@ for (let sourceAudio of ['opus', 'aac']) {
 
       // SRTP leaves the RTP header readable. Inspect actual wire timestamps
       // without retaining payloads or needing HomeKit's decryption machinery.
+      videoSink.on('message', (packet) => {
+        if (packet.length >= 12 && packet[0] >> 6 === 2 && (packet[1] & 0x7f) === 99) {
+          videoTimestamps.add(packet.readUInt32BE(4));
+        }
+      });
       audioSink.on('message', (packet) => {
         if (packet.length >= 12 && packet[0] >> 6 === 2 && (packet[1] & 0x7f) === 110) {
           // Loop the encrypted audio back as a synthetic HomeKit microphone.
@@ -1305,7 +1312,7 @@ for (let sourceAudio of ['opus', 'aac']) {
       }
       assert.equal(output.blocked('video'), false, 'FFmpeg never completed PLAY');
 
-      let events = video.map((data, index) => ({ type: 'video', data, timestamp: index * 75 }));
+      let events = video.map((data, index) => ({ type: 'video', data, timestamp: videoDelay + index * 75 }));
       for (let index = 0; index < (encodedAAC?.length ?? 300); index++) {
         events.push({
           type: 'audio',
@@ -1332,6 +1339,7 @@ for (let sourceAudio of ['opus', 'aac']) {
       let result = await finished;
       await delay(50);
       assert.equal(result.code, 0, handle.diagnosticLines.join('\n'));
+      assert.ok(videoTimestamps.size > 1, 'Live output must send successive video frames');
       assert.equal(timestamps.length > 100, true, 'Too few live audio packets to verify the clock');
       let intervals = new Set(timestamps.slice(1).map((timestamp, index) => (timestamp - timestamps[index]) >>> 0));
       assert.deepEqual([...intervals], [480]);

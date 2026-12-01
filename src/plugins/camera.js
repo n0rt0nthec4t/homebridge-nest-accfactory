@@ -74,6 +74,7 @@ export default class NestCamera extends HomeKitDevice {
   #liveSessions = new Map(); // Track active HomeKit live stream sessions (ports, crypto, talkback routing)
   #recordingSessions = new Map(); // Exact recording owners from RTP preparation through FFmpeg completion
   #recordingConfig = {}; // HomeKit Secure Video recording configuration
+  #snapshotRead = undefined; // Only outstanding previews for the same camera share a read.
   #cameraImages = {}; // Snapshot resource images
   #motionCooldownActive = false; // Flag to track if motion cooldown is active
   #lastMotionEvent = { start: 0, end: 0 }; // Stable episode start and latest continuation; survives cooldown and empty polls.
@@ -306,6 +307,7 @@ export default class NestCamera extends HomeKitDevice {
   }
 
   async onRemove() {
+    this.#snapshotRead = undefined;
     // Clean up our camera object since this device is being removed
     // Stop all streamer logic (buffering, output, etc)
     await this.streamer?.stopEverything?.();
@@ -540,6 +542,7 @@ export default class NestCamera extends HomeKitDevice {
   }
 
   async onShutdown() {
+    this.#snapshotRead = undefined;
     // Clear any motion
     if (this.motionService !== undefined) {
       this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
@@ -802,12 +805,31 @@ export default class NestCamera extends HomeKitDevice {
     let imageBuffer = undefined;
 
     if (this.deviceData.migrating !== true && this.deviceData.streaming_enabled === true && this.deviceData.online === true) {
-      // Request a snapshot image from upstream.
-      // The selected account API owns snapshot refresh and fallback handling.
-      let response = await this.get({ uuid: this.deviceData.nest_google_device_uuid, camera_snapshot: true });
-
-      if (Buffer.isBuffer(response?.camera_snapshot) === true && response.camera_snapshot.length > 0) {
-        imageBuffer = response.camera_snapshot;
+      let uuid = this.deviceData.nest_google_device_uuid;
+      let read = this.#snapshotRead;
+      try {
+        if (read === undefined || read.uuid !== uuid) {
+          read = { uuid };
+          read.promise = Promise.resolve(this.get({ uuid, camera_snapshot: true }))
+            .then((response) => this.#snapshotRead === read ? response?.camera_snapshot : undefined)
+            .finally(() => {
+              if (this.#snapshotRead === read) {
+                this.#snapshotRead = undefined;
+              }
+            });
+          this.#snapshotRead = read;
+        }
+        let image = await read.promise;
+        if (
+          this.deviceData.nest_google_device_uuid === uuid &&
+          this.deviceData.online === true && this.deviceData.streaming_enabled === true && this.deviceData.migrating !== true &&
+          Buffer.isBuffer(image) === true && image.length > 0
+        ) {
+          imageBuffer = image;
+        }
+      } catch (error) {
+        callback(error);
+        return;
       }
     }
 

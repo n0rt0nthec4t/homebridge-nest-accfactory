@@ -628,6 +628,26 @@ for (let mode of ['success', 'sync failure', 'async failure']) {
     assert.equal(plis.length, count, 'accepted IDR stops startup requests');
   });
 }
+test('viewers sharing a ready WebRTC session reuse rate-limited keyframe feedback', async (context) => {
+  let flow = await videoFlow(context);
+  let transceiver = flow.peers[0].transceivers.find((entry) => entry.kind === 'video');
+  let pli = context.mock.fn();
+  transceiver.receiver = { sendRtcpPLI: pli };
+  flow.transport.requestKeyframe();
+  assert.equal(pli.mock.callCount(), 0);
+  flow.keyframe();
+  await setImmediate();
+  assert.equal(flow.transport.ready, true);
+  context.mock.timers.tick(1500);
+  pli.mock.resetCalls();
+  flow.transport.requestKeyframe();
+  flow.transport.requestKeyframe();
+  assert.deepEqual(pli.mock.calls.map((call) => call.arguments), [[10]]);
+  context.mock.timers.tick(1500);
+  flow.transport.requestKeyframe();
+  assert.equal(pli.mock.callCount(), 2);
+});
+
 test('WebRTC drops an oversized keyframe and recovers on the next normal IDR', async (context) => {
   let flow = await videoFlow(context);
   flow.keyframe();

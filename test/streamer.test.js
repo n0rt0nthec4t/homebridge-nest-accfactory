@@ -2236,3 +2236,15 @@ for (let failure of ['exception', 'closed']) {
     assert.equal(streamer.hasActiveStreams(), false);
   });
 }
+
+test('a new live output requests a keyframe from the shared ready source', async (context) => {
+  let { streamer, transport } = setup(context);
+  transport.requestKeyframe = context.mock.fn();
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'recording' });
+  assert.equal(transport.requestKeyframe.mock.callCount(), 0);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer' });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer' });
+  assert.equal(transport.requestKeyframe.mock.callCount(), 1);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'another viewer' });
+  assert.equal(transport.requestKeyframe.mock.callCount(), 2);
+});

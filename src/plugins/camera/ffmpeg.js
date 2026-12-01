@@ -202,8 +202,10 @@ export default class FFmpeg extends EventEmitter {
     onCommand,
   }) {
     let encoding = this.getH264EncoderOptions(hardware);
+    // Opus is described in the RTSP session. Limit analysis to 200 ms when forwarding the source H264.
+    let passthroughInputArguments = sourceAudio === 'opus' ? ['-analyzeduration', '200000'] : [];
     let args = [
-      ...this.#mediaInput(input, sourceAudio, transcode === true ? encoding : { inputArguments: [] }),
+      ...this.#mediaInput(input, sourceAudio, transcode === true ? encoding.inputArguments : passthroughInputArguments),
       '-map',
       '0:v:0',
       ...(transcode === true
@@ -346,7 +348,7 @@ export default class FFmpeg extends EventEmitter {
   startRecording({ id, input, video, includeAudio = true, sourceAudio, hardware = false, onStderr, onCommand }) {
     let encoding = this.getH264EncoderOptions(hardware);
     let args = [
-      ...this.#mediaInput(input, sourceAudio, encoding),
+      ...this.#mediaInput(input, sourceAudio, encoding.inputArguments),
       '-map',
       '0:v:0',
       ...this.#videoArguments(video, encoding),
@@ -762,14 +764,13 @@ export default class FFmpeg extends EventEmitter {
     return this.#shutdown.promise;
   }
 
-  #mediaInput(input, audioCodec, encoding) {
+  #mediaInput(input, audioCodec, inputArguments) {
     // Keep the common RTP clock. AAC needs duration recovery for parser startup;
     // other encoded audio avoids video-rate inference while the input is probed.
-    // Keep default probing so live video can reach its first keyframe before analysis ends.
     return [
       '-hide_banner',
       '-nostats',
-      ...encoding.inputArguments,
+      ...inputArguments,
       '-copyts',
       '-fflags',
       audioCodec === 'aac' ? '+discardcorrupt+genpts' : '+discardcorrupt+genpts+nofillin',

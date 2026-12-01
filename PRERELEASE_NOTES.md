@@ -10,6 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Shorten live video startup for H.264 passthrough with Opus input. A viewer joining an active WebRTC session requests a fresh keyframe, and simultaneous previews share one snapshot request.
 - Offer 1280×720 at 24 and 15 fps for HomeKit Secure Video on Nest doorbells and other cameras reporting a 3:4 aspect ratio. Recordings retain the full picture.
 - Trigger the existing HomeKit motion sensor when Nest reports a person without a separate motion event.
 - Deliver distinct doorbell presses once when the configured cooldown is zero, including presses returned out of order or with a reused track ID.
