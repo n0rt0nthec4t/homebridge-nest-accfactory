@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.11.30
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -87,7 +87,6 @@ export const PROTOBUF_RESOURCES = {
   ],
   CAMERA: [
     'google.resource.SpencerResource',
-    'google.resource.VenusResource',
     'google.resource.UsticaResource',
     'google.resource.LinosaResource',
     'google.resource.RhodesResource',
@@ -135,7 +134,7 @@ export const DEVICE_CATEGORY_MAP = {
   [DEVICE_TYPE.DOORBELL]: 18,
 };
 
-export const FFMPEG_VERSION = '7.1';
+export const FFMPEG_VERSION = '8.0';
 
 export const ACCOUNT_TYPE = {
   NEST: 'nest',

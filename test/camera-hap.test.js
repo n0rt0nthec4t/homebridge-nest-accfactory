@@ -10,7 +10,8 @@ import { setImmediate } from 'node:timers/promises';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
 import HomeKitHistory from '../src/HomeKitHistory/HomeKitHistory.js';
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
-import { TIMERS } from '../src/consts.js';
+import { DATA_SOURCE, DEVICE_TYPE, TIMERS } from '../src/consts.js';
+import { processConfig } from '../src/config.js';
 import { importSource } from './helpers/import-source.js';
 
 let C = hap.Characteristic;
@@ -30,7 +31,8 @@ let source = (await readFile(location, 'utf8')).replace(
   /from '(\.\/camera\/(?:webrtc|nexustalk)\.js)'/g,
   () => 'from ' + JSON.stringify(transport),
 );
-let classes = { camera: (await importSource(location, source)).default };
+let cameraModule = await importSource(location, source);
+let classes = { camera: cameraModule.default };
 for (let name of ['doorbell', 'floodlight']) {
   classes[name] = (await importSource(new URL('../src/plugins/' + name + '.js', import.meta.url))).default;
 }
@@ -95,6 +97,67 @@ async function setup(context, name = 'camera', data = {}, prepareAccessory = und
   }
   return { device, writes };
 }
+
+for (let typeName of ['nest.resource.NestHelloResource', 'google.resource.GreenQuartzResource', 'google.resource.VenusResource']) {
+  for (let chime of [undefined, {}, { chimeEnabled: false }, { chimeType: 'MECHANICAL', chimeEnabled: false }]) {
+    test(typeName + ' retains doorbell discovery, controller and rings with chime=' + JSON.stringify(chime), async (context) => {
+      let raw = {
+        DEVICE_DOORBELL: {
+          source: DATA_SOURCE.PROTOBUF,
+          value: {
+            device_info: { typeName, pairerId: { resourceId: 'STRUCTURE_HOME' } },
+            device_identity: { serialNumber: 'HELLO', softwareVersion: '1.0.0' },
+            label: { label: 'Front Door' },
+            streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], directHost: { value: 'camera.invalid' } },
+            doorbell_indoor_chime_settings: chime,
+            liveness: { status: 'LIVENESS_DEVICE_STATUS_ONLINE' },
+            microphone_settings: {},
+            speaker_volume: {},
+            observation_trigger_capabilities: {},
+            recording_toggle: { currentCameraState: 'CAMERA_ON' },
+          },
+        },
+        STRUCTURE_HOME: { value: {} },
+      };
+      // Dedicated doorbell identity must not depend on optional readiness or chime traits.
+      for (let ready of [undefined, true]) {
+        raw.DEVICE_DOORBELL.value.configuration_done = { deviceReady: ready };
+        assert.equal(cameraModule.identifyDevice(raw, 'DEVICE_DOORBELL', DEVICE_TYPE.DOORBELL)?.type, DEVICE_TYPE.DOORBELL);
+        assert.equal(cameraModule.identifyDevice(raw, 'DEVICE_DOORBELL', DEVICE_TYPE.CAMERA), undefined);
+        let mapped = cameraModule.processRawData(undefined, raw, processConfig({}, {}, {}), DEVICE_TYPE.DOORBELL).HELLO;
+        assert.equal(mapped?.full, true);
+        assert.equal(mapped.data.type, DEVICE_TYPE.DOORBELL);
+        assert.equal(mapped.data.serialNumber, 'HELLO');
+        assert.deepEqual(cameraModule.processRawData(undefined, raw, processConfig({}, {}, {}), DEVICE_TYPE.CAMERA), {});
+      }
+      let mapped = cameraModule.processRawData(undefined, raw, processConfig({}, {}, {}), DEVICE_TYPE.DOORBELL).HELLO.data;
+      let { device } = await setup(context, 'doorbell', {
+        ...mapped,
+        ffmpeg: { valid: true, binary: 'fixture', hwaccel: false, transcode: false },
+      });
+      assert.equal(device.controller instanceof hap.DoorbellController, true);
+      assert.notEqual(device.controller.recordingManagement, undefined);
+      let presses = [];
+      device.controller.doorbellService.getCharacteristic(C.ProgrammableSwitchEvent).on('change', (event) => presses.push(event.newValue));
+      await device.update({ events: [{ types: ['doorbell'], start_time: Date.now() }] });
+      assert.deepEqual(presses, [C.ProgrammableSwitchEvent.SINGLE_PRESS]);
+    });
+  }
+}
+test('ordinary cameras retain camera classification without chime traits', () => {
+  let raw = {
+    DEVICE_CAMERA: {
+      source: DATA_SOURCE.PROTOBUF,
+      value: {
+        device_info: { typeName: 'google.resource.SpencerResource' },
+        device_identity: { serialNumber: 'SPENCER' },
+      },
+    },
+  };
+  assert.equal(cameraModule.identifyDevice(raw, 'DEVICE_CAMERA').type, DEVICE_TYPE.CAMERA);
+  raw.DEVICE_CAMERA.value.configuration_done = { deviceReady: true };
+  assert.equal(cameraModule.identifyDevice(raw, 'DEVICE_CAMERA').type, DEVICE_TYPE.CAMERA);
+});
 for (let name of ['camera', 'doorbell', 'floodlight']) {
   test(name + ' creates real HKSV services and reflects upstream software-off and recovery', async (context) => {
     let flow = await setup(context, name);

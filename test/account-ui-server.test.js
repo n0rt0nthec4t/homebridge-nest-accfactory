@@ -572,6 +572,7 @@ test('scoped refresh results keep input indexes, source preference and a three-s
     reply.accounts.map((account) => account.status),
     ['failed', 'success', 'success', 'success', 'failed'],
   );
+  assert.equal(reply.accounts[1].verification, 'success');
   assert.equal(reply.accounts[1].devices[0].name, 'First');
   assert.equal(reply.accounts[2].priority, 1);
   assert.equal(maximum, 3);

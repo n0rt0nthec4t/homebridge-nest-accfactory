@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.11.19
+// Code version 2026.12.02
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -249,6 +249,35 @@ function createMockFFmpeg(t) {
   });
   return { ffmpeg, children, spawn };
 }
+
+test('shorter input analysis applies only to live H264 passthrough with Opus source audio', (context) => {
+  let { ffmpeg } = createMockFFmpeg(context);
+  let start = context.mock.method(ffmpeg, 'start', () => ({}));
+  let settings = {
+    id: 'probe',
+    input: { url: 'rtsp://127.0.0.1/fixture' },
+    ports: {},
+    video: { width: 1280, height: 720, fps: 30, payloadType: 99, mtu: 1378 },
+    target: { address: '127.0.0.1', videoPort: 12346, videoSRTP: Buffer.alloc(30) },
+  };
+  for (let [sourceAudio, transcode, shortened] of [
+    ['opus', false, true],
+    ['opus', true, false],
+    ['aac', false, false],
+    [undefined, false, false],
+  ]) {
+    ffmpeg.startLive({ ...settings, sourceAudio, transcode });
+    let args = start.mock.calls.at(-1).arguments[0].args;
+    let index = args.indexOf('-analyzeduration');
+    assert.equal(index >= 0, shortened);
+    if (shortened === true) {
+      assert.ok(index < args.indexOf('-i'));
+      assert.equal(args[index + 1], '200000');
+    }
+  }
+  ffmpeg.startRecording({ ...settings, sourceAudio: 'opus' });
+  assert.equal(start.mock.calls.at(-1).arguments[0].args.includes('-analyzeduration'), false);
+});
 
 test('HomeKit AAC-ELD block length applies only to live AAC-ELD encoding', (t) => {
   let { ffmpeg } = createMockFFmpeg(t);

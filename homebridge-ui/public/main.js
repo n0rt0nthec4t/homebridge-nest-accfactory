@@ -9,7 +9,7 @@
 // The settings host owns the draft and final Save/Cancel actions. The UI server
 // owns network requests and temporary account sessions; setup starts no discovery.
 //
-// Code version 2026.11.30
+// Code version 2026.12.01
 // Mark Hulskamp
 
 // Define our modules
@@ -29,6 +29,7 @@ export async function startSetup(homebridge, document) {
   let busy = false;
   let allowedTypes = [];
   let suggestedName;
+  let typeButtons = [];
 
   const status = (message, failed = false, successful = false) => {
     // All callers provide fixed messages; backend exception bodies are not shown.
@@ -93,6 +94,8 @@ export async function startSetup(homebridge, document) {
       allowedTypes = selected !== undefined ? [type] : [ACCOUNT_TYPE.GOOGLE_HOME, ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST];
       const selector = element('account-type');
       selector.replaceChildren();
+      element('account-type-tiles').replaceChildren();
+      typeButtons = [];
       for (const value of allowedTypes) {
         const option = document.createElement('option');
         option.value = value;
@@ -102,6 +105,28 @@ export async function startSetup(homebridge, document) {
           nest: 'Add Nest account',
         }[value];
         selector.append(option);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'account-type-tile';
+        button.value = value;
+        button.ariaPressed = String(value === type);
+        const icon = document.createElement('img');
+        icon.src = 'icons/provider-' + value + '.png';
+        icon.className = 'provider-icon-' + value;
+        icon.alt = '';
+        const label = document.createElement('span');
+        label.textContent = { googlehome: 'Google Home', google: 'Google (Nest)', nest: 'Nest' }[value];
+        button.append(icon);
+        button.append(label);
+        button.addEventListener('click', () => {
+          if (selector.disabled === true || selector.value === value) {
+            return;
+          }
+          selector.value = value;
+          changeType();
+        });
+        typeButtons.push(button);
+        element('account-type-tiles').append(button);
       }
       element('account-type').value = type;
       element('account-type').disabled = allowedTypes.length === 1;
@@ -120,11 +145,15 @@ export async function startSetup(homebridge, document) {
     }
   };
 
-  element('account-type').addEventListener('change', () => {
+  // Both the visible tiles and the internal selector share credential invalidation.
+  const changeType = () => {
     generation++;
     reset();
     if (allowedTypes.includes(element('account-type').value) !== true) {
       element('account-type').value = allowedTypes[0];
+    }
+    for (const button of typeButtons) {
+      button.ariaPressed = String(button.value === element('account-type').value);
     }
     const nextName = { googlehome: 'Google Home', google: 'Google', nest: 'Nest' }[element('account-type').value];
     if (element('account-name').value === suggestedName) {
@@ -136,7 +165,8 @@ export async function startSetup(homebridge, document) {
     element('google-home-fields').hidden = element('account-type').value !== ACCOUNT_TYPE.GOOGLE_HOME;
     element('homegraph-option').hidden = element('account-type').value !== ACCOUNT_TYPE.GOOGLE_HOME;
     element('use-homegraph').checked = false;
-  });
+  };
+  element('account-type').addEventListener('change', changeType);
 
   element('open-connection').addEventListener('click', (event) => {
     // The action belongs to the disclosure heading without activating its toggle.

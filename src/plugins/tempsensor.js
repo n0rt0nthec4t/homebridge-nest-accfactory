@@ -22,7 +22,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.01'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -486,35 +486,68 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 // Runtime uses the serial even if the display name has not arrived yet.
 // Parent selection and active-sensor state remain in processRawData.
 export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.TEMPSENSOR) {
+  if (deviceType !== DEVICE_TYPE.TEMPSENSOR || typeof objectKey !== 'string' || objectKey.startsWith('DEVICE_') !== true) {
+    return;
+  }
   let raw = rawData?.[objectKey];
+  // The thermostat supplies the protobuf sensor's operational home context.
+  // Resolve that same explicit association for identity-only discovery, without
+  // requiring configuration_done or temperature samples to have arrived.
+  let parents =
+    raw?.source === DATA_SOURCE.PROTOBUF
+      ? Object.values(rawData).filter((parent) => {
+          let sensors = parent?.value?.remote_comfort_sensing_settings?.associatedRcsSensors;
+          return (
+            parent?.source === raw.source &&
+            parent?.connection === raw.connection &&
+            PROTOBUF_RESOURCES.THERMOSTAT.includes(parent?.value?.device_info?.typeName) === true &&
+            Array.isArray(sensors) === true &&
+            sensors.some((sensor) => sensor?.deviceId?.resourceId === objectKey) === true
+          );
+        })
+      : [];
   if (
-    deviceType !== DEVICE_TYPE.TEMPSENSOR ||
-    typeof objectKey !== 'string' ||
-    objectKey.startsWith('DEVICE_') !== true ||
-    (raw?.source === DATA_SOURCE.PROTOBUF
+    raw?.source === DATA_SOURCE.PROTOBUF
       ? (PROTOBUF_RESOURCES.KRYPTONITE.includes(raw?.value?.device_info?.typeName) === true ||
-          (typeof raw?.value?.device_identity?.serialNumber === 'string' &&
-            Object.values(rawData).some(
-              (parent) =>
-                parent?.source === raw.source &&
-                parent?.connection === raw.connection &&
-                PROTOBUF_RESOURCES.THERMOSTAT.includes(parent?.value?.device_info?.typeName) === true &&
-                parent.value.remote_comfort_sensing_settings?.associatedRcsSensors?.some(
-                  (sensor) => sensor?.deviceId?.resourceId === objectKey,
-                ) === true,
-            ) === true)) !== true
+          (typeof raw?.value?.device_identity?.serialNumber === 'string' && parents.length > 0)) !== true
       : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
         (raw?.value?.googleHome?.type === 'action.devices.types.SENSOR' &&
           raw.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
-          raw.value.googleHome.hardware?.model === 'Nest Temperature Sensor') !== true)
+          raw.value.googleHome.hardware?.model === 'Nest Temperature Sensor') !== true
   ) {
     return;
   }
   let source = raw.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google';
   // Resolve the same home relationship used by runtime mapping, within this
   // account/source view. Discovery needs its name for inherited exclusions.
-  let homeUUID =
-    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+  let homeUUID;
+  if (raw.source === DATA_SOURCE.PROTOBUF) {
+    let homes = new Set(
+      parents
+        .map((parent) => parent.value.device_info?.pairerId?.resourceId)
+        .filter((id) => typeof id === 'string' && id.startsWith('STRUCTURE_') === true),
+    );
+    if (homes.size === 1) {
+      let home = homes.values().next().value;
+      if (rawData[home]?.source === raw.source && rawData[home]?.connection === raw.connection) {
+        homeUUID = home;
+      }
+    } else if (homes.size === 0) {
+      // A known Kryptonite sensor may arrive before its thermostat relationship.
+      // Its own explicit structure pairer can already resolve the home name.
+      let pairer = raw.value.device_info?.pairerId?.resourceId;
+      if (
+        typeof pairer === 'string' &&
+        pairer.startsWith('STRUCTURE_') === true &&
+        rawData[pairer]?.source === raw.source &&
+        rawData[pairer]?.connection === raw.connection
+      ) {
+        homeUUID = pairer;
+      }
+    }
+  } else if (typeof raw.value.structureId === 'string') {
+    homeUUID = getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE');
+  }
   let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeUUID });
   return buildDeviceIdentity(TEMPSENSOR_FIELD_MAP, context, deviceType);
 }

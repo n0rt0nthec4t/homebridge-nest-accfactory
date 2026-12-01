@@ -268,24 +268,18 @@ test('temperature sensor identity also accepts an explicit thermostat associatio
   assert.equal(module.identifyDevice(raw, 'DEVICE_SENSOR'), undefined);
 });
 
-test('camera family waits for missing type evidence rather than publishing an ambiguous identity', () => {
+test('floodlight family waits for missing type evidence rather than publishing an ambiguous identity', () => {
   const module = modules.get(DEVICE_TYPE.CAMERA);
   const raw = {
     DEVICE_CAMERA: {
       source: DATA_SOURCE.PROTOBUF,
       value: {
-        device_info: { typeName: 'google.resource.VenusResource' },
+        device_info: { typeName: 'google.resource.NeonQuartzResource' },
         device_identity: { serialNumber: 'CAMERA' },
         label: { label: 'Camera' },
       },
     },
   };
-  assert.equal(module.identifyDevice(raw, 'DEVICE_CAMERA').serialNumber, 'CAMERA');
-  assert.equal(module.identifyDevice(raw, 'DEVICE_CAMERA', DEVICE_TYPE.CAMERA), undefined);
-  assert.deepEqual(discoverDevices(raw, new Map([[DEVICE_TYPE.CAMERA, module]])), []);
-  raw.DEVICE_CAMERA.value.configuration_done = { deviceReady: true };
-  assert.equal(module.identifyDevice(raw, 'DEVICE_CAMERA').type, DEVICE_TYPE.CAMERA);
-  raw.DEVICE_CAMERA.value.device_info.typeName = 'google.resource.NeonQuartzResource';
   assert.equal(module.identifyDevice(raw, 'DEVICE_CAMERA').serialNumber, 'CAMERA');
   assert.equal(module.identifyDevice(raw, 'DEVICE_CAMERA', DEVICE_TYPE.CAMERA), undefined);
   assert.deepEqual(discoverDevices(raw, new Map([[DEVICE_TYPE.CAMERA, module]])), []);
@@ -398,4 +392,130 @@ test('one home provides distinct Weather and Home/Away discovery entries through
     entries.every((entry) => entry.name === 'Home'),
     true,
   );
+});
+
+function protobufSensorHomeFixture() {
+  return {
+    STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, connection: 'account', value: {}, home: { name: 'Lawson' } },
+    DEVICE_PARENT: {
+      source: DATA_SOURCE.PROTOBUF,
+      connection: 'account',
+      value: {
+        device_info: { typeName: 'nest.resource.NestLearningThermostat3Resource', pairerId: { resourceId: 'STRUCTURE_HOME' } },
+        remote_comfort_sensing_settings: { associatedRcsSensors: [{ deviceId: { resourceId: 'DEVICE_SENSOR' } }] },
+      },
+    },
+    DEVICE_SENSOR: {
+      source: DATA_SOURCE.PROTOBUF,
+      connection: 'account',
+      value: {
+        device_info: { typeName: 'nest.resource.NestKryptoniteResource' },
+        device_identity: { serialNumber: 'sensor' },
+        label: { label: 'Bedroom' },
+      },
+    },
+  };
+}
+
+for (const relation of ['thermostat', 'direct', 'untyped', 'parent-pairer-missing']) {
+  test('protobuf sensor discovery resolves its home before operational traits: ' + relation, () => {
+    const raw = protobufSensorHomeFixture();
+    if (relation === 'direct') {
+      delete raw.DEVICE_PARENT;
+    }
+    if (relation === 'untyped') {
+      delete raw.DEVICE_SENSOR.value.device_info.typeName;
+    }
+    if (relation === 'parent-pairer-missing') {
+      delete raw.DEVICE_PARENT.value.device_info.pairerId;
+    }
+    if (relation === 'direct' || relation === 'parent-pairer-missing') {
+      raw.DEVICE_SENSOR.value.device_info.pairerId = { resourceId: 'STRUCTURE_HOME' };
+    }
+    const before = structuredClone(raw);
+    const registry = new Map([[DEVICE_TYPE.TEMPSENSOR, modules.get(DEVICE_TYPE.TEMPSENSOR)]]);
+    assert.deepEqual(discoverDevices(raw, registry), [
+      { serialNumber: 'SENSOR', name: 'Bedroom', type: DEVICE_TYPE.TEMPSENSOR, homeName: 'Lawson' },
+    ]);
+    assert.deepEqual(raw, before);
+    assert.equal(raw.DEVICE_PARENT?.value.configuration_done, undefined);
+    assert.equal(raw.DEVICE_SENSOR.value.current_temperature, undefined);
+  });
+}
+
+for (const foreign of [
+  'parent-account',
+  'parent-source',
+  'home-account',
+  'home-source',
+  'direct-home-account',
+  'direct-home-source',
+  'ambiguous-home',
+  'unresolved-second-home',
+  'malformed-association',
+]) {
+  test('protobuf sensor discovery never guesses a foreign or ambiguous home: ' + foreign, () => {
+    const raw = protobufSensorHomeFixture();
+    if (foreign.startsWith('direct-') === true) {
+      delete raw.DEVICE_PARENT;
+      raw.DEVICE_SENSOR.value.device_info.pairerId = { resourceId: 'STRUCTURE_HOME' };
+      if (foreign === 'direct-home-account') {
+        raw.STRUCTURE_HOME.connection = 'foreign';
+      } else {
+        raw.STRUCTURE_HOME.source = DATA_SOURCE.HOMEGRAPH;
+      }
+    }
+    if (foreign === 'malformed-association') {
+      raw.DEVICE_PARENT.value.remote_comfort_sensing_settings.associatedRcsSensors = {};
+    }
+    if (foreign === 'parent-account') {
+      raw.DEVICE_PARENT.connection = 'foreign';
+    }
+    if (foreign === 'parent-source') {
+      raw.DEVICE_PARENT.source = DATA_SOURCE.HOMEGRAPH;
+    }
+    if (foreign === 'home-account') {
+      raw.STRUCTURE_HOME.connection = 'foreign';
+    }
+    if (foreign === 'home-source') {
+      raw.STRUCTURE_HOME.source = DATA_SOURCE.HOMEGRAPH;
+    }
+    if (foreign === 'ambiguous-home' || foreign === 'unresolved-second-home') {
+      raw.DEVICE_OTHER_PARENT = structuredClone(raw.DEVICE_PARENT);
+      raw.DEVICE_OTHER_PARENT.value.device_info.pairerId.resourceId = 'STRUCTURE_OTHER';
+      raw.DEVICE_SENSOR.value.device_info.pairerId = { resourceId: 'STRUCTURE_HOME' };
+      if (foreign === 'ambiguous-home') {
+        raw.STRUCTURE_OTHER = { ...structuredClone(raw.STRUCTURE_HOME), home: { name: 'Other' } };
+      }
+    }
+    assert.equal(modules.get(DEVICE_TYPE.TEMPSENSOR).identifyDevice(raw, 'DEVICE_SENSOR').homeName, undefined);
+  });
+}
+
+test('protobuf sensor discovery accepts multiple associated thermostats in one home', () => {
+  const raw = protobufSensorHomeFixture();
+  raw.DEVICE_OTHER_PARENT = structuredClone(raw.DEVICE_PARENT);
+  assert.equal(modules.get(DEVICE_TYPE.TEMPSENSOR).identifyDevice(raw, 'DEVICE_SENSOR').homeName, 'Lawson');
+});
+
+test('scoped sensor identity moves under its home when parent and structure metadata arrive', () => {
+  const fixture = protobufSensorHomeFixture();
+  const registry = new Map([[DEVICE_TYPE.TEMPSENSOR, modules.get(DEVICE_TYPE.TEMPSENSOR)]]);
+  const raw = {};
+  const add = (key, resource, account = 'account') => {
+    raw[getResourceKey(account, resource.source, key, key.startsWith('STRUCTURE_') === true ? 'STRUCTURE' : 'DEVICE')] = {
+      ...structuredClone(resource),
+      connection: account,
+      mappingId: key,
+    };
+  };
+  add('DEVICE_SENSOR', fixture.DEVICE_SENSOR);
+  add('STRUCTURE_HOME', { ...fixture.STRUCTURE_HOME, home: { name: 'Foreign home' } }, 'foreign');
+  assert.equal(discoverDevices(raw, registry)[0].homeName, undefined);
+  add('DEVICE_PARENT', fixture.DEVICE_PARENT);
+  assert.equal(discoverDevices(raw, registry)[0].homeName, undefined, 'a foreign structure cannot satisfy the relationship');
+  add('STRUCTURE_HOME', fixture.STRUCTURE_HOME);
+  assert.deepEqual(discoverDevices(raw, registry), [
+    { serialNumber: 'SENSOR', name: 'Bedroom', type: DEVICE_TYPE.TEMPSENSOR, homeName: 'Lawson' },
+  ]);
 });

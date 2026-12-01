@@ -61,7 +61,7 @@ const PREBUFFER_LENGTH = 4000;
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.01'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -1328,13 +1328,13 @@ const CAMERA_FIELD_MAP = {
     googlehome: { fields: ['structureId'], translate: ({ homeId }) => homeId },
   },
 
-  // Device classification
+  // Doorbell resource identity remains valid when optional chime settings are absent.
   type: {
     required: true,
     google: {
       fields: [],
       translate: ({ raw, objectKey }) =>
-        raw?.value?.doorbell_indoor_chime_settings?.chimeType !== undefined
+        PROTOBUF_RESOURCES.DOORBELL.includes(raw?.value?.device_info?.typeName) === true
           ? DEVICE_TYPE.DOORBELL
           : objectKey.startsWith('DEVICE_') === true &&
               PROTOBUF_RESOURCES.FLOODLIGHT.includes(raw?.value?.device_info?.typeName) === true &&
@@ -1918,14 +1918,12 @@ export function identifyDevice(rawData, objectKey, deviceType = undefined) {
     return;
   }
 
-  // Shared protobuf families need additional traits to distinguish their type.
+  // Floodlight resources need a related light to distinguish their type.
   // Keep the serial for runtime merging, but do not publish a guessed discovery type.
   if (
     raw.source === DATA_SOURCE.PROTOBUF &&
-    ((PROTOBUF_RESOURCES.DOORBELL.includes(raw.value.device_info.typeName) === true &&
-      raw.value.doorbell_indoor_chime_settings?.chimeType === undefined &&
-      raw.value.configuration_done?.deviceReady !== true) ||
-      (PROTOBUF_RESOURCES.FLOODLIGHT.includes(raw.value.device_info.typeName) === true && raw.value.related_resources === undefined))
+    PROTOBUF_RESOURCES.FLOODLIGHT.includes(raw.value.device_info.typeName) === true &&
+    raw.value.related_resources === undefined
   ) {
     identity.type = undefined;
   }

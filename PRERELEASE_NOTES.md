@@ -8,6 +8,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.10] - 2026-12-02
+
+### Changed
+
+- **Breaking change:** Raised the minimum required FFmpeg version from **7.1** to **8.0** for cameras and doorbells. Users with older binaries must upgrade; live streaming, HKSV recording and two-way audio are unavailable until a compatible binary is installed. Existing codec requirements are unchanged.
+- Updated development dependencies to Homebridge `2.5.1` and globals `17.15.0`, refreshed compatible transitive dependencies and removed the obsolete minimatch override. The minimum supported Homebridge version remains `2.4.0`.
+- Replaced the new-account type dropdown with compact Google Home, Google (Nest) and Nest tiles using unmodified app icons and wordmark artwork downloaded from official Google sources. Made account, home and device tiles more compact, with four columns in wider windows and settings labels aligned at the bottom of each tile.
+
+### Fixed
+
+- Reduced live-view startup delay for H.264 passthrough with Opus source audio by limiting FFmpeg input analysis to 200 ms. Thanks to [@ZacBytes](https://github.com/ZacBytes) for [analysing, testing and proposing the fix](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/365).
+- Fixed doorbells appearing as cameras and losing HomeKit ring events. Thanks to [@no1knows](https://github.com/no1knows) for [reporting and diagnosing the regression](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/359#issuecomment-7305113174).
+- Cleared cancelled account-check indicators after account changes and refreshed verification badges during manual discovery.
+- Applying a newly enabled account now checks its connection and discovers devices so its icon reports the verification result.
+- Grouped protobuf temperature sensors under their home by resolving their thermostat or structure relationship during discovery.
+
+### Security
+
+- Updated werift to `0.29.2` for DTLS peer authentication fixes and removal of ICE passwords from its debug logs.
+
 ## [1.0.0-beta.9] - 2026-12-01
 
 ### Changed
@@ -1517,7 +1537,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.9...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.10...HEAD
+[1.0.0-beta.10]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.9...v1.0.0-beta.10
 [1.0.0-beta.9]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.8...v1.0.0-beta.9
 [1.0.0-beta.8]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.7...v1.0.0-beta.8
 [1.0.0-beta.7]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.6...v1.0.0-beta.7

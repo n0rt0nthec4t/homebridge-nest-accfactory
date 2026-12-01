@@ -114,6 +114,7 @@ export async function startSettings(homebridge, document) {
   let connectionStates = new Map();
   let connectionBusy = false;
   let connectionChecks = 0;
+  let connectionsSettled = Promise.resolve();
   let pendingConnection;
   let fieldNumber = 0;
   let discoveredHomes = new Map(); // Names match the existing home configuration contract.
@@ -136,6 +137,8 @@ export async function startSettings(homebridge, document) {
   const galleryTiles = new Map();
   // Keep both breakpoints aligned with the card grid in style.css.
   const deviceLayout = document.defaultView?.matchMedia?.('(max-width: 700px)');
+  const wideLayout = document.defaultView?.matchMedia?.('(min-width: 760px)');
+  wideLayout?.addEventListener('change', positionEditors);
   const singleColumnLayout = document.defaultView?.matchMedia?.('(max-width: 420px)');
   singleColumnLayout?.addEventListener('change', positionEditors);
   deviceLayout?.addEventListener('change', positionEditors);
@@ -144,6 +147,7 @@ export async function startSettings(homebridge, document) {
     () => {
       settingsClosed = true;
       discoveryRequest += 1;
+      wideLayout?.removeEventListener('change', positionEditors);
       deviceLayout?.removeEventListener('change', positionEditors);
       singleColumnLayout?.removeEventListener('change', positionEditors);
     },
@@ -393,8 +397,8 @@ export async function startSettings(homebridge, document) {
           : input.value === ''
             ? undefined
             : ['number', 'integer'].includes(definition.type) === true
-                ? Number(input.value)
-                : input.value;
+              ? Number(input.value)
+              : input.value;
 
       set(next);
       if (definition.inherited !== undefined) {
@@ -847,7 +851,8 @@ export async function startSettings(homebridge, document) {
           host.append(list);
         }
       } else {
-        const columns = singleColumnLayout?.matches === true ? 1 : deviceLayout?.matches === true ? 2 : 3;
+        const columns =
+          singleColumnLayout?.matches === true ? 1 : deviceLayout?.matches === true ? 2 : wideLayout?.matches === true ? 4 : 3;
         const tiles = [...records.values()].filter((entry) => entry.grid === selected.grid);
         const end = Math.min((Math.floor(selected.index / columns) + 1) * columns, tiles.length) - 1;
         list.className = 'inline-device-settings';
@@ -1175,6 +1180,7 @@ export async function startSettings(homebridge, document) {
 
     // Existing accounts retain their type; changing it requires a new connection.
     const draft = structuredClone(accounts()[accountIndex]);
+    const initiallyExcluded = draft.exclude === true;
 
     const render = () => {
       panel.replaceChildren();
@@ -1307,7 +1313,7 @@ export async function startSettings(homebridge, document) {
         check,
         button(
           'Apply account',
-          () => {
+          async () => {
             feedback.className = 'account-status text-danger';
             const checkedCurrent = verified !== undefined && verified === fingerprint(draft);
             if (typeof draft.name !== 'string' || draft.name.trim() === '') {
@@ -1345,6 +1351,23 @@ export async function startSettings(homebridge, document) {
             renderHomes();
             renderDevices();
             closeEditor();
+            // Enabling is configuration, not proof of connectivity. Verify and
+            // discover the applied account so its tile can show a real result.
+            if (initiallyExcluded === true && draft.exclude !== true) {
+              const expected = fingerprint(draft);
+              // Startup or another manual check may still own the connection
+              // controls. Wait without losing this explicit Apply action.
+              while (connectionBusy === true && settingsClosed === false) {
+                await connectionsSettled;
+              }
+              if (
+                settingsClosed === false &&
+                accounts()[accountIndex]?.exclude !== true &&
+                fingerprint(accounts()[accountIndex]) === expected
+              ) {
+                await checkConnection(accountIndex);
+              }
+            }
           },
           true,
         ),
@@ -1379,14 +1402,20 @@ export async function startSettings(homebridge, document) {
     const extendInventory = inventory === undefined && configured === true && accounts()[accountIndex]?.exclude !== true;
     const discoveryGeneration = discoveryRequest;
 
+    let settled;
+    const completion = new Promise((resolve) => {
+      settled = resolve;
+    });
+    connectionsSettled = Promise.allSettled([connectionsSettled, completion]);
     connectionChecks += 1;
     connectionBusy = true;
     get('open-connection').disabled = true;
 
     // Progress and failures belong to the account whose credentials were used.
     // Fingerprint each state so edits or removals cannot attach it to another account.
+    const progress = { fingerprint: expected, state: 'pending' };
     if (configured === true) {
-      connectionStates.set(accountIndex, { fingerprint: expected, state: 'pending' });
+      connectionStates.set(accountIndex, progress);
     }
     renderAccounts();
     try {
@@ -1406,8 +1435,15 @@ export async function startSettings(homebridge, document) {
       if (configured === true && fingerprint(accounts()[accountIndex]) !== expected) {
         // The response belongs to removed or changed credentials; discard it
         // without replacing the new account's connection status or global settings notice.
-        connectionStates.delete(accountIndex);
+        if (connectionStates.get(accountIndex) === progress) {
+          connectionStates.delete(accountIndex);
+        }
 
+        return;
+      }
+
+      if (configured === true && connectionStates.get(accountIndex) !== progress) {
+        // An Enabled change or a replacement check retired this operation.
         return;
       }
 
@@ -1434,11 +1470,16 @@ export async function startSettings(homebridge, document) {
     } catch {
       state = 'failed';
     } finally {
-      if (configured === true && fingerprint(accounts()[accountIndex]) === expected && state !== undefined) {
-        connectionStates.set(accountIndex, { fingerprint: expected, state });
+      if (configured === true && connectionStates.get(accountIndex) === progress) {
+        if (settingsClosed === false && fingerprint(accounts()[accountIndex]) === expected && state !== undefined) {
+          connectionStates.set(accountIndex, { fingerprint: expected, state });
+        } else {
+          connectionStates.delete(accountIndex);
+        }
       }
       connectionChecks -= 1;
       connectionBusy = connectionChecks > 0;
+      settled();
       get('open-connection').disabled = connectionBusy;
       renderAccounts();
     }
@@ -1573,6 +1614,11 @@ export async function startSettings(homebridge, document) {
       enabled.addEventListener('change', () => {
         // Preserve the existing configuration key; the control presents its inverse.
         account.exclude = enabled.checked !== true;
+        // Retire the pending UI result immediately. Its bounded backend session
+        // may finish later, but must not restore an obsolete orange/green badge.
+        if (connectionStates.get(accountIndex)?.state === 'pending') {
+          connectionStates.delete(accountIndex);
+        }
         changed();
         renderAccounts();
         renderDevices();
@@ -1870,6 +1916,20 @@ export async function startSettings(homebridge, document) {
     get('home-discovery-progress').hidden = false;
     get('device-discovery-progress').hidden = false;
     renderDevices();
+    const manualChecks =
+      automatic === true
+        ? []
+        : accounts().flatMap((account, index) => {
+            if (account.exclude === true) {
+              return [];
+            }
+            const progress = { fingerprint: fingerprint(account), state: 'pending' };
+            connectionStates.set(index, progress);
+            return [{ index, progress }];
+          });
+    if (automatic === false) {
+      renderAccounts();
+    }
     try {
       let result;
       if (automatic === true) {
@@ -1912,6 +1972,25 @@ export async function startSettings(homebridge, document) {
         };
       } else {
         result = await homebridge.request('/devices/discover', { accounts: structuredClone(selected), accountResults: true });
+        const replies = new Map((result.accounts ?? []).map((reply) => [reply.index, reply]));
+        for (const [inputIndex, { index, progress }] of manualChecks.entries()) {
+          if (
+            settingsClosed === true ||
+            request !== discoveryRequest ||
+            connectionStates.get(index) !== progress ||
+            accounts()[index]?.exclude === true ||
+            fingerprint(accounts()[index]) !== progress.fingerprint
+          ) {
+            continue;
+          }
+          const reply = replies.get(inputIndex);
+          // Authentication and inventory completeness are separate outcomes.
+          // Older hosts may omit verification, so retain their status fallback.
+          const verification = reply?.verification ?? reply?.status ?? result.status;
+          const state =
+            ['success', 'partial'].includes(verification) === true ? 'success' : verification === 'timeout' ? 'timeout' : 'failed';
+          connectionStates.set(index, { fingerprint: progress.fingerprint, state });
+        }
       }
       if (request !== discoveryRequest) {
         return;
@@ -1943,10 +2022,21 @@ export async function startSettings(homebridge, document) {
             ? 'No homes or devices found.'
             : '';
     } catch {
+      for (const { index, progress } of manualChecks) {
+        if (settingsClosed === false && request === discoveryRequest && connectionStates.get(index) === progress) {
+          connectionStates.set(index, { fingerprint: progress.fingerprint, state: 'failed' });
+        }
+      }
       status.textContent = 'Unable to discover homes and devices. Try again or add a home or device manually.';
     } finally {
+      for (const { index, progress } of manualChecks) {
+        if (connectionStates.get(index) === progress) {
+          connectionStates.delete(index);
+        }
+      }
       discovering = false;
-      action.disabled = false;
+      renderAccounts();
+      action.disabled = connectionBusy === true;
       action.setAttribute('aria-busy', 'false');
       action.setAttribute('aria-label', 'Discover homes and devices');
       get('home-discovery-progress').hidden = true;

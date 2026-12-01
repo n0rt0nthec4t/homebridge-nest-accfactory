@@ -15,7 +15,7 @@
 // after exit; requested stop may discard an incomplete tail. Camera owns the HKSV
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.11.30
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -203,7 +203,12 @@ export default class FFmpeg extends EventEmitter {
   }) {
     let encoding = this.getH264EncoderOptions(hardware);
     let args = [
-      ...this.#mediaInput(input, sourceAudio, transcode === true ? encoding : { inputArguments: [] }),
+      // Opus SDP and RTP describe the source audio; limit analysis when forwarding H264 live.
+      ...this.#mediaInput(
+        input,
+        sourceAudio,
+        transcode === true ? encoding : { inputArguments: sourceAudio === 'opus' ? ['-analyzeduration', '200000'] : [] },
+      ),
       '-map',
       '0:v:0',
       ...(transcode === true
@@ -764,7 +769,7 @@ export default class FFmpeg extends EventEmitter {
   #mediaInput(input, audioCodec, encoding) {
     // Keep the common RTP clock. AAC needs duration recovery for parser startup;
     // other encoded audio avoids video-rate inference while the input is probed.
-    // Keep default probing so live video can reach its first keyframe before analysis ends.
+    // Callers select analysis limits; these shared options preserve the source clock.
     return [
       '-hide_banner',
       '-nostats',

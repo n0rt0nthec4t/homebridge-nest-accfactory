@@ -1089,6 +1089,7 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
     removeEventListener() {},
   };
   const singleColumn = { ...layout };
+  const wideLayout = { ...layout };
   const elements = new Map();
   const document = {
     getElementById: (id) => {
@@ -1106,7 +1107,7 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
     },
     defaultView: {
       requestAnimationFrame: (callback) => callback(),
-      matchMedia: (query) => (query === '(max-width: 420px)' ? singleColumn : layout),
+      matchMedia: (query) => (query === '(max-width: 420px)' ? singleColumn : query === '(min-width: 760px)' ? wideLayout : layout),
     },
   };
   document.getElementById('manual-account-editor').hidden = true;
@@ -1124,6 +1125,7 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
     },
   ];
   const requests = [];
+  let persisted;
   let opening = true;
   const ready = startSettings(
     {
@@ -1160,6 +1162,9 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
         return checked;
       },
       hideSchemaForm() {},
+      savePluginConfig: async () => {
+        persisted = structuredClone(config[0]);
+      },
       enableSaveButton() {},
       closeSettings() {},
     },
@@ -1178,10 +1183,14 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
     ready: opened,
     layout,
     singleColumn,
+    wideLayout,
     document,
     requests,
     get config() {
       return config[0];
+    },
+    get persisted() {
+      return persisted;
     },
   };
 }
@@ -2036,6 +2045,13 @@ test('inline device settings follow the selected row across resizing, closing an
   assert.equal(editor.querySelector('h4').textContent, 'Device 2');
   const control = editor.querySelector('input');
   flow.document.activeElement = control;
+  flow.wideLayout.matches = true;
+  flow.wideLayout.changed();
+  assert.equal(list.previousElementSibling, tiles[3].parentElement, 'wide editor follows the complete four-tile row');
+  assert.equal(list.querySelector('.selected-device'), editor, 'four-column layout retains the edited form');
+  flow.wideLayout.matches = false;
+  flow.wideLayout.changed();
+  assert.equal(list.previousElementSibling, tiles[2].parentElement, 'narrowing restores the three-tile row');
   flow.layout.matches = true;
   flow.layout.changed();
   assert.equal(list.previousElementSibling, tiles[3].parentElement, 'compact editor follows the complete two-tile row');
@@ -3390,3 +3406,224 @@ test('partial account checks retain that account previous identities while compl
   );
   assert.equal(flow.get('home-gallery').querySelectorAll('.device-tile').length, 0);
 });
+
+test('provider tiles select credential fields and invalidate a previous connection check', async () => {
+  const flow = await ui();
+  const tiles = flow.get('account-type-tiles').children;
+  assert.deepEqual(
+    tiles.map((tile) => tile.value),
+    ['googlehome', 'google', 'nest'],
+  );
+  assert.equal(tiles[1].ariaPressed, 'true');
+  flow.get('issue-token').value = credentials.issueToken;
+  flow.get('account-cookie').value = credentials.cookie;
+  await flow.get('connect').emit();
+  assert.equal(flow.get('use-account').disabled, false);
+  await tiles[2].emit();
+  assert.equal(flow.get('account-type').value, 'nest');
+  assert.equal(flow.get('nest-fields').hidden, false);
+  assert.equal(flow.get('google-fields').hidden, true);
+  assert.equal(flow.get('account-cookie').value, '');
+  assert.equal(flow.get('use-account').disabled, true);
+  assert.deepEqual(
+    tiles.map((tile) => tile.ariaPressed),
+    ['false', 'false', 'true'],
+  );
+  await flow.get('use-account').emit();
+  assert.equal(flow.updates.length, 0);
+  await flow.controls.open('google', 0);
+  assert.equal(flow.get('account-type-field').hidden, true);
+});
+
+for (const account of [
+  { name: 'Disabled Google Home', type: 'googlehome', refreshToken: 'fabricated-refresh', exclude: true },
+  { name: 'Disabled Google Nest', type: 'google', ...credentials, exclude: true },
+  { name: 'Disabled Nest', type: 'nest', access_token: 'fabricated-nest', exclude: true },
+]) {
+  test('enabling and applying a disabled ' + account.type + ' account retains its enabled state', async () => {
+    const flow = await deviceSettings(
+      async () => ({ status: 'success', devices: [] }),
+      [],
+      async () => ({ status: 'success', discoveryStatus: 'success', devices: [], homes: [] }),
+      { accounts: [account] },
+    );
+    await accountTile(flow.get, 0).emit();
+    const row = flow.get('accounts-list').children[0].querySelector('.account-row');
+    const enabled = row.querySelector('.account-enabled').querySelector('input');
+    assert.equal(enabled.checked, false);
+    enabled.checked = true;
+    await enabled.emit('change');
+    const editor = flow.get('manual-account-editor');
+    await editor
+      .querySelectorAll('button')
+      .find((button) => button.textContent === 'Apply account')
+      .emit();
+    await setImmediate();
+    assert.equal(flow.config.accounts[0].exclude, false);
+    assert.equal(flow.requests.at(-1).route, '/accounts/test');
+    assert.equal(flow.requests.at(-1).payload.discover, true);
+    assert.equal(flow.requests.at(-1).payload.type, account.type);
+    assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-verified.png');
+    await accountTile(flow.get, 0).emit();
+    assert.equal(flow.get('accounts-list').children[0].querySelector('.account-enabled').querySelector('input').checked, true);
+    await flow
+      .get('manual-account-editor')
+      .querySelectorAll('button')
+      .find((button) => button.textContent === 'Apply account')
+      .emit();
+    await flow.get('save-settings').emit();
+    assert.equal(flow.persisted.accounts[0].exclude, false);
+    assert.equal(flow.persisted.accounts[0].type, account.type);
+  });
+}
+
+for (const state of ['success', 'failed', 'timeout']) {
+  test('applying an enabled account shows verification progress and ' + state + ' without reverting Enabled', async () => {
+    let finish;
+    const response = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const flow = await deviceSettings(
+      async () => ({ status: 'success', devices: [] }),
+      [],
+      async () => response,
+      { accounts: [{ name: 'Disabled', type: 'nest', access_token: 'fabricated-nest', exclude: true }] },
+    );
+    await accountTile(flow.get, 0).emit();
+    const enabled = flow.get('accounts-list').children[0].querySelector('.account-enabled').querySelector('input');
+    enabled.checked = true;
+    await enabled.emit('change');
+    const applying = flow
+      .get('manual-account-editor')
+      .querySelectorAll('button')
+      .find((button) => button.textContent === 'Apply account')
+      .emit();
+    await setImmediate();
+    assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-pending.png');
+    finish({ status: state, discoveryStatus: 'success', devices: [], homes: [] });
+    await applying;
+    assert.equal(
+      accountTile(flow.get, 0).querySelector('img').src,
+      'icons/account-' + { success: 'verified', failed: 'failed', timeout: 'timeout' }[state] + '.png',
+    );
+    await flow.get('save-settings').emit();
+    assert.equal(flow.persisted.accounts[0].exclude, false);
+  });
+}
+
+test('applying another newly enabled account waits for an active check before verifying', async () => {
+  let finish;
+  const first = new Promise((resolve) => {
+    finish = resolve;
+  });
+  let checks = 0;
+  const flow = await deviceSettings(
+    async () => ({ status: 'success', devices: [] }),
+    [],
+    async () => (++checks === 1 ? first : { status: 'success', discoveryStatus: 'success', devices: [], homes: [] }),
+    {
+      accounts: [
+        { name: 'First', type: 'nest', access_token: 'fabricated-first', exclude: true },
+        { name: 'Second', type: 'nest', access_token: 'fabricated-second', exclude: true },
+      ],
+    },
+  );
+  const apply = async (index) => {
+    await accountTile(flow.get, index).emit();
+    const enabled = flow.get('accounts-list').children[index].querySelector('.account-enabled').querySelector('input');
+    enabled.checked = true;
+    await enabled.emit('change');
+    return flow
+      .get('manual-account-editor')
+      .querySelectorAll('button')
+      .find((button) => button.textContent === 'Apply account')
+      .emit();
+  };
+  const one = apply(0);
+  await setImmediate();
+  const two = apply(1);
+  await setImmediate();
+  assert.equal(checks, 1);
+  finish({ status: 'success', discoveryStatus: 'success', devices: [], homes: [] });
+  await Promise.all([one, two]);
+  assert.equal(checks, 2);
+  assert.equal(flow.requests.at(-1).payload.access_token, 'fabricated-second');
+  assert.equal(flow.requests.at(-1).payload.discover, true);
+  await flow.get('save-settings').emit();
+  assert.deepEqual(
+    flow.persisted.accounts.map((account) => account.exclude),
+    [false, false],
+  );
+});
+
+test('disabling an account during startup clears orange indicators and manual refresh verifies enabled accounts', async () => {
+  const pending = Promise.withResolvers();
+  const flow = await deviceSettings(
+    async ({ accounts }) => {
+      assert.equal(accounts.length, 1);
+      assert.equal(accounts[0].name, 'First');
+      return {
+        status: 'partial',
+        devices: [],
+        homes: [],
+        accounts: [{ index: 0, status: 'partial', verification: 'success', devices: [], homes: [] }],
+      };
+    },
+    [],
+    undefined,
+    {
+      waitForChecks: false,
+      accounts: [
+        { name: 'First', type: 'nest', access_token: 'fabricated-first' },
+        { name: 'Second', type: 'nest', access_token: 'fabricated-second' },
+      ],
+      discover: async () => pending.promise,
+    },
+  );
+  await setImmediate();
+  assert.equal(accountTile(flow.get, 1)['aria-busy'], 'true');
+  await accountTile(flow.get, 1).emit();
+  const enabled = flow.get('accounts-list').children[1].querySelector('.account-enabled').querySelector('input');
+  enabled.checked = false;
+  await enabled.emit('change');
+  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account-disabled.png');
+  assert.equal(accountTile(flow.get, 1)['aria-busy'], 'false');
+  await flow
+    .get('manual-account-editor')
+    .querySelectorAll('button')
+    .find((button) => button.textContent === 'Cancel')
+    .emit();
+  pending.resolve({ status: 'success', devices: [], homes: [] });
+  await flow.ready;
+  assert.equal(accountTile(flow.get, 0)['aria-busy'], 'false');
+  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account-disabled.png');
+  await flow.get('discover-devices').emit();
+  assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-verified.png');
+  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account-disabled.png');
+});
+
+for (const state of ['success', 'failed', 'timeout', 'throws']) {
+  test('manual discovery replaces pending account badges with ' + state, async () => {
+    const pending = Promise.withResolvers();
+    const flow = await deviceSettings(async () => pending.promise, []);
+    const refreshing = flow.get('discover-devices').emit();
+    await setImmediate();
+    assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-pending.png');
+    if (state === 'throws') {
+      pending.reject(new Error('fabricated network failure'));
+    } else {
+      pending.resolve({
+        status: state === 'success' ? 'partial' : state,
+        devices: [],
+        homes: [],
+        accounts: [{ index: 0, status: 'partial', verification: state, devices: [], homes: [] }],
+      });
+    }
+    await refreshing;
+    assert.equal(
+      accountTile(flow.get, 0).querySelector('img').src,
+      'icons/account-' + { success: 'verified', failed: 'failed', timeout: 'timeout', throws: 'failed' }[state] + '.png',
+    );
+    assert.equal(accountTile(flow.get, 0)['aria-busy'], 'false');
+  });
+}

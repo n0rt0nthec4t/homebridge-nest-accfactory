@@ -34,7 +34,7 @@ Connect your supported Nest and Google Home devices to Apple Home through Homebr
 - **Homebridge 2.4 or later** — Homebridge 2.5 or later is recommended.
 - **Node.js 22, 24 or 26** — Node.js 22 requires version 22.13.0 or later. Support for Node.js 22 ends on 30 April 2027. Ensure your Homebridge version supports your chosen Node.js version.
 - A Nest or Google account with access to the supported devices.
-- **FFmpeg 7.1 or later** for cameras and doorbells. See [FFmpeg setup](#ffmpeg) for a compatible build.
+- **FFmpeg 8.0 or later** for cameras and doorbells. See [FFmpeg setup](#ffmpeg) for a compatible build.
 
 [Getting Started](#getting-started) · [Supported Devices](#supported-devices) · [Configuration](#configuration) · [FFmpeg](#ffmpeg) · [HomeKit Secure Video](#homekit-secure-video-hksv) · [Configuration Reference](#configuration-reference) · [Support](#support-policy)
 
@@ -238,7 +238,7 @@ The plugin looks for FFmpeg automatically and checks that it has the features ne
 
 If you install FFmpeg yourself, the requirements are:
 
-- FFmpeg version **7.1** or later.
+- FFmpeg version **8.0** or later.
 - Encoders: `libx264`, `libfdk_aac` and `libopus`.
 - Decoder: `libspeex`.
 
@@ -466,3 +466,7 @@ This is a personal hobby project provided **"as-is"**, with no warranty whatsoev
 This is an independent project and is not affiliated with or endorsed by Apple or Google. The author of this project shall not be held liable for any damages or issues arising from its use.
 
 Apple, Apple Home and HomeKit are trademarks of Apple Inc. Google, Google Home and Nest are trademarks of Google LLC or its affiliates. Other trademarks belong to their respective owners.
+
+The Google Nest logo, Google Home app icon and Nest app icon displayed in the account-type selector are trademarks of Google LLC or its affiliates and identify the corresponding account types. These third-party brand assets are not covered by this project's Apache-2.0 licence. Their inclusion does not imply sponsorship, affiliation or endorsement.
+
+Account-selector artwork comes directly from the official [Google Home Google Play listing](https://play.google.com/store/apps/details?id=com.google.android.apps.chromecast.app), [Google Nest developer page](https://developers.google.com/home/smart-device-management), and [Nest Google Play listing](https://play.google.com/store/apps/details?id=com.nest.android). The downloaded PNG artwork is preserved unchanged; the UI only scales its display size.

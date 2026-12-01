@@ -136,7 +136,10 @@ test('maxStreams preserves integer counts from one to four and defaults invalid 
 });
 
 for (let [label, version, missing, valid] of [
-  ['supported codecs', '7.1', '', true],
+  ['minimum supported binary', '8.0', '', true],
+  ['newer supported binary', '8.1', '', true],
+  ['previous minimum binary', '7.1', '', false],
+  ['older patch release', '7.1.3', '', false],
   ['old binary', '7.0', '', false],
   ['missing AAC', '8.0', 'libfdk_aac', false],
   ['missing Opus', '8.0', 'libopus', false],
@@ -177,6 +180,17 @@ for (let [label, version, missing, valid] of [
     let log = { warn: (...args) => warnings.push(args), info() {}, debug() {} };
     let config = processConfig({ options: { ffmpegPath: 'fixture-ffmpeg', debug: true } }, log, {});
     assert.equal(config.options.ffmpeg.valid, valid);
+    if (version.startsWith('7.') === true) {
+      assert.equal(
+        warnings.some(
+          (entry) =>
+            entry[0] === 'Minimum binary version is "%s", however the installed version is "%s"' &&
+            entry[1] === '8.0' &&
+            entry[2] === version,
+        ),
+        true,
+      );
+    }
     for (let demuxer of ['rtsp', 'sdp']) {
       assert.equal(
         warnings.some((entry) => entry[0] === 'Missing %s %s in ffmpeg' && entry[1] === demuxer && entry[2] === 'demuxer'),
@@ -257,7 +271,7 @@ test('configuration publishes a successfully probed hardware encoder and debug d
     status: 0,
     stdout:
       {
-        '-version': 'ffmpeg version 7.1 ',
+        '-version': 'ffmpeg version 8.0 ',
         '-encoders': ' V..... libx264\n A..... libfdk_aac\n A..... libopus\n V..... h264_videotoolbox',
         '-decoders': ' A..... libspeex',
         '-demuxers': ' D rtsp\n D sdp',

@@ -77,8 +77,10 @@
   <section id="connection-panel" class="card mb-3" aria-labelledby="connection-heading" hidden>
     <div class="card-body">
       <h3 id="connection-heading">Connect an account</h3>
-      <div id="account-type-field" role="heading" aria-level="3">
-        <select id="account-type" aria-label="Account to add">
+      <div id="account-type-field">
+        <h3 id="account-type-heading">Choose your account type</h3>
+        <div id="account-type-tiles" class="account-type-tiles" role="group" aria-labelledby="account-type-heading"></div>
+        <select id="account-type" aria-label="Account to add" hidden>
           <option value="googlehome">Add Google Home account</option><option value="google">Add Google (Nest) account</option><option value="nest">Add Nest account</option>
         </select>
       </div>
@@ -111,7 +113,6 @@
         <label class="checkbox-label" for="field-test">
           <input id="field-test" type="checkbox"><span>Use Field Test API</span>
         </label>
-        <p class="form-text text-muted">Enable only if your account uses Google's field-test environment.</p>
       </div>
       <div id="homegraph-option" class="field" hidden>
         <label class="checkbox-label" for="use-homegraph">

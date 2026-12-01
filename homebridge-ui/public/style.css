@@ -203,10 +203,21 @@ body { margin: 0; }
 /* Add uses the same field spacing as the inline account editor. */
 #connection-panel .form-control { margin-bottom: 16px; }
 
-/* Add chooses the account through its title rather than a second form field. */
-.nest-ui #account-type { width: auto; max-width: 100%; min-height: 0; padding: 0 28px 0 0; border: 0;
-  border-radius: 0; background-color: transparent; font-size: 19px; margin-bottom: 12px; }
-
+/* Provider tiles retain text labels and native button keyboard activation. */
+.account-type-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 112px)); gap: 10px; margin-bottom: 20px; }
+.nest-ui .account-type-tile { display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; aspect-ratio: 1; padding: 10px 6px; border: 1px solid var(--border); border-radius: 16px;
+  background: var(--surface); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
+.nest-ui .account-type-tile[aria-pressed="true"] { background: #653079; border-color: #c68cde; }
+.account-type-tile img { width: 40px; height: 40px; object-fit: contain; }
+/* The official Google Nest lockup is wider than the two app icons. */
+.account-type-tile .provider-icon-google { width: 84px; max-width: 100%; }
+.nest-ui .account-type-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 420px) {
+  .account-type-tiles { gap: 6px; }
+  .nest-ui .account-type-tile { font-size: 12px; padding: 10px 4px; gap: 8px; }
+  .account-type-tile img { width: 36px; height: 36px; }
+}
 
 /* Tabbed settings follow the supplied concept. Retain native form controls,
    disclosure behaviour and all account feedback inside the Homebridge iframe. */
@@ -271,15 +282,16 @@ html, body { background: #180d22 !important; }
 .device-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 /* Restore the square-style cards with centred artwork above the device details. */
 .nest-ui .device-tile { display: flex; flex-direction: column; align-items: flex-start;
-  min-width: 0; min-height: 210px;
+  min-width: 0; min-height: 180px;
   padding: 18px; border: 1px solid var(--border); border-radius: 18px; background: var(--surface);
   color: var(--text); font: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
 .device-tile:hover { background: #392344; }
 .device-tile[aria-pressed=true] { border-color: #c68cde; background: #3b2249; }
-.device-art { display: block; width: 92px; height: 92px; align-self: center; margin: 0 0 18px; }
-.device-tile-name { font-size: 18px; line-height: 1.25; font-weight: 500; }
-.device-tile .device-meta { margin: 0; font-size: 14px; }
-.device-tile-state { color: var(--muted); font-size: 13px; margin-top: 18px; }
+.device-art { display: block; width: 72px; height: 72px; align-self: center; margin: 0 0 12px; }
+.device-tile-name { font-size: 16px; line-height: 1.25; font-weight: 500; }
+.device-tile .device-meta { margin: 0; font-size: 13px; }
+/* Keep status labels aligned at the bottom when names wrap onto extra lines. */
+.device-tile-state { color: var(--muted); font-size: 12px; margin-top: auto; padding-top: 12px; }
 .device-tile-state::before { content: '✓'; margin-right: 7px; }
 .device-tile[aria-pressed=true] .device-tile-state::before { content: '↳'; }
 .nest-ui .device-identity { border-bottom: 1px solid var(--border); padding-bottom: 18px; }
@@ -319,8 +331,8 @@ html, body { height: auto !important; min-height: 0 !important; }
 .nest-ui input[type=checkbox] { accent-color: var(--accent); }
 .nest-ui .account-enabled input[type=checkbox]:checked { background: var(--accent); border-color: var(--accent); }
 .nest-ui .account-enabled input[type=checkbox]:checked::before { border-color: #102329; }
-.nest-ui .device-art { width: 92px; height: 92px; max-width: 92px; align-self: center; object-fit: contain; margin: 0 0 18px; }
-.nest-ui .device-tile { padding: 18px; }
+.nest-ui .device-art { width: 72px; height: 72px; max-width: 72px; align-self: center; object-fit: contain; margin: 0 0 12px; }
+.nest-ui .device-tile { padding: 14px; }
 .nest-ui .device-tile-name { font-weight: 500; }
 .nest-ui .device-tile-state { font-weight: 400; }
 .device-tile-state::before { content: '⊙'; }
@@ -390,6 +402,7 @@ html, body { height: auto !important; min-height: 0 !important; }
 @media (max-width: 700px) { .project-header::before { inset: -20px 25% 0 -20px; } }
 @media (max-width: 420px) { .project-header::before { inset: -14px 25% 0 -14px; } }
 
-/* Keep three square-style cards across desktop; inline editors follow these breakpoints. */
+/* Compact desktop cards; inline editor placement follows the same breakpoints. */
+@media (min-width: 760px) { .device-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (max-width: 700px) { .device-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 420px) { .device-grid { grid-template-columns: minmax(0, 1fr); } }

@@ -229,6 +229,7 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
               accounts: results.map((result) => ({
                 index: result.index,
                 status: result.status,
+                verification: result.verification,
                 devices: result.devices,
                 homes: result.homes,
                 priority: result.priority,
