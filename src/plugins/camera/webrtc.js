@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.11.30
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -1858,6 +1858,14 @@ export default class WebRTC extends StreamTransport {
       keyFrame: false,
       data: payload,
     });
+  }
+
+  // A new live viewer can ask for a decodable frame on the existing session.
+  // Share the transport's rate limit with startup and packet-loss recovery.
+  requestKeyframe() {
+    if (this.ready === true) {
+      this.#requestVideoKeyframe();
+    }
   }
 
   #requestVideoRecovery(reason) {

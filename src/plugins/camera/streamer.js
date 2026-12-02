@@ -16,7 +16,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.11.30
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -711,6 +711,11 @@ export default class Streamer {
           : undefined,
     });
     output.state = 'active';
+    // A viewer joining an already running source starts at the live edge and
+    // needs its own decodable frame. Cold connections already request one.
+    if (type === Streamer.STREAM_TYPE.LIVE && this.#transport?.ready === true) {
+      this.#transport.requestKeyframe?.();
+    }
 
     // Attach talkback handling for live streams.
     if (talkback !== null) {
