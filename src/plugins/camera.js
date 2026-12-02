@@ -58,10 +58,11 @@ const TRANSPORTS = {
 };
 
 const PREBUFFER_LENGTH = 4000;
+const PORTRAIT_DOORBELL_RECORDING_MODE = [1280, 720, 24];
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.01'; // Code version
+  static VERSION = '2026.12.02'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -727,6 +728,10 @@ export default class NestCamera extends HomeKitDevice {
           width: config.resolution[0],
           height: config.resolution[1],
           fps: config.resolution[2],
+          convertFrameRate:
+            this.deviceData.type === DEVICE_TYPE.DOORBELL &&
+            this.deviceData.aspect_ratio === 3 / 4 &&
+            PORTRAIT_DOORBELL_RECORDING_MODE.every((value, index) => config.resolution[index] === value),
           iFrameInterval: config.parameters.iFrameInterval,
           bitRate: config.parameters.bitRate,
         },
@@ -1075,7 +1080,11 @@ export default class NestCamera extends HomeKitDevice {
       });
       recordingResolutions = sizes.filter(([width, height]) => width <= 1920 && height <= 1080);
       if (recordingResolutions.length > 0) {
-        // Home's 3:4 live tiers use specific dimensions. Recording keeps the generated ladder.
+        if (this.deviceData.type === DEVICE_TYPE.DOORBELL && aspectRatio === 3 / 4) {
+          // Keep the native modes and add the 720p mode selected by the tested Home hub.
+          recordingResolutions.push([...PORTRAIT_DOORBELL_RECORDING_MODE]);
+        }
+        // Home's 3:4 live tiers use specific dimensions.
         let liveSizes =
           aspectRatio === 3 / 4
             ? [

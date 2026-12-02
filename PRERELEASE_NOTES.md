@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Offer 720p24 HKSV recording alongside the native options on doorbells reporting a 3:4 aspect ratio. On existing pairings, the change in supported formats clears the cached recording selection and requires the Apple home hub to renegotiate.
+
 ## [1.0.0-beta.11] - 2026-12-02
 
 ### Changed

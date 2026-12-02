@@ -77,6 +77,58 @@ test(
   },
 );
 
+for (let sourceFps of [15, 30]) {
+  const width = 96;
+  const height = 128;
+  const fps = 24;
+  test(
+    'portrait HKSV video at ' + sourceFps + ' fps fits a 720p24 recording',
+    { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false },
+    (context) => {
+      let manager = new FFmpeg(binary);
+      let args;
+      context.mock.method(manager, 'start', (settings) => {
+        args = settings.args;
+      });
+      manager.startRecording({
+        id: 'doorbell',
+        input: { url: 'rtsp://127.0.0.1/fixture' },
+        includeAudio: false,
+        video: { profile: 'main', level: '3.1', width: 1280, height: 720, fps, convertFrameRate: true, iFrameInterval: 4000, bitRate: 700 },
+      });
+      let encoded = spawnSync(
+        binary,
+        [
+          '-v',
+          'error',
+          '-f',
+          'lavfi',
+          '-i',
+          'color=white:size=' + width + 'x' + height + ':rate=' + sourceFps + ':duration=1',
+          ...args.slice(args.indexOf('-i') + 2),
+        ],
+        { timeout: 10000 },
+      );
+      assert.equal(encoded.status, 0, encoded.stderr?.toString());
+      let decoded = spawnSync(
+        binary,
+        ['-i', 'pipe:0', '-vf', 'showinfo,scale=128:72', '-pix_fmt', 'gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'],
+        { input: encoded.stdout, timeout: 10000 },
+      );
+      assert.equal(decoded.status, 0, decoded.stderr?.toString());
+      let timestamps = [...decoded.stderr.toString().matchAll(/pts_time:([\d.]+).*? s:1280x720 /g)].map((m) => Number(m[1]));
+      assert.equal(timestamps.length, fps);
+      for (let [index, pts] of timestamps.entries()) {
+        assert.ok(Math.abs(pts - index / fps) < 0.001);
+      }
+      // Check both edges of the active picture after downscaling to 128×72.
+      let row = decoded.stdout.subarray(36 * 128, 37 * 128);
+      let left = (128 - (72 * width) / height) / 2;
+      assert.ok(row[left - 2] < 24 && row[left + 2] > 220 && row[127 - left - 2] > 220 && row[127 - left + 2] < 24);
+    },
+  );
+}
+
 for (let [boundary, expected] of [[359998, 360002], [359999, 359999], [360000, 360000], [360001, 360001]]) {
   test('HKSV timed keyframe tolerates one clock tick at boundary ' + boundary,
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false }, (context) => {
