@@ -698,3 +698,87 @@ test('motion diagnostics retain source timestamps and poll delay without logging
   await device.update({ events: [{ ...event, end_time: event.end_time + 1000 }] });
   assert.equal(timings().length, 2, 'expired episodes remain suppressed even when their reported end advances');
 });
+
+for (const [name, ratio, supported] of [
+  ['doorbell', 3 / 4, true],
+  ['doorbell', 4 / 3, false],
+  ['doorbell', 1, false],
+  ['doorbell', undefined, false],
+  ['camera', 3 / 4, false],
+]) {
+  test(name + ' with aspect ratio ' + ratio + ' advertises the expected recording modes', async (context) => {
+    const { device } = await setup(context, name, { aspect_ratio: ratio });
+    const { resolutions } = device.generateControllerOptions().recording.options.video;
+    assert.equal(
+      resolutions.some(([width, height, fps]) => width === 1280 && height === 720 && fps === 24),
+      supported,
+    );
+    assert.ok(resolutions.every(([, , fps]) => fps === 30 || (supported && fps === 24)));
+    assert.ok(resolutions.some(([, , fps]) => fps === 30));
+  });
+}
+
+test('an existing beta.9 recording selection needs renegotiation when adding 720p24', async (context) => {
+  const { device } = await setup(context, 'doorbell', { aspect_ratio: 3 / 4 });
+  const current = device.controller.recordingManagement;
+  const oldOptions = device.generateControllerOptions();
+  oldOptions.recording.options.video.resolutions = oldOptions.recording.options.video.resolutions.filter(([, , fps]) => fps !== 24);
+  oldOptions.recording.delegate = {
+    updateRecordingConfiguration() {},
+    updateRecordingActive() {},
+  };
+  const oldController = new hap.DoorbellController(oldOptions);
+  const oldAccessory = new hap.Accessory('Beta 9 fixture', hap.uuid.generate('beta-9-recording-selection'));
+  oldAccessory.configureController(oldController);
+  const old = oldController.recordingManagement;
+
+  // Selected recording TLV with fMP4, H.264 Main and mono AAC-LC.
+  const tlv = (...entries) =>
+    Buffer.concat(
+      entries.map(([type, value]) => {
+        const bytes = Buffer.isBuffer(value) ? value : Buffer.from([value]);
+        return Buffer.concat([Buffer.from([type, bytes.length]), bytes]);
+      }),
+    );
+  const integer = (value, bytes = 4) => {
+    const result = Buffer.alloc(bytes);
+    if (bytes === 8) {
+      result.writeBigUInt64LE(BigInt(value));
+    } else {
+      result.writeUIntLE(value, 0, bytes);
+    }
+    return result;
+  };
+  const selection = ([width, height, fps]) =>
+    tlv(
+      [1, tlv([1, integer(4000)], [2, integer(1, 8)], [3, tlv([1, 0], [2, tlv([1, integer(4000)])])])],
+      [
+        2,
+        tlv(
+          [1, 0],
+          [2, tlv([1, 1], [2, 0], [3, integer(1200)], [4, integer(4000)])],
+          [3, tlv([1, integer(width, 2)], [2, integer(height, 2)], [3, fps])],
+        ),
+      ],
+      [3, tlv([1, 0], [2, tlv([1, 1], [2, 0], [3, 1], [4, integer(16)])])],
+    ).toString('base64');
+
+  const selected = C.SelectedCameraRecordingConfiguration;
+  const oldSelection = selection([810, 1080, 30]);
+  await old.recordingManagementService.getCharacteristic(selected).handleSetRequest(oldSelection);
+  const stored = old.serialize();
+  assert.deepEqual(old.selectedConfiguration.parsed.videoCodec.resolution, [810, 1080, 30]);
+  assert.equal(stored.selectedConfiguration, oldSelection);
+  assert.notEqual(stored.configurationHash.hash, current.serialize().configurationHash.hash);
+  current.deserialize(stored);
+  assert.equal(current.serialize().selectedConfiguration, undefined);
+  assert.equal(current.serialize().homeKitCameraActive, stored.homeKitCameraActive);
+  assert.equal(current.serialize().recordingAudioActive, stored.recordingAudioActive);
+
+  const newSelection = selection([1280, 720, 24]);
+  await current.recordingManagementService.getCharacteristic(selected).handleSetRequest(newSelection);
+  const renegotiated = current.serialize();
+  assert.equal(renegotiated.selectedConfiguration, newSelection);
+  current.deserialize(renegotiated);
+  assert.deepEqual(current.selectedConfiguration.parsed.videoCodec.resolution, [1280, 720, 24]);
+});

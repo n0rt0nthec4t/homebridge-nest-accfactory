@@ -14,7 +14,7 @@ import { URL } from 'node:url';
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
 import hap from './helpers/homebridge-hap.js';
 import { processConfig } from '../src/config.js';
-import { DATA_SOURCE } from '../src/consts.js';
+import { DATA_SOURCE, DEVICE_TYPE } from '../src/consts.js';
 import { UDPPorts } from '../src/utils.js';
 import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
@@ -389,6 +389,35 @@ test('3:4 cameras use Home portrait live modes regardless of model', (context) =
   assert.ok(options.streamingOptions.video.codec.levels.includes(hap.H264Level.LEVEL4_0));
   assert.doesNotThrow(() => new hap.CameraController(options));
 });
+
+for (let [aspectRatio, resolution, expectedFps] of [
+  [3 / 4, [1280, 720, 24], ['fps=24']],
+  [3 / 4, [810, 1080, 30], []],
+  [16 / 9, [1280, 720, 30], []],
+]) {
+  test('recording filter for aspect ratio ' + aspectRatio + ' and resolution ' + resolution.join('x'), async (context) => {
+    let { camera, processes } = setup(context);
+    camera.deviceData.type = DEVICE_TYPE.DOORBELL;
+    camera.deviceData.aspect_ratio = aspectRatio;
+    camera.updateRecordingConfiguration({
+      videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution },
+    });
+    let recording = camera.handleRecordingStreamRequest('recording');
+    let pending = recording.next();
+    await setImmediate();
+    try {
+      let args = processes[0].args;
+      let filters = args[args.indexOf('-filter:v') + 1].split(',');
+      assert.deepEqual(
+        filters.filter((filter) => filter.startsWith('fps=')),
+        expectedFps,
+      );
+    } finally {
+      await camera.closeRecordingStream('recording', 0);
+      await pending;
+    }
+  });
+}
 
 test('late completion after requested stop cannot tear down a replacement live session', async (t) => {
   let { camera, handles, processes, prepare, start } = setup(t);
