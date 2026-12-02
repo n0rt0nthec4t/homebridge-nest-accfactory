@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Share each in-flight camera snapshot request between simultaneous Apple Home previews of the same camera.
+
 ## [1.0.0-beta.11] - 2026-12-02
 
 ### Changed

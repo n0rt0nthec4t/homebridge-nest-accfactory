@@ -698,3 +698,79 @@ test('motion diagnostics retain source timestamps and poll delay without logging
   await device.update({ events: [{ ...event, end_time: event.end_time + 1000 }] });
   assert.equal(timings().length, 2, 'expired episodes remain suppressed even when their reported end advances');
 });
+
+test('simultaneous previews share only the outstanding snapshot for their camera route', async (context) => {
+  let { device } = await setup(context);
+  let reads = [];
+  device.get = ({ uuid }) => new Promise((resolve, reject) => reads.push({ uuid, resolve, reject }));
+  let snapshot = () => new Promise((resolve) => device.handleSnapshotRequest({}, (error, image) => resolve({ error, image })));
+  let first = snapshot();
+  let duplicate = snapshot();
+  assert.equal(reads.length, 1);
+  device.deviceData.nest_google_device_uuid = 'DEVICE_REPLACEMENT';
+  let replacement = snapshot();
+  assert.equal(reads.length, 2);
+  reads[0].resolve({ camera_snapshot: Buffer.from('old') });
+  assert.ok((await first).error);
+  assert.ok((await duplicate).error);
+  let sameReplacement = snapshot();
+  assert.equal(reads.length, 2);
+  let image = Buffer.from('fresh');
+  reads[1].resolve({ camera_snapshot: image });
+  assert.deepEqual(await replacement, { error: null, image });
+  assert.deepEqual(await sameReplacement, { error: null, image });
+  let failed = snapshot();
+  let failedDuplicate = snapshot();
+  reads[2].reject(new Error('unavailable'));
+  assert.equal((await failed).error.message, 'unavailable');
+  assert.equal((await failedDuplicate).error.message, 'unavailable');
+  let retry = snapshot();
+  assert.equal(reads.length, 4);
+  reads[3].resolve({ camera_snapshot: image });
+  assert.equal((await retry).image, image);
+});
+
+for (let change of ['disable', 'shutdown']) {
+  test('an outstanding camera preview discards the upstream image on ' + change, async (context) => {
+    let { device } = await setup(context);
+    let upstream = Promise.withResolvers();
+    device.get = () => upstream.promise;
+    let request = new Promise((resolve) => device.handleSnapshotRequest({}, (error, image) => resolve({ error, image })));
+    if (change === 'disable') {
+      await device.update({ streaming_enabled: false });
+    } else {
+      await device.onShutdown();
+    }
+    let original = Buffer.from('previous image');
+    upstream.resolve({ camera_snapshot: original });
+    let { image, error } = await request;
+    assert.notEqual(image, original);
+    if (change === 'disable') {
+      assert.equal(error, null);
+      assert.ok(Buffer.isBuffer(image));
+    } else {
+      assert.ok(error);
+    }
+  });
+}
+
+test('cycling the camera off and back on retires the previous snapshot request', async (context) => {
+  const { device } = await setup(context);
+  const reads = [];
+  device.get = async () => {
+    const read = Promise.withResolvers();
+    reads.push(read);
+    return read.promise;
+  };
+  const snapshot = () => new Promise((resolve) => device.handleSnapshotRequest({}, (error, image) => resolve({ error, image })));
+  const old = snapshot();
+  await device.update({ streaming_enabled: false });
+  await device.update({ streaming_enabled: true });
+  const next = snapshot();
+  assert.equal(reads.length, 2);
+  reads[0].resolve({ camera_snapshot: Buffer.from('retired') });
+  assert.ok((await old).error);
+  const image = Buffer.from('fresh');
+  reads[1].resolve({ camera_snapshot: image });
+  assert.deepEqual(await next, { error: null, image });
+});
