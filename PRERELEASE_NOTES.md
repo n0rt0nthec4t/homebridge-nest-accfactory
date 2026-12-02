@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow a new person-only camera episode to trigger an Apple Home Secure Video recording through the motion sensor. Revisions and repeated history retain the existing motion lifecycle.
+
 ## [1.0.0-beta.11] - 2026-12-02
 
 ### Changed

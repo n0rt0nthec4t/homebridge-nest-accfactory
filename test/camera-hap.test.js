@@ -698,3 +698,32 @@ test('motion diagnostics retain source timestamps and poll delay without logging
   await device.update({ events: [{ ...event, end_time: event.end_time + 1000 }] });
   assert.equal(timings().length, 2, 'expired episodes remain suppressed even when their reported end advances');
 });
+
+test('a person-only episode raises motion once despite history repeats and later duration changes', async (context) => {
+  const { device } = await setup(context, 'doorbell');
+  const motion = device.motionService.getCharacteristic(C.MotionDetected);
+  const person = { start_time: 1700000000000, end_time: 1700000001000, types: ['person'] };
+  await device.update({ events: [{ ...person, types: ['person-talking'] }] });
+  assert.equal(motion.value, false);
+  await device.update({ events: [person] });
+  assert.equal(motion.value, true);
+  await device.update({ events: [person, person] });
+  assert.equal(motion.value, true);
+  await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+  assert.equal(motion.value, false);
+  await device.update({ events: [{ ...person, end_time: 1700000060000 }] });
+  assert.equal(motion.value, false);
+});
+
+test('later person classification of an expired motion episode does not trigger again', async (context) => {
+  const { device } = await setup(context, 'doorbell');
+  const motion = device.motionService.getCharacteristic(C.MotionDetected);
+  const start = 1700000000000;
+  await device.update({ events: [{ start_time: start, end_time: start + 1000, types: ['motion'] }] });
+  assert.equal(motion.value, true);
+  await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+  await device.update({ events: [{ start_time: start, end_time: start + 2000, types: ['person'] }] });
+  assert.equal(motion.value, false);
+  await device.update({ events: [{ start_time: start + 3000, end_time: start + 4000, types: ['person'] }] });
+  assert.equal(motion.value, true);
+});

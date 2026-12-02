@@ -855,3 +855,24 @@ for (let size of [0, 8 * 1024 * 1024]) {
     assert.equal(size === 0 ? image : image.length, size === 0 ? undefined : size);
   });
 }
+
+test('Protobuf preserves the detection start and person label on a revised camera episode', async (context) => {
+  const flow = await platformHarness(context);
+  const episode = {
+    eventId: 'episode',
+    startTime: { seconds: '10' },
+    endTime: { seconds: '11' },
+    eventType: ['EVENT_MOTION'],
+  };
+  let cameraEvent = [episode];
+  flow.connection.grpcTransport.command = async () => ({
+    data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: { cameraEventWindow: { cameraEvent } } } }] }],
+  });
+  const motion = (await flow.device.get({ uuid: 'DEVICE_TEST', camera_events: true })).camera_events[0];
+  cameraEvent = [{ ...episode, endTime: { seconds: '12' }, eventType: ['EVENT_PERSON'] }];
+  const classified = (await flow.device.get({ uuid: 'DEVICE_TEST', camera_events: true })).camera_events[0];
+  assert.deepEqual(motion.types, ['motion']);
+  assert.deepEqual(classified.types, ['person']);
+  assert.equal(classified.start_time, motion.start_time);
+  assert.ok(classified.end_time > motion.end_time);
+});

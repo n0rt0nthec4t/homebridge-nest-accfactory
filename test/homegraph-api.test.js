@@ -3063,3 +3063,15 @@ test('identity-only discovery skips weather, push registration and polling', asy
   await setImmediate();
   assert.equal(flow.transports[0].command.mock.callCount(), calls);
 });
+
+test('HomeGraph preserves the detection start when a motion track gains person classification', async (context) => {
+  const flow = await cameraEventSetup(context);
+  const motion = flow.track('same-track', { eventTypes: ['EVENT_TYPE_MOTION'] });
+  const person = flow.track('same-track', { endTime: flow.time(0), eventTypes: ['EVENT_TYPE_PERSON'] });
+  flow.timelines.camera.periods = [flow.period([motion, person])];
+  const events = await flow.client.get('camera', 'camera_events');
+  assert.deepEqual(
+    events.map(({ start_time, end_time, types }) => ({ start_time, end_time, types })),
+    [{ start_time: flow.now - 6000, end_time: flow.now, types: ['person'] }],
+  );
+});

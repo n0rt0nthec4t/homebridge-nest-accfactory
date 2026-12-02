@@ -61,7 +61,7 @@ const PREBUFFER_LENGTH = 4000;
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.01'; // Code version
+  static VERSION = '2026.12.02'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -474,9 +474,8 @@ export default class NestCamera extends HomeKitDevice {
         // We're configured to handle camera events
         // https://github.com/Supereg/secure-video-specification?tab=readme-ov-file#33-homekitcameraactive
 
-        // Handle motion event
-        // We will use this to trigger the starting of the HKSV recording if the camera is active
-        if (event.types.includes('motion') === true) {
+        // A person-only episode can be the detection that starts HKSV.
+        if (event.types.includes('motion') === true || event.types.includes('person') === true) {
           // The start identifies an episode; its end can advance when Google
           // revises retained history. Extend active motion, but never rearm an
           // expired episode solely because its reported end changed.
