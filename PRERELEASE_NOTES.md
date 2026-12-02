@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Deliver distinct doorbell presses once when cooldown is disabled, including overlapping HomeGraph history with reused event identifiers.
+
 ## [1.0.0-beta.11] - 2026-12-02
 
 ### Changed
