@@ -1,22 +1,22 @@
 <link rel="stylesheet" href="style.css">
 <main class="nest-ui">
   <header class="project-header">
-    <img src="icons/logo-transparent.png" class="project-logo" width="104" height="104" alt="Nest Accfactory project logo">
+    <img src="icons/logo.png" class="project-logo" width="104" height="104" alt="Nest Accfactory project logo">
     <div class="project-title"><h1>Nest Accfactory</h1><p><a class="project-website" href="https://n0rt0nthec4t.dev/homebridge-nest-accfactory" target="_blank" rel="noopener noreferrer" aria-label="Your Nest devices. In Apple Home. Project website (opens in a new tab)">Your Nest devices. In Apple Home.</a></p></div>
   </header>
   <p id="settings-status" role="status" aria-live="polite"></p>
   <section id="settings-form" aria-label="Plugin settings">
     <fieldset id="settings-fields">
       <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
-        <button id="tab-accounts" type="button" role="tab" aria-controls="accounts-settings" aria-selected="true" tabindex="0"><img src="icons/accounts.png" alt="" width="26" height="26"><span>Accounts</span></button>
-        <button id="tab-homes" type="button" role="tab" aria-controls="homes-settings" aria-selected="false" tabindex="-1"><img src="icons/homes.png" alt="" width="26" height="26"><span>Homes</span></button>
-        <button id="tab-devices" type="button" role="tab" aria-controls="devices-settings" aria-selected="false" tabindex="-1"><img src="icons/devices.png" alt="" width="26" height="26"><span>Devices</span></button>
-        <button id="tab-options" type="button" role="tab" aria-controls="options-settings" aria-selected="false" tabindex="-1"><img src="icons/options.png" alt="" width="26" height="26"><span>Options</span></button>
+        <button id="tab-accounts" type="button" role="tab" aria-controls="accounts-settings" aria-selected="true" tabindex="0"><img src="icons/accounts.png" alt="" width="20" height="20"><span>Accounts</span></button>
+        <button id="tab-homes" type="button" role="tab" aria-controls="homes-settings" aria-selected="false" tabindex="-1"><img src="icons/homes.png" alt="" width="20" height="20"><span>Homes</span></button>
+        <button id="tab-devices" type="button" role="tab" aria-controls="devices-settings" aria-selected="false" tabindex="-1"><img src="icons/devices.png" alt="" width="20" height="20"><span>Devices</span></button>
+        <button id="tab-options" type="button" role="tab" aria-controls="options-settings" aria-selected="false" tabindex="-1"><img src="icons/options.png" alt="" width="20" height="20"><span>Options</span></button>
       </nav>
       <section id="accounts-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-accounts">
         <div id="connection-toolbar" class="section-actions">
           <button id="discover-devices" type="button" class="btn btn-secondary" aria-label="Discover homes and devices" aria-busy="false">
-              <span class="discovery-idle" aria-hidden="true"><img class="toolbar-icon" src="icons/discover.png" alt="" width="22" height="22"><span>Discover</span></span>
+              <span class="discovery-idle" aria-hidden="true"><span class="refresh-icon" aria-hidden="true">↻</span><span>Discover</span></span>
               <span class="discovery-busy" aria-hidden="true"><span class="button-spinner"></span>Discovering…</span>
             </button>
             <button id="open-connection" type="button" class="btn btn-secondary"><img class="toolbar-icon" src="icons/add-account.png" alt="" width="22" height="22"><span>Connect account</span></button>
@@ -64,14 +64,10 @@
         </div>
       </section>
       <section id="options-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-options" hidden>
+        <p class="section-description">Configure streaming and diagnostic logging.</p>
         <div id="options-fields" class="card-content"></div>
       </section>
-      <footer class="settings-footer">
-        <div class="button-row">
-          <button id="cancel-settings" type="button" class="btn btn-secondary">Cancel</button>
-          <button id="save-settings" type="button" class="btn btn-primary" disabled>Save</button>
-        </div>
-      </footer>
+
     </fieldset>
   </section>
   <section id="connection-panel" class="card mb-3" aria-labelledby="connection-heading" hidden>
@@ -86,38 +82,52 @@
       </div>
       <p id="connection-description" class="text-muted">Check the sign-in details before adding an account.</p>
       <div id="setup-inputs">
-        <label for="account-name" class="form-label">Account name</label>
-        <input id="account-name" class="form-control" maxlength="128" autocomplete="off" value="Google">
+        <div class="field setting-row setting-row-wide">
+          <div class="setting-description"><label for="account-name" class="setting-label">Account name</label></div>
+          <input id="account-name" class="form-control" maxlength="128" autocomplete="off" value="Google">
+        </div>
         <div id="google-home-fields" hidden>
           <p>Paste the refresh token and device ID printed by the Mac sign-in helper.
             <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#google-home-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
-          <label for="google-home-refresh" class="form-label">Refresh token</label>
-          <input id="google-home-refresh" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="8192">
-          <label for="google-home-device" class="form-label">Device ID (optional)</label>
-          <input id="google-home-device" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Generated automatically if omitted">
+          <div class="field setting-row setting-row-wide">
+            <div class="setting-description"><label for="google-home-refresh" class="setting-label">Refresh token</label></div>
+            <input id="google-home-refresh" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="8192">
+          </div>
+          <div class="field setting-row setting-row-wide">
+            <div class="setting-description"><label for="google-home-device" class="setting-label">Device ID (optional)</label></div>
+            <input id="google-home-device" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Generated automatically if omitted">
+          </div>
         </div>
         <div id="google-fields">
           <p>Use the Issue Token URL and Cookie header from Google sign-in in the Nest website.
             <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#google-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
-          <label for="issue-token" class="form-label">Issue Token URL</label>
-          <input id="issue-token" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
-          <label for="account-cookie" class="form-label">Cookie</label>
-          <input id="account-cookie" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <div class="field setting-row setting-row-wide">
+            <div class="setting-description"><label for="issue-token" class="setting-label">Issue Token URL</label></div>
+            <input id="issue-token" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </div>
+          <div class="field setting-row setting-row-wide">
+            <div class="setting-description"><label for="account-cookie" class="setting-label">Cookie</label></div>
+            <input id="account-cookie" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </div>
         </div>
         <div id="nest-fields" hidden>
           <p>For an unmigrated Nest account, enter its existing Nest access token.
             <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#nest-account" target="_blank" rel="noopener noreferrer">Sign-in instructions</a></p>
-          <label for="access-token" class="form-label">Access Token</label>
-          <input id="access-token" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <div class="field setting-row setting-row-wide">
+            <div class="setting-description"><label for="access-token" class="setting-label">Access Token</label></div>
+            <input id="access-token" type="text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </div>
         </div>
-        <label class="checkbox-label" for="field-test">
-          <input id="field-test" type="checkbox"><span>Use Field Test API</span>
-        </label>
+        <div class="field setting-row">
+          <div class="setting-description"><label class="setting-label" for="field-test">Use Field Test API</label></div>
+          <input id="field-test" type="checkbox" role="switch">
+        </div>
       </div>
       <div id="homegraph-option" class="field" hidden>
-        <label class="checkbox-label" for="use-homegraph">
-          <input id="use-homegraph" type="checkbox"><span>Use HomeGraph API (experimental)</span>
-        </label>
+        <div class="field setting-row">
+          <div class="setting-description"><label class="setting-label" for="use-homegraph">Use HomeGraph API (experimental)</label></div>
+          <input id="use-homegraph" type="checkbox" role="switch">
+        </div>
       </div>
       <p id="connection-status" role="status" aria-live="polite"></p>
       <div class="button-row">
@@ -127,5 +137,8 @@
       </div>
     </div>
   </section>
+  <p id="save-status" class="section-description" role="status" aria-live="polite"></p>
+  <button id="retry-settings" type="button" class="btn btn-secondary" hidden>Retry changes</button>
+  <button id="discard-invalid-settings" type="button" class="btn btn-secondary" hidden>Discard invalid input</button>
 </main>
 <script type="module" src="app.js"></script>

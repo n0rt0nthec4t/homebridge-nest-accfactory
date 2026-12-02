@@ -112,10 +112,12 @@
           },
           "eveHistory": {
             "type": "boolean",
-            "default": true
+            "default": true,
+            "description": "Enable supported history in the Eve app by default for all devices."
           },
           "exclude": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Exclude devices from Apple Home unless a home or device override says otherwise."
           },
           "ffmpegDebug": {
             "type": "boolean",
@@ -164,7 +166,8 @@
             "name": {
               "title": "Name",
               "type": "string",
-              "placeholder": "Device description for configuration"
+              "placeholder": "Device description for configuration",
+              "description": "For identifying this override only; does not rename the device in Apple Home."
             },
             "maxStreams": {
               "type": "integer",
@@ -172,19 +175,23 @@
               "maximum": 4
             },
             "doorbellCooldown": {
-              "type": "string"
+              "type": "string",
+              "description": "Seconds to wait before reporting another doorbell press to Apple Home."
             },
             "eveHistory": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Make this device's supported history available in the Eve app."
             },
             "exclude": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Controls whether this device appears in Apple Home."
             },
             "external": {
               "type": "string"
             },
             "fanDuration": {
-              "type": "string"
+              "type": "string",
+              "description": "How long the fan runs when started from Apple Home. Device default uses the duration reported by the thermostat."
             },
             "ffmpegDebug": {
               "type": "boolean"
@@ -196,22 +203,27 @@
               "type": "boolean"
             },
             "hotwaterBoostTime": {
-              "type": "string"
+              "type": "string",
+              "description": "How long hot-water boost runs when started from Apple Home."
             },
             "hotwaterMaxTemp": {
-              "type": "string"
+              "type": "string",
+              "description": "Highest hot-water temperature selectable in Apple Home, in °C."
             },
             "hotwaterMinTemp": {
-              "type": "string"
+              "type": "string",
+              "description": "Lowest hot-water temperature selectable in Apple Home, in °C."
             },
             "humiditySensor": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Expose the thermostat's humidity reading as a separate Apple Home sensor."
             },
             "logMotionEvents": {
                "type": "boolean"
             },
             "motionCooldown": {
-              "type": "string"
+              "type": "string",
+              "description": "Seconds to keep Apple Home motion active after the latest motion event."
             }
           }
         }
@@ -227,18 +239,22 @@
               "title": "Home name",
               "type": "string",
               "minLength": 1,
-              "pattern": "\\S"
+              "pattern": "\\S",
+              "description": "Match the home name shown in Nest or Google Home."
             },
             "elevation": {
               "type": "number",
               "minimum": 0,
-              "maximum": 8848
+              "maximum": 8848,
+              "description": "Elevation above sea level, in metres, exposed through this home's weather accessory."
             },
             "exclude": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Sets whether devices in this home appear in Apple Home by default. Individual device overrides still apply."
             },
             "weather": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Show available weather readings for this home in Apple Home."
             }
           }
         }
@@ -345,12 +361,12 @@
           "items": [
             {
               "key": "homes[].name",
-              "title": "Home Name",
+              "title": "Home name",
               "placeholder": "Must match the home name in the Nest or Google Home apps"
             },
             {
               "key": "homes[].weather",
-              "title": "Weather Station"
+              "title": "Weather station"
             },
             {
               "key": "homes[].elevation",
@@ -376,11 +392,11 @@
       "items": [
         {
           "key": "options.exclude",
-          "title": "Exclude All Devices"
+          "title": "Exclude all devices"
         },
         {
           "key": "options.eveHistory",
-          "title": "Eve History for All Devices"
+          "title": "Eve History for all devices"
         },
         {
           "type": "array",
@@ -419,35 +435,42 @@
       "items": [
         {
           "key": "options.ffmpegPath",
-          "title": "FFmpeg Binary Path"
+          "title": "FFmpeg binary path",
+          "description": "Full path to the FFmpeg executable used by cameras and doorbells."
         },
         {
           "key": "options.ffmpegHWAccel",
-          "title": "Video Hardware Acceleration"
+          "title": "Video hardware acceleration",
+          "description": "Use a supported hardware video encoder when available."
         },
         {
           "key": "options.ffmpegTranscode",
-          "title": "Live Video Transcoding"
+          "title": "Live video transcoding",
+          "description": "Re-encode live video instead of passing through the source stream. Uses more processing power."
         },
         {
           "key": "options.maxStreams",
-          "title": "Maximum live views"
+          "title": "Maximum live views",
+          "description": "Maximum simultaneous live views per camera."
         },
         {
           "key": "options.debug",
-          "title": "Verbose Logging"
+          "title": "Verbose logging",
+          "description": "Include additional plugin diagnostics in the Homebridge log."
         },
         {
           "key": "options.logMotionEvents",
-          "title": "Motion Event Logging"
+          "title": "Motion event logging",
+          "description": "Write detected motion events to the Homebridge log."
         },
         {
           "key": "options.ffmpegDebug",
-          "title": "FFmpeg Debug Logging"
+          "title": "Video processing logging",
+          "description": "Include detailed FFmpeg output when troubleshooting video or audio."
         },
         {
           "key": "options.supportDump",
-          "title": "Support Dump Logging",
+          "title": "Support dump logging",
           "description": "Enable detailed device data logging for troubleshooting. Only enable when requested as it may produce large logs."
         }
       ]

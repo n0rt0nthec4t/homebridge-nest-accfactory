@@ -9,13 +9,28 @@
 // The settings host owns the draft and final Save/Cancel actions. The UI server
 // owns network requests and temporary account sessions; setup starts no discovery.
 //
-// Code version 2026.12.01
+// Code version 2026.12.02
 // Mark Hulskamp
 
 // Define our modules
 import { ACCOUNT_TYPE } from './constants.js';
 import { stageAccount } from './accounts.js';
 import { accountCredentials } from './credentials.js';
+
+export function setConnectionButtonState(button, state) {
+  const label =
+    {
+      pending: 'Checking connection',
+      success: 'Connection successful. Check again.',
+      failed: 'Connection failed. Check the sign-in fields and try again.',
+      timeout: 'Connection timed out. Try again.',
+    }[state] ?? 'Check connection';
+  button.setAttribute('data-connection-state', state ?? 'idle');
+  button.setAttribute('aria-busy', String(state === 'pending'));
+  button.setAttribute('aria-label', label);
+  button.title = label;
+  button.textContent = state === 'pending' ? 'Checking…' : 'Check connection';
+}
 
 export async function startSetup(homebridge, document) {
   // Generation identifies replies belonging to the current form and credentials.
@@ -31,7 +46,7 @@ export async function startSetup(homebridge, document) {
   let suggestedName;
   let typeButtons = [];
 
-  const status = (message, failed = false, successful = false) => {
+  const status = (message, failed = false, successful = false, connectionState) => {
     // All callers provide fixed messages; backend exception bodies are not shown.
     element('connection-status').textContent = message;
     element('connection-status').className =
@@ -42,6 +57,10 @@ export async function startSetup(homebridge, document) {
           : failed === true
             ? 'account-status account-error text-danger'
             : 'account-status';
+    if (connectionState !== undefined) {
+      element('connection-status').className += ' connection-feedback';
+      setConnectionButtonState(element('connect'), connectionState);
+    }
   };
 
   const reset = () => {
@@ -52,7 +71,7 @@ export async function startSetup(homebridge, document) {
       element(key).value = '';
     }
     element('use-account').disabled = true;
-    element('connect').textContent = 'Check connection';
+    setConnectionButtonState(element('connect'));
     status('');
   };
 
@@ -219,8 +238,7 @@ export async function startSetup(homebridge, document) {
     busy = true;
     element('connect').disabled = true;
     element('use-account').disabled = true;
-    element('connect').textContent = 'Checking…';
-    status('Checking account connection…');
+    status('Checking account connection…', false, false, 'pending');
     try {
       const payload = {
         type,
@@ -235,22 +253,26 @@ export async function startSetup(homebridge, document) {
       }
 
       if (result.status !== 'success') {
-        status(result.status === 'timeout' ? 'Connection timed out. Try again.' : 'Connection failed. Check the sign-in fields.', true);
+        status(
+          result.status === 'timeout' ? 'Connection timed out. Try again.' : 'Connection failed. Check the sign-in fields.',
+          true,
+          false,
+          result.status === 'timeout' ? 'timeout' : 'failed',
+        );
         return;
       }
       // The server returns status only. Keep supplied persistent credentials
       // locally until Add, and bind that result to the exact displayed input.
       pending = { type, credentials, inputSnapshot, fieldTest: payload.fieldTest, useHomeGraph: payload.useHomeGraph };
       element('use-account').disabled = false;
-      status('Connection successful', false, true);
+      status('Connection successful', false, true, 'success');
     } catch {
       if (current === generation) {
-        status('Unable to check the connection. Try again.', true);
+        status('Unable to check the connection. Try again.', true, false, 'failed');
       }
     } finally {
       busy = false;
       element('connect').disabled = false;
-      element('connect').textContent = 'Check connection';
       element('use-account').disabled = pending === undefined;
       element('account-type').disabled = allowedTypes.length === 1;
     }
@@ -282,6 +304,13 @@ export async function startSetup(homebridge, document) {
     busy = true;
     element('use-account').disabled = true;
     element('cancel-connection').disabled = true;
+    // Staging commits the checked snapshot. Keep its inputs fixed until the
+    // host accepts or rejects it, so completion cannot discard newer edits.
+    const inputs = ['account-name', 'account-type', 'connect', ...credentialFields, 'field-test', 'use-homegraph'].map(element);
+    const disabled = inputs.map((input) => input.disabled);
+    for (const input of [...inputs, ...typeButtons]) {
+      input.disabled = true;
+    }
 
     const current = generation;
 
@@ -314,6 +343,12 @@ export async function startSetup(homebridge, document) {
       status('Unable to update settings. The account may have changed; cancel and reopen setup to retry.', true);
     } finally {
       busy = false;
+      for (const [index, input] of inputs.entries()) {
+        input.disabled = disabled[index];
+      }
+      for (const button of typeButtons) {
+        button.disabled = false;
+      }
       element('use-account').disabled = pending === undefined;
       element('cancel-connection').disabled = false;
     }
@@ -325,6 +360,7 @@ export async function startSetup(homebridge, document) {
       pending = undefined;
       element('use-account').disabled = true;
       status('');
+      setConnectionButtonState(element('connect'));
     };
     element(key).addEventListener('change', invalidate);
     if (['field-test', 'use-homegraph'].includes(key) !== true) {

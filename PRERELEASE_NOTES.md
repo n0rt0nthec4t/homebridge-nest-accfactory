@@ -8,6 +8,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.11] - 2026-12-02
+
+### Changed
+
+- Refined the configuration UI with consistent branding, compact navigation, consistent setting rows and accessible switches across Options and account, home and device editors with shared option names and useful descriptions throughout, more compact device tiles with clearer light-mode artwork, and clearer connection feedback, respecting Homebridge's light/dark appearance and native settings window, Close and Save controls.
+- Moved home and device inclusion controls into their editor headers, using Enabled/Disabled consistently with Accounts while preserving inherited defaults. User-facing descriptions now refer to Apple Home.
+- Made account editing consistent with home and device settings: changes remain in the draft when switching or closing editors and are persisted through Homebridge's Save button.
+- Simplified shared field rendering and stylesheet overrides, and limited draft staging to one active write and the latest waiting edit, skipping unchanged drafts.
+
+### Fixed
+
+- Kept Save disabled until the draft is valid and fully staged, with retry support for failed staging.
+- Retained invalid numeric input across editor redraws and navigation instead of silently restoring the previous value and re-enabling Save, with an explicit discard action that preserves other valid edits.
+- Locked account setup fields while adding an account so staging cannot discard newer sign-in edits; failed staging leaves the checked form available to retry.
+- Preserved discovered homes and devices after incomplete refreshes or account failures, and prevented account checks from conflicting with discovery.
+
 ## [1.0.0-beta.10] - 2026-12-02
 
 ### Changed
@@ -1537,7 +1553,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.10...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.11...HEAD
+[1.0.0-beta.11]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.10...v1.0.0-beta.11
 [1.0.0-beta.10]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.9...v1.0.0-beta.10
 [1.0.0-beta.9]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.8...v1.0.0-beta.9
 [1.0.0-beta.8]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.7...v1.0.0-beta.8
