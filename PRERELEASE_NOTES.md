@@ -11,6 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Request a rate-limited WebRTC keyframe when a live viewer joins a ready camera stream.
+- Deliver distinct doorbell presses once when cooldown is disabled, including overlapping HomeGraph history with reused event identifiers. Thanks to [@ZacBytes](https://github.com/ZacBytes) for the change in [#366](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/366).
 
 ## [1.0.0-beta.11] - 2026-12-02
 

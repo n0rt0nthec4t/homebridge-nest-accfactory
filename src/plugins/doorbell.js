@@ -18,7 +18,7 @@ import { DEVICE_TYPE, TIMERS } from '../consts.js';
 
 export default class NestDoorbell extends NestCamera {
   static TYPE = DEVICE_TYPE.DOORBELL;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.02'; // Code version
 
   // Internal data only for this class
   #doorbellCooldownActive = false; // Flag to track if doorbell cooldown is active
@@ -43,19 +43,23 @@ export default class NestDoorbell extends NestCamera {
 
     // Check expiry on every press because Observe may not send a delta when Quiet Time ends.
     let quietTimeActive = deviceData.quiet_time_ends > Date.now() / 1000 ? true : false;
+    let cooldown = deviceData.doorbellCooldown;
+    if (cooldown === 0 && this.#doorbellCooldownActive === true) {
+      this.removeTimer(TIMERS.DOORBELL_COOLDOWN.name);
+      this.#doorbellCooldownActive = false;
+    }
 
-    for (const event of deviceData.events || []) {
-      if (event.types.includes('doorbell') !== true) {
-        continue;
-      }
+    let presses = (deviceData.events || [])
+      .filter((event) => event.types.includes('doorbell') === true && Number.isFinite(event.start_time) === true && event.start_time > 0)
+      .map((event) => (event.start_time < 1e12 ? event.start_time * 1000 : event.start_time));
+    if (cooldown === 0) {
+      // HomeGraph can return the newest press first. Give each new press in the batch a chance to ring.
+      presses.sort((a, b) => a - b);
+    }
 
+    for (const eventTime of presses) {
       // History can repeat or extend an event after cooldown. Its start identifies
       // the press; consume suppressed presses too so they cannot ring later.
-      let eventTime = event.start_time;
-      if (Number.isFinite(eventTime) !== true) {
-        continue;
-      }
-      eventTime = eventTime < 1e12 ? eventTime * 1000 : eventTime;
       if (eventTime <= this.#lastDoorbellTime) {
         continue;
       }
@@ -63,13 +67,13 @@ export default class NestDoorbell extends NestCamera {
 
       // Handle doorbell event, should always be handled first
       if (this.#doorbellCooldownActive === false) {
-        // Cooldown for doorbell button being pressed (filters out constant pressing for time period)
-        // Start the cooldown timer only when event occurs
-        this.addTimer(TIMERS.DOORBELL_COOLDOWN.name, {
-          delay: this.deviceData.doorbellCooldown * 1000,
-          reset: true,
-        });
-        this.#doorbellCooldownActive = true;
+        if (cooldown > 0) {
+          this.addTimer(TIMERS.DOORBELL_COOLDOWN.name, {
+            delay: cooldown * 1000,
+            reset: true,
+          });
+          this.#doorbellCooldownActive = true;
+        }
 
         if (quietTimeActive === true) {
           // Quiet Time suppresses HomeKit rings as well as upstream visitor announcements.

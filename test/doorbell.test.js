@@ -218,3 +218,42 @@ test('retired physical chime fields do not participate in discovery', () => {
   let result = buildMappedObject(map, createMappingContext({}, 'device', { googlehome: { value: {} } }), new Set(['quietTime.endTime']));
   assert.equal(result.hasRequired, true);
 });
+
+test('zero cooldown delivers newest-first presses once across overlapping history reads', (t) => {
+  let device = setup(t, { doorbellCooldown: 0 });
+  let press = (id, start_time) => ({ id, start_time, types: ['doorbell'] });
+  let update = (...events) => device.onUpdate({ ...device.deviceData, events });
+  let time = 1795640000000;
+  let newer = press('new', time + 5000);
+  let older = press('old', time / 1000);
+  update(newer, older);
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 2);
+  update(newer, press(undefined, time));
+  // The upstream history ID can be reused minutes later for a fresh physical press.
+  let later = press('old', time + 780000);
+  update(later);
+  update({ ...later, id: 'revised', end_time: later.start_time + 20000 });
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 3);
+  assert.equal(device.addTimer.mock.callCount(), 0);
+  device.onUpdate({ ...device.deviceData, quiet_time_ends: Date.now() / 1000 + 60, events: [press('quiet', time + 785000)] });
+  update(press('quiet', time + 785000));
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 3);
+});
+
+test('disabling an active cooldown immediately delivers fresh presses and consumes suppressed history', (t) => {
+  let device = setup(t);
+  let start = 1795640000000;
+  let update = (time, doorbellCooldown = 60) =>
+    device.onUpdate({ ...device.deviceData, doorbellCooldown, events: [{ start_time: time, types: ['doorbell'] }] });
+  update(start);
+  update(start + 1000);
+  update(start + 1000, 0);
+  update(start + 2000, 0);
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 2);
+  assert.equal(device.addTimer.mock.callCount(), 1);
+  assert.deepEqual(device.removeTimer.mock.calls.map((call) => call.arguments[0]), [TIMERS.DOORBELL_COOLDOWN.name]);
+  update(start + 3000);
+  update(start + 4000);
+  assert.equal(device.controller.ringDoorbell.mock.callCount(), 3);
+  assert.equal(device.addTimer.mock.callCount(), 2);
+});
