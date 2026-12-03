@@ -59,6 +59,19 @@ test('reference Foyer bytes preserve multiple homes, camera IDs and device metad
   assert.deepEqual(graph.homes[1].devices, [{ id: { googleUuid: 'google-doorbell' }, displayName: 'Doorbell' }]);
 });
 
+test('Foyer hardware metadata decodes the APK hardware-version field independently of software', () => {
+  let hardware = getProtoType(schema, 'google.internal.home.foyer.v1.Device.Hardware');
+  // Fixed wire bytes use APK awky fields 1..4; ahci names field 3 hwVersion.
+  // Keep this independent of the production encoder so a wrong tag cannot pass.
+  let payload = Buffer.from('0a06476f6f676c6512084e6573742043616d1a04524556322205312e322e33', 'hex');
+  assert.deepEqual(hardware.decode(payload).toJSON(), {
+    manufacturer: 'Google',
+    model: 'Nest Cam',
+    hardwareVersion: 'REV2',
+    softwareVersion: '1.2.3',
+  });
+});
+
 test('identity-only Foyer replies remain usable without optional metadata', () => {
   let payload = Buffer.from('122b0a04686f6d653a230a0b0a09676f6f676c652d6964ba02130a110a0643414d45524112076e6573742d6964', 'hex');
   // An unknown future field remains skippable alongside the identity-only reply.
@@ -276,7 +289,6 @@ test('Foyer hot water requests preserve device routing and explicit cancellation
     if (name === 'UpdateHotWaterBoostRequest' && value.duration.seconds === '0') {
       assert.deepEqual(decoded.toJSON(), { deviceId: 't', duration: {} });
       assert.equal(Number(decoded.duration.seconds), 0);
-
     } else {
       assert.deepEqual(decoded.toJSON(), value);
     }
@@ -331,7 +343,10 @@ test('Foyer exposes only the RPCs used by the production clients', () => {
   };
   let namespace = root.lookup('google.internal.home.foyer.v1');
   assert.deepEqual(
-    namespace.nestedArray.filter((type) => type.methods !== undefined).map((type) => type.name).sort(),
+    namespace.nestedArray
+      .filter((type) => type.methods !== undefined)
+      .map((type) => type.name)
+      .sort(),
     Object.keys(services).sort(),
   );
   for (let [name, methods] of Object.entries(services)) {

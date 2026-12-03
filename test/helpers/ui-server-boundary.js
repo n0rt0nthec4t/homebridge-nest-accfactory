@@ -4,7 +4,7 @@ import { importSource } from './import-source.js';
 const { discoverDevices } = await importSource(new URL('../../src/devices.js', import.meta.url));
 export { discoverDevices };
 export const runtime = { calls: [] };
-export let server;
+export let server = undefined;
 export class RequestError extends Error {}
 export class HomebridgePluginUiServer {
   constructor() {

@@ -1308,7 +1308,7 @@ test('NexusTalk protobuf IDs without OAuth do not start Foyer or TLS', async (co
 
 for (let action of ['close', 'shutdown']) {
   test('NexusTalk pending lookup cannot open TLS after ' + action, async (context) => {
-    let resolve;
+    let resolve = undefined;
     let flow = foyer(
       context,
       () =>

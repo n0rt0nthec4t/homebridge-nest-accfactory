@@ -49,7 +49,7 @@ for (let fixture of fixtures) {
       if (reverse === true) {
         fields.reverse();
       }
-      let result;
+      let result = undefined;
       for (let [key, value] of fields) {
         flow.raw[flow.id].value[key] = structuredClone(value);
         result = flow.run(flow.delta(flow.id, [key]));
@@ -72,7 +72,7 @@ for (let fixture of fixtures) {
         delete flow.raw[key];
       }
       assert.deepEqual(flow.run(flow.delta(flow.id, Object.keys(fixture.value))), {});
-      let result;
+      let result = undefined;
       for (let [key, value] of Object.entries(flow.parents)) {
         flow.raw[key] = value;
         result = flow.run(flow.delta(key, Object.keys(value.value)));

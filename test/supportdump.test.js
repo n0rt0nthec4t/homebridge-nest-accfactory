@@ -98,6 +98,39 @@ test('full HomeGraph and Protobuf dumps redact private values and retain state a
   assert.deepEqual(output.warnings, []);
 });
 
+test('Weave node identifiers are removed from full and delta dumps for both sources', () => {
+  for (let source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
+    for (let value of ['1234567890123456789', 123456789012345, 1234567890123456789n, { value: '1234567890123456789' }]) {
+      let flow = capture();
+      let raw = {
+        DEVICE_FIXTURE: {
+          source,
+          connection: 'account',
+          value: {
+            device_info: { weaveNodeId: value, typeName: 'thermostat' },
+            weave_node_id: value,
+            'device_info.weaveNodeId': value,
+            traits: [{ name: 'device_info.weaveNodeId', value: { string: String(value) } }],
+          },
+        },
+      };
+      for (let delta of [undefined, new Map([['DEVICE_FIXTURE', { fields: new Set(Object.keys(raw.DEVICE_FIXTURE.value)) }]])]) {
+        flow.lines.length = 0;
+        flow.dump(raw, 'account', delta);
+        let output = flow.lines.join('\n');
+        assert.equal(output.includes('123456789012345'), false);
+        assert.match(output, /"weaveNodeId": "\*\*REDACTED\*\*"/);
+        assert.match(output, /"weave_node_id": "\*\*REDACTED\*\*"/);
+        assert.match(output, /"device_info.weaveNodeId": "\*\*REDACTED\*\*"/);
+        assert.match(output, /"value": "\*\*REDACTED\*\*"/);
+        assert.match(output, /thermostat/);
+        assert.deepEqual(flow.warnings, []);
+      }
+      assert.equal(raw.DEVICE_FIXTURE.value.device_info.weaveNodeId, value);
+    }
+  }
+});
+
 test('structure-mode enums remain readable while structure references and private fields stay redacted', () => {
   let output = capture();
   output.dump(
@@ -430,12 +463,16 @@ test('HomeGraph Property names stay visible while values inherit their semantic 
 
 test('HomeGraph floodlight references are aliased even before the light resource has been discovered', () => {
   let flow = capture();
-  flow.dump({
-    [getResourceKey('account', 'HomeGraph', 'camera')]: {
-      source: DATA_SOURCE.HOMEGRAPH, connection: 'account',
-      value: { floodlightId: 'private-light-target', 'onOff.onOff': { boolean: false } },
+  flow.dump(
+    {
+      [getResourceKey('account', 'HomeGraph', 'camera')]: {
+        source: DATA_SOURCE.HOMEGRAPH,
+        connection: 'account',
+        value: { floodlightId: 'private-light-target', 'onOff.onOff': { boolean: false } },
+      },
     },
-  }, 'account');
+    'account',
+  );
   let output = flow.lines.join('\n');
   assert.equal(output.includes('private-light-target'), false);
   assert.match(output, /floodlightId/);

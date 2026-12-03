@@ -66,6 +66,7 @@ message Device {
   message Hardware {
     string manufacturer = 1;
     string model = 2;
+    string hardwareVersion = 3;
     string softwareVersion = 4;
   }
 

@@ -447,7 +447,7 @@ For camera timing problems:
 1. Turn on global `debug` in the plugin settings.
 2. Turn on `ffmpegDebug` globally or for the affected camera.
 3. Reproduce the problem, then close the live view or recording.
-4. Include the `Media timing` and `Media delivery` summaries from the log.
+4. Include the `Media stream summary`, `Media timing`, `Media delivery` and `Media source` lines from the log. `Media source` counters cover the shared source session up to that point, including all viewers; its gap maxima measure time between complete frames emitted by the transport, before output scheduling.
 
 Enable `supportDump` separately if requested for a Nest/Google account or device-data problem. Turn these troubleshooting options off when finished. Support dumps hide sensitive API data, but other logs can still contain device names and identifiers. Check all logs before sharing them.
 

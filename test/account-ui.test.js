@@ -332,7 +332,7 @@ test('settings host checks both account types and edits Nest credentials using t
   let failSave = false;
   let closes = 0;
   let checkedStatus = 'success';
-  let deferredCheck;
+  let deferredCheck = undefined;
   let current = [
     {
       platform: 'NestAccfactory',
@@ -693,7 +693,7 @@ for (const changedField of ['refreshToken', 'deviceId']) {
     get('manual-account-editor').hidden = true;
     const first = { name: 'A', type: 'googlehome', refreshToken: 'fabricated-refresh', deviceId: 'fixture-device', exclude: true };
     let draft = [{ platform: 'NestAccfactory', accounts: [first, { ...first, name: 'B', [changedField]: 'fabricated-replacement' }] }];
-    let finishCheck;
+    let finishCheck = undefined;
     let requests = 0;
     await startSettings(
       {
@@ -1064,7 +1064,7 @@ for (const [type, field, initial] of [
 
 for (const changed of ['google-home-refresh', 'google-home-device', 'field-test', 'use-homegraph']) {
   test('Add invalidates the connection check when changing ' + changed, async () => {
-    let deferred;
+    let deferred = undefined;
     const flow = await ui(() => deferred?.promise ?? { status: 'success' });
     await flow.get('open-connection').emit();
     assert.equal(flow.get('use-account').disabled, true);
@@ -1196,7 +1196,7 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
     },
   ];
   const requests = [];
-  let persisted;
+  let persisted = undefined;
   const footer = nativeFooter(document, async () => {
     persisted = structuredClone(config[0]);
   });
@@ -2731,7 +2731,7 @@ test('switching account tiles retains staged fields and removal still requires c
 });
 
 test('closing an account tile retains staged credentials and retires local check feedback', async () => {
-  let pending;
+  let pending = undefined;
   const flow = await deviceSettings(
     async () => ({ status: 'success', devices: [] }),
     [],
@@ -2767,7 +2767,7 @@ test('account avatar badges reflect pending, failed and timed-out checks with ac
     ['failed', 'failed', 'Connection failed'],
     ['timeout', 'timeout', 'Connection timed out'],
   ]) {
-    let pending;
+    let pending = undefined;
     const flow = await deviceSettings(
       async () => ({ status: 'success', devices: [] }),
       [],
@@ -2934,7 +2934,7 @@ test('explicit checks on disabled accounts show progress and results without ena
     ['failed', 'failed', 'Connection failed. Check the sign-in fields.'],
     ['timeout', 'timeout', 'Connection timed out'],
   ]) {
-    let pending;
+    let pending = undefined;
     const flow = await deviceSettings(
       async () => ({ status: 'success', devices: [] }),
       [],
@@ -3725,7 +3725,7 @@ for (const account of [
 
 for (const state of ['success', 'failed', 'timeout']) {
   test('checking an enabled account shows verification progress and ' + state + ' without reverting Enabled', async () => {
-    let finish;
+    let finish = undefined;
     const response = new Promise((resolve) => {
       finish = resolve;
     });
@@ -4129,7 +4129,7 @@ test('automatic startup waits for Homebridge ready before reading its supplied a
   const previous = globalThis.window;
   const bridge = new EventTarget();
   let reads = 0;
-  let appearance;
+  let appearance = undefined;
   Object.assign(bridge, {
     disableSaveButton() {},
     enableSaveButton() {},
@@ -4344,7 +4344,10 @@ test('unfinished numeric input can be discarded when discovery retires its tempo
   await flow.get('discover-devices').emit();
   await flow.get('device-gallery').querySelector('.device-tile').emit();
   const editor = flow.get('devices-list').querySelector('.selected-device');
-  const limit = editor.querySelectorAll('.field').find((row) => row['data-option'] === 'maxStreams').querySelector('input');
+  const limit = editor
+    .querySelectorAll('.field')
+    .find((row) => row['data-option'] === 'maxStreams')
+    .querySelector('input');
   limit.value = '99';
   limit.validity = { valid: false };
   await limit.emit('input');

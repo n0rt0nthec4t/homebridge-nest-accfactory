@@ -494,7 +494,7 @@ test('startup failure and unexpected termination report one failed completion', 
 
 test('graceful shutdown escalates once and stays awaitable until close', async (t) => {
   let { ffmpeg } = createMockFFmpeg(t);
-  let scheduled;
+  let scheduled = undefined;
   t.mock.method(timers, 'setTimeout', (callback, delay) => {
     assert.equal(delay, 2000);
     scheduled = callback;
@@ -1157,7 +1157,7 @@ test('invalid finite input or output stops its process as an unexpected setup fa
 test('shutdown shares completion and prevents starts from reentrant callbacks and later callers', async (t) => {
   let { ffmpeg } = createMockFFmpeg(t);
   let session = ffmpeg.start();
-  let reentrant;
+  let reentrant = undefined;
   assert.equal(
     ffmpeg.on(FFmpeg.SESSION_EVENT.STATE_CHANGED, (handle, { state }) => {
       if (state === FFmpeg.SESSION_STATE.STOPPING) {
@@ -1356,20 +1356,32 @@ function fragmentBox(type, payload = Buffer.alloc(0), extended = false) {
   return Buffer.concat([header, payload]);
 }
 
-function recordingInitialization(codec = 'mp4a', extended = false, groups = Buffer.alloc(0), edits = Buffer.alloc(0),
-  fragmented = true, offsets = Buffer.alloc(0)) {
+function recordingInitialization(
+  codec = 'mp4a',
+  extended = false,
+  groups = Buffer.alloc(0),
+  edits = Buffer.alloc(0),
+  fragmented = true,
+  offsets = Buffer.alloc(0),
+) {
   let description = Buffer.alloc(8);
   description.writeUInt32BE(1, 4);
-  let table = fragmentBox('stbl', Buffer.concat([
-    fragmentBox('stsd', Buffer.concat([description, fragmentBox(codec, Buffer.alloc(28))])), groups, offsets,
-  ]), extended);
-  let audio = fragmentBox('trak', Buffer.concat([
-    fragmentBox('tkhd', Buffer.alloc(20)), edits, fragmentBox('mdia', fragmentBox('minf', table)),
-  ]), extended);
+  let table = fragmentBox(
+    'stbl',
+    Buffer.concat([fragmentBox('stsd', Buffer.concat([description, fragmentBox(codec, Buffer.alloc(28))])), groups, offsets]),
+    extended,
+  );
+  let audio = fragmentBox(
+    'trak',
+    Buffer.concat([fragmentBox('tkhd', Buffer.alloc(20)), edits, fragmentBox('mdia', fragmentBox('minf', table))]),
+    extended,
+  );
   // A video track and unrelated metadata must survive without audio edits.
   let video = fragmentBox('trak', fragmentBox('mdia', fragmentBox('minf', fragmentBox('stbl', fragmentBox('free')))));
-  return Buffer.concat([fragmentBox('ftyp'), fragmentBox('moov',
-    Buffer.concat([video, audio, ...(fragmented === true ? [fragmentBox('mvex')] : [])]), extended)]);
+  return Buffer.concat([
+    fragmentBox('ftyp'),
+    fragmentBox('moov', Buffer.concat([video, audio, ...(fragmented === true ? [fragmentBox('mvex')] : [])]), extended),
+  ]);
 }
 
 for (let extended of [false, true]) {
@@ -1446,15 +1458,27 @@ for (let type of ['stco', 'co64']) {
 
 for (let [label, init] of [
   ['existing audio edit', recordingInitialization('mp4a', false, Buffer.alloc(0), fragmentBox('edts'))],
-  ...['sgpd', 'sbgp'].flatMap((type) => ['roll', 'prol'].map((group) => [
-    'existing ' + type + ' ' + group, recordingInitialization('mp4a', false, fragmentBox(type, Buffer.concat([Buffer.alloc(4), Buffer.from(group)]))),
-  ])),
+  ...['sgpd', 'sbgp'].flatMap((type) =>
+    ['roll', 'prol'].map((group) => [
+      'existing ' + type + ' ' + group,
+      recordingInitialization('mp4a', false, fragmentBox(type, Buffer.concat([Buffer.alloc(4), Buffer.from(group)]))),
+    ]),
+  ),
   ['truncated audio group', recordingInitialization('mp4a', false, fragmentBox('sgpd'))],
   ['nonfragmented AAC', recordingInitialization('mp4a', false, Buffer.alloc(0), Buffer.alloc(0), false)],
   ...['stco', 'co64'].flatMap((type) => [
     ['truncated ' + type, recordingInitialization('mp4a', false, Buffer.alloc(0), Buffer.alloc(0), true, fragmentBox(type))],
-    ['populated ' + type, recordingInitialization('mp4a', false, Buffer.alloc(0), Buffer.alloc(0), true,
-      fragmentBox(type, Buffer.concat([Buffer.from('0000000000000001', 'hex'), Buffer.alloc(type === 'stco' ? 4 : 8)])))],
+    [
+      'populated ' + type,
+      recordingInitialization(
+        'mp4a',
+        false,
+        Buffer.alloc(0),
+        Buffer.alloc(0),
+        true,
+        fragmentBox(type, Buffer.concat([Buffer.from('0000000000000001', 'hex'), Buffer.alloc(type === 'stco' ? 4 : 8)])),
+      ),
+    ],
   ]),
   ['truncated nested header', fragmentBox('moov', Buffer.from([1]))],
   ['zero nested box size', fragmentBox('moov', Buffer.from('0000000066726565', 'hex'))],
@@ -1537,3 +1561,136 @@ test('requested recording cancellation discards an incomplete final box without 
   stdout.end();
   assert.equal((await pending).done, true);
 });
+
+function conversionOutput(picture) {
+  return Buffer.concat([
+    Buffer.from('--ffmpeg\r\nContent-type: image/jpeg\r\nContent-length: ' + picture.length + '\r\n\r\n'),
+    picture,
+    Buffer.from('\r\n--ffmpeg\r\n'),
+  ]);
+}
+
+function closeConversion(child, code = 0, signal = null) {
+  child.stdout.end();
+  child.emit('exit', code, signal);
+  child.emit('close', code, signal);
+}
+
+test('H264 conversion returns the last decoded JPEG through the configured process manager', async (t) => {
+  let { ffmpeg, children, spawn } = createMockFFmpeg(t);
+  let conversion = ffmpeg.convertH264ToJpeg(Buffer.from([0, 0, 0, 1, 0x65, 1]));
+  let child = children[0];
+  child.emit('spawn');
+  let first = Buffer.from([255, 216, 1, 255, 217]);
+  let last = Buffer.from([255, 216, 2, 255, 217]);
+  let output = Buffer.concat([conversionOutput(first), conversionOutput(last)]);
+  // Exercise headers, image bytes and framing split across arbitrary pipe chunks.
+  for (let byte of output) {
+    child.stdout.write(Buffer.from([byte]));
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  closeConversion(child);
+  assert.deepEqual(await conversion, last);
+  let [binary, args, options] = spawn.mock.calls[0].arguments;
+  assert.equal(binary, 'ffmpeg');
+  assert.equal(args.includes('-frames:v'), false, 'conversion must not stop at the older first picture');
+  assert.equal(args[args.indexOf('-f') + 1], 'h264');
+  assert.equal(args.includes('mpjpeg'), true);
+  assert.deepEqual(options.stdio, ['pipe', 'pipe', 'pipe']);
+  assert.equal(options.shell, undefined);
+  assert.deepEqual(await ffmpeg.shutdown(), []);
+});
+
+test('H264 conversion rejects invalid input and already cancelled requests without spawning', async (t) => {
+  let { ffmpeg, children } = createMockFFmpeg(t);
+  for (let data of [undefined, 'camera', Buffer.alloc(0), Buffer.alloc(8 * 1024 * 1024 + 1)]) {
+    await assert.rejects(ffmpeg.convertH264ToJpeg(data), TypeError);
+  }
+  let controller = new AbortController();
+  controller.abort();
+  await assert.rejects(ffmpeg.convertH264ToJpeg(Buffer.from([1]), { signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(children.length, 0);
+});
+
+for (let failure of [
+  'empty',
+  'truncated',
+  'exit',
+  'startup',
+  'invalid-jpeg',
+  'oversized-frame',
+  'oversized-header',
+  'malformed-header',
+  'output-limit',
+]) {
+  test('H264 conversion rejects ' + failure + ' without affecting another FFmpeg output', async (t) => {
+    let { ffmpeg, children } = createMockFFmpeg(t);
+    let healthy = ffmpeg.start({ id: 'recording' });
+    children[0].emit('spawn');
+    let conversion = ffmpeg.convertH264ToJpeg(Buffer.from([1]));
+    let rejected = assert.rejects(conversion);
+    let child = children[1];
+    child.kill.mock.mockImplementation((signal) => {
+      queueMicrotask(() => closeConversion(child, null, signal));
+      return true;
+    });
+    child.emit('spawn');
+    let picture = Buffer.from([255, 216, 1, 255, 217]);
+    if (failure === 'startup') {
+      child.emit('error', Object.assign(new Error('fabricated startup failure'), { code: 'ENOENT' }));
+      closeConversion(child, -2);
+    } else if (failure === 'exit') {
+      child.stdout.write(conversionOutput(picture));
+      closeConversion(child, 1);
+    } else if (failure === 'empty') {
+      closeConversion(child);
+    } else if (failure === 'truncated') {
+      child.stdout.write(conversionOutput(picture).subarray(0, -16));
+      closeConversion(child);
+    } else if (failure === 'invalid-jpeg') {
+      child.stdout.write(conversionOutput(Buffer.from('invalid')));
+    } else if (failure === 'oversized-frame') {
+      child.stdout.write('--ffmpeg\r\nContent-length: 8388609\r\n\r\n');
+    } else if (failure === 'oversized-header') {
+      child.stdout.write(Buffer.alloc(1025, 65));
+    } else if (failure === 'malformed-header') {
+      child.stdout.write('--ffmpeg\r\nContent-length: invalid\r\n\r\n');
+    } else {
+      child.stdout.write(Buffer.alloc(64 * 1024 * 1024 + 1));
+    }
+    await rejected;
+    assert.equal(healthy.active, true);
+    assert.equal(children[0].kill.mock.callCount(), 0);
+    closeConversion(children[0]);
+    await healthy.finished;
+  });
+}
+
+for (let reason of ['timeout', 'abort', 'shutdown']) {
+  test('H264 conversion retires its process on ' + reason, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let { ffmpeg, children } = createMockFFmpeg(t);
+    let controller = new AbortController();
+    let conversion = ffmpeg.convertH264ToJpeg(Buffer.from([1]), { signal: controller.signal });
+    let rejected = assert.rejects(
+      conversion,
+      reason === 'shutdown' ? /conversion failed/ : new RegExp(reason === 'abort' ? 'cancelled' : 'timed out'),
+    );
+    let child = children[0];
+    child.emit('spawn');
+    child.kill.mock.mockImplementation((signal) => {
+      queueMicrotask(() => closeConversion(child, null, signal));
+      return true;
+    });
+    if (reason === 'timeout') {
+      t.mock.timers.tick(2000);
+    } else if (reason === 'abort') {
+      controller.abort();
+    } else {
+      await ffmpeg.shutdown('SIGKILL');
+    }
+    await rejected;
+    assert.equal(child.kill.mock.callCount(), 1);
+    assert.equal((await ffmpeg.shutdown()).length, reason === 'shutdown' ? 1 : 0);
+  });
+}

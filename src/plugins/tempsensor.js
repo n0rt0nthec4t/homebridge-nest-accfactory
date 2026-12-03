@@ -22,7 +22,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.01'; // Code version
+  static VERSION = '2026.12.02'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -428,8 +428,8 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
             ) === true,
         ) === true,
     );
-    let parentUUID;
-    let active_sensor;
+    let parentUUID = undefined;
+    let active_sensor = undefined;
     if (parents.length === 1) {
       parentUUID = parents[0][0];
       let selected = parents[0][1].value['temperatureSetting.activeThermostatTemperatureSensors']?.array?.values;
@@ -520,7 +520,7 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.TEMP
   let source = raw.source === DATA_SOURCE.HOMEGRAPH ? 'googlehome' : 'google';
   // Resolve the same home relationship used by runtime mapping, within this
   // account/source view. Discovery needs its name for inherited exclusions.
-  let homeUUID;
+  let homeUUID = undefined;
   if (raw.source === DATA_SOURCE.PROTOBUF) {
     let homes = new Set(
       parents

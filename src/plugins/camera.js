@@ -10,8 +10,9 @@
 // processes and bounded recording-fragment reads. Camera adapts their outputs to
 // HomeKit requirements and return audio.
 //
-// API clients acquire snapshots; this module selects fallback images. Camera field
-// maps normalise source state and apply device/home configuration.
+// Snapshots prefer retained video converted by FFmpeg, then the selected account
+// API. This module owns snapshot policy and resource fallback images. Camera
+// field maps normalise source state and apply device/home configuration.
 //
 // Mark Hulskamp
 'use strict';
@@ -61,7 +62,7 @@ const PREBUFFER_LENGTH = 4000;
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.01'; // Code version
+  static VERSION = '2026.12.03'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -74,6 +75,7 @@ export default class NestCamera extends HomeKitDevice {
   #recordingSessions = new Map(); // Exact recording owners from RTP preparation through FFmpeg completion
   #recordingConfig = {}; // HomeKit Secure Video recording configuration
   #cameraImages = {}; // Snapshot resource images
+  #snapshotRead = undefined; // Pending shared snapshot; null blocks acquisition during removal/shutdown
   #motionCooldownActive = false; // Flag to track if motion cooldown is active
   #lastMotionEvent = { start: 0, end: 0 }; // Stable episode start and latest continuation; survives cooldown and empty polls.
 
@@ -305,6 +307,9 @@ export default class NestCamera extends HomeKitDevice {
   }
 
   async onRemove() {
+    // Retire snapshots before asynchronous teardown can deliver a late image.
+    this.#snapshotRead = null;
+
     // Clean up our camera object since this device is being removed
     // Stop all streamer logic (buffering, output, etc)
     await this.streamer?.stopEverything?.();
@@ -342,6 +347,20 @@ export default class NestCamera extends HomeKitDevice {
   async onUpdate(deviceData) {
     if (typeof deviceData !== 'object' || deviceData?.constructor !== Object || this.controller === undefined) {
       return;
+    }
+
+    // A route or availability transition retires the whole snapshot operation,
+    // including an off/on cycle that finishes before its old request returns.
+    if (
+      this.#snapshotRead !== undefined &&
+      this.#snapshotRead !== null &&
+      (deviceData.nest_google_device_uuid !== this.deviceData.nest_google_device_uuid ||
+        deviceData.online !== true ||
+        deviceData.streaming_enabled !== true ||
+        deviceData.migrating === true ||
+        JSON.stringify(deviceData.streaming_protocols) !== JSON.stringify(this.deviceData.streaming_protocols))
+    ) {
+      this.#snapshotRead = undefined;
     }
 
     // Update battery status
@@ -495,19 +514,9 @@ export default class NestCamera extends HomeKitDevice {
           }
           this.#lastMotionEvent = { start, end };
 
-          // Log only accepted events/continuations, not every replayed history
-          // poll. Epoch milliseconds distinguish detection time from poll delay.
-          if (typeof this.log?.debug === 'function') {
-            let received = Date.now();
-            this.log.debug(
-              'Motion event timing for "%s": start=%s end=%s received=%s startAgeMs=%s continuation=%s',
-              deviceData.description,
-              start,
-              end,
-              received,
-              received - start,
-              this.#motionCooldownActive,
-            );
+          // Report accepted extensions only; replayed history is filtered above.
+          if (this.#motionCooldownActive === true) {
+            this.log?.debug?.('Continued motion detected in "%s"', deviceData.description);
           }
 
           // Only set motion to true on first detection
@@ -540,6 +549,9 @@ export default class NestCamera extends HomeKitDevice {
   }
 
   async onShutdown() {
+    // Do not admit new snapshot work while the camera is shutting down.
+    this.#snapshotRead = null;
+
     // Clear any motion
     if (this.motionService !== undefined) {
       this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
@@ -629,6 +641,10 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     if (type === HomeKitDevice.OFFLINE) {
+      if (this.#snapshotRead !== null) {
+        this.#snapshotRead = undefined;
+      }
+
       // Notified that camera is offline
       if (this.motionService !== undefined) {
         // Clear any existing motion status in HomeKit since camera is now offline
@@ -796,43 +812,106 @@ export default class NestCamera extends HomeKitDevice {
     // snapshotRequestDetails.reason === ResourceRequestReason.PERIODIC
     // snapshotRequestDetails.reason === ResourceRequestReason.EVENT
 
-    // Get current image from camera/doorbell
     let imageBuffer = undefined;
+    let read = undefined;
 
-    if (this.deviceData.migrating !== true && this.deviceData.streaming_enabled === true && this.deviceData.online === true) {
-      // Request a snapshot image from upstream.
-      // The selected account API owns snapshot refresh and fallback handling.
-      let response = await this.get({ uuid: this.deviceData.nest_google_device_uuid, camera_snapshot: true });
+    // Reuse the same route, availability and lifecycle checks before starting
+    // work, falling back to the API and delivering each waiting response.
+    const isCurrent = () =>
+      this.#snapshotRead !== null &&
+      this.controller !== undefined &&
+      this.deviceData.migrating !== true &&
+      this.deviceData.streaming_enabled === true &&
+      this.deviceData.online === true &&
+      (read === undefined || (this.#snapshotRead === read && this.deviceData.nest_google_device_uuid === read.uuid));
 
-      if (Buffer.isBuffer(response?.camera_snapshot) === true && response.camera_snapshot.length > 0) {
-        imageBuffer = response.camera_snapshot;
+    if (isCurrent() === true) {
+      read = this.#snapshotRead;
+      if (read === undefined) {
+        read = { uuid: this.deviceData.nest_google_device_uuid, waiters: 0, promise: undefined, isCurrent: undefined };
+        this.#snapshotRead = read;
+        read.promise = (async () => {
+          let imageBuffer = undefined;
+          let streamer = this.streamer;
+
+          // Capture reads existing media only. FFmpeg owns the temporary decoder;
+          // its deadline and normal camera shutdown bound the conversion lifetime.
+          try {
+            let capture = this.ffmpeg === undefined ? undefined : streamer?.captureFrame();
+            if (capture !== undefined) {
+              imageBuffer = await this.ffmpeg.convertH264ToJpeg(capture.data);
+
+              // Source freshness remains owned by the captured media. A replacement
+              // source must not supply the old decoder's image to waiting clients.
+              if (
+                this.streamer !== streamer ||
+                capture.isCurrent() !== true ||
+                Buffer.isBuffer(imageBuffer) !== true ||
+                imageBuffer.length === 0
+              ) {
+                imageBuffer = undefined;
+              } else {
+                // Recheck retained-frame freshness for every waiter at final delivery.
+                read.isCurrent = () => this.streamer === streamer && capture.isCurrent() === true;
+              }
+            }
+          } catch {
+            // Unavailable retained media or a failed conversion uses the API below.
+            imageBuffer = undefined;
+          }
+
+          if (imageBuffer === undefined && isCurrent() === true) {
+            // The API fallback belongs to the same operation and original route.
+            // Final delivery validates ownership again after this asynchronous read.
+            imageBuffer = (await this.get({ uuid: read.uuid, camera_snapshot: true }))?.camera_snapshot;
+          }
+
+          return imageBuffer;
+        })();
+      }
+
+      // Share the full capture/conversion/API operation, not a completed image.
+      read.waiters++;
+      try {
+        imageBuffer = await read.promise;
+      } catch {
+        // Failed reads still pass through the camera-state images below.
+        imageBuffer = undefined;
       }
     }
 
-    if (
-      this.deviceData.migrating !== true &&
-      this.deviceData.streaming_enabled === false &&
-      this.deviceData.online === true &&
-      this.#cameraImages?.off !== undefined
-    ) {
-      // Return 'camera switched off' jpg to image buffer
-      imageBuffer = this.#cameraImages.off;
-    }
+    try {
+      // Check ownership at delivery, not just when the shared promise resolves.
+      // Lifecycle changes can retire an image during the promise handoff.
+      if (isCurrent() === false || (read?.isCurrent !== undefined && read.isCurrent() !== true)) {
+        imageBuffer = undefined;
+      }
 
-    if (this.deviceData.migrating !== true && this.deviceData.online === false && this.#cameraImages?.offline !== undefined) {
-      // Return 'camera offline' jpg to image buffer
-      imageBuffer = this.#cameraImages.offline;
-    }
+      // State images take precedence even when a shared acquisition failed.
+      imageBuffer =
+        (this.deviceData.migrating === true
+          ? this.#cameraImages.transfer
+          : this.deviceData.online === false
+            ? this.#cameraImages.offline
+            : this.deviceData.streaming_enabled === false && this.deviceData.online === true
+              ? this.#cameraImages.off
+              : undefined) ?? imageBuffer;
 
-    if (this.deviceData.migrating === true && this.#cameraImages?.transfer !== undefined) {
-      // Return 'camera transferring' jpg to image buffer
-      imageBuffer = this.#cameraImages.transfer;
-    }
+      callback(
+        Buffer.isBuffer(imageBuffer) === true && imageBuffer.length > 0 ? null : new Error('Unable to obtain Camera/Doorbell snapshot'),
+        imageBuffer,
+      );
+    } finally {
+      if (read !== undefined) {
+        read.waiters--;
 
-    callback(
-      Buffer.isBuffer(imageBuffer) === true && imageBuffer.length > 0 ? null : new Error('Unable to obtain Camera/Doorbell snapshot'),
-      imageBuffer,
-    );
+        // Keep ownership until every waiting callback has consumed the result.
+        // A retired operation must never clear a newer request's state.
+        if (read.waiters === 0 && this.#snapshotRead === read) {
+          this.#snapshotRead = undefined;
+        }
+      }
+    }
   }
 
   async prepareStream(request, callback) {
@@ -1061,7 +1140,7 @@ export default class NestCamera extends HomeKitDevice {
     // Google's per-model source resolutions and quality settings:
     // https://support.google.com/googlehome/answer/9245832
     // Advertised HomeKit sizes are independent of the camera quality setting.
-    // Derive the default live and recording sizes from the camera aspect ratio.
+    // Generate recording sizes independently from the live negotiation ladders.
     // Fall back to 16:9 if the camera metadata yields no recording sizes.
     let resolutions = [];
     let recordingResolutions = [];
@@ -1069,24 +1148,23 @@ export default class NestCamera extends HomeKitDevice {
       if (Number.isFinite(aspectRatio) === false || aspectRatio <= 0) {
         continue;
       }
+      // Combine existing output tiers with Google's documented source heights:
+      // 1080/720/360 for landscape cameras and 1200/864/384 for Nest Hello.
+      // These are advertised output choices, not verified source modes for every model.
       let sizes = [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180].flatMap((height) => {
         let width = Math.round((height * aspectRatio) / 2) * 2;
         return width > 0 && width <= 2560 ? [[width, height, 30]] : [];
       });
       recordingResolutions = sizes.filter(([width, height]) => width <= 1920 && height <= 1080);
       if (recordingResolutions.length > 0) {
-        // Home's 3:4 live tiers use specific dimensions. Recording keeps the generated ladder.
-        let liveSizes =
-          aspectRatio === 3 / 4
-            ? [
-                [960, 1280],
-                [768, 1024],
-                [480, 640],
-                [360, 480],
-                [240, 320],
-                [320, 240],
-              ]
-            : sizes;
+        // Landscape cameras retain the full generated ladder, including Nest
+        // Hello's source sizes. Portrait uses its established negotiation tiers.
+        let liveSizes = sizes;
+        if (aspectRatio === 3 / 4) {
+          liveSizes = [1280, 1024, 640, 480, 320].map((height) => [Math.round((height * aspectRatio) / 2) * 2, height]);
+          // Retain the existing landscape compatibility tier at both frame rates.
+          liveSizes.push([320, 240]);
+        }
         resolutions = liveSizes.flatMap(([width, height]) => [
           [width, height, 30],
           [width, height, 15],

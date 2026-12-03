@@ -11,7 +11,7 @@
 //
 // Swift owns the context deadline and process memory guard. Native invocation,
 // filesystem, process and network interfaces are not exposed to guest scripts.
-// Code version 2026.11.29
+// Code version 2026.12.02
 
 // Index the native system catalog lazily. No extracted binary database is loaded.
 class RuntimeDatabase {
@@ -710,9 +710,9 @@ globalThis.runChallenge = (() => {
     if (typeof value !== 'string' || value.length > limit * 2) {
       throw new Error('Invalid base64 input');
     }
-    let bits = 0,
-      count = 0,
-      result = '';
+    let bits = 0;
+    let count = 0;
+    let result = '';
     for (const character of value.replaceAll('-', '+').replaceAll('_', '/')) {
       const n = alphabet.indexOf(character);
       if (n < 0) {
@@ -753,8 +753,8 @@ globalThis.runChallenge = (() => {
   // Return a bounded primitive string; Swift owns errors and context lifetime.
   return function (input) {
     const database = new RuntimeDatabase();
-    let allocated = 0,
-      failure;
+    let allocated = 0;
+    let failure = undefined;
 
     // Charge allocations cumulatively; releasing a guest object does not reset
     // the budget and permit unbounded allocation churn.

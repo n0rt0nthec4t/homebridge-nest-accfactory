@@ -41,19 +41,22 @@ const HARDWARE_PROBE_TIMEOUT_MS = 2000;
 const HARDWARE_PROBE_BUDGET_MS = 4000;
 const HARDWARE_PROBE_CACHE_CAPACITY = 32;
 const CAPABILITY_CACHE_CAPACITY = 32;
+const FRAME_CONVERSION_TIMEOUT_MS = 2000;
+const FRAME_MAX_BYTES = 8 * 1024 * 1024;
+const FRAME_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 // Constant AAC initialisation metadata is shared across recordings, not rebuilt
 // for each clip. The zero edit retains FFmpeg's common-clock startup allowance.
 const RECORDING_AAC_EDIT = Buffer.from(
   '0000002465647473' + // edts container, 36 bytes.
-  '0000001c656c73740000000000000001' + // elst version 0, one edit.
-  '000000000000000000010000', // Fragmented duration 0, media offset 0, playback rate 1.
+    '0000001c656c73740000000000000001' + // elst version 0, one edit.
+    '000000000000000000010000', // Fragmented duration 0, media offset 0, playback rate 1.
   'hex',
 );
 const RECORDING_AAC_GROUP = Buffer.from(
   '0000001e7367706402000000726f6c6c' + // sgpd version 2, roll group.
-  '000000020000000100000001ffff' + // Entry length 2, default index 1, one entry, decoder pre-roll -1.
-  '000000147362677000000000726f6c6c00000000', // Empty sbgp: future samples use the default group.
+    '000000020000000100000001ffff' + // Entry length 2, default index 1, one entry, decoder pre-roll -1.
+    '000000147362677000000000726f6c6c00000000', // Empty sbgp: future samples use the default group.
   'hex',
 );
 const RECORDING_CONTAINERS = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl']);
@@ -359,9 +362,16 @@ export default class FFmpeg extends EventEmitter {
       ...(encoding.codec === 'h264_v4l2m2m' ? ['-num_capture_buffers', '32'] : []),
       '-filter:v',
       // Keep negotiated dimensions across source changes without stretching the picture.
-      'scale=w=' + video.width + ':h=' + video.height +
+      'scale=w=' +
+        video.width +
+        ':h=' +
+        video.height +
         ':flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
-        'pad=' + video.width + ':' + video.height + ':(ow-iw)/2:(oh-ih)/2,setsar=1,' +
+        'pad=' +
+        video.width +
+        ':' +
+        video.height +
+        ':(ow-iw)/2:(oh-ih)/2,setsar=1,' +
         encoding.filter,
       // Preserve source cadence and timestamp precision. A frame-count GOP alone
       // cannot bound fragment duration when the camera's frame rate changes.
@@ -510,7 +520,168 @@ export default class FFmpeg extends EventEmitter {
     return this.#features.protocols?.includes(direction + ':' + protocol) === true;
   }
 
-  // Optional finite stdin supplies talkback SDP; stdout may feed a caller-owned writable.
+  // Convert a finite Annex-B H264 range to its last decoded JPEG. The caller
+  // owns source freshness and fallback policy; this method owns only conversion.
+  // Returns a JPEG Buffer; an optional AbortSignal cancels only this conversion.
+  // Rejects invalid input, cancellation, timeout, failed or incomplete output.
+  async convertH264ToJpeg(data, { signal } = {}) {
+    // Reject oversized input and cancellation before allocating a child process.
+    if (Buffer.isBuffer(data) !== true || data.length === 0 || data.length > FRAME_MAX_BYTES) {
+      throw new TypeError('H264 conversion requires a nonempty buffer of at most 8 MiB');
+    }
+    signal?.throwIfAborted();
+
+    // Decode in presentation order through EOF rather than returning the older
+    // initial IDR. Multipart JPEG supplies explicit lengths, avoiding marker
+    // guesses inside compressed image data or buffering the entire output.
+    let session = this.start({
+      input: data,
+      args: [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-xerror',
+        '-threads',
+        '1',
+        '-max_pixels',
+        '16777216',
+        '-f',
+        'h264',
+        '-i',
+        'pipe:0',
+        '-map',
+        '0:v:0',
+        '-an',
+        '-sn',
+        '-dn',
+        '-c:v',
+        'mjpeg',
+        '-threads',
+        '1',
+        '-q:v',
+        '2',
+        '-fps_mode',
+        'passthrough',
+        '-f',
+        'mpjpeg',
+        '-boundary_tag',
+        'ffmpeg',
+        'pipe:1',
+      ],
+    });
+
+    // Cancellation and the deadline belong to this conversion only. Preserve
+    // the first stop reason and let the process manager await pipe closure.
+    let failure = undefined;
+    let abort = () => {
+      failure ??= new Error('H264 to JPEG conversion cancelled');
+      session.stop('SIGKILL');
+    };
+    let timer = timers.setTimeout(() => {
+      failure ??= new Error('H264 to JPEG conversion timed out');
+      session.stop('SIGKILL');
+    }, FRAME_CONVERSION_TIMEOUT_MS);
+    signal?.addEventListener('abort', abort, { once: true });
+    // A synchronous process-start listener could have cancelled the caller
+    // before our abort listener was attached.
+    if (signal?.aborted === true) {
+      abort();
+    }
+
+    // Headers and JPEG bodies can span multiple stdout chunks. Retain only
+    // the unfinished part and the most recently completed image.
+    let header = Buffer.alloc(0);
+    let chunks = [];
+    let remaining = 0;
+    let total = 0;
+    let picture = undefined;
+
+    try {
+      for await (let chunk of session.stdout) {
+        // Bound total conversion output as well as each individual image,
+        // since a small encoded input can expand into many decoded frames.
+        total += chunk.length;
+        if (total > FRAME_MAX_OUTPUT_BYTES) {
+          throw new Error('JPEG conversion output exceeds limit');
+        }
+
+        while (chunk.length > 0) {
+          if (remaining === 0) {
+            // Join only an incomplete header to the next chunk. Everything
+            // after the blank line belongs to the length-delimited JPEG body.
+            let combined = header.length === 0 ? chunk : Buffer.concat([header, chunk]);
+            let end = combined.indexOf('\r\n\r\n');
+            if (end < 0) {
+              if (combined.length > 1024) {
+                throw new Error('Invalid JPEG conversion header');
+              }
+              header = combined;
+              break;
+            }
+
+            let metadata = combined.subarray(0, end).toString('ascii');
+            // Validate the declared length before retaining any image payload.
+            let size = /(?:^|\r\n)Content-length: ([0-9]+)(?:\r\n|$)/i.exec(metadata);
+            remaining = Number(size?.[1]);
+            if (end > 1024 || Number.isSafeInteger(remaining) !== true || remaining <= 0 || remaining > FRAME_MAX_BYTES) {
+              throw new Error('Invalid JPEG conversion frame size');
+            }
+            header = Buffer.alloc(0);
+            chunks = [];
+            chunk = combined.subarray(end + 4);
+          }
+
+          // Consume this image's remaining bytes, leaving any following header
+          // in the same chunk for the next iteration. Copy the body only once.
+          let length = Math.min(remaining, chunk.length);
+          chunks.push(chunk.subarray(0, length));
+          remaining -= length;
+          chunk = chunk.subarray(length);
+          if (remaining === 0) {
+            // Replacing the previous image keeps the final presentation frame
+            // without accumulating all JPEGs. Require JPEG start/end markers.
+            picture = Buffer.concat(chunks);
+            chunks = [];
+            if (picture[0] !== 0xff || picture[1] !== 0xd8 || picture.at(-2) !== 0xff || picture.at(-1) !== 0xd9) {
+              throw new Error('Invalid JPEG conversion frame');
+            }
+          }
+        }
+      }
+
+      // Even a complete earlier image cannot turn a cancelled, truncated or
+      // failed decode into success. Await closure before releasing its owner.
+      let result = await session.finished;
+      if (failure !== undefined) {
+        throw failure;
+      }
+      // A clean multipart stream ends at the next boundary with no pending
+      // image bytes. Missing framing must not return an older complete image.
+      if (
+        result.state !== FFmpeg.SESSION_STATE.EXITED ||
+        result.expected === true ||
+        result.code !== 0 ||
+        picture === undefined ||
+        remaining !== 0 ||
+        header.toString('ascii') !== '\r\n--ffmpeg\r\n'
+      ) {
+        throw new Error('H264 to JPEG conversion failed');
+      }
+      return picture;
+    } finally {
+      // Parser failures also retire this child. Remove our timer/listener and
+      // await cleanup before returning or propagating an error to the caller.
+      timers.clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (session.active === true) {
+        session.stop('SIGKILL');
+      }
+      await session.finished;
+    }
+  }
+
+  // Optional finite stdin supplies finite media or talkback SDP; stdout may feed a caller-owned writable.
   // Reusing an id replaces its older processes only after successful spawn; omitting it starts independently.
   start({ id, args = [], input = undefined, output = undefined, onStderr } = {}) {
     if (this.#shutdown !== undefined) {
@@ -727,7 +898,7 @@ export default class FFmpeg extends EventEmitter {
 
     try {
       if (input !== undefined) {
-        // SDP is finite; ending stdin lets FFmpeg finish reading its description.
+        // Raw media and SDP are finite; ending stdin lets FFmpeg finish reading.
         if (typeof input !== 'string' && Buffer.isBuffer(input) !== true) {
           throw new TypeError('FFmpeg input must be a string or buffer');
         }
@@ -808,9 +979,15 @@ export default class FFmpeg extends EventEmitter {
     // run ahead of video. FFmpeg already accounts for startup padding on the
     // common A/V timeline. Only the initialisation metadata is changed;
     // encoded media and timestamps stay intact.
-    let additions = [], count = 0, fragmented = false, populatedChunks = false;
+    let additions = [];
+    let count = 0;
+    let fragmented = false;
+    let populatedChunks = false;
     let scan = (start, end, parent = '', depth = 0) => {
-      let aac = false, conflict, growth = 0, mediaStart = end;
+      let aac = false;
+      let conflict = undefined;
+      let growth = 0;
+      let mediaStart = end;
       while (start < end) {
         // Bound the moov/trak/mdia/minf/stbl walk before reading any child.
         if (depth > 5 || ++count > 4096 || end - start < 8) {
@@ -880,7 +1057,8 @@ export default class FFmpeg extends EventEmitter {
     if (data.length + result > 32 * 1024 * 1024) {
       throw new RangeError('Recording MP4 initialisation exceeds segment limit');
     }
-    let parts = [], offset = 0;
+    let parts = [];
+    let offset = 0;
     for (let addition of additions.sort((left, right) => left.offset - right.offset)) {
       parts.push(data.subarray(offset, addition.offset), addition.data);
       offset = addition.offset;

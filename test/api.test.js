@@ -239,7 +239,7 @@ test('google retirement during awaited ingestion cannot mutate a replacement sub
   };
 
   await flow.api.connect();
-  let callback;
+  let callback = undefined;
 
   callback = flow.observations[0][4]({
     traitStates: [

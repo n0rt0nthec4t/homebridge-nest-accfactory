@@ -196,9 +196,11 @@ test('Google Home Quiet Time disable resumes ringing even when the expiry remain
 
 test('doorbell history does not replay extended, older or cooldown-suppressed presses', async (t) => {
   let doorbell = setup(t);
-  let press = (start, end = start) => doorbell.onUpdate({
-    ...doorbell.deviceData, events: [{ id: String(start), types: ['doorbell'], start_time: start, end_time: end }],
-  });
+  let press = (start, end = start) =>
+    doorbell.onUpdate({
+      ...doorbell.deviceData,
+      events: [{ id: String(start), types: ['doorbell'], start_time: start, end_time: end }],
+    });
   press(1795640000);
   press(1795640010); // A distinct press suppressed during cooldown must stay suppressed.
   await doorbell.onTimer({ timer: TIMERS.DOORBELL_COOLDOWN.name });

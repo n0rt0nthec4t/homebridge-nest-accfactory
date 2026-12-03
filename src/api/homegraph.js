@@ -16,7 +16,7 @@
 // System handles accessory delivery separately. poll:false disables polling;
 // discoveryOnly:true also omits push registration and weather enrichment.
 //
-// Code version 2026.12.02
+// Code version 2026.12.03
 // Mark Hulskamp
 
 // Define node.js modules
@@ -187,7 +187,7 @@ export default class HomeGraphAPI {
     if (isCurrent() !== true) {
       return;
     }
-    let response;
+    let response = undefined;
     try {
       response = await connection.transport.command(GOOGLE_HOME_FOYER_PREFIX, service, method, values, options);
     } catch {
@@ -628,7 +628,7 @@ export default class HomeGraphAPI {
       connection.push = undefined;
       return;
     }
-    let push;
+    let push = undefined;
     let isCurrent = () => this.#connection === connection && connection.push === push && this.#token() === token;
     push = new GoogleHomePush({
       uuid: this.#options.uuid,
@@ -721,7 +721,7 @@ export default class HomeGraphAPI {
     // Invalid values leave the request unset and reach one common rejection below.
     // Independent settings may partly succeed; report every failed setting.
     let failures = [];
-    let appliedMode;
+    let appliedMode = undefined;
     let modeChangeFailed = false;
     // Apply mode changes before setpoints, regardless of the caller's property order.
     let settings = {
@@ -795,8 +795,8 @@ export default class HomeGraphAPI {
   #buildSetting(resourceId, key, value, values, resource, appliedMode, isCurrent) {
     // Return one protocol request; set() owns execution, accepted mode and errors.
     // Related-device settings retain their ownership checks for the pending write.
-    let request;
-    let thermostatTraits;
+    let request = undefined;
+    let thermostatTraits = undefined;
     let targetId = resourceId;
     let service = 'HomeControlService';
     let method = 'UpdateTraits';
@@ -898,7 +898,7 @@ export default class HomeGraphAPI {
       }
       case 'active_sensor': {
         let sensor = resource;
-        let parent;
+        let parent = undefined;
         if (typeof value !== 'boolean') {
           break;
         }
@@ -986,7 +986,7 @@ export default class HomeGraphAPI {
           break;
         }
         // Shared range/manual-Eco names map to Foyer heatcool/eco mode values.
-        let requested;
+        let requested = undefined;
         if (key === 'eco_mode') {
           if (value.toLowerCase() === 'off' && Object.hasOwn(values, 'hvac_mode') === true) {
             return { skip: true }; // The explicit normal-mode command exits Eco in the same operation.
@@ -1301,7 +1301,7 @@ export default class HomeGraphAPI {
         ?.traits?.find((trait) => trait.name === 'cameraStreamLiveViewImage')?.value;
       let oldTimestamp = before?.properties?.properties?.find((property) => property.name === 'timestampSeconds')?.value?.number;
       let { promise, resolve } = Promise.withResolvers();
-      let accepted;
+      let accepted = undefined;
       let waiter = (updated) => {
         let image = updated
           ?.find((category) => category.name === 'cameraStream')
@@ -1321,7 +1321,7 @@ export default class HomeGraphAPI {
         }
       };
       let cancelWait = () => resolve();
-      let waitTimer;
+      let waitTimer = undefined;
       (connection.snapshotWaiters ??= new Map()).set(waiter, id);
       signal.addEventListener('abort', cancelWait, { once: true });
       try {
@@ -1377,7 +1377,7 @@ export default class HomeGraphAPI {
       let images = traits.find((category) => category.name === 'cameraStream')?.traits;
       // Migrated cameras may publish only the placeholder image reference.
       // Prefer a live capture; use the supplied fallback without constructing a URL.
-      let imageUrl;
+      let imageUrl = undefined;
       for (let name of ['cameraStreamLiveViewImage', 'cameraStreamPlaceholderImage']) {
         let properties = images?.find((trait) => trait.name === name)?.value?.properties?.properties;
         imageUrl = properties?.find((property) => property.name === 'imageUrl')?.value?.text;
@@ -1528,7 +1528,7 @@ export default class HomeGraphAPI {
           pending.done = true;
         });
     }
-    let response;
+    let response = undefined;
     try {
       response = await read.promise;
     } catch (error) {

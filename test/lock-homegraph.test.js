@@ -178,11 +178,17 @@ for (let reverse of [false, true]) {
 }
 
 for (let [method, expected] of [
-  ['PHYSICAL', 'physical'], ['KEYPAD_PIN', 'keypad'],
-  ['REMOTE_USER_EXPLICIT', 'remote'], ['REMOTE_USER_IMPLICIT', 'remote'],
-  ['REMOTE_USER_OTHER', 'remote'], ['REMOTE_DELEGATE', 'remote'],
-  ['VOICE_ASSISTANT', 'voice'], ['LOCAL_IMPLICIT', 'implicit'],
-  ['LOW_POWER_SHUTDOWN', null], ['UNSPECIFIED', null], ['OTHER', null],
+  ['PHYSICAL', 'physical'],
+  ['KEYPAD_PIN', 'keypad'],
+  ['REMOTE_USER_EXPLICIT', 'remote'],
+  ['REMOTE_USER_IMPLICIT', 'remote'],
+  ['REMOTE_USER_OTHER', 'remote'],
+  ['REMOTE_DELEGATE', 'remote'],
+  ['VOICE_ASSISTANT', 'voice'],
+  ['LOCAL_IMPLICIT', 'implicit'],
+  ['LOW_POWER_SHUTDOWN', null],
+  ['UNSPECIFIED', null],
+  ['OTHER', null],
 ]) {
   test('protobuf lock actor method ' + method, () => {
     let protobuf = fixtures.find((entry) => entry.name === 'lock');

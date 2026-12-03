@@ -39,11 +39,11 @@ export async function startSetup(homebridge, document) {
 
   const credentialFields = ['issue-token', 'account-cookie', 'access-token', 'google-home-refresh', 'google-home-device'];
   let generation = 0;
-  let pending;
-  let target;
+  let pending = undefined;
+  let target = undefined;
   let busy = false;
   let allowedTypes = [];
-  let suggestedName;
+  let suggestedName = undefined;
   let typeButtons = [];
 
   const status = (message, failed = false, successful = false, connectionState) => {

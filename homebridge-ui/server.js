@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.12.01
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -59,10 +59,10 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
     if (isolated === false) {
       this.#discovering = true;
     }
-    let manager;
+    let manager = undefined;
     const pending = new Map();
     try {
-      let results;
+      let results = undefined;
       if (payload.accountResults === true) {
         // Correlate each projected result to its input position without sending
         // credentials or runtime routing IDs back to the browser. Isolated
@@ -100,8 +100,8 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
                 const raw = Object.create(null);
                 let inventory = { devices: new Map(), homes: new Map() };
                 let active = true;
-                let settle;
-                let deadline;
+                let settle = undefined;
+                let deadline = undefined;
                 const finish = (status) => {
                   if (active !== true) {
                     return;

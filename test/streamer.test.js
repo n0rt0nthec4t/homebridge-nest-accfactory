@@ -42,8 +42,8 @@ let muxerModule =
   );
 let { hooks } = await import(muxerModule);
 let source = (await readFile(location, 'utf8'))
-  .replace('from \'node:timers\'', 'from ' + JSON.stringify(timers))
-  .replace('from \'./rtpmuxer.js\'', 'from ' + JSON.stringify(muxerModule));
+  .replace("from 'node:timers'", 'from ' + JSON.stringify(timers))
+  .replace("from './rtpmuxer.js'", 'from ' + JSON.stringify(muxerModule));
 let { default: Streamer } = await importSource(location, source);
 let nextID = 0;
 class Transport extends StreamTransport {
@@ -2181,7 +2181,7 @@ for (let action of ['stop', 'shutdown', 'replace']) {
     let stopping =
       action === 'shutdown' ? streamer.stopEverything() : streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'same' });
     await setImmediate();
-    let replacement;
+    let replacement = undefined;
     let replacementClosed = context.mock.fn();
     if (action === 'replace') {
       let replacing = streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
@@ -2237,6 +2237,195 @@ for (let failure of ['exception', 'closed']) {
     assert.match(closed.mock.calls[0].arguments[0].message, /Camera source connection failed/);
     assert.equal(hooks.instances[0].closed, true);
     assert.equal(streamer.hasActiveStreams(), false);
+  });
+}
+
+test('frame capture reads a detached decode range from the newest retained IDR without acquiring or consuming media', async (context) => {
+  context.mock.method(performance, 'now', () => 1000);
+  let { streamer, transport } = setup(context);
+  assert.equal(streamer.captureFrame(), undefined);
+  assert.deepEqual(transport.calls, []);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  addVideo(transport, 100000);
+  addVideo(transport, 100040, false);
+  let sps = Buffer.from([0x67, 0x64]);
+  let pps = Buffer.from([0x68, 2]);
+  transport.emitMedia({ type: 'video', timestamp: 100080, keyFrame: true, nals: [sps, pps, Buffer.from([0x65, 3])] });
+  addVideo(transport, 100200, false);
+  addVideo(transport, 100120, false); // Decode order may differ from presentation order.
+  let calls = structuredClone(transport.calls);
+  let capture = streamer.captureFrame();
+  assert.equal(capture.timestamp, 100200);
+  assert.equal(capture.isCurrent(), true);
+  assert.deepEqual(
+    H264.getNALUnits(capture.data).map((nal) => nal.type),
+    [7, 8, 7, 8, 5, 1, 1],
+  );
+  assert.deepEqual(capture.data, streamer.captureFrame().data, 'reading capture does not consume retention');
+  capture.data.fill(0);
+  assert.equal(streamer.captureFrame().data[4], 0x67, 'callers cannot modify retained video or decoder configuration');
+  assert.deepEqual(transport.calls, calls);
+  assert.equal(hooks.instances.length, 0, 'capturing buffered video does not create a playback output');
+});
+
+test('frame capture freshness uses arrival time and expires previously returned captures', async (context) => {
+  let now = 1000;
+  context.mock.method(performance, 'now', () => now);
+  let { streamer, transport } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  addVideo(transport, 9000000000);
+  let capture = streamer.captureFrame();
+  assert.equal(capture.isCurrent(), true);
+  now += 2001;
+  assert.equal(streamer.captureFrame(), undefined);
+  assert.equal(capture.isCurrent(), false);
+  addVideo(transport, 9000000040, false);
+  assert.equal(streamer.captureFrame().isCurrent(), true, 'a recent delta can use its older retained IDR');
+});
+
+for (let state of ['offline', 'disabled', 'migrating', 'reconnect', 'stop']) {
+  test('frame capture rejects media retired by ' + state, async (context) => {
+    context.mock.method(performance, 'now', () => 1000);
+    let { streamer, transport } = setup(context);
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+    addVideo(transport);
+    let capture = streamer.captureFrame();
+    if (state === 'stop') {
+      await streamer.stopEverything();
+    } else if (state === 'reconnect') {
+      transport.setState(StreamTransport.STATE.RECONNECTING);
+      await setImmediate();
+      transport.setState(StreamTransport.STATE.READY);
+      await setImmediate();
+    } else {
+      await streamer.onUpdate(
+        state === 'offline' ? { online: false } : state === 'disabled' ? { streaming_enabled: false } : { migrating: true },
+      );
+    }
+    assert.equal(capture.isCurrent(), false);
+    assert.equal(streamer.captureFrame(), undefined);
+    if (state === 'reconnect') {
+      addVideo(transport, 200000);
+      assert.equal(streamer.captureFrame().isCurrent(), true);
+      assert.equal(capture.isCurrent(), false, 'replacement media must not revive an older capture');
+    }
+  });
+}
+
+test('frame capture declines missing IDRs, missing configuration, recovery and configuration changes within a GOP', async (context) => {
+  context.mock.method(performance, 'now', () => 1000);
+  let { streamer, transport } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  addVideo(transport, 100000, false);
+  assert.equal(streamer.captureFrame(), undefined);
+  transport.emitMedia({ type: 'video', timestamp: 100040, keyFrame: true, nals: [Buffer.from([0x65, 1])] });
+  assert.equal(streamer.captureFrame(), undefined);
+  addVideo(transport, 100080);
+  let capture = streamer.captureFrame();
+  assert.equal(capture.isCurrent(), true);
+  addVideo(transport, 100080, false);
+  assert.equal(streamer.captureFrame(), undefined);
+  assert.equal(capture.isCurrent(), false);
+  addVideo(transport, 100120);
+  transport.emitMedia({
+    type: 'video',
+    timestamp: 100160,
+    keyFrame: false,
+    nals: [Buffer.from([0x61, 1])],
+    codecConfig: { pps: Buffer.from([0x68, 9]) },
+  });
+  assert.equal(streamer.captureFrame(), undefined);
+});
+
+test('frame capture declines an evicted keyframe and bounds encoded allocation', async (context) => {
+  context.mock.method(performance, 'now', () => 1000);
+  let { streamer, transport } = setup(context, {}, { bufferDuration: 2000 });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  addVideo(transport, 100000);
+  addVideo(transport, 103000, false);
+  assert.equal(streamer.captureFrame(), undefined, 'a fresh delta is not independently decodable');
+  let large = Buffer.alloc(8 * 1024 * 1024, 1);
+  large[0] = 0x65;
+  transport.emitMedia({ type: 'video', timestamp: 103040, keyFrame: true, nals: [large] });
+  assert.equal(streamer.captureFrame(), undefined, 'the size bound includes Annex-B framing');
+});
+
+for (let type of ['live', 'record']) {
+  test('frame capture leaves an active ' + type + ' output and source ownership unchanged', async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+    context.mock.method(performance, 'now', () => 1000);
+    let { streamer, transport } = setup(context);
+    await streamer.onMessage(type === 'live' ? Streamer.MESSAGE_TYPE.START_LIVE : Streamer.MESSAGE_TYPE.START_RECORD, {
+      sessionID: 'capture-owner',
+    });
+    addVideo(transport, 100000);
+    let capture = streamer.captureFrame();
+    let calls = structuredClone(transport.calls);
+    addVideo(transport, 100040, false);
+    advance(context, 400);
+    assert.equal(capture.isCurrent(), true);
+    assert.deepEqual(transport.calls, calls);
+    assert.equal(hooks.instances.length, 1);
+    assert.notEqual(hooks.instances[0].closed, true);
+    assert.equal(media(hooks.instances[0]).length > 0, true, 'the existing output continues consuming video');
+    transport.emitMedia({ type: 'video', codec: 'hevc', timestamp: 100080, keyFrame: true, nals: [Buffer.from([0x65, 1])] });
+    assert.equal(streamer.captureFrame(), undefined, 'unsupported retained codecs do not reach an H264 decoder');
+  });
+}
+
+
+
+for (let missingMedia of [false, true]) {
+  test('two viewers distinguish delayed source audio from missing media: missing=' + missingMedia, async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let logs = [];
+    let { streamer, transport } = setup(
+      context,
+      {},
+      {
+        ffmpegDebug: true,
+        log: { debug: (...args) => logs.push(args), info() {}, warn() {}, error() {}, success() {} },
+      },
+    );
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'first', options: { includeAudio: true } });
+    for (let index = 0; index < 30; index++) {
+      if (index === 20) {
+        await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'second', options: { includeAudio: true } });
+      }
+      addVideo(transport, Date.now(), index === 0 || index === 20);
+      transport.emitMedia({ type: 'audio', timestamp: Date.now(), data: Buffer.from([0xf8, 0xff, 0xfe]) });
+      advance(context, 20);
+    }
+    // A wall-clock pause alone must not create holes in encoded source time.
+    // A source RTP timestamp jump instead leaves the same hole for both viewers.
+    advance(context, 1680);
+    for (let index = 0; index < 5; index++) {
+      let timestamp = 100600 + index * 20 + (missingMedia === true ? 1680 : 0);
+      addVideo(transport, timestamp, index === 0);
+      transport.emitMedia({ type: 'audio', timestamp, data: Buffer.from([0xf8, 0xff, 0xfe]) });
+      advance(context, 20);
+    }
+    advance(context, 400);
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'second' });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'first' });
+    let timing = logs.filter((entry) => entry[0].startsWith('Media timing'));
+    let source = logs.filter((entry) => entry[0].startsWith('Media source'));
+    assert.equal(timing.length, 2);
+    assert.equal(source.length, 2);
+    for (let entry of timing) {
+      assert.equal(entry[3].audio.gaps, missingMedia === true ? 1 : 0);
+      assert.equal(entry[3].audio.totalGapMs, missingMedia === true ? 1680 : 0);
+      assert.equal(entry[3].audio.unknownDurations, 0);
+      assert.ok(entry[3].maxAudioWriteGapMs > 1000);
+    }
+    for (let entry of source) {
+      assert.equal(entry[3].audioFrames, 35);
+      assert.equal(entry[3].maxAudioGapMs, 1700);
+    }
+    for (let entry of logs.filter((entry) => entry[0].startsWith('Media delivery'))) {
+      assert.equal(entry[3].maxQueuedBytes, 0);
+      assert.equal(entry[3].drops.bufferTrimmed, 0);
+    }
   });
 }
 

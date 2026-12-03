@@ -98,6 +98,100 @@ async function setup(context, name = 'camera', data = {}, prepareAccessory = und
   return { device, writes };
 }
 
+// Exercise the advertised controller options for every camera-family plugin.
+for (let name of ['camera', 'doorbell', 'floodlight']) {
+  for (let aspectRatio of [16 / 9, 4 / 3, 3 / 4]) {
+    test(name + ' advertises the live ladder for aspect ratio ' + aspectRatio + ' without changing recording sizes', async (context) => {
+      let { device } = await setup(context, name, { aspect_ratio: aspectRatio });
+      let options = device.generateControllerOptions();
+      let expectedSizes =
+        aspectRatio === 16 / 9
+          ? [
+              [2560, 1440],
+              [2134, 1200],
+              [1920, 1080],
+              [1706, 960],
+              [1536, 864],
+              [1366, 768],
+              [1280, 720],
+              [960, 540],
+              [854, 480],
+              [682, 384],
+              [640, 360],
+              [426, 240],
+              [320, 180],
+            ]
+          : aspectRatio === 4 / 3
+            ? [
+                [1920, 1440],
+                [1600, 1200],
+                [1440, 1080],
+                [1280, 960],
+                [1152, 864],
+                [1024, 768],
+                [960, 720],
+                [720, 540],
+                [640, 480],
+                [512, 384],
+                [480, 360],
+                [320, 240],
+                [240, 180],
+              ]
+            : [
+                [960, 1280],
+                [768, 1024],
+                [480, 640],
+                [360, 480],
+                [240, 320],
+              ];
+      if (aspectRatio === 3 / 4) {
+        expectedSizes.push([320, 240]);
+      }
+      let expectedLive = expectedSizes.flatMap(([width, height]) => [
+        [width, height, 30],
+        [width, height, 15],
+      ]);
+      if (aspectRatio === 16 / 9) {
+        expectedLive.push([320, 240, 15]);
+      }
+      assert.deepEqual(options.streamingOptions.video.resolutions, expectedLive);
+
+      // Recording keeps its original generated ladder and bounds, without the
+      // landscape Watch size being added to portrait recording capabilities.
+      let expectedRecording = [1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180].map((height) => [
+        Math.round((height * aspectRatio) / 2) * 2,
+        height,
+        30,
+      ]);
+      assert.deepEqual(options.recording.options.video.resolutions, expectedRecording);
+    });
+  }
+}
+
+for (let aspectRatio of [undefined, 0, NaN, Infinity, 100]) {
+  test('invalid or unusable aspect ratio ' + aspectRatio + ' retains the widescreen fallback', async (context) => {
+    let { device } = await setup(context, 'camera', { aspect_ratio: aspectRatio });
+    let options = device.generateControllerOptions();
+    device.deviceData.aspect_ratio = 16 / 9;
+    let fallback = device.generateControllerOptions();
+    assert.deepEqual(options.streamingOptions.video.resolutions, fallback.streamingOptions.video.resolutions);
+    assert.deepEqual(options.recording.options.video.resolutions, fallback.recording.options.video.resolutions);
+  });
+}
+
+test('other valid camera aspect ratios retain generated live sizes', async (context) => {
+  let { device } = await setup(context, 'camera', { aspect_ratio: 1 });
+  let options = device.generateControllerOptions();
+  let sizes = [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180];
+  assert.deepEqual(options.streamingOptions.video.resolutions, [
+    ...sizes.flatMap((size) => [
+      [size, size, 30],
+      [size, size, 15],
+    ]),
+    [320, 240, 15],
+  ]);
+});
+
 for (let typeName of ['nest.resource.NestHelloResource', 'google.resource.GreenQuartzResource', 'google.resource.VenusResource']) {
   for (let chime of [undefined, {}, { chimeEnabled: false }, { chimeType: 'MECHANICAL', chimeEnabled: false }]) {
     test(typeName + ' retains doorbell discovery, controller and rings with chime=' + JSON.stringify(chime), async (context) => {
@@ -466,7 +560,7 @@ for (let [label, data, available] of [
       requests.push(values);
       return { camera_snapshot: available === true ? image : undefined };
     };
-    let result;
+    let result = undefined;
     await flow.device.handleSnapshotRequest({}, (error, snapshot) => {
       result = { error, snapshot };
     });
@@ -498,9 +592,9 @@ test('HKSV active changes start and stop the real retained buffer without recrea
 });
 
 test('cached camera cleanup retains the primary motion service and replaces obsolete services', async (context) => {
-  let primary;
-  let legacyMotion;
-  let legacyMode;
+  let primary = undefined;
+  let legacyMotion = undefined;
+  let legacyMode = undefined;
   let flow = await setup(context, 'camera', {}, (accessory) => {
     primary = accessory.addService(hap.Service.MotionSensor, 'Primary', 1);
     legacyMotion = accessory.addService(hap.Service.MotionSensor, 'Legacy', 2);
@@ -650,7 +744,7 @@ for (const cached of [false, true]) {
       HomeKitDevice.EVEHOME = previousHistory;
       HomeKitDevice.PLATFORM_NAME = previousPlatform;
     });
-    let existing;
+    let existing = undefined;
     const { device } = await setup(
       context,
       'camera',
@@ -676,25 +770,392 @@ for (const cached of [false, true]) {
   });
 }
 
-test('motion diagnostics retain source timestamps and poll delay without logging replayed events', async (context) => {
+test('motion debug logs describe accepted continuations without initial timing or replay noise', async (context) => {
   let { device } = await setup(context);
   let debug = context.mock.fn();
-  device.log = { debug };
-  let now = 1700000015000;
-  context.mock.method(Date, 'now', () => now);
+  let info = context.mock.fn();
+  device.log = { debug, info };
+  device.deviceData.logMotionEvents = true;
   let event = { id: 'fixture-motion', start_time: 1700000000000, end_time: 1700000002000, types: ['motion', 'person'] };
   await device.update({ events: [event] });
-  let timings = () => debug.mock.calls.filter((call) => call.arguments[0].startsWith('Motion event timing'));
-  assert.equal(timings().length, 1);
-  assert.deepEqual(timings()[0].arguments.slice(2), [event.start_time, event.end_time, now, 15000, false]);
+  assert.equal(debug.mock.callCount(), 0);
+  assert.deepEqual(info.mock.calls[0].arguments, ['Motion detected in "%s"', device.deviceData.description]);
   await device.update({ events: [event] });
-  assert.equal(timings().length, 1);
-  now += 2000;
+  assert.equal(debug.mock.callCount(), 0);
   event = { ...event, end_time: event.end_time + 1000 };
   await device.update({ events: [event] });
-  assert.equal(timings().length, 2);
-  assert.deepEqual(timings()[1].arguments.slice(2), [event.start_time, event.end_time, now, 17000, true]);
+  assert.equal(debug.mock.callCount(), 1);
+  assert.deepEqual(debug.mock.calls[0].arguments, ['Continued motion detected in "%s"', device.deviceData.description]);
+  assert.equal(info.mock.callCount(), 1);
+  await device.update({ events: [event] });
+  assert.equal(debug.mock.callCount(), 1);
   await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
   await device.update({ events: [{ ...event, end_time: event.end_time + 1000 }] });
-  assert.equal(timings().length, 2, 'expired episodes remain suppressed even when their reported end advances');
+  assert.equal(debug.mock.callCount(), 1, 'expired episodes remain suppressed even when their reported end advances');
+});
+
+async function requestSnapshot(device) {
+  let result = undefined;
+  let calls = 0;
+  await device.handleSnapshotRequest({}, (error, snapshot) => {
+    calls++;
+    result = { error, snapshot };
+  });
+  assert.equal(calls, 1, 'every snapshot request completes its callback exactly once');
+  return result;
+}
+
+for (let name of ['camera', 'doorbell', 'floodlight']) {
+  for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
+    test(name + ' prefers retained video snapshots for ' + protocol, async (context) => {
+      let { device } = await setup(context, name, { streaming_protocols: [protocol] });
+      await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+      let data = Buffer.from([0, 0, 0, 1, 0x65, 1]);
+      let image = Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]);
+      let capture = context.mock.method(device.streamer, 'captureFrame', () => ({ data, isCurrent: () => true }));
+      let convert = context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async (bytes) => {
+        assert.equal(bytes, data);
+        return image;
+      });
+      let upstream = context.mock.method(device, 'get', async () => {
+        throw new Error('Unexpected API snapshot');
+      });
+      let result = await requestSnapshot(device);
+      assert.equal(result.error, null);
+      assert.equal(result.snapshot, image);
+      assert.equal(capture.mock.callCount(), 1);
+      assert.equal(convert.mock.callCount(), 1);
+      assert.equal(upstream.mock.callCount(), 0);
+    });
+  }
+}
+
+for (let failure of ['unavailable', 'capture-error', 'decode-error', 'empty', 'not-buffer', 'stale']) {
+  test('snapshot uses the existing API after retained video is ' + failure, async (context) => {
+    let { device } = await setup(context);
+    await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+    let image = Buffer.from([0xff, 0xd8, 2, 0xff, 0xd9]);
+    context.mock.method(device.streamer, 'captureFrame', () => {
+      if (failure === 'capture-error') {
+        throw new Error('Fixture capture failure');
+      }
+      return failure === 'unavailable' ? undefined : { data: Buffer.from([1]), isCurrent: () => failure !== 'stale' };
+    });
+    let convert = context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async () => {
+      if (failure === 'decode-error') {
+        throw new Error('Fixture decode failure');
+      }
+      return failure === 'empty' ? Buffer.alloc(0) : failure === 'not-buffer' ? {} : image;
+    });
+    let upstream = context.mock.method(device, 'get', async (values) => {
+      assert.deepEqual(values, { uuid: device.deviceData.nest_google_device_uuid, camera_snapshot: true });
+      return { camera_snapshot: image };
+    });
+    let result = await requestSnapshot(device);
+    assert.equal(result.error, null);
+    assert.equal(result.snapshot, image);
+    assert.equal(upstream.mock.callCount(), 1);
+    assert.equal(convert.mock.callCount(), ['unavailable', 'capture-error'].includes(failure) === true ? 0 : 1);
+  });
+}
+
+test('snapshot uses the API without allocating a capture when no FFmpeg instance exists', async (context) => {
+  let { device } = await setup(context, 'camera', { ffmpeg: {} });
+  await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+  let capture = context.mock.method(device.streamer, 'captureFrame', () => {
+    throw new Error('Unexpected capture');
+  });
+  let image = Buffer.from([0xff, 0xd8, 2, 0xff, 0xd9]);
+  context.mock.method(device, 'get', async () => ({ camera_snapshot: image }));
+  assert.equal((await requestSnapshot(device)).snapshot, image);
+  assert.equal(capture.mock.callCount(), 0);
+});
+
+test('a source replacement retires conversion without starting API work on the replacement route', async (context) => {
+  let { device } = await setup(context);
+  await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+  let pending = Promise.withResolvers();
+  context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
+  context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async () => pending.promise);
+  let image = Buffer.from([0xff, 0xd8, 2, 0xff, 0xd9]);
+  let upstream = context.mock.method(device, 'get', async () => ({ camera_snapshot: image }));
+  let request = requestSnapshot(device);
+  await device.update({ streaming_protocols: ['PROTOCOL_NEXUSTALK'], nest_google_device_uuid: 'REPLACEMENT_CAMERA' });
+  pending.resolve(Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]));
+  assert.match((await request).error.message, /Unable to obtain/);
+  assert.equal(upstream.mock.callCount(), 0);
+  assert.equal((await requestSnapshot(device)).snapshot, image);
+  assert.equal(upstream.mock.calls[0].arguments[0].uuid, 'REPLACEMENT_CAMERA');
+});
+
+for (let data of [{ streaming_enabled: false }, { online: false }, { migrating: true }]) {
+  test('a snapshot availability change during conversion uses the existing resource image: ' + JSON.stringify(data), async (context) => {
+    let { device } = await setup(context);
+    await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+    let pending = Promise.withResolvers();
+    context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
+    context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async () => pending.promise);
+    let upstream = context.mock.method(device, 'get', async () => {
+      throw new Error('Unexpected API snapshot');
+    });
+    let request = requestSnapshot(device);
+    await device.update(data);
+    let image = Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]);
+    pending.resolve(image);
+    let result = await request;
+    assert.equal(result.error, null);
+    assert.notDeepEqual(result.snapshot, image);
+    assert.ok(result.snapshot.length > 0);
+    assert.equal(upstream.mock.callCount(), 0);
+  });
+}
+
+for (let action of ['shutdown', 'remove']) {
+  test('a late converted snapshot cannot restart API work after ' + action, async (context) => {
+    let { device } = await setup(context);
+    await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+    let pending = Promise.withResolvers();
+    let current = true;
+    context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => current }));
+    context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async () => pending.promise);
+    let requests = 0;
+    await HomeKitDevice.message(device.uuid, HomeKitDevice.GET, async () => {
+      requests++;
+      throw new Error('Unexpected API snapshot');
+    });
+    let request = requestSnapshot(device);
+    await device[action]();
+    current = false;
+    pending.resolve(Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]));
+    let result = await request;
+    assert.match(result.error.message, /Unable to obtain/);
+    assert.equal(result.snapshot, undefined);
+    assert.equal(requests, 0);
+  });
+}
+
+test('API snapshot failure completes the callback and a stale API route cannot return an image', async (context) => {
+  let { device } = await setup(context);
+  await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+  context.mock.method(device, 'get', async () => {
+    throw new Error('Fixture API failure');
+  });
+  assert.match((await requestSnapshot(device)).error.message, /Unable to obtain/);
+  let pending = Promise.withResolvers();
+  device.get.mock.mockImplementation(async () => pending.promise);
+  let request = requestSnapshot(device);
+  await device.update({ nest_google_device_uuid: 'REPLACEMENT_CAMERA' });
+  pending.resolve({ camera_snapshot: Buffer.from([0xff, 0xd8, 2, 0xff, 0xd9]) });
+  assert.match((await request).error.message, /Unable to obtain/);
+});
+
+for (let name of ['camera', 'doorbell', 'floodlight']) {
+  for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
+    test(name + ' shares overlapping video conversions and keeps later snapshots fresh for ' + protocol, async (context) => {
+      let { device } = await setup(context, name, { streaming_protocols: [protocol] });
+      await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+      let pending = Promise.withResolvers();
+      let image = Buffer.from([0xff, 0xd8, 3, 0xff, 0xd9]);
+      let capture = context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
+      let convert = context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => pending.promise);
+      let upstream = context.mock.method(device, 'get', async () => {
+        throw new Error('Unexpected API snapshot');
+      });
+      let requests = [requestSnapshot(device), requestSnapshot(device), requestSnapshot(device)];
+      assert.equal(capture.mock.callCount(), 1);
+      assert.equal(convert.mock.callCount(), 1);
+      pending.resolve(image);
+      for (let result of await Promise.all(requests)) {
+        assert.equal(result.error, null);
+        assert.equal(result.snapshot, image);
+      }
+      pending = Promise.withResolvers();
+      let next = requestSnapshot(device);
+      assert.equal(convert.mock.callCount(), 2);
+      let fresh = Buffer.from([0xff, 0xd8, 4, 0xff, 0xd9]);
+      pending.resolve(fresh);
+      assert.equal((await next).snapshot, fresh);
+      assert.equal(upstream.mock.callCount(), 0);
+    });
+  }
+}
+
+test('overlapping failed conversions share one API fallback', async (context) => {
+  let { device } = await setup(context);
+  await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+  let conversion = Promise.withResolvers();
+  let api = Promise.withResolvers();
+  context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
+  let convert = context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => conversion.promise);
+  let upstream = context.mock.method(device, 'get', () => api.promise);
+  let requests = [requestSnapshot(device), requestSnapshot(device)];
+  conversion.reject(new Error('Fixture decoder failure'));
+  await setImmediate();
+  requests.push(requestSnapshot(device));
+  assert.equal(convert.mock.callCount(), 1);
+  assert.equal(upstream.mock.callCount(), 1);
+  let image = Buffer.from([0xff, 0xd8, 5, 0xff, 0xd9]);
+  api.resolve({ camera_snapshot: image });
+  for (let result of await Promise.all(requests)) {
+    assert.equal(result.error, null);
+    assert.equal(result.snapshot, image);
+  }
+});
+
+test('overlapping API failures complete all callbacks and permit a fresh retry', async (context) => {
+  let { device } = await setup(context);
+  let pending = Promise.withResolvers();
+  let upstream = context.mock.method(device, 'get', () => pending.promise);
+  let requests = [requestSnapshot(device), requestSnapshot(device)];
+  assert.equal(upstream.mock.callCount(), 1);
+  pending.reject(new Error('Fixture API failure'));
+  for (let result of await Promise.all(requests)) {
+    assert.match(result.error.message, /Unable to obtain/);
+    assert.equal(result.snapshot, undefined);
+  }
+  pending = Promise.withResolvers();
+  let retry = requestSnapshot(device);
+  assert.equal(upstream.mock.callCount(), 2);
+  let image = Buffer.from([0xff, 0xd8, 6, 0xff, 0xd9]);
+  pending.resolve({ camera_snapshot: image });
+  assert.equal((await retry).snapshot, image);
+});
+
+test('an old route response cannot deliver its image or clear the replacement shared request', async (context) => {
+  let { device } = await setup(context);
+  let old = Promise.withResolvers();
+  let replacement = Promise.withResolvers();
+  let upstream = context.mock.method(device, 'get', (request) => (request.uuid === 'DEVICE_CAMERA' ? old.promise : replacement.promise));
+  let previous = [requestSnapshot(device), requestSnapshot(device)];
+  await device.update({ nest_google_device_uuid: 'REPLACEMENT_CAMERA' });
+  let current = [requestSnapshot(device)];
+  old.resolve({ camera_snapshot: Buffer.from([0xff, 0xd8, 7, 0xff, 0xd9]) });
+  for (let result of await Promise.all(previous)) {
+    assert.match(result.error.message, /Unable to obtain/);
+    assert.equal(result.snapshot, undefined);
+  }
+  current.push(requestSnapshot(device));
+  assert.equal(upstream.mock.callCount(), 2);
+  let image = Buffer.from([0xff, 0xd8, 8, 0xff, 0xd9]);
+  replacement.resolve({ camera_snapshot: image });
+  for (let result of await Promise.all(current)) {
+    assert.equal(result.snapshot, image);
+  }
+});
+
+for (let source of ['stream', 'API']) {
+  for (let data of [{ streaming_enabled: false }, { online: false }, { migrating: true }]) {
+    test(source + ' snapshot sharing retires across availability cycles: ' + JSON.stringify(data), async (context) => {
+      let { device } = await setup(context);
+      await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+      let pending = Promise.withResolvers();
+      if (source === 'stream') {
+        context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
+        context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => pending.promise);
+      }
+      let upstream = context.mock.method(device, 'get', () =>
+        source === 'API' ? pending.promise : Promise.reject(new Error('Unexpected fallback')),
+      );
+      let requests = [requestSnapshot(device), requestSnapshot(device)];
+      await device.update(data);
+      await device.update({ streaming_enabled: true, online: true, migrating: false });
+      let image = Buffer.from([0xff, 0xd8, 9, 0xff, 0xd9]);
+      pending.resolve(source === 'stream' ? image : { camera_snapshot: image });
+      for (let result of await Promise.all(requests)) {
+        assert.match(result.error.message, /Unable to obtain/);
+        assert.equal(result.snapshot, undefined);
+      }
+      assert.equal(upstream.mock.callCount(), source === 'API' ? 1 : 0);
+    });
+  }
+}
+
+for (let data of [{ streaming_enabled: false }, { online: false }, { migrating: true }]) {
+  test('shared API rejection still returns camera-state images: ' + JSON.stringify(data), async (context) => {
+    let { device } = await setup(context);
+    let pending = Promise.withResolvers();
+    context.mock.method(device, 'get', () => pending.promise);
+    let requests = [requestSnapshot(device), requestSnapshot(device)];
+    await device.update(data);
+    pending.reject(new Error('Fixture API failure after state change'));
+    for (let result of await Promise.all(requests)) {
+      assert.equal(result.error, null);
+      assert.ok(result.snapshot.length > 0);
+    }
+  });
+}
+
+for (let action of ['onShutdown', 'onRemove']) {
+  for (let source of ['stream', 'API']) {
+    test(action + ' retires shared ' + source + ' work and blocks new snapshot acquisition', async (context) => {
+      let { device } = await setup(context);
+      await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+      let pending = Promise.withResolvers();
+      if (source === 'stream') {
+        context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
+        context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => pending.promise);
+      }
+      let upstream = context.mock.method(device, 'get', () => pending.promise);
+      let requests = [requestSnapshot(device), requestSnapshot(device)];
+      let teardown = device[action]();
+      assert.match((await requestSnapshot(device)).error.message, /Unable to obtain/);
+      await teardown;
+      let image = Buffer.from([0xff, 0xd8, 10, 0xff, 0xd9]);
+      pending.resolve(source === 'stream' ? image : { camera_snapshot: image });
+      for (let result of await Promise.all(requests)) {
+        assert.match(result.error.message, /Unable to obtain/);
+        assert.equal(result.snapshot, undefined);
+      }
+      assert.equal(upstream.mock.callCount(), source === 'API' ? 1 : 0);
+    });
+  }
+}
+
+test('shutdown during shared API promise handoff cannot deliver a retired image', async (context) => {
+  let { device } = await setup(context);
+  let pending = Promise.withResolvers();
+  context.mock.method(device, 'get', () => pending.promise);
+  let requests = [requestSnapshot(device), requestSnapshot(device)];
+  pending.resolve({ camera_snapshot: Buffer.from([0xff, 0xd8, 11, 0xff, 0xd9]) });
+  // The shared reader can finish first; delivery must still observe retirement.
+  await Promise.resolve();
+  await device.onShutdown();
+  for (let result of await Promise.all(requests)) {
+    assert.match(result.error.message, /Unable to obtain/);
+    assert.equal(result.snapshot, undefined);
+  }
+});
+
+test('shared stream snapshots recheck freshness during promise handoff', async (context) => {
+  let { device } = await setup(context);
+  await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+  let pending = Promise.withResolvers();
+  let current = true;
+  context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => current }));
+  context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => pending.promise);
+  let requests = [requestSnapshot(device), requestSnapshot(device)];
+  pending.resolve(Buffer.from([0xff, 0xd8, 12, 0xff, 0xd9]));
+  await Promise.resolve();
+  current = false;
+  for (let result of await Promise.all(requests)) {
+    assert.match(result.error.message, /Unable to obtain/);
+    assert.equal(result.snapshot, undefined);
+  }
+});
+
+test('snapshot sharing stays scoped to each camera', async (context) => {
+  let first = (await setup(context)).device;
+  let second = (await setup(context)).device;
+  let firstRead = Promise.withResolvers();
+  let secondRead = Promise.withResolvers();
+  context.mock.method(first, 'get', () => firstRead.promise);
+  context.mock.method(second, 'get', () => secondRead.promise);
+  let requests = [requestSnapshot(first), requestSnapshot(second)];
+  let firstImage = Buffer.from([0xff, 0xd8, 13, 0xff, 0xd9]);
+  let secondImage = Buffer.from([0xff, 0xd8, 14, 0xff, 0xd9]);
+  firstRead.resolve({ camera_snapshot: firstImage });
+  secondRead.resolve({ camera_snapshot: secondImage });
+  let results = await Promise.all(requests);
+  assert.equal(results[0].snapshot, firstImage);
+  assert.equal(results[1].snapshot, secondImage);
 });

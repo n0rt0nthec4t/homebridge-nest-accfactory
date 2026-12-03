@@ -52,11 +52,22 @@ for (let [label, timestamps, expected] of [
   test('camera history normalises ' + label + ' to stable epoch milliseconds', async (context) => {
     let { platformHarness } = await import('./helpers/platform-harness.js');
     let flow = await platformHarness(context);
-    let decoded = response.decode(response.encode(response.fromObject({
-      cameraEventWindow: { cameraEvent: [{ eventId: 'fixture-motion', ...timestamps, eventType: ['EVENT_MOTION', 'EVENT_PERSON'] }] },
-    })).finish()).toJSON();
+    let decoded = response
+      .decode(
+        response
+          .encode(
+            response.fromObject({
+              cameraEventWindow: {
+                cameraEvent: [{ eventId: 'fixture-motion', ...timestamps, eventType: ['EVENT_MOTION', 'EVENT_PERSON'] }],
+              },
+            }),
+          )
+          .finish(),
+      )
+      .toJSON();
     flow.connection.grpcTransport.command = async () => ({
-      status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: decoded } }] }],
+      status: 0,
+      data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: decoded } }] }],
     });
     let result = await flow.device.get({ uuid: 'DEVICE_TEST', camera_events: true });
     assert.equal(result.camera_events.length, 1);
@@ -69,7 +80,7 @@ for (let [label, timestamps, expected] of [
 test('camera history query uses one clock sample across a seconds rollover', async (context) => {
   let { platformHarness } = await import('./helpers/platform-harness.js');
   let flow = await platformHarness(context);
-  let request;
+  let request = undefined;
   flow.connection.grpcTransport.command = async (...args) => {
     request = args[3].resourceCommands[0].command.value;
     return { status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE' }] }] };
@@ -94,13 +105,22 @@ for (let startTime of [
   test('camera history skips an invalid episode start: ' + JSON.stringify(startTime), async (context) => {
     let { platformHarness } = await import('./helpers/platform-harness.js');
     let flow = await platformHarness(context);
-    let decoded = response.decode(response.encode(response.fromObject({
-      cameraEventWindow: {
-        cameraEvent: [{ eventId: 'bad-start', startTime, endTime: { seconds: '1700000002' }, eventType: ['EVENT_MOTION'] }],
-      },
-    })).finish()).toJSON();
+    let decoded = response
+      .decode(
+        response
+          .encode(
+            response.fromObject({
+              cameraEventWindow: {
+                cameraEvent: [{ eventId: 'bad-start', startTime, endTime: { seconds: '1700000002' }, eventType: ['EVENT_MOTION'] }],
+              },
+            }),
+          )
+          .finish(),
+      )
+      .toJSON();
     flow.connection.grpcTransport.command = async () => ({
-      status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: decoded } }] }],
+      status: 0,
+      data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: decoded } }] }],
     });
     let result = await flow.device.get({ uuid: 'DEVICE_TEST', camera_events: true });
     assert.deepEqual(result.camera_events, [], 'an end time must not become the identity of a malformed episode');

@@ -45,7 +45,7 @@ for (let order of [
 ]) {
   test('weather initialises from separately arriving traits: ' + order.join(', '), () => {
     let raw = { STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, value: {} } };
-    let devices;
+    let devices = undefined;
     for (let field of order) {
       raw.STRUCTURE_HOME.value[field] = traits[field];
       devices = processRawData(undefined, raw, config, undefined, new Map([['STRUCTURE_HOME', { fields: new Set([field]) }]]));
@@ -204,7 +204,7 @@ for (let humidity of [undefined, 60]) {
       false,
     );
     weather.get = async () => ({ location_weather: { current_temperature: 26, condition: 'Sunny' } });
-    let updated;
+    let updated = undefined;
     weather.update = (values) => {
       updated = values;
     };
@@ -261,7 +261,6 @@ for (let readings of [
     assert.deepEqual([...cachedTemperature.characteristics], readings.forecast === 'Fine' ? optional : []);
   });
 }
-
 
 test('HomeGraph weather prefers city and state with home-name fallback and stable serial identity', () => {
   const id = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE');

@@ -11,7 +11,7 @@
 // across full/delta dumps until platform shutdown. Ordinary logs and streaming
 // diagnostics remain outside this writer's redaction boundary.
 //
-// Code version 2026.11.30
+// Code version 2026.12.03
 // Mark Hulskamp
 'use strict';
 
@@ -133,6 +133,8 @@ const REDACTION = {
     'macaddress',
     'threadmacaddress',
     'wifimacaddress',
+    // Weave node IDs can encode a device address as a decimal uint64 string.
+    'weavenodeid',
     'bssid',
     'bssidhash',
     'extaddr',
@@ -234,7 +236,7 @@ function fieldRule(key) {
 function createSupportDump(log) {
   let identifiers = new Map(); // Original IDs and prefixed references mapped to their diagnostic replacements.
   let nextAlias = 0; // Assign new numbers without renumbering earlier aliases when another device appears.
-  let pattern; // Literal identifier matches used inside longer keys and reference strings.
+  let pattern = undefined; // Literal identifier matches used inside longer keys and reference strings.
   let patternSize = 0; // Rebuild the matcher only when identifier discovery has extended the map.
 
   // Preserve resource prefixes and share the suffix alias with bare serials/IDs and related Nest buckets.

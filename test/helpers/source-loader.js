@@ -1,6 +1,6 @@
 // Test-only ESM loader: preserve source URLs and resolve the shared modules flattened by the build.
-let target;
-let replacements;
+let target = undefined;
+let replacements = undefined;
 let shared = new Map(
   ['HomeKitDevice', 'HomeKitHistory', 'fetchWrapper'].map((name) => [
     new URL('../../src/' + name + '.js', import.meta.url).href,

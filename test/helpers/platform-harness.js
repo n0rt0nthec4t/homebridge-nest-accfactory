@@ -31,9 +31,9 @@ let complete = () => ({ status: 0, data: [{ traitOperations: [{ progress: 'COMPL
 
 export async function platformHarness(context, options = {}) {
   resetRuntime(options);
-  let consume;
-  let authorise;
-  let receiveBatch;
+  let consume = undefined;
+  let authorise = undefined;
+  let receiveBatch = undefined;
   let callbacks = new Map();
   let registered = [];
   let removed = [];

@@ -41,9 +41,9 @@ async function setup(context, options = {}) {
   let registered = [];
   let removed = [];
   let commands = [];
-  let consume;
-  let auth;
-  let device;
+  let consume = undefined;
+  let auth = undefined;
+  let device = undefined;
   let pending = Promise.withResolvers();
   let connection = {
     name: 'Test',

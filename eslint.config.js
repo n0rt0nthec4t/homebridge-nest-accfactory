@@ -43,6 +43,8 @@ export default [{ files: ['homebridge-ui/public/**/*.js'], languageOptions: { gl
     '@stylistic/member-delimiter-style': ['warn'],
     'no-undef': ['error'],
     'no-unused-vars': ['error'],
+    'one-var': ['error', 'never'],
+    'init-declarations': ['error', 'always'],
     'no-empty': ['error'],
   },
 }];

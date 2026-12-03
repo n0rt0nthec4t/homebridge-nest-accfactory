@@ -295,7 +295,7 @@ test('Google snapshot observes a fresh image, clears its waiter and fetches the 
     },
     fetch: async () => new Response(Buffer.from([9])),
   });
-  let delivered;
+  let delivered = undefined;
   flow.connection.grpcTransport.command = async () => {
     delivered = flow.send('DEVICE_TEST', { upload_live_image: { liveImageUrl: SNAPSHOT_URL + 'new.jpg' } });
     return { status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: { status: 'STATUS_SUCCESSFUL' } } }] }] };
@@ -406,7 +406,7 @@ test('Google snapshot times out its Observe wait and fetches the previously avai
 
 test('Google snapshot shortens the Observe wait after a slow successful command', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
-  let downloadedAt;
+  let downloadedAt = undefined;
   let flow = await platformHarness(context, {
     value: {
       device_info: { typeName: 'google.resource.SpencerResource' },
@@ -520,7 +520,7 @@ test('snapshot expiry removes only its own waiter while an overlapping request c
 test('overall snapshot deadline aborts an in-flight HTTP image fetch', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
   let started = Promise.withResolvers();
-  let signal;
+  let signal = undefined;
   let flow = await platformHarness(context, {
     value: {
       device_info: { typeName: 'google.resource.SpencerResource' },

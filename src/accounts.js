@@ -9,7 +9,7 @@
 // acknowledge System cache commits independently of HomeKit delivery. System owns
 // the combined resource view and accessories.
 //
-// Code version 2026.11.30
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -54,7 +54,7 @@ export default class Accounts {
       // Keep configured credentials separate from the short-lived session token
       // installed after login. Refresh must repeat the original account's auth flow.
       let type = typeof account.type === 'string' ? account.type.trim().toLowerCase() : undefined;
-      let credentials;
+      let credentials = undefined;
       try {
         credentials = accountCredentials(type, { ...account, type });
       } catch {

@@ -1241,7 +1241,7 @@ test('snapshot failures redact HTTP response details and image URLs', async (con
 for (let reason of ['disconnect', 'timeout']) {
   test('pending image requests are cancelled on ' + reason, async (context) => {
     let flow = await cameraSetup(context);
-    let signal;
+    let signal = undefined;
     flow.fetch.mock.mockImplementation((_url, options) => {
       signal = options.signal;
       return new Promise(() => {});
@@ -1262,7 +1262,7 @@ for (let reason of ['disconnect', 'timeout']) {
 for (let reason of ['oauth', 'removed', 'alias', 'connection']) {
   test('late image replies cannot affect a replaced account/device: ' + reason, async (context) => {
     let flow = await cameraSetup(context);
-    let finish;
+    let finish = undefined;
     flow.fetch.mock.mockImplementation(
       () =>
         new Promise((resolve) => {
@@ -1295,7 +1295,7 @@ for (let reason of ['oauth', 'removed', 'alias', 'connection']) {
 
 test('retired Olive replies do not start image downloads or cache credentials', async (context) => {
   let flow = await cameraSetup(context, { legacy: true });
-  let finish;
+  let finish = undefined;
   flow.transports[0].command.mock.mockImplementation(
     () =>
       new Promise((resolve) => {
@@ -1339,7 +1339,7 @@ function captureCategory(url, timestamp) {
 for (let overlapping of [false, true]) {
   test('snapshot accepts fresh push before the capture command completes; overlapping=' + overlapping, async (context) => {
     let flow = await cameraSetup(context, { registerPush: pushRegistration });
-    let captureReply;
+    let captureReply = undefined;
     flow.transports[0].command.mock.mockImplementation(async (_prefix, _service, method, values) => {
       assert.equal(method, 'UpdateTraits');
       assert.deepEqual(values.request[0].deviceId, { uuid: 'camera', internalId: { source: 'nest-home-assistant-prod' } });
@@ -1466,7 +1466,7 @@ test('partial push adds categories and replaces complete trait values without de
 test('push commits during an in-flight poll and its deltas survive reconciliation', async (context) => {
   let flow = setup(context, { registerPush: pushRegistration });
   await flow.client.connect();
-  let finish;
+  let finish = undefined;
   let entered = Promise.withResolvers();
   flow.traits[0].category.push(category('newPollCategory', { value: { boolean: true } }));
   flow.transports[0].command.mock.mockImplementation(async (_p, _s, method) => {
@@ -1515,7 +1515,7 @@ for (let refusal of ['false', 'reject']) {
 }
 
 test('retiring push during a pending consumer prevents a late cache commit', async (context) => {
-  let finish;
+  let finish = undefined;
   let entered = Promise.withResolvers();
   let batches = [];
   let flow = setup(context, {
@@ -1713,7 +1713,7 @@ test('replayed older camera image references cannot replace the current snapshot
 
 test('pending push startup coalesces across refreshes and cannot survive disconnect', async (context) => {
   let flow = setup(context, { registerPush: pushRegistration });
-  let finish;
+  let finish = undefined;
   let create = pushRuntime.create;
   pushRuntime.create = (options) => {
     let push = create(options);
@@ -1739,7 +1739,7 @@ test('pending push startup coalesces across refreshes and cannot survive disconn
 
 test('a queued commit recovers when the preceding consumer rejects', async (context) => {
   let entered = Promise.withResolvers();
-  let finish;
+  let finish = undefined;
   let calls = 0;
   let flow = setup(context, {
     registerPush: pushRegistration,
@@ -3001,6 +3001,29 @@ for (let model of ['Heat Link E', 'HEAT_LINK', 'Nest Heat-Link', 'HeatLink']) {
   });
 }
 
+for (let variant of ['display name only', 'different device type', 'different provider']) {
+  test('Heat Link discovery requires Nest SENSOR hardware identity: ' + variant, async (context) => {
+    let reads = [];
+    let flow = sensorPreferences(context, async (...args) => {
+      reads.push(args);
+      return { status: 0, data: [] };
+    });
+    let device = flow.graph.homes[0].devices[1];
+    device.displayName = 'Heat Link';
+    device.hardware = { model: variant === 'display name only' ? 'Unidentified sensor' : 'Heat Link E' };
+    if (variant === 'different device type') {
+      device.type = 'action.devices.types.LIGHT';
+    }
+    if (variant === 'different provider') {
+      device.id.thirdPartyId.idType = 'third-party';
+    }
+    await flow.client.connect();
+    await flushPush();
+    assert.notEqual(flow.client.resources.get('sensor').metadata.type, 'Heatlink');
+    assert.equal(reads.length, 0, 'a display name or unrelated device must not trigger Heat Link identity reads');
+  });
+}
+
 test('ordinary HomeGraph reads and writes retain the transport single-attempt default', async (context) => {
   let flow = setup(context);
   await flow.client.connect();
@@ -3089,4 +3112,28 @@ test('identity-only discovery skips weather, push registration and polling', asy
   context.mock.timers.tick(600000);
   await setImmediate();
   assert.equal(flow.transports[0].command.mock.callCount(), calls);
+});
+
+test('HomeGraph retains hardware revisions in discovery metadata and publishes revision changes', async (context) => {
+  let batches = [];
+  let flow = setup(context, { onData: (batch) => batches.push(batch) });
+  flow.graph.homes[0].devices[0].hardware = { manufacturer: 'Nest', hardwareVersion: 'REV2', softwareVersion: '1.2.3' };
+  await flow.client.connect();
+  assert.deepEqual(flow.client.resources.get('thermostat').value.googleHome.hardware, {
+    manufacturer: 'Nest',
+    hardwareVersion: 'REV2',
+    softwareVersion: '1.2.3',
+  });
+  assert.equal(
+    batches[0].changes.find((change) => change.resourceId === 'thermostat').value.googleHome.hardware.hardwareVersion,
+    'REV2',
+  );
+  assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 0);
+  flow.graph.homes[0].devices[0].hardware.hardwareVersion = 'REV3';
+  await flow.client.refresh();
+  assert.equal(
+    batches[1].changes.find((change) => change.resourceId === 'thermostat').value.googleHome.hardware.hardwareVersion,
+    'REV3',
+  );
+  assert.equal(flow.client.resources.get('thermostat').value.googleHome.hardware.softwareVersion, '1.2.3');
 });

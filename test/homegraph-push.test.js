@@ -298,7 +298,7 @@ for (let [name, bytes] of [
 }
 
 test('login timeout and explicit stop reject pending connection and abort registration', async (t) => {
-  let signal;
+  let signal = undefined;
   let flow = setup(t, {
     register: async (value) => {
       signal = value;
@@ -319,7 +319,7 @@ test('login timeout and explicit stop reject pending connection and abort regist
 });
 
 test('superseded registration cannot open a socket or stop a newer connection', async (t) => {
-  let complete;
+  let complete = undefined;
   let count = 0;
   let flow = setup(t, {
     register: async () => {
@@ -370,7 +370,7 @@ test('initial subscription failure is sanitized and closes the failed socket', a
 });
 
 test('subscription replies from a stopped connection are ignored', async (t) => {
-  let finish;
+  let finish = undefined;
   let flow = setup(t);
   flow.transport.command.mock.mockImplementation(
     () =>
@@ -412,7 +412,7 @@ for (let tag of [3, 4, 10]) {
 }
 
 test('consumer rejection and queue overflow request recovery without unbounded delivery', async (t) => {
-  let finish;
+  let finish = undefined;
   let flow = setup(t, {
     onData: () =>
       new Promise((resolve) => {

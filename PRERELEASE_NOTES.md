@@ -8,9 +8,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.12] - 2026-12-03
+
+### Added
+
+- Added shared source-session frame-gap, video-drop and keyframe-request counters to FFmpeg debug summaries, helping distinguish source delivery pauses from individual live-view or recording output pauses.
+- Camera, doorbell and floodlight snapshots now use recent buffered live/HKSV video when available, falling back to the existing account API. Overlapping requests share acquisition and conversion, with freshness and lifecycle checks; camera-state images are preserved. Thanks to [@ZacBytes](https://github.com/ZacBytes) for proposing outstanding request sharing in [#367](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/367).
+
+### Changed
+
+- Replaced raw motion-event timing diagnostics with concise debug messages for continued motion; initial detections retain the existing motion-event log.
+- Updated Werift to `0.29.3` for corrected track-event ordering and local SDP offer compatibility. The browser-polyfill default changes do not affect the plugin’s core API integration.
+- Simplified portrait live-view resolution calculation while preserving existing live-view tiers, camera source sizes, Apple Watch compatibility and HKSV recording sizes.
+
 ### Fixed
 
-- Request a rate-limited WebRTC keyframe when a live viewer joins a ready camera stream.
+- Redacted Weave node identifiers from support dumps, including decimal strings reported in `device_info.weaveNodeId`. Thanks to [@no1knows](https://github.com/no1knows) for reporting the gap in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363).
+- Request a rate-limited WebRTC keyframe when a live viewer joins a ready camera stream, reducing the wait for decodable video. Thanks to [@ZacBytes](https://github.com/ZacBytes) for the change in [#368](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/368).
 - Deliver distinct doorbell presses once when cooldown is disabled, including overlapping HomeGraph history with reused event identifiers. Thanks to [@ZacBytes](https://github.com/ZacBytes) for the change in [#366](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/366).
 
 ## [1.0.0-beta.11] - 2026-12-02
@@ -1558,7 +1572,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.11...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.12...HEAD
+[1.0.0-beta.12]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.11...v1.0.0-beta.12
 [1.0.0-beta.11]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.10...v1.0.0-beta.11
 [1.0.0-beta.10]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.9...v1.0.0-beta.10
 [1.0.0-beta.9]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.8...v1.0.0-beta.9

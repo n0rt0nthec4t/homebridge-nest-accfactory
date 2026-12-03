@@ -250,7 +250,7 @@ test('late keepalive failure cannot retire the pooled replacement', async (conte
   let flow = setup(context);
   await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
   let old = flow.sessions[0];
-  let callback;
+  let callback = undefined;
   old.ping = (onPing) => {
     callback = onPing;
   };
@@ -486,7 +486,7 @@ test('unanswered keepalive retires only its session after fifteen seconds', asyn
   let flow = setup(context);
   await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
   let old = flow.sessions[0];
-  let acknowledge;
+  let acknowledge = undefined;
   old.ping = (callback) => {
     acknowledge = callback;
   };
@@ -507,7 +507,7 @@ test('keepalive acknowledgement clears its deadline and close listener', async (
   await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
   let session = flow.sessions[0];
   let count = session.listenerCount('close');
-  let acknowledge;
+  let acknowledge = undefined;
   session.ping = (callback) => {
     acknowledge = callback;
   };
@@ -541,7 +541,13 @@ test('GOAWAY diagnostics identify ping policy without exposing arbitrary peer da
   session.emit('goaway', 11, 7, Buffer.from('too_many_pings'));
   session.emit('goaway', 0, 9, Buffer.from('fabricated-private-token'));
   let notices = calls.filter((args) => args[0].startsWith('gRPC peer GOAWAY'));
-  assert.deepEqual(notices.map((args) => args.slice(2)), [[11, 7, 'too_many_pings'], [0, 9, 'unspecified']]);
+  assert.deepEqual(
+    notices.map((args) => args.slice(2)),
+    [
+      [11, 7, 'too_many_pings'],
+      [0, 9, 'unspecified'],
+    ],
+  );
   assert.equal(JSON.stringify(calls).includes('fabricated-private-token'), false);
   assert.notEqual(session.destroyed, true, 'diagnostics preserve existing session lifecycle');
 });

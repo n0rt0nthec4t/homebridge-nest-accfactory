@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.11.30
+// Code version 2026.12.03
 // Mark Hulskamp
 'use strict';
 

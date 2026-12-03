@@ -20,9 +20,9 @@ let { default: Streamer } = await importSource(new URL('../src/plugins/camera/st
 let { default: NexusTalk } = await importSource(new URL('../src/plugins/camera/nexustalk.js', import.meta.url));
 
 const binary = process.env.FFMPEG_TEST_BINARY;
-let frames;
+let frames = undefined;
 let markerVideo = new Map();
-let aac;
+let aac = undefined;
 let markerAAC = new Map();
 // A complete 20 ms Opus silence packet lets FFmpeg verify native decoding/timing
 // without installing a separate JavaScript codec library to generate test media.
@@ -32,36 +32,77 @@ test(
   'HKSV recording keeps negotiated dimensions and aspect ratio across source resolution changes',
   { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false },
   (context) => {
-    let sources = [[160, 90], [320, 180], [160, 120]].map(([width, height]) => {
-      let source = spawnSync(binary, [
-        '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
-        'color=white:size=' + width + 'x' + height + ':rate=15',
-        '-frames:v', '6', '-c:v', 'libx264', '-preset', 'ultrafast',
-        '-x264-params', 'repeat-headers=1:keyint=6:scenecut=0', '-f', 'h264', 'pipe:1',
-      ], { timeout: 10000, maxBuffer: 1024 * 1024 });
+    let sources = [
+      [160, 90],
+      [320, 180],
+      [160, 120],
+    ].map(([width, height]) => {
+      let source = spawnSync(
+        binary,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-f',
+          'lavfi',
+          '-i',
+          'color=white:size=' + width + 'x' + height + ':rate=15',
+          '-frames:v',
+          '6',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-x264-params',
+          'repeat-headers=1:keyint=6:scenecut=0',
+          '-f',
+          'h264',
+          'pipe:1',
+        ],
+        { timeout: 10000, maxBuffer: 1024 * 1024 },
+      );
       assert.equal(source.status, 0, source.stderr?.toString());
       return source.stdout;
     });
     let manager = new FFmpeg(binary);
-    let args;
+    let args = undefined;
     context.mock.method(manager, 'start', (settings) => {
       args = settings.args;
       return {};
     });
     manager.startRecording({
-      id: 'resolution-change', input: { url: 'rtsp://127.0.0.1/fixture' }, includeAudio: false,
+      id: 'resolution-change',
+      input: { url: 'rtsp://127.0.0.1/fixture' },
+      includeAudio: false,
       video: { profile: 'baseline', level: '3.1', width: 320, height: 180, fps: 15, iFrameInterval: 4000, bitRate: 200 },
     });
     // Keep the production output arguments; substitute a deterministic elementary-stream input for RTSP.
-    let encoded = spawnSync(binary, [
-      '-hide_banner', '-loglevel', 'error', '-f', 'h264', '-r', '15', '-i', 'pipe:0',
-      ...args.slice(args.indexOf('-i') + 2),
-    ], { input: Buffer.concat(sources), timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
+    let encoded = spawnSync(
+      binary,
+      ['-hide_banner', '-loglevel', 'error', '-f', 'h264', '-r', '15', '-i', 'pipe:0', ...args.slice(args.indexOf('-i') + 2)],
+      { input: Buffer.concat(sources), timeout: 10000, maxBuffer: 4 * 1024 * 1024 },
+    );
     assert.equal(encoded.status, 0, encoded.stderr?.toString());
-    let decoded = spawnSync(binary, [
-      '-hide_banner', '-loglevel', 'info', '-i', 'pipe:0', '-vf', 'showinfo',
-      '-pix_fmt', 'gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1',
-    ], { input: encoded.stdout, timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
+    let decoded = spawnSync(
+      binary,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'info',
+        '-i',
+        'pipe:0',
+        '-vf',
+        'showinfo',
+        '-pix_fmt',
+        'gray',
+        '-fps_mode',
+        'passthrough',
+        '-f',
+        'rawvideo',
+        'pipe:1',
+      ],
+      { input: encoded.stdout, timeout: 10000, maxBuffer: 4 * 1024 * 1024 },
+    );
     assert.equal(decoded.status, 0, decoded.stderr?.toString());
     let dimensions = [...decoded.stderr.toString().matchAll(/ s:(\d+x\d+)/g)].map((match) => match[1]);
     assert.equal(dimensions.length, 18);
@@ -77,15 +118,26 @@ test(
   },
 );
 
-for (let [boundary, expected] of [[359998, 360002], [359999, 359999], [360000, 360000], [360001, 360001]]) {
-  test('HKSV timed keyframe tolerates one clock tick at boundary ' + boundary,
-    { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false }, (context) => {
+for (let [boundary, expected] of [
+  [359998, 360002],
+  [359999, 359999],
+  [360000, 360000],
+  [360001, 360001],
+]) {
+  test(
+    'HKSV timed keyframe tolerates one clock tick at boundary ' + boundary,
+    { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false },
+    (context) => {
       let manager = new FFmpeg(binary);
-      let args;
+      let args = undefined;
       context.mock.method(manager, 'start', (settings) => {
-        args = settings.args; return {};
+        args = settings.args;
+        return {};
       });
-      manager.startRecording({ id: 'keyframe-boundary', input: { url: 'rtsp://127.0.0.1/fixture' }, includeAudio: false,
+      manager.startRecording({
+        id: 'keyframe-boundary',
+        input: { url: 'rtsp://127.0.0.1/fixture' },
+        includeAudio: false,
         video: {
           profile: 'baseline',
           level: '3.1',
@@ -94,21 +146,43 @@ for (let [boundary, expected] of [[359998, 360002], [359999, 359999], [360000, 3
           fps: 30,
           iFrameInterval: 4000,
           bitRate: 200,
-        } });
+        },
+      });
       let output = args.slice(args.indexOf('-i') + 2);
       let filter = output.indexOf('-filter:v') + 1;
       output[filter] = 'settb=1/90000,setpts=if(eq(N\\,0)\\,0\\,if(eq(N\\,1)\\,' + boundary + '\\,360002)),' + output[filter];
-      let encoded = spawnSync(binary, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
-        'color=black:size=64x64:rate=15', '-frames:v', '3', ...output], { timeout: 10000, maxBuffer: 1024 * 1024 });
+      let encoded = spawnSync(
+        binary,
+        ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=black:size=64x64:rate=15', '-frames:v', '3', ...output],
+        { timeout: 10000, maxBuffer: 1024 * 1024 },
+      );
       assert.equal(encoded.status, 0, encoded.stderr?.toString());
-      let decoded = spawnSync(binary, ['-hide_banner', '-loglevel', 'info', '-skip_frame', 'nokey', '-i', 'pipe:0',
-        '-vf', 'showinfo', '-fps_mode', 'passthrough', '-f', 'null', '-'],
-      { input: encoded.stdout, timeout: 10000, maxBuffer: 1024 * 1024 });
+      let decoded = spawnSync(
+        binary,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'info',
+          '-skip_frame',
+          'nokey',
+          '-i',
+          'pipe:0',
+          '-vf',
+          'showinfo',
+          '-fps_mode',
+          'passthrough',
+          '-f',
+          'null',
+          '-',
+        ],
+        { input: encoded.stdout, timeout: 10000, maxBuffer: 1024 * 1024 },
+      );
       assert.equal(decoded.status, 0, decoded.stderr?.toString());
       let times = [...decoded.stderr.toString().matchAll(/pts:\s*(\d+).*iskey:1/g)].map((match) => Number(match[1]));
       // The two-tick-early case must wait for the next available frame (360002).
       assert.deepEqual(times, [0, expected]);
-    });
+    },
+  );
 }
 
 for (let [
@@ -175,9 +249,9 @@ for (let [
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false, timeout: 15000 },
     async (context) => {
       let controller = new AbortController();
-      let reading;
+      let reading = undefined;
       let sockets = [];
-      let transport;
+      let transport = undefined;
       if (viaNexus === true) {
         context.mock.method(tls, 'connect', (settings, handshake) => {
           let socket = nexusSocket(settings, handshake);
@@ -306,14 +380,14 @@ for (let [
         options: { includeAudio: true, recordTime: epoch + requestOffset, signal: controller.signal },
       });
       let manager = new FFmpeg(binary);
-      let handle;
+      let handle = undefined;
       let startRecording = manager.startRecording.bind(manager);
       context.mock.method(manager, 'startRecording', (settings) => {
         handle = startRecording(settings);
         return handle;
       });
       let firstVideo = Promise.withResolvers();
-      let firstVideoTime;
+      let firstVideoTime = undefined;
       let writeVideo = RTPMuxer.prototype.writeVideo;
       context.mock.method(RTPMuxer.prototype, 'writeVideo', function (...args) {
         firstVideoTime ??= args[1];
@@ -476,7 +550,7 @@ for (let [
         assert.ok(Math.abs(videoStart) < 1 / 30, 'The decoded video lost its source start: ' + videoStart);
       }
       context.diagnostic('PCM duration=' + decoded.stdout.length / 32000 + '; fragments=' + chunks.length);
-      let onset;
+      let onset = undefined;
       for (let offset = 0; offset + 2 <= decoded.stdout.length; offset += 2) {
         if (Math.abs(decoded.stdout.readInt16LE(offset)) > 1000) {
           onset = offset / 32000;
@@ -505,11 +579,22 @@ for (let scenario of [
   { name: '187 second 17 to 19 fps', rates: [17, 19, 18], cycles: 14, sampleRate: 16000, audioOffset: 160, speed: 8 },
   {
     name: '187 second WebRTC Opus 17 to 19 fps',
-    rates: [17, 19, 18], cycles: 14, sampleRate: 48000, audioOffset: 40, speed: 8, audioCodec: 'opus',
+    rates: [17, 19, 18],
+    cycles: 14,
+    sampleRate: 48000,
+    audioOffset: 40,
+    speed: 8,
+    audioCodec: 'opus',
   },
   {
     name: 'Opus through Streamer pre-roll and paced output',
-    rates: [17, 19, 18], cycles: 3, sampleRate: 48000, audioOffset: 40, speed: 8, audioCodec: 'opus', throughStreamer: true,
+    rates: [17, 19, 18],
+    cycles: 3,
+    sampleRate: 48000,
+    audioOffset: 40,
+    speed: 8,
+    audioCodec: 'opus',
+    throughStreamer: true,
   },
   { name: '80 second real-time 17 to 19 fps', rates: [17, 19, 18], cycles: 6, sampleRate: 16000, audioOffset: 160, speed: 1 },
   { name: 'comparison current', rates: [17, 19, 18], cycles: 14, sampleRate: 16000, audioOffset: 160, speed: 16, mode: 'current' },
@@ -642,23 +727,29 @@ for (let scenario of [
         offset += size;
       }
       for (let [index, data] of audio.entries()) {
-        events.push({ type: 'audio', data,
-          timestamp: (audioCodec === 'opus' ? index * 20 : (index * 1024 * 1000) / scenario.sampleRate) + scenario.audioOffset });
+        events.push({
+          type: 'audio',
+          data,
+          timestamp: (audioCodec === 'opus' ? index * 20 : (index * 1024 * 1000) / scenario.sampleRate) + scenario.audioOffset,
+        });
       }
       events.sort((left, right) => left.timestamp - right.timestamp);
-      let output;
-      let recording;
+      let output = undefined;
+      let recording = undefined;
       let controller = new AbortController();
-      let streamer;
-      let transport;
+      let streamer = undefined;
+      let transport = undefined;
       let sourceNow = 4000;
       let epoch = 1700000000000;
       let writes = { audio: 0, video: 0 };
-      let deliver = (event) => transport.emitMedia({
-        type: event.type, codec: event.type === 'video' ? 'h264' : audioCodec,
-        keyFrame: event.type === 'video' && H264.getNALUnits(event.data).some((nal) => nal.type === 5),
-        data: event.data, timestamp: epoch + event.timestamp,
-      });
+      let deliver = (event) =>
+        transport.emitMedia({
+          type: event.type,
+          codec: event.type === 'video' ? 'h264' : audioCodec,
+          keyFrame: event.type === 'video' && H264.getNALUnits(event.data).some((nal) => nal.type === 5),
+          data: event.data,
+          timestamp: epoch + event.timestamp,
+        });
       if (scenario.throughStreamer === true) {
         // Advance one shared test clock with source delivery. The production
         // scheduler still owns prebuffer replay, live pacing and RTP reports.
@@ -688,7 +779,8 @@ for (let scenario of [
           deliver(event);
         }
         recording = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, {
-          sessionID: 'opus-markers', options: { includeAudio: true, recordTime: epoch + 100, signal: controller.signal },
+          sessionID: 'opus-markers',
+          options: { includeAudio: true, recordTime: epoch + 100, signal: controller.signal },
         });
       } else {
         output = new RTPMuxer({ audio: { codec: audioCodec, sampleRate: scenario.sampleRate, channels: 1 } });
@@ -735,7 +827,7 @@ for (let scenario of [
           bitRate: 200,
         },
       };
-      let handle;
+      let handle = undefined;
       if (recording !== undefined) {
         let startRecording = manager.startRecording.bind(manager);
         context.mock.method(manager, 'startRecording', (requirements) => {
@@ -873,16 +965,21 @@ for (let scenario of [
       let videoClockShift = 2048 / 16000;
       if (scenario.throughStreamer === true) {
         // HKSV keeps completed fragments and intentionally omits the tail.
-        assert.ok(duration - videoPTS.at(-1) < settings.video.iFrameInterval / 1000 + 1,
-          'Recording lost more than its incomplete final fragment');
+        assert.ok(
+          duration - videoPTS.at(-1) < settings.video.iFrameInterval / 1000 + 1,
+          'Recording lost more than its incomplete final fragment',
+        );
         markerTimes = markerTimes.filter((time) => time + 0.2 + videoClockShift < videoPTS.at(-1));
       } else {
         assert.ok(Math.abs(videoPTS.at(-1) - videoClockShift - duration) < 0.15, 'Recording lost video presentation duration');
       }
       if (variableRate === true) {
         if (scenario.throughStreamer !== true) {
-          assert.equal(videoPTS.length, source.length * scenario.rates.length * scenario.cycles,
-            'Passthrough changed the source frame count');
+          assert.equal(
+            videoPTS.length,
+            source.length * scenario.rates.length * scenario.cycles,
+            'Passthrough changed the source frame count',
+          );
         }
       } else {
         assert.ok(videoPTS.length >= Math.floor(duration * 30) - 3, 'Recording lost video duration across a rate transition');
@@ -933,11 +1030,15 @@ for (let scenario of [
         context.diagnostic('Video frames=' + videoPTS.length + '; maximum keyframe gap=' + maxKeyframeGap.toFixed(6) + 's');
         if (scenario.mode === 'precise' || scenario.mode === undefined) {
           let interval = settings.video.iFrameInterval / 1000;
-          assert.ok(times[1] - times[0] <= interval + videoClockShift + 1 / 17 + 0.001,
-            'Startup keyframe interval exceeded priming allowance');
+          assert.ok(
+            times[1] - times[0] <= interval + videoClockShift + 1 / 17 + 0.001,
+            'Startup keyframe interval exceeded priming allowance',
+          );
           let laterGaps = times.slice(2).map((time, index) => time - times[index + 1]);
-          assert.ok(Math.max(0, ...laterGaps) <= interval + 1 / 17 + 0.001,
-            'Timed keyframes exceeded the requested interval by more than one source frame');
+          assert.ok(
+            Math.max(0, ...laterGaps) <= interval + 1 / 17 + 0.001,
+            'Timed keyframes exceeded the requested interval by more than one source frame',
+          );
         }
       }
       // The software encoder can soften a white marker to uniform mid-grey.
@@ -984,8 +1085,10 @@ for (let scenario of [
       let offsets = tones.map((time, index) => time - flashes[index]);
       let timingTolerance = scenario.mode === 'source' ? 1 / Math.min(...scenario.rates) : 1 / 30;
       for (let [index, offset] of offsets.entries()) {
-        assert.ok(Math.abs(flashes[index] - markerTimes[index] - videoClockShift) <= timingTolerance,
-          'Video marker moved at a rate transition');
+        assert.ok(
+          Math.abs(flashes[index] - markerTimes[index] - videoClockShift) <= timingTolerance,
+          'Video marker moved at a rate transition',
+        );
         // Source encoder priming is content delay, separate from MP4 startup timing.
         assert.ok(
           Math.abs(offset - scenario.audioOffset / 1000 - sourcePriming / scenario.sampleRate) < timingTolerance,
@@ -1065,7 +1168,7 @@ function videoFrames(markers = false, markerFrame = 60) {
   return units;
 }
 
-let reorderedVideo;
+let reorderedVideo = undefined;
 let reorderedMarkerVideo = new Map();
 function bFrameVideo(markers = false, markerFrame = 60) {
   let cached = markers === true ? reorderedMarkerVideo.get(markerFrame) : reorderedVideo;
@@ -1326,10 +1429,7 @@ for (let [sourceAudio, videoDelay, variableRate = false] of [
       let videoClock = [...videoTimestamps];
       // FFmpeg's separate first-frame PTS issue affects both probe settings. Verify later source cadence without rebasing it.
       for (let index = 2; index < videoClock.length; index++) {
-        assert.equal(
-          (videoClock[index] - videoClock[index - 1]) >>> 0,
-          Math.round((videoTimes[index] - videoTimes[index - 1]) * 90),
-        );
+        assert.equal((videoClock[index] - videoClock[index - 1]) >>> 0, Math.round((videoTimes[index] - videoTimes[index - 1]) * 90));
       }
       assert.equal(timestamps.length > 100, true, 'Too few live audio packets to verify the clock');
       let intervals = new Set(timestamps.slice(1).map((timestamp, index) => (timestamp - timestamps[index]) >>> 0));
@@ -1701,9 +1801,7 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
           // Edit-list-free MP4 extends the first video sample to carry AAC
           // startup delay. Compare matching source times rather than treating
           // that first sample as the origin of every later video timestamp.
-          let markerIndex = events
-            .filter((event) => event.type === 'video')
-            .findIndex((event) => event.timestamp >= commonOffset + 4000);
+          let markerIndex = events.filter((event) => event.type === 'video').findIndex((event) => event.timestamp >= commonOffset + 4000);
           assert.ok(markerIndex >= 0, 'The four-second source video frame is missing');
           let relativeOnset = audioOnset + decoded[1][0] - decoded[0][markerIndex];
           context.diagnostic('Tone offset from the four-second video frame=' + relativeOnset);
@@ -1717,10 +1815,12 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
         if (reordered === true) {
           // Without edit lists, the first video sample begins at zero and
           // later samples include the 2048-sample output AAC startup delay.
-          let sourceTimes = bFrameVideo().times.slice().sort((left, right) => left - right);
+          let sourceTimes = bFrameVideo()
+            .times.slice()
+            .sort((left, right) => left - right);
           assert.deepEqual(
             decoded[0].map((time) => Math.round(time * 90000)),
-            sourceTimes.map((time, index) => index === 0 ? 0 : Math.round((time / 1000 + 2048 / 16000) * 90000)),
+            sourceTimes.map((time, index) => (index === 0 ? 0 : Math.round((time / 1000 + 2048 / 16000) * 90000))),
           );
         }
         if (audioOffset > 1000) {

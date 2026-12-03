@@ -1230,7 +1230,7 @@ for (let failure of [401, 403, 'invalid_grant', 'PERMISSION_DENIED', 'offline', 
 
 test('Google Home shutdown retires a late token reply and clears the installed OAuth token', async (context) => {
   let { manager, connection } = setup(context, [homeAccount]);
-  let finish;
+  let finish = undefined;
   context.mock.method(
     network,
     'request',

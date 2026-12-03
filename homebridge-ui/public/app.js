@@ -136,16 +136,16 @@ export async function startSettings(homebridge, document) {
 
   // Connection status belongs to this settings session, never the saved configuration.
   let writes = Promise.resolve(true);
-  let queuedDraft;
+  let queuedDraft = undefined;
   let draftSnapshot = JSON.stringify(configs);
   let writeFailed = false;
   let connectionStates = new Map();
   let connectionChecks = 0;
-  let pendingConnection;
+  let pendingConnection = undefined;
   let fieldNumber = 0;
   let discoveredHomes = new Map(); // Names match the existing home configuration contract.
   let discoveredDevices = new Map(); // Identity only; never stored in configuration.
-  let discoveryAccounts;
+  let discoveryAccounts = undefined;
   const discoveryInventories = new Map();
   let discoveryAvailable = false;
   let discoveryRequest = 0;
@@ -160,15 +160,15 @@ export async function startSettings(homebridge, document) {
     timeout: 'account-status account-warning',
     pending: 'account-status account-pending',
   };
-  let selectedHome;
-  let homeInventory;
+  let selectedHome = undefined;
+  let homeInventory = undefined;
   const homeTiles = new Map();
-  let selectedDevice;
-  let selectedOverride;
+  let selectedDevice = undefined;
+  let selectedOverride = undefined;
   let unmatchedInventory = [];
-  let unmatchedDiscovery;
+  let unmatchedDiscovery = undefined;
   const unmatchedTiles = new Map();
-  let galleryInventory;
+  let galleryInventory = undefined;
   const galleryTiles = new Map();
   // Keep all three breakpoints aligned with the card grid in style.css.
   const deviceLayout = document.defaultView?.matchMedia?.('(max-width: 700px)');
@@ -191,11 +191,11 @@ export async function startSettings(homebridge, document) {
   );
   const accountEditor = get('manual-account-editor');
   const accountEditorHost = accountEditor.parentElement ?? get('accounts-settings');
-  let editingAccount;
-  let selectedAccount;
+  let editingAccount = undefined;
+  let selectedAccount = undefined;
   let accountInventory = [];
   const accountTiles = new Map();
-  let closeAccountEditor;
+  let closeAccountEditor = undefined;
 
   // Tabs only change presentation; they never stage configuration edits. Keep
   // native buttons and roving focus for keyboard and screen-reader navigation.
@@ -407,7 +407,7 @@ export async function startSettings(homebridge, document) {
     const scope = parent.closest('.override-row')?.settingScope ?? 'options';
     const caption = node('label', 'setting-label', label);
     caption.htmlFor = id;
-    let input;
+    let input = undefined;
 
     if (definition.type === 'boolean') {
       // Native checkbox state gives switches keyboard support without saving inherited defaults.
@@ -1341,7 +1341,7 @@ export async function startSettings(homebridge, document) {
       if (connectionBusy() === true) {
         return;
       }
-      let candidate;
+      let candidate = undefined;
       try {
         candidate = { ...account, ...accountCredentials(account.type, account) };
       } catch (error) {
@@ -1392,7 +1392,7 @@ export async function startSettings(homebridge, document) {
     // A form check can update the tile immediately when it tests the saved
     // credentials. Changed credentials remain isolated until explicitly applied.
     const configured = candidate === undefined || fingerprint(account) === fingerprint(accounts()[accountIndex]);
-    let state;
+    let state = undefined;
 
     if ([ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST, ACCOUNT_TYPE.GOOGLE_HOME].includes(account?.type) === false) {
       return;
@@ -1905,7 +1905,7 @@ export async function startSettings(homebridge, document) {
       renderAccounts();
     }
     try {
-      let result;
+      let result = undefined;
       if (automatic === true) {
         let complete = true;
         let received = false;

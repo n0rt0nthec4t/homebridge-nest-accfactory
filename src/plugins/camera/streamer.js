@@ -16,7 +16,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.02
+// Code version 2026.12.03
 // Mark Hulskamp
 'use strict';
 
@@ -47,6 +47,8 @@ const STREAMER_MAX_BUFFER_CAPACITY = 8192;
 const STREAMER_AUDIO_GAP_LOG_MS = 120; // FFmpeg-debug audio gap threshold for clearly audible source/output pauses
 const STREAMER_AUDIO_GAP_LOG_INTERVAL_MS = 30000; // Throttle targeted audio gap diagnostics
 const STREAMER_AV_CORRELATION_WINDOW_MS = 750; // Correlate audio gaps with nearby accepted keyframes
+const CAPTURE_MAX_AGE_MS = 2000;
+const CAPTURE_MAX_BYTES = 8 * 1024 * 1024;
 
 // Streamer object
 export default class Streamer {
@@ -105,6 +107,7 @@ export default class Streamer {
   #rotation = 0; // Rotate the first receiver serviced on each scheduling turn
   #lastMediaTime = {}; // Monotonic per-track retention/playout watermark, separate from video PTS
   #lastVideoTimestamp = undefined; // Previous access unit PTS in decode order
+  #lastVideoReceivedAt = undefined; // Monotonic arrival time of the latest retained video
   #lastKeyframeAt = undefined; // Last received keyframe arrival at Streamer
   #fallbackAudio = undefined; // Shared normalized silence, keyed by source buffer and codec
   #lastKeyframeBytes = undefined; // Size of last accepted keyframe
@@ -475,7 +478,7 @@ export default class Streamer {
     // Retention is bounded independently of consumers. A lagging output must
     // recover at the current window instead of protecting expired media forever.
     this.#timeline.trim(Math.max(this.#lastMediaTime.video ?? -Infinity, this.#lastMediaTime.audio ?? -Infinity) - this.#bufferDuration);
-    this.#timeline.add({
+    let retained = this.#timeline.add({
       type: mediaType,
       codec,
       time: this.#lastMediaTime[mediaType],
@@ -488,6 +491,10 @@ export default class Streamer {
       hasSPS: media.hasSPS,
       hasPPS: media.hasPPS,
     });
+
+    if (retained !== undefined && mediaType === Streamer.MEDIA_TYPE.VIDEO) {
+      this.#lastVideoReceivedAt = performance.now();
+    }
     if (mediaType === Streamer.MEDIA_TYPE.AUDIO && codec === StreamTransport.CODEC_TYPE.AAC) {
       for (let output of this.#outputs.values()) {
         if (output.muxer?.needsAudioConfig === true) {
@@ -585,7 +592,7 @@ export default class Streamer {
       // HomeKit waits for local output setup, not the entire cloud negotiation.
       // Include source acquisition in the readiness budget so a cold camera
       // cannot hold its START handler open beyond that budget.
-      let timer;
+      let timer = undefined;
       try {
         await Promise.race([connecting, new Promise((resolve) => (timer = setTimeout(resolve, waitForReady)))]);
       } finally {
@@ -895,6 +902,103 @@ export default class Streamer {
     return this.#bufferEnabled === true || this.#outputs.size !== 0;
   }
 
+  captureFrame() {
+    // Copy recent H264 from the newest retained IDR to the live edge without
+    // acquiring a source, consuming media or changing playback cursors.
+    // Returns undefined when unavailable; otherwise data contains independent
+    // Annex-B bytes, timestamp is the newest presentation time in milliseconds,
+    // and isCurrent must be checked after asynchronous decoding. This is encoded
+    // video for an image decoder, not a JPEG.
+
+    let timeline = this.#timeline;
+    let end = timeline?.end('video');
+    let latest = end === undefined ? undefined : timeline.get('video', end - 1);
+    let receivedAt = this.#lastVideoReceivedAt;
+    let generation = this.#generation;
+
+    // Source timestamps describe media timing, not how recently it arrived.
+    // Retain the arrival time and source generation so a caller can reject its
+    // decoded image if the camera stalls, becomes unavailable or reconnects.
+    let isCurrent = () =>
+      this.#generation === generation &&
+      this.hasActiveStreams() === true &&
+      this.#transport?.ready === true &&
+      this.online === true &&
+      this.videoEnabled === true &&
+      this.migrating !== true &&
+      this.#waitingForKeyframe === false &&
+      Number.isFinite(receivedAt) === true &&
+      performance.now() - receivedAt <= CAPTURE_MAX_AGE_MS;
+
+    if (isCurrent() !== true || latest?.codec !== Streamer.CODEC_TYPE.H264) {
+      return;
+    }
+
+    let start = end - 1;
+    let bytes = 0;
+
+    // Delta frames need the preceding IDR and its decoder configuration.
+    // Search backwards only within bounded retention, counting Annex-B framing
+    // before allocating the copy. An evicted IDR makes this range unusable.
+    while (start >= timeline.start('video')) {
+      let item = timeline.get('video', start);
+
+      bytes += item.bytes + item.nals.length * H264.NALUS.START_CODE.length;
+
+      if (bytes > CAPTURE_MAX_BYTES) {
+        return;
+      }
+
+      if (item.keyFrame === true) {
+        break;
+      }
+
+      start--;
+    }
+
+    let first = timeline.get('video', start);
+
+    if (first?.keyFrame !== true || Buffer.isBuffer(first.config?.sps) !== true || Buffer.isBuffer(first.config?.pps) !== true) {
+      return;
+    }
+
+    // Always prepend this IDR's SPS/PPS in decoder order. Repeated headers are
+    // valid, and this avoids depending on their presence or order in the frame.
+    let chunks = [];
+
+    for (let parameter of [first.config.sps, first.config.pps]) {
+      chunks.push(H264.NALUS.START_CODE, parameter);
+      bytes += H264.NALUS.START_CODE.length + parameter.length;
+    }
+
+    if (bytes > CAPTURE_MAX_BYTES) {
+      return;
+    }
+
+    // Preserve decode order for the encoded data. B-frames can arrive after a
+    // reference frame with a later presentation time, so track the highest PTS
+    // separately instead of treating the final retained item as the newest image.
+    let timestamp = -Infinity;
+
+    for (let index = start; index < end; index++) {
+      let item = timeline.get('video', index);
+
+      // Changed decoder configuration needs its own IDR, never a mixed GOP.
+      if (item.codec !== Streamer.CODEC_TYPE.H264 || item.config !== first.config) {
+        return;
+      }
+
+      timestamp = Math.max(timestamp, item.presentationTime);
+
+      for (let nal of item.nals) {
+        chunks.push(H264.NALUS.START_CODE, nal);
+      }
+    }
+
+    // Detach the result so its consumer cannot modify or retain shared payloads.
+    return { data: Buffer.concat(chunks, bytes), timestamp, isCurrent };
+  }
+
   #queueLifecycle(task) {
     // Chain lifecycle operations sequentially so connect/close/reconnect
     // actions cannot overlap or race each other.
@@ -987,6 +1091,7 @@ export default class Streamer {
     this.#waitingForKeyframe = false;
     this.#lastMediaTime = {};
     this.#lastVideoTimestamp = undefined;
+    this.#lastVideoReceivedAt = undefined;
     this.#generation++;
   }
 
@@ -994,6 +1099,7 @@ export default class Streamer {
     this.#waitingForKeyframe = false;
     this.#lastMediaTime = {};
     this.#lastVideoTimestamp = undefined;
+    this.#lastVideoReceivedAt = undefined;
     this.#generation++;
     this.#timeline?.clear();
 
@@ -1325,6 +1431,18 @@ export default class Streamer {
       drops: stats.drops,
       videoBackpressureStops: diagnostics.videoBackpressureStops,
       maxQueuedBytes: diagnostics.maxQueuedBytes,
+    });
+    // These are shared source-session totals, not this viewer's counters. They
+    // locate pauses before fan-out without collecting packet payloads or history.
+    let source = this.#transport?.stats?.media;
+    this.log?.debug?.('Media source for device uuid "%s": session="%s" %j', this.#transport?.uuid, output.sessionID, {
+      videoFrames: source?.videoFrames,
+      audioFrames: source?.audioFrames,
+      maxVideoGapMs: source?.maxVideoGapMs,
+      maxAudioGapMs: source?.maxAudioGapMs,
+      largeAudioGaps: source?.largeAudioGaps,
+      videoDrops: source?.videoDrops,
+      keyframeRequests: source?.keyframeRequests,
     });
   }
 

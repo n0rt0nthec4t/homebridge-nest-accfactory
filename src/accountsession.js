@@ -10,7 +10,7 @@
 // events; credential refresh notifies cameras before ingestion resumes. This class
 // owns no resource cache or accessories, and retired replies cannot restore a session.
 //
-// Code version 2026.11.30
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -83,7 +83,7 @@ export default class AccountSession extends EventEmitter {
   static async testConnection(account) {
     // Static so supplied credentials are checked in a fresh session, without reusing or changing a running session.
     // Validate credentials before testing; Google cookies must only be sent to its HTTPS account endpoint.
-    let credentials;
+    let credentials = undefined;
     try {
       credentials = accountCredentials(account?.type, account);
     } catch {
@@ -383,7 +383,7 @@ export default class AccountSession extends EventEmitter {
   async #connectGoogleHome(account, signal, notifications = account.useHomeGraph === true) {
     // Enrollment is separate from runtime renewal. Exchange only this account's
     // stored SSO credential; never use Nest cookies or a proprietary runtime here.
-    let data;
+    let data = undefined;
     try {
       let response = await fetchWrapper(
         'post',
@@ -451,7 +451,7 @@ export default class AccountSession extends EventEmitter {
     if (account.useHomeGraph !== true) {
       // Request Nest scope and use its JWT directly for Observe. Keep the OAuth
       // token for Foyer camera signalling, without creating a Nest website session.
-      let jwt;
+      let jwt = undefined;
       try {
         jwt = await this.#fetchNestJwt(account, token.trim(), 'Bearer', signal);
       } catch (error) {

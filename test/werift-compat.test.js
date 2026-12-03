@@ -49,8 +49,17 @@ test('installed Werift negotiates camera codecs and closes its loopback transpor
   let received = new Event();
   let talkback = new Event();
   let messages = new Event();
-  local.onTrack.subscribe((track) => track.onReceiveRtp.subscribe((packet) => received.execute(track.kind, packet)));
-  remote.onTrack.subscribe((track) => track.onReceiveRtp.subscribe((packet) => talkback.execute(track.kind, packet)));
+  let trackStates = [];
+  // Track callbacks must see the committed remote SDP before media arrives.
+  // Werift 0.29.3 corrects this ordering without changing the core API defaults.
+  local.onTrack.subscribe((track) => {
+    trackStates.push({ kind: track.kind, sdp: local.remoteDescription?.sdp, state: local.signalingState });
+    track.onReceiveRtp.subscribe((packet) => received.execute(track.kind, packet));
+  });
+  remote.onTrack.subscribe((track) => {
+    trackStates.push({ kind: track.kind, sdp: remote.remoteDescription?.sdp, state: remote.signalingState });
+    track.onReceiveRtp.subscribe((packet) => talkback.execute(track.kind, packet));
+  });
   remote.onDataChannel.subscribe((channel) => channel.onMessage.subscribe((message) => messages.execute(message)));
   let channel = local.createDataChannel('webrtc-datachannel');
   let audio = local.addTransceiver('audio', { direction: 'sendrecv' });
@@ -63,6 +72,12 @@ test('installed Werift negotiates camera codecs and closes its loopback transpor
   await remote.setRemoteDescription(local.localDescription);
   await remote.setLocalDescription(await remote.createAnswer());
   await local.setRemoteDescription(remote.localDescription);
+  assert.ok(trackStates.length > 0);
+  for (let track of trackStates) {
+    assert.equal(typeof track.sdp, 'string');
+    assert.ok(track.sdp.includes('m=' + track.kind + ' '));
+    assert.ok(['have-remote-offer', 'stable'].includes(track.state));
+  }
   await Promise.all(
     [local, remote].map((connection) =>
       connection.connectionState === 'connected'
