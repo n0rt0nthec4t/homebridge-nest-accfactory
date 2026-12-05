@@ -9,7 +9,7 @@
 // The settings host owns the draft and final Save/Cancel actions. The UI server
 // owns network requests and temporary account sessions; setup starts no discovery.
 //
-// Code version 2026.12.02
+// Code version 2026.12.05
 // Mark Hulskamp
 
 // Define our modules
@@ -102,8 +102,8 @@ export async function startSetup(homebridge, document) {
         selected !== undefined ? 'Reconnect account' : type === ACCOUNT_TYPE.GOOGLE_HOME ? 'Add Google Home account' : 'Add account';
       element('connection-description').textContent =
         selected === undefined
-          ? 'Check the sign-in details before adding a new account.'
-          : 'Update sign-in details for “' + selected.name + '”.';
+          ? 'Check the sign-in details before adding a new account'
+          : 'Update sign-in details for “' + selected.name + '”';
       suggestedName = { googlehome: 'Google Home', google: 'Google', nest: 'Nest' }[type];
       element('account-name').value = selected?.name ?? suggestedName;
       element('field-test').checked = selected?.fieldTest === true;

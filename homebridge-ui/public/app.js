@@ -7,9 +7,9 @@
 //
 // Edits preserve unknown fields/defaults and stage writes in order. Homebridge owns
 // persistence, window chrome and dismissal through its native settings dialog.
-// Only content inside this iframe is styled or validated here.
+// The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.02
+// Code version 2026.12.05
 // Mark Hulskamp
 
 // Define our modules
@@ -24,6 +24,87 @@ import {
 import { startSetup, setConnectionButtonState } from './main.js';
 import { accountCredentials } from './credentials.js';
 import { parseDurationToSeconds } from './duration.js';
+
+// Homebridge exposes no header-content API. Limit this optional integration to
+// the modal containing our iframe; inaccessible or changed hosts keep the inline banner.
+function brandDialogHeader(document, appearance) {
+  let restore = () => {};
+  try {
+    const source = document.getElementById('project-header');
+    const logo = source?.querySelector('.project-logo');
+    const heading = source?.querySelector('h1');
+    const website = source?.querySelector('.project-website');
+    const frame = document.defaultView?.frameElement;
+    const modal = frame?.closest('.modal-content');
+    const header = modal?.querySelector('.modal-header');
+    const title = header?.querySelector('.modal-title');
+    if (
+      logo === null ||
+      heading === null ||
+      website === null ||
+      title === null ||
+      logo === undefined ||
+      heading === undefined ||
+      website === undefined ||
+      title === undefined
+    ) {
+      return restore;
+    }
+    const host = title.ownerDocument;
+    const original = [...title.childNodes];
+    const brand = host.createElement('span');
+    brand.className = 'nest-dialog-brand';
+    brand.setAttribute('data-appearance', appearance);
+    const image = host.createElement('img');
+    image.src = new URL(logo.src, document.baseURI).href;
+    image.alt = '';
+    image.width = 48;
+    image.height = 48;
+    const text = host.createElement('span');
+    text.className = 'nest-dialog-brand-text';
+    const name = host.createElement('span');
+    name.className = 'nest-dialog-brand-name';
+    name.textContent = heading.textContent;
+    const tagline = host.createElement('a');
+    tagline.className = 'nest-dialog-brand-tagline';
+    tagline.textContent = website.textContent;
+    tagline.href = website.href;
+    tagline.target = '_blank';
+    tagline.rel = 'noopener noreferrer';
+    tagline.setAttribute('aria-label', website.getAttribute('aria-label') ?? website.textContent);
+    text.append(name, tagline);
+    brand.append(image, text);
+    const stylesheet = host.createElement('link');
+    stylesheet.rel = 'stylesheet';
+    stylesheet.href = new URL('./header.css', import.meta.url).href;
+    const wasHidden = source.hidden;
+    let active = true;
+    restore = () => {
+      if (active !== true) {
+        return;
+      }
+      active = false;
+      if (title.contains(brand) === true) {
+        title.replaceChildren(...original);
+      }
+      title.classList.remove('nest-dialog-title');
+      stylesheet.remove();
+      source.hidden = wasHidden;
+    };
+    // Keep the same title element/ID for the host's accessible dialog label.
+    // Neither the header's close button nor its divider/footer is replaced.
+    stylesheet.addEventListener('error', restore, { once: true });
+    host.head.append(stylesheet);
+    title.classList.add('nest-dialog-title');
+    title.replaceChildren(brand);
+    source.hidden = true;
+    return restore;
+  } catch {
+    // Same-origin access and the host's markup are optional, not setup requirements.
+    restore();
+    return () => {};
+  }
+}
 
 export async function startSettings(homebridge, document) {
   // Keep the host's Save unavailable until the draft and validation are ready.
@@ -43,10 +124,8 @@ export async function startSettings(homebridge, document) {
     (await Promise.resolve()
       .then(() => homebridge.userCurrentLightingMode?.())
       .catch(() => systemAppearance));
-  document.documentElement?.setAttribute(
-    'data-appearance',
-    ['light', 'dark'].includes(appearance) === true ? appearance : systemAppearance,
-  );
+  const lightingMode = ['light', 'dark'].includes(appearance) === true ? appearance : systemAppearance;
+  document.documentElement?.setAttribute('data-appearance', lightingMode);
   // Define DOM helpers. Labels use textContent so account/configuration text is
   // never interpreted as HTML inside the settings iframe.
   const get = (id) => document.getElementById(id);
@@ -96,7 +175,7 @@ export async function startSettings(homebridge, document) {
     const invalid = [...get('settings-form').querySelectorAll('input,select')].find((input) => input.validity?.valid === false);
     let problem = '';
     if (get('settings-form').hidden === true) {
-      problem = 'Finish or cancel account setup before saving.';
+      problem = 'Add the account or cancel setup to enable Save.';
     } else if (
       accounts().some((account) => {
         if ([ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST, ACCOUNT_TYPE.GOOGLE_HOME].includes(account.type) !== true) {
@@ -151,6 +230,10 @@ export async function startSettings(homebridge, document) {
   let discoveryRequest = 0;
   let settingsClosed = false;
   let discovering = false;
+  let ffmpegResult = undefined;
+  let ffmpegChecking = false;
+  let ffmpegRequest = 0;
+  let ffmpegControls = undefined;
   // Derive control ownership from active operations; startup workers bypass
   // this guard only through their inventory callback.
   const connectionBusy = () => connectionChecks > 0 || discovering === true;
@@ -161,10 +244,12 @@ export async function startSettings(homebridge, document) {
     pending: 'account-status account-pending',
   };
   let selectedHome = undefined;
+  let manualHomeDraft = undefined;
   let homeInventory = undefined;
   const homeTiles = new Map();
   let selectedDevice = undefined;
   let selectedOverride = undefined;
+  let manualDeviceDraft = undefined;
   let unmatchedInventory = [];
   let unmatchedDiscovery = undefined;
   const unmatchedTiles = new Map();
@@ -177,11 +262,13 @@ export async function startSettings(homebridge, document) {
   const singleColumnLayout = document.defaultView?.matchMedia?.('(max-width: 420px)');
   singleColumnLayout?.addEventListener('change', positionEditors);
   deviceLayout?.addEventListener('change', positionEditors);
+  const restoreHeader = brandDialogHeader(document, lightingMode);
   document.defaultView?.addEventListener?.(
     'pagehide',
     () => {
       settingsClosed = true;
       discoveryRequest += 1;
+      restoreHeader();
       homebridge.disableSaveButton?.();
       wideLayout?.removeEventListener('change', positionEditors);
       deviceLayout?.removeEventListener('change', positionEditors);
@@ -487,6 +574,9 @@ export async function startSettings(homebridge, document) {
     }
 
     const updateField = () => {
+      if (input.disabled === true) {
+        return;
+      }
       if (Array.isArray(definition.enum) === true && definition.enum.some((entry) => String(entry) === input.value) !== true) {
         return;
       }
@@ -529,6 +619,9 @@ export async function startSettings(homebridge, document) {
     }
 
     parent.append(wrapper);
+    if (key === 'ffmpegHWAccel') {
+      applyHardwareAvailability(wrapper);
+    }
 
     return input;
   };
@@ -549,6 +642,13 @@ export async function startSettings(homebridge, document) {
     if (['eveHistory', 'exclude'].includes(key) === true) {
       renderDevices();
     }
+    if (key === 'ffmpegPath') {
+      // Editing the path invalidates the displayed result, including a probe
+      // still running for the previous value. Saved hardware preferences stay intact.
+      ffmpegRequest += 1;
+      ffmpegResult = undefined;
+      updateFFmpegStatus();
+    }
   };
 
   // Define the option schema shared by global device settings and plugin options.
@@ -557,6 +657,85 @@ export async function startSettings(homebridge, document) {
   const optionEntries = new Map(
     schema.layout.find((section) => section.title === 'Options').items.map((entry) => [entry.key.slice(8), entry]),
   );
+
+  function applyHardwareAvailability(row) {
+    const unavailable = ffmpegResult?.status === 'ready' && ffmpegResult.hardware === false;
+    row.querySelector('input').disabled = unavailable;
+    row.querySelector('.form-text').textContent = unavailable === true
+      ? 'Hardware encoding is not available on this system'
+      : optionEntries.get('ffmpegHWAccel').description;
+  }
+
+  function updateFFmpegStatus() {
+    if (ffmpegControls !== undefined) {
+      const { check, message } = ffmpegControls;
+      check.disabled = ffmpegChecking === true;
+      // Reuse the account-check button styling for progress and outcome glyphs.
+      check.setAttribute('data-connection-state', ffmpegChecking === true ? 'pending'
+        : ffmpegResult === undefined ? 'idle' : ffmpegResult.status === 'ready' ? 'success'
+          : ffmpegResult.status === 'timeout' ? 'timeout' : 'failed');
+      check.setAttribute('aria-busy', String(ffmpegChecking === true));
+      check.textContent = ffmpegChecking === true ? 'Checking…' : 'Check FFmpeg';
+      message.textContent = '';
+      message.className = 'ffmpeg-check-status';
+      if (ffmpegChecking === true) {
+        message.textContent = 'Checking FFmpeg on your Homebridge host…';
+      } else if (ffmpegResult !== undefined) {
+        const version = ffmpegResult.version;
+        message.className += ffmpegResult.status === 'ready' ? ' ffmpeg-check-ready' : ' ffmpeg-check-error';
+        if (ffmpegResult.status === 'ready') {
+          message.textContent = 'FFmpeg ' + version + ' is ready';
+        } else if (ffmpegResult.status === 'unavailable') {
+          message.textContent = 'FFmpeg was not found or could not run — check the path and permissions on your Homebridge host';
+        } else if (ffmpegResult.status === 'unsupported') {
+          message.textContent = typeof version === 'string' &&
+            version.localeCompare(ffmpegResult.requiredVersion, undefined, { numeric: true }) < 0
+            ? 'FFmpeg ' + version + ' found — version ' + ffmpegResult.requiredVersion + ' or newer is required'
+            : 'FFmpeg ' + version + ' is missing required features: ' + ffmpegResult.missing.join(', ');
+        } else {
+          message.textContent = ffmpegResult.status === 'timeout'
+            ? 'FFmpeg did not respond in time — try checking again'
+            : 'Unable to check FFmpeg — try again';
+        }
+      }
+      message.hidden = message.textContent === '';
+    }
+    // Update both global and open camera controls without recreating their
+    // editors, changing saved values or disturbing focus.
+    for (const host of [get('options-fields'), get('devices-list')]) {
+      for (const row of host.querySelectorAll('.setting-row')) {
+        if (row.getAttribute('data-option') === 'ffmpegHWAccel') {
+          applyHardwareAvailability(row);
+        }
+      }
+    }
+  }
+
+  async function checkFFmpeg() {
+    if (ffmpegChecking === true) {
+      return;
+    }
+    const path = block().options?.ffmpegPath?.trim() ?? '';
+    const request = ++ffmpegRequest;
+    ffmpegChecking = true;
+    ffmpegResult = undefined;
+    updateFFmpegStatus();
+    try {
+      const result = await homebridge.request('/ffmpeg/check', { path });
+      if (settingsClosed === false && request === ffmpegRequest) {
+        ffmpegResult = result;
+      }
+    } catch {
+      if (settingsClosed === false && request === ffmpegRequest) {
+        ffmpegResult = { status: 'failed' };
+      }
+    } finally {
+      ffmpegChecking = false;
+      if (settingsClosed === false) {
+        updateFFmpegStatus();
+      }
+    }
+  }
 
   function renderOptions() {
     // Reuse schema labels, limits and defaults without inserting untouched
@@ -586,11 +765,25 @@ export async function startSettings(homebridge, document) {
       get('options-fields').append(section);
       for (const key of keys) {
         const entry = optionEntries.get(key);
-        field(card, key, entry.title, { ...optionDefinitions[key], description: entry.description }, block().options?.[key], (value) =>
-          writeOption(key, value),
+        const input = field(
+          card, key, entry.title, { ...optionDefinitions[key], description: entry.description },
+          block().options?.[key], (value) => writeOption(key, value),
         );
+        if (key === 'ffmpegPath') {
+          const row = input.parentElement;
+          const controls = node('div', 'ffmpeg-check-controls');
+          const check = button('Check FFmpeg', checkFFmpeg);
+          check.className = 'btn btn-secondary';
+          controls.append(input, check);
+          const message = node('p', 'ffmpeg-check-status');
+          message.setAttribute('role', 'status');
+          message.setAttribute('aria-live', 'polite');
+          row.append(controls, message);
+          ffmpegControls = { check, message };
+        }
       }
     }
+    updateFFmpegStatus();
   }
 
   function renderHomeGallery() {
@@ -672,6 +865,9 @@ export async function startSettings(homebridge, document) {
 
     list.replaceChildren();
     const entries = [...(block().homes ?? [])];
+    if (manualHomeDraft !== undefined) {
+      entries.push(manualHomeDraft);
+    }
     if (selectedHome !== undefined && entries.some((home) => home.name?.trim?.().toUpperCase() === selectedHome) === false) {
       entries.push({ name: discoveredHomes.get(selectedHome).name });
     }
@@ -681,11 +877,17 @@ export async function startSettings(homebridge, document) {
       const row = node('article', 'override-row' + (selected === true ? ' selected-home' : ''));
       row.setAttribute('aria-label', 'Home settings');
       row.settingScope = 'home:' + key;
-      row.hidden = selectedHome !== undefined ? selected === false : discoveredHomes.has(key);
+      // Match devices: avoid flashing saved fallback forms while discovery is
+      // still resolving homes. Blank manual entries remain editable.
+      const hasName = typeof home.name === 'string' && home.name.trim() !== '';
+      row.hidden = selectedHome !== undefined ? selected === false : discoveredHomes.has(key) || (discovering === true && hasName);
       const updateHome = (key, value) => {
         if (block().homes?.includes(home) !== true) {
           block().homes ??= [];
           block().homes.push(home);
+          if (manualHomeDraft === home) {
+            manualHomeDraft = undefined;
+          }
         }
         setValue(home, key, value);
         changed();
@@ -694,14 +896,18 @@ export async function startSettings(homebridge, document) {
       const actions = node('div', 'override-actions');
       const remove = button('×', () => {
         invalidFields.delete(row.settingScope);
-        block().homes.splice(homeIndex, 1);
+        if (manualHomeDraft === home) {
+          manualHomeDraft = undefined;
+        } else {
+          block().homes.splice(homeIndex, 1);
+        }
         changed();
         renderDevices();
       });
 
       remove.setAttribute('aria-label', 'Remove home override');
       remove.title = 'Remove home override';
-      remove.hidden = selected === true || homeIndex >= (block().homes?.length ?? 0);
+      remove.hidden = selected === true || (homeIndex >= (block().homes?.length ?? 0) && manualHomeDraft !== home);
       actions.append(remove);
       row.append(actions);
 
@@ -733,10 +939,9 @@ export async function startSettings(homebridge, document) {
       row.append(heading, inclusion.help);
       if (discovered === false) {
         const name = field(row, 'name', 'Home name', schema.schema.properties.homes.items.properties.name, home.name, (value) => {
-          home.name = value ?? '';
-          changed();
+          updateHome('name', value ?? '');
         });
-        name.required = true;
+        name.required = manualHomeDraft !== home;
         name.addEventListener('blur', () => {
           const nextScope = 'home:' + home.name.trim().toUpperCase();
           if (nextScope !== row.settingScope && invalidFields.has(row.settingScope) === true) {
@@ -769,7 +974,7 @@ export async function startSettings(homebridge, document) {
 
     positionEditors();
     if (entries.length === 0 && discoveredHomes.size === 0) {
-      list.append(node('p', 'section-description', 'No home overrides. Add a home to configure its settings.'));
+      list.append(node('p', 'section-description', 'No home overrides. Add a home to configure its settings'));
     }
   }
 
@@ -1007,6 +1212,9 @@ export async function startSettings(homebridge, document) {
     list.replaceChildren();
 
     const entries = [...(block().devices ?? [])];
+    if (manualDeviceDraft !== undefined) {
+      entries.push(manualDeviceDraft);
+    }
     // Viewing an inventory tile does not create an override. Only the first
     // actual edit promotes its temporary form into the configuration draft.
     if (
@@ -1032,7 +1240,11 @@ export async function startSettings(homebridge, document) {
       const actions = node('div', 'override-actions');
       const remove = button('×', () => {
         invalidFields.delete(row.settingScope);
-        block().devices.splice(deviceIndex, 1);
+        if (manualDeviceDraft === device) {
+          manualDeviceDraft = undefined;
+        } else {
+          block().devices.splice(deviceIndex, 1);
+        }
         selectedDevice = undefined;
         changed();
         renderDevices();
@@ -1041,7 +1253,7 @@ export async function startSettings(homebridge, document) {
       remove.setAttribute('aria-label', 'Remove device override');
       remove.title = 'Remove device override';
       remove.className += ' icon-button remove-device-override';
-      remove.hidden = selected === true || deviceIndex >= (block().devices?.length ?? 0);
+      remove.hidden = selected === true || (deviceIndex >= (block().devices?.length ?? 0) && manualDeviceDraft !== device);
       actions.append(remove);
       row.append(actions);
       const identity = discoveredDevices.get(device.serialNumber?.trim?.().toUpperCase());
@@ -1049,6 +1261,9 @@ export async function startSettings(homebridge, document) {
         if (block().devices?.includes(device) !== true) {
           block().devices ??= [];
           block().devices.push(device);
+          if (manualDeviceDraft === device) {
+            manualDeviceDraft = undefined;
+          }
           remove.hidden = selected === true;
         }
         setValue(device, key, value);
@@ -1106,7 +1321,7 @@ export async function startSettings(homebridge, document) {
             updateDevice('serialNumber', value ?? '');
           },
         );
-        serial.required = true;
+        serial.required = manualDeviceDraft !== device;
         serial.addEventListener('blur', () => {
           if (discoveredDevices.has(device.serialNumber?.trim?.().toUpperCase()) === true) {
             renderDevices();
@@ -1126,7 +1341,7 @@ export async function startSettings(homebridge, document) {
       field(
         grid,
         'eveHistory',
-        'Eve History',
+        'Device history',
         {
           ...definitions.eveHistory,
           inherited: device.eveHistory === undefined,
@@ -1327,9 +1542,10 @@ export async function startSettings(homebridge, document) {
         panel.append(guidance);
       }
     }
-    field(panel, 'fieldTest', 'Use Field Test API', definitions.fieldTest, account.fieldTest, (value) => updateAccount('fieldTest', value));
+    field(panel, 'fieldTest', 'Use test API (advanced)', definitions.fieldTest, account.fieldTest,
+      (value) => updateAccount('fieldTest', value));
     if (usingSso === true) {
-      field(panel, 'useHomeGraph', 'Use HomeGraph API (experimental)', definitions.useHomeGraph, account.useHomeGraph, (value) =>
+      field(panel, 'useHomeGraph', 'Use Google Home API (experimental)', definitions.useHomeGraph, account.useHomeGraph, (value) =>
         updateAccount('useHomeGraph', value),
       );
     }
@@ -1724,7 +1940,7 @@ export async function startSettings(homebridge, document) {
     }
 
     if (accounts().length === 0) {
-      list.append(node('p', 'account-empty section-description', 'No accounts connected. Connect an account to get started.'));
+      list.append(node('p', 'account-empty section-description', 'No accounts connected. Connect an account to get started'));
     }
     if (editingAccount === undefined) {
       accountEditorHost.append(accountEditor);
@@ -1745,9 +1961,8 @@ export async function startSettings(homebridge, document) {
 
   get('add-home').addEventListener('click', () => {
     selectedHome = undefined;
-    block().homes ??= [];
-    block().homes.push({ name: '' });
-    changed();
+    // Match device editors: viewing an empty manual form does not create an override.
+    manualHomeDraft ??= { name: '' };
     renderHomes();
   });
 
@@ -1856,6 +2071,14 @@ export async function startSettings(homebridge, document) {
     );
     discoveryAccounts = [...new Set(suppliers.map(fingerprint))];
     discoveryAvailable = true;
+    // Inventory retires an untouched manual editor without leaving a blank
+    // override in the saved draft. Actual edits have already promoted the form.
+    manualDeviceDraft = undefined;
+    // Invalid elevation input has not promoted the manual home yet; preserve
+    // its editor so the user can correct or discard that unfinished value.
+    if (invalidFields.has('home:') === false) {
+      manualHomeDraft = undefined;
+    }
     renderDevices();
     return result;
   }
@@ -2065,9 +2288,9 @@ export async function startSettings(homebridge, document) {
   get('add-device').addEventListener('click', () => {
     selectedDevice = undefined;
     selectedOverride = undefined;
-    block().devices ??= [];
-    block().devices.push({ serialNumber: '' });
-    changed();
+    // Opening an editor is not a configuration edit. Promote it on first input,
+    // just like the temporary forms used for discovered inventory tiles.
+    manualDeviceDraft ??= { serialNumber: '' };
     renderDevices();
   });
 

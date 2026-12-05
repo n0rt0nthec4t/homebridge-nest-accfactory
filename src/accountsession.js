@@ -10,7 +10,7 @@
 // events; credential refresh notifies cameras before ingestion resumes. This class
 // owns no resource cache or accessories, and retired replies cannot restore a session.
 //
-// Code version 2026.12.02
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -21,7 +21,7 @@ import { EventEmitter } from 'node:events';
 import { setTimeout, clearTimeout } from 'node:timers';
 import { URL } from 'node:url';
 import { fetchWrapper } from './fetchWrapper.js';
-import { ACCOUNT_TYPE, USER_AGENT } from './consts.js';
+import { ACCOUNT_TYPE, NEST_USER_AGENT } from './consts.js';
 import { accountCredentials } from './credentials.js';
 
 // Define constants
@@ -301,7 +301,7 @@ export default class AccountSession extends EventEmitter {
       headers: {
         Referer: 'https://accounts.google.com/',
         Cookie: account.cookie,
-        'User-Agent': USER_AGENT,
+        'User-Agent': NEST_USER_AGENT,
         'Sec-Fetch-Mode': 'cors',
         'Sec-Fetch-Site': 'same-origin',
         'X-Requested-With': 'XmlHttpRequest',
@@ -357,7 +357,7 @@ export default class AccountSession extends EventEmitter {
           Referer: 'https://' + account.referer,
           Origin: 'https://' + account.referer,
           Authorization: tokenType + ' ' + token,
-          'User-Agent': USER_AGENT,
+          'User-Agent': NEST_USER_AGENT,
           'Content-Type': 'application/json',
           'Sec-Fetch-Mode': 'cors',
           'Sec-Fetch-Site': 'cross-site',
@@ -488,7 +488,7 @@ export default class AccountSession extends EventEmitter {
         headers: {
           Referer: 'https://' + account.referer,
           Origin: 'https://' + account.referer,
-          'User-Agent': USER_AGENT,
+          'User-Agent': NEST_USER_AGENT,
           'Content-Type': 'application/x-www-form-urlencoded',
           'Sec-Fetch-Mode': 'cors',
           'Sec-Fetch-Site': 'same-origin',
@@ -530,7 +530,7 @@ export default class AccountSession extends EventEmitter {
         Referer: 'https://' + account.referer,
         Origin: 'https://' + account.referer,
         Authorization: authorisation,
-        'User-Agent': USER_AGENT,
+        'User-Agent': NEST_USER_AGENT,
         'Sec-Fetch-Mode': 'cors',
         'Sec-Fetch-Site': 'same-origin',
       },

@@ -14,7 +14,7 @@
 // enriched here before notifying consumers. Camera Foyer signalling
 // belongs to the WebRTC transport, not this account transport.
 //
-// Code version 2026.11.30
+// Code version 2026.12.05
 // Mark Hulskamp
 
 // Define node.js modules
@@ -30,7 +30,7 @@ import GrpcTransport from '../grpctransport.js';
 import { getProtoTypes } from '../protobuf.js';
 
 // Define constants
-import { ACCOUNT_TYPE, DATA_SOURCE, PROTOBUF_RESOURCES, USER_AGENT, __dirname } from '../consts.js';
+import { ACCOUNT_TYPE, DATA_SOURCE, PROTOBUF_RESOURCES, NEST_USER_AGENT, __dirname } from '../consts.js';
 
 const SNAPSHOT_TIMEOUT = 7000;
 const SNAPSHOT_FETCH_TIMEOUT = 3000;
@@ -103,7 +103,7 @@ export default class GoogleProtobufAPI {
       protoPath: path.join(__dirname, 'protobuf/root.proto'),
       endpointHost: 'https://' + account.grpcEndpointHost,
       uuid,
-      userAgent: USER_AGENT,
+      userAgent: NEST_USER_AGENT,
       getAuthHeader: () => {
         let token = session.account.authorised === true ? session.account.token : undefined;
         return typeof token === 'string' && token.trim() !== '' ? 'Basic ' + token : '';
@@ -1075,7 +1075,7 @@ export default class GoogleProtobufAPI {
             Referer: 'https://' + account.referer,
             Origin: 'https://' + account.referer,
             Authorization: 'Basic ' + account.token,
-            'User-Agent': USER_AGENT,
+            'User-Agent': NEST_USER_AGENT,
             'Sec-Fetch-Mode': 'cors',
             'Sec-Fetch-Site': 'same-origin',
           },
@@ -1286,7 +1286,7 @@ export default class GoogleProtobufAPI {
             Referer: 'https://' + account.referer,
             Origin: 'https://' + account.referer,
             Authorization: 'Basic ' + account.token,
-            'User-Agent': USER_AGENT,
+            'User-Agent': NEST_USER_AGENT,
             'Sec-Fetch-Mode': 'cors',
             'Sec-Fetch-Site': 'same-origin',
           },

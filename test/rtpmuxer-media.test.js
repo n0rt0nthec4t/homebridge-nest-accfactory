@@ -18,6 +18,7 @@ import { nexusPacket, nexusSocket } from './helpers/nexustalk-fixtures.js';
 
 let { default: Streamer } = await importSource(new URL('../src/plugins/camera/streamer.js', import.meta.url));
 let { default: NexusTalk } = await importSource(new URL('../src/plugins/camera/nexustalk.js', import.meta.url));
+let { default: WebRTC } = await importSource(new URL('../src/plugins/camera/webrtc.js', import.meta.url));
 
 const binary = process.env.FFMPEG_TEST_BINARY;
 let frames = undefined;
@@ -27,6 +28,134 @@ let markerAAC = new Map();
 // A complete 20 ms Opus silence packet lets FFmpeg verify native decoding/timing
 // without installing a separate JavaScript codec library to generate test media.
 let opusSilence = Buffer.from([0xf8, 0xff, 0xfe]);
+
+for (let [Transport, sourceAudio] of [
+  [WebRTC, 'opus'],
+  [NexusTalk, 'aac'],
+]) {
+  for (let state of [{ streaming_enabled: false }, { online: false }]) {
+    test(
+      Transport.name + ' fallback reaches HomeKit SRTP video and audio: ' + JSON.stringify(state),
+      { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false, timeout: 12000 },
+      async (context) => {
+        let transport = new Transport({ uuid: 'fallback-fixture' });
+        let open = context.mock.method(transport, 'open', async () => {
+          throw new Error('Unavailable camera must not connect');
+        });
+        let streamer = new Streamer(
+          'fallback-wire-' + JSON.stringify(state),
+          { online: true, streaming_enabled: true, audio_enabled: true, ...state },
+          { transport },
+        );
+        let manager = new FFmpeg(binary);
+        let handle = undefined;
+        context.mock.method(manager, 'start', (settings) => {
+          handle = FFmpeg.prototype.start.call(manager, settings);
+          return handle;
+        });
+        let video = new Set();
+        let audio = new Set();
+        let receiverPort = await UDPPorts.allocate();
+        let decoder = spawn(binary, [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-protocol_whitelist',
+          'pipe,udp,rtp,crypto',
+          '-analyzeduration',
+          '200000',
+          '-probesize',
+          '32768',
+          '-f',
+          'sdp',
+          '-i',
+          'pipe:0',
+          '-an',
+          '-frames:v',
+          '3',
+          '-vf',
+          'scale=16:16',
+          '-pix_fmt',
+          'gray',
+          '-f',
+          'rawvideo',
+          'pipe:1',
+        ]);
+        let decodedBytes = 0;
+        let decoderErrors = '';
+        let decoded = once(decoder, 'close');
+        decoder.stdout.on('data', (data) => {
+          decodedBytes += data.length;
+        });
+        decoder.stderr.on('data', (data) => {
+          decoderErrors = (decoderErrors + data.toString()).slice(-32768);
+        });
+        decoder.stdin.end(
+          [
+            'v=0',
+            'o=- 0 0 IN IP4 127.0.0.1',
+            's=Fallback test',
+            'c=IN IP4 127.0.0.1',
+            't=0 0',
+            'm=video ' + receiverPort + ' RTP/SAVP 99',
+            'a=rtpmap:99 H264/90000',
+            'a=fmtp:99 packetization-mode=1',
+            'a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:' + Buffer.alloc(30, 1).toString('base64'),
+            '',
+          ].join('\r\n'),
+        );
+        let sinks = [dgram.createSocket('udp4'), dgram.createSocket('udp4')];
+        context.after(async () => {
+          await streamer.stopEverything();
+          await manager.shutdown();
+          decoder.kill('SIGKILL');
+          await decoded;
+          UDPPorts.release(receiverPort);
+          for (let socket of sinks) {
+            socket.close();
+          }
+        });
+        for (let [index, socket] of sinks.entries()) {
+          socket.bind(0, '127.0.0.1');
+          await once(socket, 'listening');
+          socket.on('message', (packet) => {
+            if (packet.length >= 12 && packet[0] >> 6 === 2 && (packet[1] & 0x7f) === (index === 0 ? 99 : 110)) {
+              (index === 0 ? video : audio).add(packet.readUInt32BE(4));
+              if (index === 0 && decoder.exitCode === null) {
+                socket.send(packet, receiverPort, '127.0.0.1');
+              }
+            }
+          });
+        }
+        let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'fallback', options: { includeAudio: true } });
+        output.start(manager, {
+          video: { payloadType: 99, mtu: 1378 },
+          audio: { codec: 'aac-eld', sampleRate: 16000, bitRate: 24, channels: 1, payloadType: 110, packetTime: 20 },
+          sourceAudio,
+          target: {
+            address: '127.0.0.1',
+            videoPort: sinks[0].address().port,
+            audioPort: sinks[1].address().port,
+            videoSSRC: 1,
+            audioSSRC: 2,
+            videoSuite: 'AES_CM_128_HMAC_SHA1_80',
+            audioSuite: 'AES_CM_128_HMAC_SHA1_80',
+            videoSRTP: Buffer.alloc(30, 1),
+            audioSRTP: Buffer.alloc(30, 2),
+          },
+        });
+        let deadline = performance.now() + 5000;
+        while ((decodedBytes < 768 || audio.size < 3) && handle.active === true && performance.now() < deadline) {
+          await delay(20);
+        }
+        assert.equal(open.mock.callCount(), 0);
+        assert.ok(video.size >= 3, 'No playable fallback video: ' + handle.diagnosticLines.join('\n'));
+        assert.ok(audio.size >= 3, 'No fallback audio: ' + handle.diagnosticLines.join('\n'));
+        assert.equal(decodedBytes, 768, 'Fallback video did not decrypt and decode: ' + decoderErrors);
+      },
+    );
+  }
+}
 
 test(
   'HKSV recording keeps negotiated dimensions and aspect ratio across source resolution changes',

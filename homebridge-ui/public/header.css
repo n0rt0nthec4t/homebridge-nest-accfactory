@@ -1,0 +1,21 @@
+/* Only the title of the dialog hosting this plugin receives these classes.
+   Match the iframe palette without inheriting Homebridge's heading accent colour. */
+.nest-dialog-title { flex: 1; min-width: 0; }
+/* Keep the native close control at the top edge when the banner makes the header taller. */
+.nest-dialog-title ~ .btn-close { align-self: flex-start; }
+.nest-dialog-brand { --nest-dialog-text: #f3eff5; --nest-dialog-muted: #b1a6ba; display: grid; grid-template-columns: 48px minmax(0, 1fr); align-items: center;
+  gap: 14px; text-align: left; line-height: 1.25; }
+.nest-dialog-brand[data-appearance=light] { --nest-dialog-text: #302735; --nest-dialog-muted: #74697d; }
+.nest-dialog-brand > img { display: block; width: 48px; height: 48px; object-fit: contain; }
+.nest-dialog-brand-text { display: block; min-width: 0; }
+.nest-dialog-title .nest-dialog-brand-name { color: var(--nest-dialog-text) !important; display: block; font: 700 24px/1.25 system-ui, sans-serif; }
+.nest-dialog-brand-tagline { display: block; margin-top: 4px; color: var(--nest-dialog-muted) !important;
+  font: 400 14px/1.4 system-ui, sans-serif; text-decoration: none; }
+.nest-dialog-brand-tagline:hover { text-decoration: underline; }
+.nest-dialog-brand-tagline:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+@media (max-width: 480px) {
+  .nest-dialog-brand { grid-template-columns: 40px minmax(0, 1fr); gap: 10px; }
+  .nest-dialog-brand > img { width: 40px; height: 40px; }
+  .nest-dialog-title .nest-dialog-brand-name { font-size: 20px; }
+  .nest-dialog-brand-tagline { font-size: 12px; }
+}

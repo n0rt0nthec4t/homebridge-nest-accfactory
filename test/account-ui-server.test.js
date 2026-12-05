@@ -10,6 +10,8 @@ const location = new URL('../homebridge-ui/server.js', import.meta.url);
 const source = (await readFile(location, 'utf8'))
   .replace('\'@homebridge/plugin-ui-utils\'', JSON.stringify(boundary))
   .replace('\'node:timers\'', JSON.stringify(boundary))
+  .replace('\'node:worker_threads\'', JSON.stringify(boundary))
+  .replace('\'../dist/plugins/camera/ffmpeg.js\'', JSON.stringify(new URL('../src/plugins/camera/ffmpeg.js', import.meta.url).href))
   .replace('\'../dist/accountsession.js\'', JSON.stringify(boundary))
   .replace(
     '\'../dist/accounts.js\'',
@@ -26,7 +28,7 @@ function setup() {
   fake.runtime.status = 'success';
 }
 test('settings server exposes account checks and bounded discovery through the account registry', () => {
-  assert.deepEqual([...fake.server.routes.keys()], ['/accounts/test', '/devices/discover']);
+  assert.deepEqual([...fake.server.routes.keys()], ['/accounts/test', '/devices/discover', '/ffmpeg/check']);
   assert.doesNotMatch(source, /GoogleProtobufAPI|HomeGraphAPI/);
 });
 for (let type of ['google', 'nest', 'googlehome']) {
@@ -586,3 +588,60 @@ test('scoped refresh results keep input indexes, source preference and a three-s
   assert.equal(runs.get('First').send([identityChange('LATE')]), false);
   assert.deepEqual(await discover({ accountResults: true, accounts: [] }), { status: 'failed', devices: [], homes: [], accounts: [] });
 });
+
+const ffmpegCheck = fake.server.routes.get('/ffmpeg/check');
+function ffmpegSetup() {
+  fake.runtime.workers = [];
+  fake.runtime.workerPending = false;
+  fake.runtime.workerTimeout = false;
+  fake.runtime.workerThrow = false;
+  fake.runtime.workerResult = { status: 'ready', version: '8.0', hardware: false, missing: [], requiredVersion: '8.0' };
+}
+
+test('FFmpeg check validates path input before starting a worker', async () => {
+  ffmpegSetup();
+  for (const payload of [
+    undefined, null, [], { path: 42 }, { path: 'x'.repeat(4097) }, { path: 'ffmpeg\0-private' }, { path: 'ffmpeg\n-version' },
+  ]) {
+    await assert.rejects(ffmpegCheck(payload), /Invalid FFmpeg path/);
+  }
+  assert.equal(fake.runtime.workers.length, 0);
+  assert.deepEqual(await ffmpegCheck({ path: '' }), fake.runtime.workerResult);
+  assert.equal(fake.runtime.workers[0].options.workerData.path, undefined);
+  assert.equal(fake.runtime.workers[0].terminated, true);
+});
+
+test('FFmpeg checks pass paths as data and coalesce only the active matching request', async () => {
+  ffmpegSetup();
+  fake.runtime.workerPending = true;
+  const path = '/fixture; do-not-execute/ffmpeg';
+  const first = ffmpegCheck({ path: ' ' + path + ' ' });
+  const second = ffmpegCheck({ path });
+  assert.equal(fake.runtime.workers.length, 1);
+  assert.equal(fake.runtime.workers[0].options.workerData.path, path);
+  await assert.rejects(ffmpegCheck({ path: '/different/ffmpeg' }), /already in progress/);
+  fake.runtime.workers[0].emit('message', fake.runtime.workerResult);
+  assert.deepEqual(await first, fake.runtime.workerResult);
+  assert.deepEqual(await second, fake.runtime.workerResult);
+  assert.equal(fake.runtime.workers[0].terminated, true);
+  fake.runtime.workerPending = false;
+  await ffmpegCheck({ path });
+  assert.equal(fake.runtime.workers.length, 2, 'an explicit retry rechecks current executable and hardware availability');
+});
+
+for (const event of ['error', 'exit', 'timeout']) {
+  test('FFmpeg check cleans up after ' + event + ' and permits retry without exposing errors', async () => {
+    ffmpegSetup();
+    fake.runtime.workerPending = true;
+    fake.runtime.workerTimeout = event === 'timeout';
+    const pending = ffmpegCheck({ path: '' });
+    if (event !== 'timeout') {
+      fake.runtime.workers[0].emit(event, event === 'error' ? new Error('private-process-stderr') : 1);
+    }
+    assert.deepEqual(await pending, { status: event === 'timeout' ? 'timeout' : 'failed' });
+    assert.equal(fake.runtime.workers[0].terminated, true);
+    fake.runtime.workerPending = false;
+    fake.runtime.workerTimeout = false;
+    assert.deepEqual(await ffmpegCheck({}), fake.runtime.workerResult);
+  });
+}

@@ -151,7 +151,7 @@ message GetUserPreferencesRequest {
   bytes field5Proto = 5; // Opaque preference context; sent empty by the client.
 }
 
-// Technical-information pages provide identity details through a recursive item tree.
+// Preference pages provide identity details and settings links through a recursive item tree.
 message GetUserPreferencesResponse {
   message ItemRef {
     uint32 id = 2;
@@ -163,6 +163,7 @@ message GetUserPreferencesResponse {
     string name = 3;
     string subtitle = 4;
     repeated GetUserPreferencesResponse.PrefsItem subitems = 6;
+    string appLink = 15;
   }
 
   GetUserPreferencesResponse.PrefsItem item = 1;
@@ -329,12 +330,31 @@ message UpdateHotWaterBoostRequest {
 
 message UpdateHotWaterBoostResponse {}
 
+// Google Home's thermostat humidity screen uses EnergyService.SetHumidity.
+// Field numbers and enum values were checked against the Android APK and the
+// Starling 2025.9.8 protocol descriptor; no firmware implementation is included.
+message SetHumidityRequest {
+  enum HumidityType {
+    HUMIDITY_TYPE_UNSPECIFIED = 0;
+    HUMIDITY_TYPE_HUMIDIFIER = 1;
+    HUMIDITY_TYPE_DEHUMIDIFIER = 2;
+  }
+
+  string hgsDeviceId = 1;
+  bool humidityControlEnabled = 2;
+  float humidityControlValue = 3;
+  SetHumidityRequest.HumidityType humidityType = 9;
+}
+
+message SetHumidityResponse {}
+
 service EnergyService {
   rpc UpdateThermostatMode(UpdateThermostatModeRequest) returns (UpdateThermostatModeResponse);
   rpc UpdateTargetTemperature(UpdateTargetTemperatureRequest) returns (UpdateTargetTemperatureResponse);
   rpc UpdateTargetTemperatureRange(UpdateTargetTemperatureRangeRequest) returns (UpdateTargetTemperatureRangeResponse);
   rpc UpdateThermostatFanMode(UpdateThermostatFanModeRequest) returns (UpdateThermostatFanModeResponse);
   rpc UpdateHotWaterBoost(UpdateHotWaterBoostRequest) returns (UpdateHotWaterBoostResponse);
+  rpc SetHumidity(SetHumidityRequest) returns (SetHumidityResponse);
 }
 
 // Camera streaming, talkback, power and event-session reads.

@@ -1,6 +1,6 @@
 <link rel="stylesheet" href="style.css">
 <main class="nest-ui">
-  <header class="project-header">
+  <header id="project-header" class="project-header">
     <img src="icons/logo.png" class="project-logo" width="104" height="104" alt="Nest Accfactory project logo">
     <div class="project-title"><h1>Nest Accfactory</h1><p><a class="project-website" href="https://n0rt0nthec4t.dev/homebridge-nest-accfactory" target="_blank" rel="noopener noreferrer" aria-label="Your Nest devices. In Apple Home. Project website (opens in a new tab)">Your Nest devices. In Apple Home.</a></p></div>
   </header>
@@ -30,7 +30,7 @@
       </section>
       <section id="homes-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-homes" hidden>
         <div class="card-content">
-          <p class="section-description">Manage device inclusion and weather settings for each home.</p>
+          <p class="section-description">Manage device inclusion and weather settings for each home</p>
           <p id="home-discovery-progress" class="section-description" role="status" hidden>Loading homes…</p>
           <div id="home-gallery" class="device-grid"></div>
           <details id="home-tools" class="device-tools"><summary>More home settings</summary>
@@ -41,12 +41,12 @@
         </div>
       </section>
       <section id="devices-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-devices" hidden>
-        <p class="section-description">Manage discovered devices and overrides.</p>
+        <p class="section-description">Manage discovered devices and overrides</p>
         <p id="device-discovery-progress" class="section-description" role="status" hidden>Loading devices…</p>
         <div id="device-gallery"></div>
         <details id="unmatched-overrides" class="device-tools" hidden>
           <summary>Unmatched overrides</summary>
-          <p class="section-description">Saved overrides not found in this discovery. These devices may still be available.</p>
+          <p class="section-description">Saved overrides not found in this discovery. These devices may still be available</p>
           <div id="unmatched-gallery" class="device-grid"></div>
         </details>
         <div class="card-content">
@@ -54,17 +54,17 @@
           <details id="device-tools" class="device-tools"><summary>More device settings</summary>
           <section class="global-defaults" aria-labelledby="global-defaults-heading">
             <h3 id="global-defaults-heading">Global defaults</h3>
-            <p class="section-description">Applies unless overridden for a home or device.</p>
+            <p class="section-description">Applies unless overridden for a home or device</p>
             <div id="global-device-settings" class="field-grid"></div>
           </section>
-          <p class="section-description">Choose a tile above to edit its settings. You can also manage overrides here.</p>
+          <p class="section-description">To override these defaults for an individual device, select its tile above</p>
           <div id="device-picker-field" class="field" hidden><label for="device-picker">Add a discovered device</label><select id="device-picker" class="form-control" disabled><option value="">Select a device</option></select></div>
           </details>
           <div class="section-actions"><button id="add-device" type="button" class="btn btn-secondary">+ Add manual device override</button></div>
         </div>
       </section>
       <section id="options-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-options" hidden>
-        <p class="section-description">Configure streaming and diagnostic logging.</p>
+        <p class="section-description">Configure streaming and diagnostic logging</p>
         <div id="options-fields" class="card-content"></div>
       </section>
 
@@ -80,7 +80,7 @@
           <option value="googlehome">Add Google Home account</option><option value="google">Add Google (Nest) account</option><option value="nest">Add Nest account</option>
         </select>
       </div>
-      <p id="connection-description" class="text-muted">Check the sign-in details before adding an account.</p>
+      <p id="connection-description" class="text-muted">Check the sign-in details before adding an account</p>
       <div id="setup-inputs">
         <div class="field setting-row setting-row-wide">
           <div class="setting-description"><label for="account-name" class="setting-label">Account name</label></div>
@@ -119,13 +119,19 @@
           </div>
         </div>
         <div class="field setting-row">
-          <div class="setting-description"><label class="setting-label" for="field-test">Use Field Test API</label></div>
+          <div class="setting-description">
+            <label class="setting-label" for="field-test">Use test API (advanced)</label>
+            <p class="form-text">Connect to Google's test environment. Leave disabled for normal use</p>
+          </div>
           <input id="field-test" type="checkbox" role="switch">
         </div>
       </div>
       <div id="homegraph-option" class="field" hidden>
         <div class="field setting-row">
-          <div class="setting-description"><label class="setting-label" for="use-homegraph">Use HomeGraph API (experimental)</label></div>
+          <div class="setting-description">
+            <label class="setting-label" for="use-homegraph">Use Google Home API (experimental)</label>
+            <p class="form-text">Use the Google Home API for device discovery and control. Support is experimental and some features may be unavailable</p>
+          </div>
           <input id="use-homegraph" type="checkbox" role="switch">
         </div>
       </div>

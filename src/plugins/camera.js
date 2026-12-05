@@ -62,7 +62,7 @@ const PREBUFFER_LENGTH = 4000;
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.03'; // Code version
+  static VERSION = '2026.12.05'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -155,8 +155,8 @@ export default class NestCamera extends HomeKitDevice {
       // Configure the controller that's been created
       this.accessory.configureController(this.controller);
 
-      // Nest software-off is remotely reversible, so represent it using HomeKitCameraActive.
-      // Remove ManuallyDisabled in case it was persisted by an earlier plugin version.
+      // A cloud power switch is remotely reversible. ManuallyDisabled prevents
+      // Apple Home from sending the mode writes needed to turn it back on.
       this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ManuallyDisabled);
     }
 
@@ -349,6 +349,16 @@ export default class NestCamera extends HomeKitDevice {
       return;
     }
 
+    // Cloud-originated changes bypass the HomeKit setter. Log real power transitions
+    // here too; accepted HomeKit writes already update deviceData through SET.
+    if (
+      typeof this.deviceData.streaming_enabled === 'boolean' &&
+      typeof deviceData.streaming_enabled === 'boolean' &&
+      deviceData.streaming_enabled !== this.deviceData.streaming_enabled
+    ) {
+      this.log?.info?.('Camera on "%s" was turned %s', deviceData.description, deviceData.streaming_enabled === true ? 'on' : 'off');
+    }
+
     // A route or availability transition retires the whole snapshot operation,
     // including an off/on cycle that finishes before its old request returns.
     if (
@@ -420,15 +430,20 @@ export default class NestCamera extends HomeKitDevice {
     // Pass updated auth/host details through to an already-created streamer.
     await this.streamer?.onUpdate?.(deviceData);
 
-    if (this.controller?.recordingManagement?.operatingModeService !== undefined) {
-      // Update camera off/on status
-      this.controller.recordingManagement.operatingModeService.updateCharacteristic(
-        this.hap.Characteristic.HomeKitCameraActive,
-        deviceData.streaming_enabled === true
-          ? this.hap.Characteristic.HomeKitCameraActive.ON
-          : this.hap.Characteristic.HomeKitCameraActive.OFF,
-      );
+    // Source availability must not overwrite HomeKit's selected privacy mode.
+    // Keeping that mode intact lets HAP request our local off/offline images.
+    // Recording, unlike the local status display, requires a usable camera.
+    if (deviceData.streaming_enabled === false || deviceData.online === false || deviceData.migrating === true) {
+      this.#cleanupRecordingSession();
+      if (this.motionService?.getCharacteristic(this.hap.Characteristic.MotionDetected).value === true) {
+        this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
+        this.#motionCooldownActive = false;
+        this.removeTimer(TIMERS.MOTION_COOLDOWN.name);
+        this.history(this.motionService, { status: 0 });
+      }
+    }
 
+    if (this.controller?.recordingManagement?.operatingModeService !== undefined) {
       if (deviceData?.has_statusled === true) {
         // Set camera recording indicator. This cannot be turned off on Nest Cameras/Doorbells
         // 0 = auto
@@ -487,6 +502,9 @@ export default class NestCamera extends HomeKitDevice {
     // Process camera events, the most recent event is first
     for (const event of deviceData.events || []) {
       if (
+        deviceData.streaming_enabled === true &&
+        deviceData.online === true &&
+        deviceData.migrating !== true &&
         this.controller?.recordingManagement?.operatingModeService?.getCharacteristic?.(this.hap.Characteristic.HomeKitCameraActive)
           .value === this.hap.Characteristic.HomeKitCameraActive.ON
       ) {
@@ -665,6 +683,10 @@ export default class NestCamera extends HomeKitDevice {
   // Taken and adapted from:
   // https://github.com/hjdhjd/homebridge-unifi-protect/blob/eee6a4e379272b659baa6c19986d51f5bf2cbbbc/src/protect-ffmpeg-record.ts
   async *handleRecordingStreamRequest(sessionID) {
+    if (this.deviceData.streaming_enabled !== true || this.deviceData.online !== true || this.deviceData.migrating === true) {
+      return;
+    }
+
     if (this.ffmpeg instanceof FFmpeg === false) {
       // No valid ffmpeg binary present, so cannot do recording!!
       this?.log?.warn?.(

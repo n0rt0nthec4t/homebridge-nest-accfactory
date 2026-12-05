@@ -133,6 +133,19 @@ test('camera partial deltas translate cached state and scoped home naming', () =
   assert.equal(map(raw), undefined);
 });
 
+test('HomeGraph Nest Hello power deltas turn the existing doorbell off and back on', () => {
+  let raw = fixture(true);
+  let id = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera');
+  let changed = new Map([[id, { fields: new Set(['onOff.onOff']) }]]);
+  for (let enabled of [false, true]) {
+    raw[id].value['onOff.onOff'] = { boolean: enabled };
+    let result = doorbell.processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changed).CAMERA;
+    assert.equal(result.data.streaming_enabled, enabled);
+    assert.equal(result.data.nest_google_device_uuid, id);
+    assert.equal(result.data.online, true, 'software-off must preserve the cached online state');
+  }
+});
+
 for (let [prefix, expected] of [
   ['quartz-user', 'Cam Indoor (1st gen)'],
   ['venus-user', 'Doorbell (2nd gen, wired)'],

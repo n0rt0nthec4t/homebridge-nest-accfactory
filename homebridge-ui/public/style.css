@@ -224,6 +224,13 @@ html, body { color: var(--text); }
 .nest-ui .setting-row select { width: auto; max-width: 240px; }
 .nest-ui .inherited-setting .setting-label { color: var(--muted); }
 .nest-ui .setting-row-wide { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.ffmpeg-check-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ffmpeg-check-controls input { flex: 1 1 220px; min-width: 0; }
+.ffmpeg-check-controls .btn { flex: 0 0 auto; }
+.ffmpeg-check-status { margin: 0; font-size: 13px; overflow-wrap: anywhere; color: var(--muted); }
+.ffmpeg-check-ready { color: var(--success); }
+.ffmpeg-check-error { color: var(--danger); }
+.nest-ui input[role=switch]:disabled { opacity: .45; cursor: not-allowed; }
 .nest-ui input[role=switch] { appearance: none; position: relative; width: 42px; height: 24px;
   margin: 0; border: 1px solid var(--button-border); border-radius: 12px; background: var(--border); cursor: pointer; }
 .nest-ui input[role=switch]::before { content: ''; position: absolute; width: 18px; height: 18px;

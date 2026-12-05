@@ -2,7 +2,8 @@
 // Part of homebridge-nest-accfactory
 //
 // Owns FFmpeg capability discovery, media command construction and child processes.
-// Camera supplies HomeKit requirements; Streamer owns the returned output handles.
+// Camera supplies HomeKit stream parameters; Streamer owns the returned output handles.
+// Startup and settings validation share the minimum binary requirements below.
 // Successful capability probes are shared, hardware encoders are validated, and
 // software fallback remains available.
 //
@@ -15,7 +16,7 @@
 // after exit; requested stop may discard an incomplete tail. Camera owns the HKSV
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.02
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -29,6 +30,7 @@ import { Buffer } from 'node:buffer';
 import { StringDecoder } from 'node:string_decoder';
 import timers from 'node:timers';
 import EventEmitter from 'node:events';
+import { FFMPEG_VERSION } from '../../consts.js';
 
 // Define constants
 const MAX_DIAGNOSTIC_CHARACTERS = 16384;
@@ -64,6 +66,16 @@ const RECORDING_TABLES = new Set(['sgpd', 'sbgp', 'stco', 'co64']);
 
 // FFmpeg object
 export default class FFmpeg extends EventEmitter {
+  // Startup and UI checks must agree on the required recording, live-view and talkback features.
+  static MINIMUM_REQUIREMENTS = Object.freeze({
+    version: FFMPEG_VERSION,
+    encoders: Object.freeze(['libx264', 'libfdk_aac', 'libopus']),
+    decoders: Object.freeze(['libspeex']),
+    demuxers: Object.freeze(['rtsp', 'sdp']),
+    inputProtocols: Object.freeze(['tcp', 'pipe', 'udp', 'rtp']),
+    outputProtocols: Object.freeze(['pipe', 'udp', 'rtp', 'srtp']),
+  });
+
   static #capabilityCache = new Map(); // Private binary capabilities only; session ownership stays per manager.
   static #hardwareProbeCache = new Map(); // Bounded process-local results; session ownership stays per manager.
 

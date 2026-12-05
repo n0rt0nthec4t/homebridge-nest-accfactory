@@ -62,6 +62,29 @@ let temperatureTraits = () => ({
   },
 });
 
+// Fabricated preference links exercise partial humidity writes without live account data.
+async function humiditySetup(context, parameters = {}) {
+  let flow = setup(context);
+  await flow.client.connect();
+  let query = new URLSearchParams({
+    type: 'humidifier',
+    enabled: 'true',
+    humidity_level: '35',
+    quiet_time_supported: 'true',
+    humidifier_quiet_time_enabled: 'true',
+    humidifier_quiet_time_start: '80100',
+    humidifier_quiet_time_end: '21605',
+    ...parameters,
+  });
+  flow.preferences = { item: { subitems: [{ itemRef: { id: 441 }, appLink: 'googlehome://settings/humidity?' + query }] } };
+  let transport = flow.transports[0];
+  let command = transport.command;
+  transport.command = context.mock.fn((...args) =>
+    args[2] === 'GetUserPreferences' ? Promise.resolve({ status: 0, data: [structuredClone(flow.preferences)] }) : command(...args),
+  );
+  return flow;
+}
+
 // Expected thermostat command envelope; individual cases specify only intended changes.
 let temperatureRequest = (traits) => ({
   request: [
@@ -978,6 +1001,8 @@ for (let reason of ['token', 'identity', 'throw']) {
     let reply = Promise.withResolvers();
     flow.transports[0].command = () => reply.promise;
     let pending = flow.client.set('sensor', { active_sensor: true });
+    // Retire the target while its RPC is pending, after asynchronous request building.
+    await setImmediate();
     if (reason === 'token') {
       flow.session.account.cameraAuth.oauth2 = 'replacement-token';
     }
@@ -1028,6 +1053,191 @@ for (let values of [undefined, null, [], true, 'setting']) {
     assert.equal(flow.transports[0].command.mock.callCount(), count);
   });
 }
+
+test('humidity target writes preserve enabled state without sending unrelated settings or publishing links', async (context) => {
+  let flow = await humiditySetup(context);
+  let before = structuredClone(flow.client.resources.get('thermostat'));
+  await flow.client.set('thermostat', { target_humidity_humidifier: 40 });
+  let calls = flow.transports[0].command.mock.calls.map((call) => call.arguments.slice(1));
+  assert.deepEqual(calls, [
+    ['UsersService', 'GetUserPreferences', { structureId: 'home', pageCode: [70], uuid: { value: 'thermostat' }, field5Proto: '' }, {}],
+    [
+      'EnergyService',
+      'SetHumidity',
+      {
+        hgsDeviceId: 'thermostat',
+        humidityControlEnabled: true,
+        humidityControlValue: 40,
+        humidityType: 'HUMIDITY_TYPE_HUMIDIFIER',
+      },
+      {},
+    ],
+  ]);
+  assert.deepEqual(flow.client.resources.get('thermostat'), before);
+});
+
+for (let type of ['humidifier', 'dehumidifier']) {
+  test('HomeGraph combines ' + type + ' state and target into one RPC and preserves explicit disable', async (context) => {
+    let flow = await humiditySetup(context, { type, humidity_level: '55' });
+    await flow.client.set('thermostat', { ['target_humidity_' + type]: 50, [type + '_state']: false });
+    let writes = flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'SetHumidity');
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].arguments[3], {
+      hgsDeviceId: 'thermostat',
+      humidityControlEnabled: false,
+      humidityControlValue: 50,
+      humidityType: type === 'humidifier' ? 'HUMIDITY_TYPE_HUMIDIFIER' : 'HUMIDITY_TYPE_DEHUMIDIFIER',
+    });
+    await flow.client.set('thermostat', { [type + '_state']: true, ['target_humidity_' + type]: undefined });
+    let request = flow.transports[0].command.mock.calls.at(-1).arguments[3];
+    assert.equal(request.humidityControlValue, 55);
+    assert.equal(request.humidityControlEnabled, true);
+  });
+}
+
+test('humidity changes retain disabled state and permit dehumidifier targets above 60 percent', async (context) => {
+  let flow = await humiditySetup(context, { type: 'dehumidifier', enabled: 'false', humidity_level: '65' });
+  await flow.client.set('thermostat', { target_humidity_dehumidifier: 75 });
+  let request = flow.transports[0].command.mock.calls.at(-1).arguments[3];
+  assert.equal(request.humidityControlValue, 75);
+  assert.equal(request.humidityControlEnabled, false);
+});
+
+for (let values of [
+  { humidifier_state: 1 },
+  { target_humidity_humidifier: null },
+  { target_humidity_humidifier: undefined },
+  { target_humidity_humidifier: '40' },
+  { target_humidity_humidifier: NaN },
+  { target_humidity_humidifier: Infinity },
+  { target_humidity_humidifier: -1 },
+  { target_humidity_humidifier: 101 },
+]) {
+  test('invalid humidity input is rejected before network work: ' + String(Object.values(values)[0]), async (context) => {
+    let flow = await humiditySetup(context);
+    await assert.rejects(flow.client.set('thermostat', values), AggregateError);
+    assert.equal(flow.transports[0].command.mock.callCount(), 0);
+  });
+}
+
+for (let parameters of [
+  { type: 'none' },
+  { type: 'dehumidifier' },
+  { enabled: 'unknown' },
+  { humidity_level: '' },
+  { humidity_level: 'null' },
+  { humidity_level: '5' },
+  { humidity_level: '61' },
+]) {
+  test('unavailable or invalid humidity preferences block writes: ' + JSON.stringify(parameters), async (context) => {
+    let flow = await humiditySetup(context, parameters);
+    await assert.rejects(flow.client.set('thermostat', { humidifier_state: true }), AggregateError);
+    assert.equal(flow.transports[0].command.mock.callCount(), 1);
+  });
+}
+
+test('humidity writes ignore unrelated quiet-time preferences', async (context) => {
+  let flow = await humiditySetup(context, {
+    humidifier_quiet_time_enabled: 'unknown', humidifier_quiet_time_start: '86400', humidifier_quiet_time_end: '-1',
+  });
+  await flow.client.set('thermostat', { humidifier_state: true });
+  assert.deepEqual(flow.transports[0].command.mock.calls.at(-1).arguments[3], {
+    hgsDeviceId: 'thermostat', humidityControlEnabled: true, humidityControlValue: 35, humidityType: 'HUMIDITY_TYPE_HUMIDIFIER',
+  });
+});
+
+for (let reason of ['missing', 'malformed', 'duplicate', 'oversized', 'foreign', 'limit']) {
+  test('humidity preference parsing fails safely: ' + reason, async (context) => {
+    let flow = await humiditySetup(context);
+    let item = flow.preferences.item.subitems[0];
+    if (reason === 'missing') {
+      flow.preferences = {};
+    }
+    if (reason === 'malformed') {
+      item.appLink = 'invalid fixture-secret';
+    }
+    if (reason === 'duplicate') {
+      flow.preferences.item.subitems.push(structuredClone(item));
+    }
+    if (reason === 'oversized') {
+      item.appLink = 'x'.repeat(8193);
+    }
+    if (reason === 'foreign') {
+      item.itemRef.associatedId = { value: 'foreign-device' };
+    }
+    if (reason === 'limit') {
+      item.subitems = Array.from({ length: 4097 }, () => ({}));
+    }
+    await assert.rejects(flow.client.set('thermostat', { humidifier_state: true }), (error) => {
+      assert.equal(error instanceof AggregateError, true);
+      assert.equal(error.message.includes('fixture-secret'), false);
+      return true;
+    });
+    assert.equal(flow.transports[0].command.mock.callCount(), 1);
+  });
+}
+
+for (let reason of ['token', 'identity', 'home', 'removed', 'connection']) {
+  test('a retired humidity preference read cannot send a command: ' + reason, async (context) => {
+    let flow = await humiditySetup(context);
+    let reply = Promise.withResolvers();
+    let transport = flow.transports[0];
+    transport.command = context.mock.fn(() => reply.promise);
+    let pending = flow.client.set('thermostat', { humidifier_state: false });
+    if (reason === 'token') {
+      flow.session.account.cameraAuth.oauth2 = 'replacement-fixture';
+    }
+    if (reason === 'identity' || reason === 'home') {
+      let replacement = structuredClone(flow.client.resources.get('thermostat'));
+      if (reason === 'identity') {
+        replacement.device.id.thirdPartyId.id = 'replacement-device';
+      } else {
+        replacement.structureId = 'foreign-home';
+      }
+      flow.client.resources.set('thermostat', replacement);
+    }
+    if (reason === 'removed') {
+      flow.client.resources.delete('thermostat');
+    }
+    if (reason === 'connection') {
+      flow.client.disconnect();
+    }
+    reply.resolve({ status: 0, data: [flow.preferences] });
+    await assert.rejects(pending, AggregateError);
+    assert.equal(transport.command.mock.callCount(), 1);
+  });
+}
+
+test('humidity writes support devices without quiet times and reject unsupported controls or targets', async (context) => {
+  let flow = await humiditySetup(context);
+  flow.preferences.item.subitems[0].appLink =
+    'googlehome://settings/humidity?type=humidifier&enabled=true&humidity_level=35&quiet_time_supported=false';
+  await flow.client.set('thermostat', { target_humidity_humidifier: 45 });
+  assert.equal(Object.hasOwn(flow.transports[0].command.mock.calls.at(-1).arguments[3], 'quietTimesEnabled'), false);
+  for (let [values, reads] of [
+    [{ target_humidity_humidifier: 61 }, 1],
+    [{ humidifier_state: true, dehumidifier_state: false }, 0],
+    [{ target_humidity_humidifier: 40, target_humidity_dehumidifier: 50 }, 0],
+  ]) {
+    let count = flow.transports[0].command.mock.callCount();
+    await assert.rejects(flow.client.set('thermostat', values), AggregateError);
+    assert.equal(flow.transports[0].command.mock.callCount(), count + reads);
+  }
+});
+
+test('humidity commands reject unrelated devices and propagate backend rejection', async (context) => {
+  let flow = await humiditySetup(context);
+  await assert.rejects(flow.client.set('sensor', { humidifier_state: true }), AggregateError);
+  assert.equal(flow.transports[0].command.mock.callCount(), 0);
+  let command = flow.transports[0].command;
+  flow.transports[0].command = (...args) =>
+    args[2] === 'SetHumidity' ? Promise.resolve({ status: 7, data: [], message: 'Bearer fixture-secret' }) : command(...args);
+  await assert.rejects(flow.client.set('thermostat', { humidifier_state: false }), (error) => {
+    assert.equal(error instanceof AggregateError, true);
+    assert.equal(error.message.includes('fixture-secret'), false);
+    return true;
+  });
+});
 
 test('SET accepts empty and null-prototype setting objects like protobuf', async (context) => {
   let flow = setup(context);
@@ -2746,6 +2956,30 @@ for (let failure of ['challenge', 'error', 'wrong-device', 'transport', 'replace
       };
     });
     await assert.rejects(flow.client.set('camera', { light_brightness: 40 }), AggregateError);
+  });
+}
+
+for (let source of ['push', 'poll']) {
+  test('HomeGraph doorbell publishes camera off/on deltas through ' + source, async (context) => {
+    let batches = [];
+    let flow = setup(context, { onData: (batch) => batches.push(batch), registerPush: pushRegistration });
+    flow.graph.homes[0].devices.push(device('hello', 'DOORBELL'));
+    let state = { uuid: { value: 'hello' }, category: [category('onOff', { onOff: { boolean: true } })] };
+    flow.traits.push(state);
+    await flow.client.connect();
+    await flushPush();
+    for (let enabled of [false, true]) {
+      state.category = [category('onOff', { onOff: { boolean: enabled } })];
+      if (source === 'push') {
+        await flow.pushes[0].options.onData(structuredClone(state), () => true);
+      } else {
+        await flow.client.refresh();
+      }
+      let changes = batches.at(-1).changes;
+      assert.equal(changes.length, 1);
+      assert.equal(changes[0].resourceId, 'hello');
+      assert.deepEqual(changes[0].value, { 'onOff.onOff': { boolean: enabled } });
+    }
   });
 }
 

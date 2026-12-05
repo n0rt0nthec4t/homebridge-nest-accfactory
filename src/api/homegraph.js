@@ -16,7 +16,7 @@
 // System handles accessory delivery separately. poll:false disables polling;
 // discoveryOnly:true also omits push registration and weather enrichment.
 //
-// Code version 2026.12.03
+// Code version 2026.12.05
 // Mark Hulskamp
 
 // Define node.js modules
@@ -41,6 +41,7 @@ import {
   GOOGLE_HOME_FOYER_PREFIX,
   GOOGLE_HOME_CLIENT_ENVIRONMENT,
   GOOGLE_HOME_FOYER_ENDPOINTS,
+  GOOGLE_HOME_PREFERENCE_PAGE,
   GOOGLE_HOME_REFERER,
   GOOGLE_HOME_USER_AGENT,
   GOOGLE_HOME_HEATLINK_MODEL,
@@ -59,6 +60,7 @@ const SNAPSHOT_TIMEOUT = 7000;
 const SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024;
 const CAMERA_HISTORY_LIMIT = 100;
 const CAMERA_EVENT_WINDOW = 15000;
+const HUMIDITY_SETTINGS = ['humidifier_state', 'dehumidifier_state', 'target_humidity_humidifier', 'target_humidity_dehumidifier'];
 
 export default class HomeGraphAPI {
   resources = new Map(); // Device records keyed by the account's Foyer UUIDs.
@@ -693,7 +695,8 @@ export default class HomeGraphAPI {
   // AggregateError can mean partial cloud success; polling reconciles actual state.
   async set(resourceId, values) {
     let connection = this.#connection;
-    let isCurrent = () => connection !== undefined && this.#connection === connection && this.#token() !== undefined;
+    let token = this.#token();
+    let isCurrent = () => connection !== undefined && this.#connection === connection && token !== undefined && this.#token() === token;
 
     // Validate parameters before resource lookup or network work.
     // HomeGraph also accepts owner-supplied OAuth without an AccountSession.
@@ -738,7 +741,7 @@ export default class HomeGraphAPI {
           throw new Error('Thermostat mode change failed; dependent setting was not sent');
         }
         let resource = this.resources.get(id);
-        let setting = this.#buildSetting(id, key, value, values, resource, appliedMode, isCurrent);
+        let setting = await this.#buildSetting(id, key, value, values, resource, appliedMode, isCurrent);
         if (setting.skip === true) {
           continue;
         }
@@ -792,8 +795,9 @@ export default class HomeGraphAPI {
     }
   }
 
-  #buildSetting(resourceId, key, value, values, resource, appliedMode, isCurrent) {
-    // Return one protocol request; set() owns execution, accepted mode and errors.
+  async #buildSetting(resourceId, key, value, values, resource, appliedMode, isCurrent) {
+    // Build one request, reading current settings when the protocol requires a complete state.
+    // set() owns execution, accepted mode and errors.
     // Related-device settings retain their ownership checks for the pending write.
     let request = undefined;
     let thermostatTraits = undefined;
@@ -1073,6 +1077,85 @@ export default class HomeGraphAPI {
         service = 'EnergyService';
         method = 'UpdateHotWaterBoost';
         request = { deviceId: resourceId, duration: { seconds: value.state === true ? duration : 0 } };
+        break;
+      }
+      case 'humidifier_state':
+      case 'dehumidifier_state':
+      case 'target_humidity_humidifier':
+      case 'target_humidity_dehumidifier': {
+        // State and target share one complete-state request; companions are consumed together.
+        if (HUMIDITY_SETTINGS.find((name) => Object.hasOwn(values, name) === true) !== key) {
+          return { skip: true };
+        }
+        let type = key.startsWith('target_') === true ? key.slice('target_humidity_'.length) : key.slice(0, -6);
+        let stateKey = type + '_state';
+        let targetKey = 'target_humidity_' + type;
+        let state = values[stateKey];
+        let target = values[targetKey];
+        if (
+          resource?.metadata?.type !== DEVICE_TYPE.THERMOSTAT ||
+          HUMIDITY_SETTINGS.some((name) => Object.hasOwn(values, name) === true && [stateKey, targetKey].includes(name) !== true) ===
+            true ||
+          (state !== undefined && typeof state !== 'boolean') ||
+          (target === undefined
+            ? typeof state !== 'boolean'
+            : typeof target !== 'number' || Number.isFinite(target) !== true || target < 0 || target > 100)
+        ) {
+          throw new Error('Invalid or unsupported thermostat humidity setting');
+        }
+        let preferences = await this.getUserPreferences(
+          resource.structureId,
+          resourceId,
+          GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_FEATURE_SETTINGS,
+        );
+        let items = [preferences?.item];
+        let link = undefined;
+        for (let index = 0; index < items.length; index++) {
+          let item = items[index];
+          if (item === undefined) {
+            continue;
+          }
+          if (item.itemRef?.id === 441) {
+            if (link !== undefined || (item.itemRef.associatedId !== undefined && item.itemRef.associatedId.value !== resourceId)) {
+              throw new Error('Ambiguous thermostat humidity settings');
+            }
+            link = item.appLink;
+          }
+          if (items.length + (item.subitems?.length ?? 0) > 4096) {
+            throw new Error('Thermostat humidity preferences exceed the item limit');
+          }
+          items.push(...(item.subitems ?? []));
+        }
+        if (targetCurrent() !== true || typeof link !== 'string' || link.length > 8192) {
+          throw new Error('Thermostat humidity settings are unavailable');
+        }
+        let parameters = undefined;
+        try {
+          parameters = new URL(link).searchParams;
+        } catch {
+          throw new Error('Invalid thermostat humidity settings link');
+        }
+        let enabled = parameters.get('enabled');
+        state ??= enabled === 'true';
+        target ??= Number(parameters.get('humidity_level'));
+        // Apply the humidity limits for the configured control type.
+        if (
+          parameters.get('type') !== type ||
+          ['true', 'false'].includes(enabled) !== true ||
+          Number.isFinite(target) !== true ||
+          target < (type === 'humidifier' ? 10 : 30) ||
+          target > (type === 'humidifier' ? 60 : 80)
+        ) {
+          throw new Error('Incomplete or invalid thermostat humidity settings');
+        }
+        request = {
+          hgsDeviceId: resourceId,
+          humidityControlEnabled: state,
+          humidityControlValue: target,
+          humidityType: type === 'humidifier' ? 'HUMIDITY_TYPE_HUMIDIFIER' : 'HUMIDITY_TYPE_DEHUMIDIFIER',
+        };
+        service = 'EnergyService';
+        method = 'SetHumidity';
         break;
       }
       case 'fan_state': {
@@ -1705,7 +1788,13 @@ export default class HomeGraphAPI {
           'GetUserPreferences',
           {
             structureId: resource.structureId,
-            pageCode: [resource.metadata.type === DEVICE_TYPE.THERMOSTAT ? 18 : resource.metadata.type === DEVICE_TYPE.LOCK ? 11 : 25],
+            pageCode: [
+              resource.metadata.type === DEVICE_TYPE.THERMOSTAT
+                ? GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_DEVICE_INFORMATION
+                : resource.metadata.type === DEVICE_TYPE.LOCK
+                  ? GOOGLE_HOME_PREFERENCE_PAGE.LOCK_DEVICE_INFORMATION
+                  : GOOGLE_HOME_PREFERENCE_PAGE.DEVICE_INFORMATION,
+            ],
             uuid: { value: resource.id },
             field5Proto: '',
           },

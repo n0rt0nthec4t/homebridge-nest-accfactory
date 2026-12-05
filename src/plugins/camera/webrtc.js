@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.03
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -99,6 +99,9 @@ export default class WebRTC extends StreamTransport {
     this.audio.sampleRate = 48000;
     this.audio.channels = 2;
     this.audio.frameDuration = 20;
+    // FFmpeg still expects the advertised audio track during local fallback
+    // video. A valid 20 ms Opus silence packet lets it start without a source.
+    this.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
     this.talkback.codec = StreamTransport.CODEC_TYPE.OPUS;
     this.talkback.sampleRate = 48000;
     this.talkback.channels = 2;

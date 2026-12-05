@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.03
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -500,7 +500,7 @@ export default class NestAccfactory {
             let homeName = this.#rawData[deviceData.nest_google_home_uuid]?.home?.name;
             if (deviceType !== DEVICE_TYPE.WEATHER) {
               this.log?.warn?.(
-                'Device "%s"%s is ignored due to it being marked as excluded',
+                'Device "%s"%s is disabled in the configuration and will be ignored',
                 deviceData.description,
                 (homeName?.trim?.() ?? '') !== '' ? ' in "' + homeName + '"' : '',
               );

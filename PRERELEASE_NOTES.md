@@ -8,6 +8,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.13] - 2026-12-05
+
+### Added
+
+- Added HomeGraph thermostat humidity controls through Foyer `SetHumidity`, preserving existing target and enabled settings during partial updates. Humidity discovery and live device validation remain pending.
+- Added an FFmpeg check in Options using the same version, feature and hardware encoder checks as plugin startup. Hardware acceleration confirmed unavailable is disabled at runtime, preserving saved global and per-camera preferences.
+
+### Fixed
+
+- Added missing logs for camera on/off changes received from Nest or Google, including HomeGraph, without repeating unchanged state.
+- Fixed WebRTC live views stalling when a camera is off or offline by supplying silent Opus audio alongside local fallback video.
+- Restored camera-off snapshots and live-view status images when a camera is disabled in Google or Nest, preserving Apple Home's selected privacy mode. Camera sources and HKSV recordings stop while unavailable. Accessories cached as Off may need Stream reselected once in Apple Home.
+- Removed cached Eve history services when history is disabled, preventing empty services from invalidating the HomeKit configuration after a restart. Thanks to [@MorelloCherry](https://github.com/MorelloCherry) for reporting this in [#359](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/359#issuecomment-7420429154).
+- Kept home settings hidden while discovery is loading.
+- Prevented spurious validation warnings in untouched manual home and device editors after discovery completes.
+
+### Changed
+
+- Clarified Device history and account API descriptions, and refreshed the dialog header with branding and light and dark mode support.
+
 ## [1.0.0-beta.12] - 2026-12-03
 
 ### Added
@@ -18,7 +38,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - Replaced raw motion-event timing diagnostics with concise debug messages for continued motion; initial detections retain the existing motion-event log.
-- Updated Werift to `0.29.3` for corrected track-event ordering and local SDP offer compatibility. The browser-polyfill default changes do not affect the plugin’s core API integration.
+- Updated Werift to `0.29.3`
 - Simplified portrait live-view resolution calculation while preserving existing live-view tiers, camera source sizes, Apple Watch compatibility and HKSV recording sizes.
 
 ### Fixed
@@ -1572,7 +1592,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.12...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.13...HEAD
+[1.0.0-beta.13]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.12...v1.0.0-beta.13
 [1.0.0-beta.12]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.11...v1.0.0-beta.12
 [1.0.0-beta.11]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.10...v1.0.0-beta.11
 [1.0.0-beta.10]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.9...v1.0.0-beta.10

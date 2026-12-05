@@ -295,6 +295,30 @@ test('Foyer hot water requests preserve device routing and explicit cancellation
   }
 });
 
+test('thermostat humidity requests preserve control type and explicit disable', () => {
+  let type = getProtoType(schema, 'google.internal.home.foyer.v1.SetHumidityRequest');
+  let value = {
+    hgsDeviceId: 't',
+    humidityControlEnabled: true,
+    humidityControlValue: 40,
+    humidityType: 'HUMIDITY_TYPE_HUMIDIFIER',
+  };
+  let hex = '0a017410011d000020424801';
+  assert.equal(Buffer.from(type.encode(type.fromObject(value)).finish()).toString('hex'), hex);
+  assert.deepEqual(type.decode(Buffer.from(hex, 'hex')).toJSON(), value);
+  let disabled = type.decode(Buffer.from('0a01741d00005c424802', 'hex'));
+  assert.equal(disabled.humidityControlEnabled, false);
+  assert.equal(disabled.humidityControlValue, 55);
+  assert.equal(disabled.humidityType, 2);
+});
+
+test('preferences decode the thermostat settings app link at field 15', () => {
+  let type = getProtoType(schema, 'google.internal.home.foyer.v1.GetUserPreferencesResponse');
+  assert.deepEqual(type.decode(Buffer.from('0a080a0310b9037a0178', 'hex')).toJSON(), {
+    item: { itemRef: { id: 441 }, appLink: 'x' },
+  });
+});
+
 test('camera power preserves a disabled wrapper on the wire', () => {
   let type = getProtoType(schema, 'google.internal.home.foyer.v1.UpdateCameraPropertyRequest');
   let bytes = type.encode(type.fromObject({ hgsDeviceId: 'c', properties: { streamingEnabled: { value: false } } })).finish();
@@ -337,6 +361,7 @@ test('Foyer exposes only the RPCs used by the production clients', () => {
       'UpdateTargetTemperatureRange',
       'UpdateThermostatFanMode',
       'UpdateHotWaterBoost',
+      'SetHumidity',
     ],
     CameraService: ['UpdateCameraProperty', 'ListTimelinePeriods', 'SendCameraViewIntent', 'JoinStream', 'SendTalkback'],
     ClientOliveTokenService: ['GetOliveToken'],

@@ -9,7 +9,7 @@
 // acknowledge System cache commits independently of HomeKit delivery. System owns
 // the combined resource view and accessories.
 //
-// Code version 2026.12.02
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -42,7 +42,7 @@ export default class Accounts {
     // runtime state here so timers, credentials and API clients stay out of config.
     for (let account of config.accounts || []) {
       if (account?.exclude === true) {
-        options?.log?.warn?.('Account "%s" is ignored due to it being marked as excluded', account?.name);
+        options?.log?.warn?.('Account "%s" is disabled in the configuration and will be ignored', account?.name);
         continue;
       }
 

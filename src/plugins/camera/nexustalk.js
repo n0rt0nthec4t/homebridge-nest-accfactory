@@ -14,7 +14,7 @@
 //
 // Note: Based on foundational work from https://github.com/Brandawg93/homebridge-nest-cam
 //
-// Code version 2026.11.30
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -34,7 +34,7 @@ import H264 from './h264.js';
 import { getProtoType } from '../../protobuf.js';
 
 // Define constants
-import { USER_AGENT, __dirname } from '../../consts.js';
+import { NEST_USER_AGENT, __dirname } from '../../consts.js';
 
 const PING_INTERVAL = 15000; // Ping interval to Nexus server while stream active
 const STALLED_TIMEOUT = 10000; // Time with no playback packets before stream is considered stalled
@@ -731,7 +731,7 @@ export default class NexusTalk extends StreamTransport {
                 ? this.uuid.split(/[.]+/)[1]
                 : this.uuid,
           requireConnectedCamera: false,
-          userAgent: USER_AGENT,
+          userAgent: NEST_USER_AGENT,
           deviceId: crypto.randomUUID(),
           clientType: 'IOS',
           authoriseRequest: authoriseRequest,

@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.12.02
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -49,7 +49,7 @@ export const TIMERS = {
   MOTION_COOLDOWN: { name: 'motion-cooldown', interval: 60000 }, // Cooldown timer for motion events (ms)
 };
 
-export const USER_AGENT = 'Nest/5.87.0 (iOScom.nestlabs.jasper.release) os=26.4'; // User Agent string
+export const NEST_USER_AGENT = 'Nest/5.87.0 (iOScom.nestlabs.jasper.release) os=26.4'; // User Agent string
 
 export const __dirname = path.dirname(url.fileURLToPath(import.meta.url)); // Make a defined for JS __dirname
 
@@ -214,7 +214,15 @@ export const GOOGLE_HOME_FOYER_ENDPOINTS = {
   FIELD_TEST: 'https://preprod-googlehomefoyer-pa.sandbox.googleapis.com',
 };
 
-// Google Home browser requests use a Safari profile; Nest native requests retain USER_AGENT.
+// Preference pages currently requested through Foyer UsersService.GetUserPreferences.
+export const GOOGLE_HOME_PREFERENCE_PAGE = {
+  DEVICE_INFORMATION: 25,
+  THERMOSTAT_DEVICE_INFORMATION: 18,
+  LOCK_DEVICE_INFORMATION: 11,
+  THERMOSTAT_FEATURE_SETTINGS: 70,
+};
+
+// Google Home browser requests use a Safari profile; Nest native requests retain NEST_USER_AGENT.
 export const GOOGLE_HOME_REFERER = 'https://home.google.com';
 export const GOOGLE_HOME_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15';

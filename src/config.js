@@ -8,7 +8,7 @@
 // processConfig() mutates runtime configuration only. Homebridge owns saving;
 // obsolete formats are reported without converting or writing credential files.
 //
-// Code version 2026.11.30
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -90,15 +90,7 @@ function processConfig(config, log) {
     log?.warn?.('ffmpeg binary "%s" not found or not executable, camera/doorbell streaming will be unavailable', ffmpeg.binary);
   } else {
     // Proceed with compatibility checks
-    let requirements = {
-      version: FFMPEG_VERSION,
-      encoders: ['libx264', 'libfdk_aac', 'libopus'],
-      decoders: ['libspeex'],
-      // RTSP/TCP carries camera input; SDP and pipe/UDP/RTP support talkback.
-      demuxers: ['rtsp', 'sdp'],
-      inputProtocols: ['tcp', 'pipe', 'udp', 'rtp'],
-      outputProtocols: ['pipe', 'udp', 'rtp', 'srtp'],
-    };
+    let requirements = FFmpeg.MINIMUM_REQUIREMENTS;
     options.ffmpeg.valid = ffmpeg.hasMinimumSupport(requirements);
     if (options.ffmpeg.valid === false) {
       log?.warn?.('ffmpeg binary "%s" does not meet the minimum support requirements', ffmpeg.binary);

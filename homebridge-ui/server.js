@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.12.02
+// Code version 2026.12.05
 // Mark Hulskamp
 'use strict';
 
@@ -18,18 +18,23 @@ import { HomebridgePluginUiServer, RequestError } from '@homebridge/plugin-ui-ut
 // Define node.js modules
 import { setTimeout, clearTimeout } from 'node:timers';
 import { isDeepStrictEqual } from 'node:util';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
 // Define our modules
 import AccountSession from '../dist/accountsession.js';
 import Accounts from '../dist/accounts.js';
 import { loadDeviceModules, discoverDevices } from '../dist/devices.js';
 import { getResourceKey } from '../dist/utils.js';
+import FFmpeg from '../dist/plugins/camera/ffmpeg.js';
 
 // The helper logs route names unconditionally; suppress only our routine IPC notice.
 const uiConsole = globalThis.console;
 const writeLog = uiConsole.log.bind(uiConsole);
 uiConsole.log = (...args) => {
-  if (args.length === 2 && args[0] === 'Incoming Request:' && ['/accounts/test', '/devices/discover'].includes(args[1]) === true) {
+  if (
+    args.length === 2 && args[0] === 'Incoming Request:' &&
+    ['/accounts/test', '/devices/discover', '/ffmpeg/check'].includes(args[1]) === true
+  ) {
     return;
   }
   writeLog(...args);
@@ -39,12 +44,53 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
   #checking = false;
   #discovering = false;
   #startupChecks = 0;
+  #ffmpegCheck = undefined;
 
   constructor() {
     super();
     this.onRequest('/accounts/test', (payload) => this.#testConnection(payload));
     this.onRequest('/devices/discover', (payload) => this.#discoverDevices(payload));
+    this.onRequest('/ffmpeg/check', (payload) => this.#checkFFmpeg(payload));
     this.ready();
+  }
+
+  async #checkFFmpeg(payload) {
+    // A trusted settings editor may choose an executable, never shell syntax or
+    // worker code. Keep its path bounded and reject control characters before probing.
+    if (
+      payload === null || typeof payload !== 'object' || Array.isArray(payload) === true ||
+      (payload.path !== undefined &&
+        (typeof payload.path !== 'string' || payload.path.length > 4096 || /[\x00-\x1f\x7f]/.test(payload.path)))
+    ) {
+      throw new RequestError('Invalid FFmpeg path');
+    }
+    let path = payload.path?.trim() || undefined;
+    if (this.#ffmpegCheck !== undefined) {
+      if (this.#ffmpegCheck.path === path) {
+        return this.#ffmpegCheck.result;
+      }
+      throw new RequestError('An FFmpeg check is already in progress');
+    }
+    // The library's synchronous probes each have deadlines. A worker keeps IPC
+    // responsive and gives the complete operation an additional overall deadline.
+    let worker = new Worker(new URL(import.meta.url), { workerData: { ffmpegCheck: true, path } });
+    let timer = undefined;
+    let result = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ status: 'timeout' }), 20000);
+      worker.once('message', resolve);
+      worker.once('error', () => resolve({ status: 'failed' }));
+      worker.once('exit', () => resolve({ status: 'failed' }));
+    });
+    this.#ffmpegCheck = { path, result };
+    try {
+      return await result;
+    } finally {
+      clearTimeout(timer);
+      // Retire the worker before accepting another probe. Do not expose process
+      // errors or FFmpeg stderr to the browser.
+      await worker.terminate();
+      this.#ffmpegCheck = undefined;
+    }
   }
 
   // The UI supplies its current accounts, never a device routing ID or backend URL.
@@ -297,4 +343,40 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
   }
 }
 
-new NestAccfactoryUiServer();
+if (isMainThread === true) {
+  new NestAccfactoryUiServer();
+} else if (workerData?.ffmpegCheck === true) {
+  // The same module owns its worker entry point. Loading it must not start a
+  // second IPC server or any account sessions in the probe worker.
+  try {
+    let ffmpeg = new FFmpeg(workerData.path);
+    let requirements = FFmpeg.MINIMUM_REQUIREMENTS;
+    let valid = ffmpeg.hasMinimumSupport(requirements);
+    let missing = [];
+    if (typeof ffmpeg.version === 'string' && valid === false) {
+      for (let [names, label, supports, direction] of [
+        [requirements.encoders, 'encoder', ffmpeg.supportsEncoder],
+        [requirements.decoders, 'decoder', ffmpeg.supportsDecoder],
+        [requirements.demuxers, 'demuxer', ffmpeg.supportsDemuxer],
+        [requirements.inputProtocols, 'input protocol', ffmpeg.supportsProtocol, 'input'],
+        [requirements.outputProtocols, 'output protocol', ffmpeg.supportsProtocol, 'output'],
+      ]) {
+        for (let name of names) {
+          if (supports.call(ffmpeg, name, direction) === false) {
+            missing.push(name + ' ' + label);
+          }
+        }
+      }
+    }
+    parentPort.postMessage({
+      status: typeof ffmpeg.version !== 'string' ? 'unavailable' : valid === true ? 'ready' : 'unsupported',
+      version: ffmpeg.version,
+      requiredVersion: requirements.version,
+      missing,
+      // Failed compatibility does not establish hardware unavailability.
+      hardware: valid === true ? ffmpeg.supportsHardwareH264 : undefined,
+    });
+  } catch {
+    parentPort.postMessage({ status: 'failed' });
+  }
+}

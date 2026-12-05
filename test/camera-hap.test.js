@@ -10,6 +10,7 @@ import { setImmediate } from 'node:timers/promises';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
 import HomeKitHistory from '../src/HomeKitHistory/HomeKitHistory.js';
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
+import Streamer from '../src/plugins/camera/streamer.js';
 import { DATA_SOURCE, DEVICE_TYPE, TIMERS } from '../src/consts.js';
 import { processConfig } from '../src/config.js';
 import { importSource } from './helpers/import-source.js';
@@ -22,10 +23,12 @@ let transport =
     'import StreamTransport from ' +
       JSON.stringify(new URL('../src/plugins/camera/streamtransport.js', import.meta.url).href) +
       ';' +
-      'export default class extends StreamTransport {' +
+      'export let latest; export default class extends StreamTransport {' +
+      'constructor(...args) { super(...args); latest = this; }' +
       'async doOpen() { this.setState(StreamTransport.STATE.READY); }' +
       'async doClose() { this.setState(StreamTransport.STATE.CLOSED); } }',
   );
+let sourceTransport = await import(transport);
 let location = new URL('../src/plugins/camera.js', import.meta.url);
 let source = (await readFile(location, 'utf8')).replace(
   /from '(\.\/camera\/(?:webrtc|nexustalk)\.js)'/g,
@@ -258,14 +261,29 @@ for (let name of ['camera', 'doorbell', 'floodlight']) {
     let device = flow.device;
     let accessory = device.accessory;
     let controller = device.controller;
+    let info = context.mock.fn();
+    device.log = { info, warn() {}, debug() {} };
     assert.equal(controller instanceof (name === 'doorbell' ? hap.DoorbellController : hap.CameraController), true);
     assert.notEqual(controller.recordingManagement, undefined);
     let service = controller.recordingManagement.operatingModeService;
     await device.update({ streaming_enabled: false, audio_enabled: false, events: [] });
-    assert.equal(service.getCharacteristic(C.HomeKitCameraActive).value, C.HomeKitCameraActive.OFF);
+    assert.equal(service.getCharacteristic(C.HomeKitCameraActive).value, C.HomeKitCameraActive.ON);
+    assert.equal(controller.rtpStreamManagementDisabledThroughOperatingMode(), false);
+    let upstream = context.mock.method(device, 'get', async () => {
+      throw new Error('Off camera must not request a snapshot');
+    });
+    let expected = await requestSnapshot(device);
+    assert.deepEqual(await controller.handleSnapshotRequest(480, 640, name), expected.snapshot);
+    assert.equal(upstream.mock.callCount(), 0);
+    assert.equal(device.streamer.videoEnabled, false);
+    assert.deepEqual(info.mock.calls.map((call) => call.arguments), [['Camera on "%s" was turned %s', name, 'off']]);
+    await device.update({ streaming_enabled: false, battery_level: 79 });
+    assert.equal(info.mock.callCount(), 1, 'unchanged power state must not repeat the log');
     assert.equal(controller.microphoneService.getCharacteristic(C.Mute).value, true);
     await device.update({ streaming_enabled: true, audio_enabled: true });
     assert.equal(service.getCharacteristic(C.HomeKitCameraActive).value, C.HomeKitCameraActive.ON);
+    assert.equal(controller.rtpStreamManagementDisabledThroughOperatingMode(), false);
+    assert.deepEqual(info.mock.calls.at(-1).arguments, ['Camera on "%s" was turned %s', name, 'on']);
     assert.equal(controller.microphoneService.getCharacteristic(C.Mute).value, false);
     assert.equal(device.controller, controller);
     assert.equal(device.accessory, accessory);
@@ -275,6 +293,114 @@ for (let name of ['camera', 'doorbell', 'floodlight']) {
     assert.equal(device.streamer, undefined);
   });
 }
+for (let [label, unavailable] of [
+  ['off', { streaming_enabled: false }],
+  ['offline', { online: false }],
+]) {
+  test('Google camera ' + label + ' closes the source and returns a local snapshot through HAP', async (context) => {
+    let { device } = await setup(context, 'doorbell');
+    await device.update({}, { force: true });
+    let transport = sourceTransport.latest;
+    let open = context.mock.method(transport, 'open');
+    let close = context.mock.method(transport, 'close');
+    let upstream = context.mock.method(device, 'get', async () => {
+      throw new Error('Unavailable camera must use a local image');
+    });
+    device.controller.recordingManagement.recordingManagementService.updateCharacteristic(C.Active, C.Active.ACTIVE);
+    await device.updateRecordingActive(true);
+    assert.equal(transport.ready, true);
+    await device.update(unavailable);
+    assert.equal(close.mock.callCount(), 1);
+    assert.equal(transport.closed, true);
+    assert.equal(device.streamer.captureFrame(), undefined);
+    let expected = await requestSnapshot(device);
+    assert.deepEqual(await device.controller.handleSnapshotRequest(480, 640, 'doorbell'), expected.snapshot);
+    assert.equal(upstream.mock.callCount(), 0);
+    assert.equal(open.mock.callCount(), 1, 'requesting a local snapshot must not reopen the source');
+    await device.update({ streaming_enabled: true, online: true });
+    assert.equal(transport.ready, true);
+    assert.equal(open.mock.callCount(), 2);
+  });
+}
+
+test('HomeKit Off survives Google power changes and still blocks snapshots and streaming', async (context) => {
+  let { device, writes } = await setup(context);
+  device.set = HomeKitDevice.prototype.set;
+  HomeKitDevice.message(device.uuid, HomeKitDevice.SET, async (values) => writes.push(values));
+  let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
+  await active.handleSetRequest(C.HomeKitCameraActive.OFF);
+  assert.equal(device.streamer.videoEnabled, false);
+  for (let enabled of [false, true]) {
+    await device.update({ streaming_enabled: enabled });
+    assert.equal(active.value, C.HomeKitCameraActive.OFF);
+    assert.equal(device.controller.rtpStreamManagementDisabledThroughOperatingMode(), true);
+    await assert.rejects(
+      device.controller.handleSnapshotRequest(480, 640, 'camera'),
+      (error) => error === hap.HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+    );
+  }
+  assert.equal(writes.length, 1, 'Google updates must not issue device commands');
+});
+
+test('HomeKit can re-enable a Google-disabled camera without waiting for a changed cloud echo', async (context) => {
+  let { device, writes } = await setup(context);
+  await device.update({}, { force: true });
+  device.set = HomeKitDevice.prototype.set;
+  HomeKitDevice.message(device.uuid, HomeKitDevice.SET, async (values) => writes.push(values));
+  let transport = sourceTransport.latest;
+  let open = context.mock.method(transport, 'open');
+  await device.updateRecordingActive(true);
+  await device.update({ streaming_enabled: false });
+  let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
+  // HomeKit may send ON again when moving between viewing/recording modes.
+  await active.handleSetRequest(C.HomeKitCameraActive.ON);
+  assert.equal(device.deviceData.streaming_enabled, true);
+  assert.equal(device.streamer.videoEnabled, true);
+  assert.equal(transport.ready, true);
+  assert.deepEqual(writes, [{ uuid: 'DEVICE_CAMERA', streaming_enabled: true }]);
+  await device.update({ streaming_enabled: true });
+  assert.equal(open.mock.callCount(), 2, 'an identical cloud echo must not reconnect the source');
+});
+
+test('Google camera off clears motion and stops an active HKSV recording', async (context) => {
+  let { device } = await setup(context);
+  await device.update({ events: [{ start_time: 100, end_time: 101, types: ['motion'] }] });
+  device.updateRecordingConfiguration({
+    videoCodec: {
+      parameters: { profile: hap.H264Profile.MAIN, level: 0, bitRate: 300, iFrameInterval: 4000 }, resolution: [1280, 720, 30],
+    },
+  });
+  let stopped = Promise.withResolvers();
+  let signal = undefined;
+  let start = context.mock.fn();
+  let stop = context.mock.fn(async () => stopped.resolve());
+  let original = device.streamer.onMessage.bind(device.streamer);
+  context.mock.method(device.streamer, 'onMessage', (type, request) => {
+    if (type === Streamer.MESSAGE_TYPE.START_RECORD) {
+      signal = request.options.signal;
+      signal.addEventListener('abort', () => stopped.resolve(), { once: true });
+      return {
+        start, stop,
+        fragments: async function* () {
+          await stopped.promise;
+        },
+      };
+    }
+    return original(type, request);
+  });
+  let generator = device.handleRecordingStreamRequest('off-recording');
+  let next = generator.next();
+  await setImmediate();
+  assert.equal(signal.aborted, false);
+  await device.update({ streaming_enabled: false });
+  assert.equal(signal.aborted, true);
+  assert.equal(device.motionService.getCharacteristic(C.MotionDetected).value, false);
+  assert.equal((await next).done, true);
+  assert.equal(start.mock.callCount(), 1);
+  assert.ok(stop.mock.callCount() > 0);
+  assert.equal((await device.handleRecordingStreamRequest('still-off').next()).done, true);
+});
+
 for (let [label, type, value, expected] of [
   ['status LED off', C.CameraOperatingModeIndicator, indicatorUsesEnum === true ? 0 : false, { statusled_brightness: 1 }],
   ['night vision off', C.NightVision, false, { irled_enabled: false }],

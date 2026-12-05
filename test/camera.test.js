@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.02
+// Code version 2026.12.05
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -173,7 +173,14 @@ function setup(t) {
         HDSProtocolSpecificErrorReason: { NORMAL: 0 },
       },
     },
-    { serialNumber: 'camera', description: 'Camera', audio_enabled: false, ffmpeg: { binary: 'ffmpeg', valid: true } },
+    {
+      serialNumber: 'camera',
+      description: 'Camera',
+      online: true,
+      streaming_enabled: true,
+      audio_enabled: false,
+      ffmpeg: { binary: 'ffmpeg', valid: true },
+    },
   );
   let handles = [];
   t.mock.method(camera.ffmpeg, 'start', (options) => {

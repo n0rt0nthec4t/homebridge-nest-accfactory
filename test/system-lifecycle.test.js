@@ -78,7 +78,7 @@ for (let type of [DEVICE_TYPE.CAMERA, DEVICE_TYPE.WEATHER]) {
     await flow.send('DEVICE_TEST', { fixture: { updated: true } });
     assert.deepEqual(flow.removed, [cached]);
     assert.equal(
-      flow.logs.filter((entry) => entry[0] === 'warn' && String(entry[1]).includes('marked as excluded')).length,
+      flow.logs.filter((entry) => entry[0] === 'warn' && String(entry[1]).includes('disabled in the configuration')).length,
       type === DEVICE_TYPE.WEATHER ? 0 : 1,
     );
   });
