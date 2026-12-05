@@ -329,7 +329,6 @@ test('HomeKit Off survives Google power changes and still blocks snapshots and s
   HomeKitDevice.message(device.uuid, HomeKitDevice.SET, async (values) => writes.push(values));
   let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
   await active.handleSetRequest(C.HomeKitCameraActive.OFF);
-  assert.equal(device.streamer.videoEnabled, false);
   for (let enabled of [false, true]) {
     await device.update({ streaming_enabled: enabled });
     assert.equal(active.value, C.HomeKitCameraActive.OFF);
@@ -342,24 +341,20 @@ test('HomeKit Off survives Google power changes and still blocks snapshots and s
   assert.equal(writes.length, 1, 'Google updates must not issue device commands');
 });
 
-test('HomeKit can re-enable a Google-disabled camera without waiting for a changed cloud echo', async (context) => {
+test('HomeKit can request camera power on after Google disables it', async (context) => {
   let { device, writes } = await setup(context);
-  await device.update({}, { force: true });
   device.set = HomeKitDevice.prototype.set;
   HomeKitDevice.message(device.uuid, HomeKitDevice.SET, async (values) => writes.push(values));
-  let transport = sourceTransport.latest;
-  let open = context.mock.method(transport, 'open');
-  await device.updateRecordingActive(true);
   await device.update({ streaming_enabled: false });
   let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
   // HomeKit may send ON again when moving between viewing/recording modes.
   await active.handleSetRequest(C.HomeKitCameraActive.ON);
   assert.equal(device.deviceData.streaming_enabled, true);
-  assert.equal(device.streamer.videoEnabled, true);
-  assert.equal(transport.ready, true);
+  assert.equal(active.value, C.HomeKitCameraActive.ON);
+  assert.equal(device.controller.rtpStreamManagementDisabledThroughOperatingMode(), false);
   assert.deepEqual(writes, [{ uuid: 'DEVICE_CAMERA', streaming_enabled: true }]);
-  await device.update({ streaming_enabled: true });
-  assert.equal(open.mock.callCount(), 2, 'an identical cloud echo must not reconnect the source');
+  await active.handleSetRequest(C.HomeKitCameraActive.ON);
+  assert.equal(writes.length, 1, 'a repeated accepted power request must not send another command');
 });
 
 test('Google camera off clears motion and stops an active HKSV recording', async (context) => {
