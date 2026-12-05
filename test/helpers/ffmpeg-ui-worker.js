@@ -5,11 +5,15 @@ import { workerData } from 'node:worker_threads';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { importSource } from './import-source.js';
 
 const originalExists = fs.existsSync;
 const originalStat = fs.statSync;
-const executable = workerData.path ?? '/usr/local/bin/ffmpeg';
+const pathRules = workerData.pathStyle === 'win32' ? path.win32 : path;
+// FFmpeg canonicalises configured paths before checking or spawning the binary.
+// Match that identity, including Windows drive roots and directory separators.
+const executable = pathRules.resolve(workerData.path ?? '/usr/local/bin/ffmpeg');
 os.platform = () => 'darwin';
 fs.existsSync = (file) => file === executable ? workerData.scenario !== 'unavailable' : originalExists(file);
 fs.statSync = (file) => {
@@ -42,6 +46,14 @@ childProcess.spawnSync = (command, args, options) => {
   };
   return { status: 0, stdout: Buffer.from(outputs[args[0]] ?? '') };
 };
+// Exercise Windows path resolution on every host without changing path handling
+// for the loader or the server's other dependencies. Hardware probes stay fabricated.
+if (workerData.pathStyle === 'win32') {
+  const ffmpegLocation = new URL('../../src/plugins/camera/ffmpeg.js', import.meta.url);
+  const pathModule = 'data:text/javascript,' + encodeURIComponent('import path from "node:path"; export default path.win32;');
+  const ffmpegSource = fs.readFileSync(ffmpegLocation, 'utf8').replace('from \'node:path\'', 'from ' + JSON.stringify(pathModule));
+  await importSource(ffmpegLocation, ffmpegSource);
+}
 const location = new URL('../../homebridge-ui/server.js', import.meta.url);
 const source = fs.readFileSync(location, 'utf8').replaceAll('from \'../dist/', 'from \'../src/');
 await importSource(location, source);
