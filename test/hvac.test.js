@@ -358,6 +358,8 @@ import hap from './helpers/homebridge-hap.js';
     ['NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.6', 'Learning Thermostat (3rd gen, EU/UK)'],
     ['NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.7', 'Learning Thermostat (3rd gen, EU/UK)'],
     ['NEST_THERMOSTAT_E_DISPLAY.8', 'Thermostat E (1st gen)'],
+    ['NEST_THERMOSTAT_E_DISPLAY', 'Thermostat E (1st gen)'],
+    ['NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK', 'Learning Thermostat (3rd gen, EU/UK)'],
   ]) {
     test('HomeGraph thermostat technical model names the captured product: ' + model, () => {
       let raw = homeGraphThermostat();
@@ -383,7 +385,8 @@ import hap from './helpers/homebridge-hap.js';
 
   test('unrecognised or missing HomeGraph technical model keeps the reported hardware name', () => {
     for (let model of [undefined, 'NEST_FUTURE_THERMOSTAT.1', 'NEST_THERMOSTAT_2_DISPLAY.7',
-      'NEST_THERMOSTAT_E_DISPLAY_OTHER.8', 'NEST_THERMOSTAT_30_DISPLAY_WITH_HEAT_LINK.7']) {
+      'NEST_THERMOSTAT_E_DISPLAY_OTHER.8', 'NEST_THERMOSTAT_3_DISPLAY_OTHER.8',
+      'NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK_OTHER.8', 'NEST_THERMOSTAT_30_DISPLAY_WITH_HEAT_LINK.7']) {
       let raw = homeGraphThermostat();
       let id = getResourceKey('account', 'HomeGraph', 'thermostat');
       raw[id].value.technicalInformation.model = model;

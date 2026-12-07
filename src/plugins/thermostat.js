@@ -1664,15 +1664,19 @@ const THERMOSTAT_FIELD_MAP = {
       fields: ['technicalInformation', 'googleHome'],
       translate: ({ raw }) => {
         // Technical model families identify the thermostat generation; the
-        // numeric suffix varies within the same reported product family.
+        // revision suffix varies within the same family. Require the dot boundary
+        // so similarly prefixed future models retain their reported hardware name.
         let model = raw.value.technicalInformation?.model;
-        if (model?.startsWith('NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK') === true) {
+        if (
+          model === 'NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK' ||
+          model?.startsWith('NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.') === true
+        ) {
           return 'Learning Thermostat (3rd gen, EU/UK)';
         }
-        if (model?.startsWith('NEST_THERMOSTAT_3_DISPLAY') === true) {
+        if (model === 'NEST_THERMOSTAT_3_DISPLAY' || model?.startsWith('NEST_THERMOSTAT_3_DISPLAY.') === true) {
           return 'Learning Thermostat (3rd gen)';
         }
-        if (model?.startsWith('NEST_THERMOSTAT_E_DISPLAY') === true) {
+        if (model === 'NEST_THERMOSTAT_E_DISPLAY' || model?.startsWith('NEST_THERMOSTAT_E_DISPLAY.') === true) {
           return 'Thermostat E (1st gen)';
         }
         return raw.value.googleHome?.hardware?.model;
