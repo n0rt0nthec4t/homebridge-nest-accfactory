@@ -6,17 +6,21 @@
 // commands target the associated thermostat through a declared relationship.
 //
 // HEATLINK_FIELD_MAP resolves identity, parent association and control state.
+// HomeGraph also discovers paired wireless identities on thermostat page 18.
 // HomeGraph mappings remain partial until identity and capabilities are known;
 // unsupported controls and unreported readings are not inferred.
 //
 // Mark Hulskamp
 'use strict';
 
+import path from 'node:path';
+
 // Define our modules
 import HomeKitDevice from '../HomeKitDevice.js';
 import { getResourceKey, processSoftwareVersion, adjustTemperature, parseDurationToSeconds, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
 import { buildDeviceIdentity } from '../devices.js';
+import { getProtoType } from '../protobuf.js';
 
 // Define constants
 import {
@@ -27,11 +31,17 @@ import {
   PROTOBUF_RESOURCES,
   HOTWATER_BOOST_TIMES,
   GOOGLE_HOME_HEATLINK_MODEL,
+  GOOGLE_HOME_FOYER_PREFIX,
+  __dirname,
 } from '../consts.js';
+
+const HOT_WATER_STATE = getProtoType(
+  path.join(__dirname, 'protobuf/googlehome/foyer.proto'), GOOGLE_HOME_FOYER_PREFIX + 'HotWaterState',
+).values;
 
 export default class NestHeatlink extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HEATLINK;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.07'; // Code version
 
   thermostatService = undefined; // Hotwater temperature control
   switchService = undefined; // Hotwater heating boost control
@@ -288,6 +298,8 @@ export default class NestHeatlink extends HomeKitDevice {
             uuid: this.deviceData.associated_thermostat,
             hot_water_boost_active: { state: value === true, time: this.deviceData.hotwaterBoostTime },
           });
+          // The command includes a duration; the accessory stores the accepted boolean state.
+          this.deviceData.hot_water_boost_active = value === true;
 
           this?.log?.info?.(
             'Set hotwater boost heating on heat link "%s" to "%s"',
@@ -316,7 +328,6 @@ export default class NestHeatlink extends HomeKitDevice {
   }
 }
 
-// Heat Link field translation map
 // Maps raw source data -> normalised heat link device fields
 // - fields: top-level raw fields this mapping depends on (for delta updates)
 // - related: top-level raw fields on related objects this mapping depends on
@@ -334,13 +345,16 @@ const HEATLINK_FIELD_MAP = {
     },
     prefer: 'googlehome',
     googlehome: {
-      fields: ['technicalInformation'],
+      fields: ['technicalInformation', 'heatLinkInformation'],
       // Keep physical serial identity; cloud and Phoenix IDs are routing identifiers.
-      translate: ({ raw }) => raw.value.technicalInformation?.serialNumber?.trim?.().toUpperCase(),
+      translate: ({ raw }) =>
+        (raw.value.googleHome?.type === 'action.devices.types.THERMOSTAT'
+          ? raw.value.heatLinkInformation?.serialNumber
+          : raw.value.technicalInformation?.serialNumber)?.trim?.().toUpperCase(),
     },
   },
 
-  // Keep protobuf command routing when available until HomeGraph controls are verified.
+  // Preserve existing protobuf command routing when both sources are available.
   nest_google_device_uuid: {
     required: true,
     google: {
@@ -365,24 +379,36 @@ const HEATLINK_FIELD_MAP = {
     required: true,
     google: {
       fields: ['heat_link'],
-      translate: ({ raw }) => {
-        let model = raw?.value?.heat_link?.heatLinkModel?.value ?? '';
-
-        if (model.startsWith('Amber-2') === true) {
-          return 'Heat Link for Learning Thermostat (3rd gen, EU)';
-        }
-        if (model.startsWith('Amber-1') === true) {
-          return 'Heat Link for Learning Thermostat (2nd gen, EU)';
-        }
-        if (model.includes('Agate') === true) {
-          return 'Heat Link for Thermostat E (1st gen, EU)';
-        }
-
-        return model !== '' ? 'Heat Link (unknown - ' + model + ')' : undefined;
-      },
+      translate: ({ raw }) => raw?.value?.heat_link?.heatLinkModel?.value,
     },
-    prefer: 'googlehome',
-    googlehome: { fields: ['googleHome'], translate: ({ raw }) => raw.value.googleHome?.hardware?.model },
+    googlehome: {
+      fields: ['googleHome', 'heatLinkInformation'],
+      translate: ({ raw }) => raw.value.googleHome?.type === 'action.devices.types.THERMOSTAT'
+        ? raw.value.heatLinkInformation?.model
+        : raw.value.googleHome?.hardware?.model,
+    },
+    merge: ({ values, context }) => {
+      let homegraph = typeof values.googlehome === 'string' && values.googlehome !== '';
+      let model = homegraph === true ? values.googlehome : values.google;
+      if (typeof model !== 'string' || model === '') {
+        return;
+      }
+      // Standalone HomeGraph Heat Link resources already supply a display model.
+      // Thermostat-derived codes share the same model names across both APIs.
+      if (homegraph === true && context.sources.googlehome.raw.value.googleHome?.type === 'action.devices.types.SENSOR') {
+        return model;
+      }
+      if (model.startsWith('Amber-2') === true) {
+        return 'Heat Link for Learning Thermostat (3rd gen, EU/UK)';
+      }
+      if (model.startsWith('Amber-1') === true) {
+        return 'Heat Link for Learning Thermostat (2nd gen, EU/UK)';
+      }
+      if (model.includes('Agate') === true) {
+        return 'Heat Link for Thermostat E (1st gen, EU/UK)';
+      }
+      return 'Heat Link (unknown - ' + model + ')';
+    },
   },
 
   softwareVersion: {
@@ -396,11 +422,13 @@ const HEATLINK_FIELD_MAP = {
     },
     prefer: 'googlehome',
     googlehome: {
-      fields: ['googleHome'],
-      translate: ({ raw }) =>
-        typeof raw.value.googleHome?.hardware?.softwareVersion === 'string' && raw.value.googleHome.hardware.softwareVersion.trim() !== ''
-          ? processSoftwareVersion(raw.value.googleHome.hardware.softwareVersion)
-          : undefined,
+      fields: ['googleHome', 'heatLinkInformation'],
+      translate: ({ raw }) => {
+        let version = raw.value.googleHome?.type === 'action.devices.types.THERMOSTAT'
+          ? raw.value.heatLinkInformation?.softwareVersion
+          : raw.value.googleHome?.hardware?.softwareVersion;
+        return typeof version === 'string' && version.trim() !== '' ? processSoftwareVersion(version) : undefined;
+      },
     },
   },
 
@@ -424,10 +452,10 @@ const HEATLINK_FIELD_MAP = {
     prefer: 'google',
     googlehome: {
       fields: ['googleHome', 'structureId'],
-      related: ['temperatureSetting.temperatureUnit'],
+      related: ['attributes.temperatureSetting.temperatureUnit'],
       translate: ({ parent }) =>
-        ['C', 'F'].includes(parent?.value?.['temperatureSetting.temperatureUnit']?.text) === true
-          ? parent.value['temperatureSetting.temperatureUnit'].text
+        ['C', 'F'].includes(parent?.value?.['attributes.temperatureSetting.temperatureUnit']?.text) === true
+          ? parent.value['attributes.temperatureSetting.temperatureUnit'].text
           : undefined,
     },
   },
@@ -452,12 +480,43 @@ const HEATLINK_FIELD_MAP = {
       fields: ['hvac_equipment_capabilities'],
       translate: ({ raw }) => raw?.value?.hvac_equipment_capabilities?.hasHotWaterControl === true,
     },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['thermostatStatus'],
+      related: ['thermostatStatus'],
+      translate: ({ parent }) => {
+        let status = parent?.value?.thermostatStatus;
+        if (status === undefined) {
+          return;
+        }
+        if (status.hotWater === undefined) {
+          return false;
+        }
+        let state = status.hotWater?.hotWaterState;
+        return Number.isInteger(state) === true &&
+          state >= HOT_WATER_STATE.HOT_WATER_STATE_OFFLINE && state <= HOT_WATER_STATE.HOT_WATER_STATE_BOOSTING ? true : undefined;
+      },
+    },
   },
 
   hot_water_active: {
     google: {
       fields: ['hot_water_trait'],
       translate: ({ raw }) => raw?.value?.hot_water_trait?.boilerActive === true,
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['thermostatStatus'],
+      related: ['thermostatStatus'],
+      translate: ({ parent }) => {
+        let state = parent?.value?.thermostatStatus?.hotWater?.hotWaterState;
+        if (state === HOT_WATER_STATE.HOT_WATER_STATE_HEATING) {
+          return true;
+        }
+        // Boost is a timer mode and does not establish whether the boiler is active.
+        return [HOT_WATER_STATE.HOT_WATER_STATE_OFF, HOT_WATER_STATE.HOT_WATER_STATE_IDLE, HOT_WATER_STATE.HOT_WATER_STATE_ECO]
+          .includes(state) === true ? false : undefined;
+      },
     },
   },
 
@@ -469,6 +528,25 @@ const HEATLINK_FIELD_MAP = {
         Number.isFinite(Number(raw?.value?.hot_water_settings?.boostTimerEnd?.seconds)) === true &&
         Number(raw.value.hot_water_settings.boostTimerEnd.seconds) > 0,
     },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['thermostatStatus'],
+      related: ['thermostatStatus'],
+      translate: ({ parent }) => {
+        let status = parent?.value?.thermostatStatus;
+        if (status === undefined) {
+          return;
+        }
+        if (status.hotWater === undefined) {
+          return false;
+        }
+        // Boosting is distinct from heating; neither timer presence nor boost proves boiler activity.
+        let state = status.hotWater?.hotWaterState;
+        return Number.isInteger(state) === true &&
+          state >= HOT_WATER_STATE.HOT_WATER_STATE_OFFLINE && state <= HOT_WATER_STATE.HOT_WATER_STATE_BOOSTING
+          ? state === HOT_WATER_STATE.HOT_WATER_STATE_BOOSTING : undefined;
+      },
+    },
   },
 
   has_hot_water_temperature: {
@@ -476,6 +554,12 @@ const HEATLINK_FIELD_MAP = {
     google: {
       fields: ['hvac_equipment_capabilities'],
       translate: ({ raw }) => raw?.value?.hvac_equipment_capabilities?.hasHotWaterTemperature === true,
+    },
+    googlehome: {
+      fields: ['thermostatStatus'],
+      related: ['thermostatStatus'],
+      // Foyer exposes boost control, without a supported water-temperature control.
+      translate: ({ parent }) => parent?.value?.thermostatStatus !== undefined ? false : undefined,
     },
   },
 
@@ -515,7 +599,7 @@ const HEATLINK_FIELD_MAP = {
   },
 };
 
-// Process protobuf thermostat-derived Heat Links and partial HomeGraph identity data.
+// Process thermostat-derived Heat Links and supported controls across both sources.
 export function processRawData(log, rawData, config, deviceType = undefined, changedData = undefined) {
   if (
     rawData === null ||
@@ -545,9 +629,11 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
           : value.value?.device_info?.pairerId?.resourceId;
       let parentId =
-        homegraph === true && typeof value.value.googleHome.parentDevice?.googleUuid === 'string'
-          ? getResourceKey(value.connection, value.source, value.value.googleHome.parentDevice.googleUuid)
-          : undefined;
+        homegraph === true && value.value.googleHome.type === 'action.devices.types.THERMOSTAT'
+          ? object_key
+          : homegraph === true && typeof value.value.googleHome.parentDevice?.googleUuid === 'string'
+            ? getResourceKey(value.connection, value.source, value.value.googleHome.parentDevice.googleUuid)
+            : undefined;
       let parent = rawData[parentId];
       // Cloud parent references may arrive before the thermostat. Only resolve
       // a Nest thermostat in this same account and home; never borrow another API's ID.
@@ -685,9 +771,14 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEAT
     (raw?.source === DATA_SOURCE.PROTOBUF
       ? PROTOBUF_RESOURCES.THERMOSTAT.includes(raw?.value?.device_info?.typeName) !== true
       : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
-        (raw?.value?.googleHome?.type === 'action.devices.types.SENSOR' &&
-          raw.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
-          GOOGLE_HOME_HEATLINK_MODEL.test(raw.value.googleHome.hardware?.model ?? '') === true) !== true)
+        (raw.value?.googleHome?.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
+          ((raw.value.googleHome.type === 'action.devices.types.SENSOR' &&
+            GOOGLE_HOME_HEATLINK_MODEL.test(raw.value.googleHome.hardware?.model ?? '') === true) ||
+            (raw.value.googleHome.type === 'action.devices.types.THERMOSTAT' &&
+              typeof raw.value.heatLinkInformation?.serialNumber === 'string' &&
+              raw.value.heatLinkInformation.serialNumber.trim() !== '' &&
+              raw.value.heatLinkInformation.serialNumber.trim().toUpperCase() !==
+                raw.value.technicalInformation?.serialNumber?.trim?.().toUpperCase()))) !== true)
   ) {
     return;
   }

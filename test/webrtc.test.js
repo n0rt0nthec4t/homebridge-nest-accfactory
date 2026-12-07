@@ -1390,7 +1390,8 @@ for (let [earlyReports, offset, videoOrigin = 0, audioOrigin = 456000, startupDe
   [false, 40, 0, 456000, 8000],
 ]) {
   test(
-    'WebRTC pairs sender clocks without rewinding media; early reports=' + earlyReports + ' offset=' + offset + ' delay=' + startupDelay,
+    'WebRTC pairs sender clocks without rewinding media; early=' + earlyReports + ' offset=' + offset +
+      ' delay=' + startupDelay + ' origins=' + videoOrigin + '/' + audioOrigin,
     async (context) => {
       let flow = await videoFlow(context);
       let clockLogs = [];

@@ -180,6 +180,179 @@ for (let type of [ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST]) {
   });
 }
 
+async function cameraHistorySetup(context) {
+  let flow = setup(context);
+  flow.history = [];
+  flow.connection.grpcTransport.command = context.mock.fn(() => {
+    let pending = Promise.withResolvers();
+    flow.history.push(pending);
+    return pending.promise;
+  });
+  await flow.api.connect();
+  flow.api.resources.set('DEVICE_CAMERA', {
+    value: {
+      device_identity: { serialNumber: 'CAMERA' },
+      device_info: { typeName: 'google.resource.SpencerResource', pairerId: { resourceId: 'STRUCTURE_HOME' } },
+    },
+  });
+  flow.historyReply = {
+    status: 0,
+    data: [
+      {
+        traitOperations: [
+          {
+            progress: 'COMPLETE',
+            event: {
+              event: {
+                cameraEventWindow: {
+                  cameraEvent: [
+                    { eventId: 'motion', startTime: { seconds: '100' }, eventType: ['EVENT_MOTION'], activityZone: [{ zoneIndex: 1 }] },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    ],
+  };
+  return flow;
+}
+
+test('protobuf camera history shares pending reads and returns independent event arrays', async (context) => {
+  let flow = await cameraHistorySetup(context);
+  let first = flow.api.get('DEVICE_CAMERA', 'camera_events');
+  let second = flow.api.get('DEVICE_CAMERA', 'camera_events');
+  assert.equal(flow.history.length, 1);
+  assert.deepEqual(flow.connection.grpcTransport.command.mock.calls[0].arguments[4], { timeout: 4000 });
+  flow.history[0].resolve(flow.historyReply);
+  let [left, right] = await Promise.all([first, second]);
+  assert.deepEqual(left, right);
+  assert.equal(left.length, 1);
+  left[0].types.push('person');
+  left[0].zone_ids.push(2);
+  assert.deepEqual(right[0].types, ['motion']);
+  assert.deepEqual(right[0].zone_ids, [1]);
+  let fresh = flow.api.get('DEVICE_CAMERA', 'camera_events');
+  assert.equal(flow.history.length, 2, 'completed responses must not become a new cache');
+  flow.history[1].resolve(flow.historyReply);
+  assert.deepEqual(await fresh, right);
+});
+
+test('protobuf history reads for different cameras remain independent', async (context) => {
+  let flow = await cameraHistorySetup(context);
+  flow.api.resources.set('DEVICE_OTHER', structuredClone(flow.api.resources.get('DEVICE_CAMERA')));
+  let reads = ['DEVICE_CAMERA', 'DEVICE_OTHER'].map((id) => flow.api.get(id, 'camera_events'));
+  assert.equal(flow.history.length, 2);
+  for (let pending of flow.history) {
+    pending.resolve(flow.historyReply);
+  }
+  for (let events of await Promise.all(reads)) {
+    assert.equal(events.length, 1);
+  }
+});
+
+for (let retirement of ['disconnect', 'reconnect', 'account', 'unauthorised', 'token', 'remove', 'replace', 'move', 'remove/re-add']) {
+  test('protobuf history discards late replies after ' + retirement, async (context) => {
+    let flow = await cameraHistorySetup(context);
+    let read = flow.api.get('DEVICE_CAMERA', 'camera_events');
+    let resource = flow.api.resources.get('DEVICE_CAMERA');
+    if (retirement === 'disconnect' || retirement === 'reconnect') {
+      flow.api.disconnect();
+      if (retirement === 'reconnect') {
+        await flow.api.connect();
+      }
+    } else if (retirement === 'account') {
+      flow.options.session.account = { ...flow.connection };
+    } else if (retirement === 'unauthorised') {
+      flow.connection.authorised = false;
+    } else if (retirement === 'token') {
+      flow.connection.token = 'replacement-token';
+    } else if (retirement === 'remove') {
+      flow.api.resources.delete('DEVICE_CAMERA');
+    } else if (retirement === 'replace') {
+      flow.api.resources.set('DEVICE_CAMERA', {
+        value: {
+          ...resource.value,
+          device_identity: { serialNumber: 'REPLACEMENT' },
+        },
+      });
+    } else if (retirement === 'move') {
+      resource.value.device_info.pairerId.resourceId = 'STRUCTURE_OTHER';
+    } else {
+      await flow.observations[0][4]({ resourceMetas: [{ resourceId: 'DEVICE_CAMERA', status: 'REMOVED' }] });
+      flow.api.resources.set('DEVICE_CAMERA', structuredClone(resource));
+    }
+    flow.history[0].resolve(flow.historyReply);
+    assert.deepEqual(await read, []);
+  });
+}
+
+test('ordinary protobuf trait updates do not retire a pending camera history read', async (context) => {
+  let flow = await cameraHistorySetup(context);
+  let first = flow.api.get('DEVICE_CAMERA', 'camera_events');
+  await flow.observations[0][4]({
+    traitStates: [
+      {
+        traitId: { resourceId: 'DEVICE_CAMERA', traitLabel: 'microphone_settings' },
+        stateTypes: ['ACCEPTED'],
+        patch: { values: { enableMicrophone: false } },
+      },
+    ],
+  });
+  let second = flow.api.get('DEVICE_CAMERA', 'camera_events');
+  assert.equal(flow.history.length, 1);
+  flow.history[0].resolve(flow.historyReply);
+  assert.equal((await first).length, 1);
+  assert.equal((await second).length, 1);
+});
+
+for (let failure of ['timeout', 'rejection']) {
+  test('protobuf history clears shared reads after ' + failure, async (context) => {
+    let flow = await cameraHistorySetup(context);
+    let first = flow.api.get('DEVICE_CAMERA', 'camera_events');
+    let second = flow.api.get('DEVICE_CAMERA', 'camera_events');
+    let results = Promise.allSettled([first, second]);
+    if (failure === 'timeout') {
+      flow.history[0].resolve({ status: 4, code: 'REQUEST_TIMEOUT' });
+      assert.deepEqual(await results, [
+        { status: 'fulfilled', value: [] },
+        { status: 'fulfilled', value: [] },
+      ]);
+    } else {
+      flow.history[0].reject(new Error('Fixture history failure'));
+      for (let result of await results) {
+        assert.equal(result.status, 'rejected');
+        assert.equal(result.reason.message, 'Fixture history failure');
+      }
+    }
+    let retry = flow.api.get('DEVICE_CAMERA', 'camera_events');
+    assert.equal(flow.history.length, 2);
+    flow.history[1].resolve(flow.historyReply);
+    assert.equal((await retry).length, 1);
+  });
+}
+
+for (let completion of ['success', 'failure']) {
+  test('an old protobuf history ' + completion + ' cannot clear its replacement read', async (context) => {
+    let flow = await cameraHistorySetup(context);
+    let old = flow.api.get('DEVICE_CAMERA', 'camera_events');
+    flow.connection.token = 'replacement-token';
+    let current = flow.api.get('DEVICE_CAMERA', 'camera_events');
+    if (completion === 'success') {
+      flow.history[0].resolve(flow.historyReply);
+    } else {
+      flow.history[0].reject(new Error('Retired session failure'));
+    }
+    assert.deepEqual(await old, []);
+    let overlapping = flow.api.get('DEVICE_CAMERA', 'camera_events');
+    assert.equal(flow.history.length, 2);
+    flow.history[1].resolve(flow.historyReply);
+    assert.equal((await current).length, 1);
+    assert.equal((await overlapping).length, 1);
+  });
+}
+
 test('Google Observe with no schemas does not open or schedule a subscription', async (context) => {
   let flow = setup(context);
   runtime.types = [];

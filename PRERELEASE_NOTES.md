@@ -6,7 +6,35 @@ Entries describe each alpha or beta release individually and are not cumulative.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0-beta.14] - 2026-12-07
+
+### Added
+
+- Added HomeGraph discovery and hot-water boost controls for wireless-paired Heat Links, using their reported physical identity and explicit hot-water heating and boost states. Wireless integration still needs live validation; wired units without Heat Link identity remain undiscovered. Thanks to [@no1knows](https://github.com/no1knows) for the captures and live command verification in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363#issuecomment-7475505387).
+- Added HomeGraph thermostat status updates through push, with a fresh baseline after reconnecting and the existing trait fallback when push is unavailable. Humidity controls now initialise from the thermostat's reported settings; physical humidifier/dehumidifier activity remains unverified.
+- Added HomeGraph Protect Nightly Promise reads and writes, reflecting the selected setting in Eve's existing status-LED display and refreshing it after relevant push notifications.
+- Added optional thermostat event logging that distinguishes HomeKit requests from reported cloud state, without attributing cloud reports to a particular app or user. Home/Away event logging is enabled by default and configurable per home through `homes[].logHomeAwayEvents`.
+
+### Fixed
+
+- Corrected Google Home push registration and recovery across startup, credential refreshes and subscription changes. Registration now uses consistent client metadata, preserves required zero values and retries transient enrollment failures. Enrollment remains in memory and is cleared on logout or shutdown.
+- Bounded push enrollment responses, including HTTP error bodies, to 1 MiB and expanded support-dump redaction to cover third-party device identifiers, names and compound room identifiers.
+- Fixed HomeGraph discovery in homes with large third-party inventories or Cast entries without Google UUIDs. Thanks to [@no1knows](https://github.com/no1knows) for the diagnostics in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363#issuecomment-7466291942).
+- Fixed protobuf thermostat humidity readings and controls, including shared targets, enabled/running states and unavailable readings. Thanks to [@CMJM86](https://github.com/CMJM86) for the diagnostics in [#359](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/359#issuecomment-7434174228).
+- Preserved device source selections and prevented stale camera-history replies or overlapping gRPC keepalive probes from affecting current work. Concurrent camera-history reads share pending requests within each API.
+- Coalesced push-triggered refreshes while retaining changes received during an active read.
+
+### Changed
+
+- Simplified HomeGraph discovery, device-baseline reads and push handling, and shared thermostat status validation between reads and pushes.
+- Reused the shared HTTP byte limit for protobuf and HomeGraph camera snapshots, retaining early size-header rejection and device/credential checks while removing duplicated chunk buffering.
+- Simplified discovery and device settings: one menu-bar refresh action now serves startup and manual discovery, results appear as accounts finish, and device cards include model and serial details. Global defaults, device selection, manual add actions and explicit overrides are clearer.
+- Grouped motion and thermostat logging under **Devices → Global defaults**, with per-device **Log events** controls. Thermostat event logging also governs mode and target messages when debug logging is enabled. Unsupported Home/Away history and battery Protect motion controls are hidden.
+- Aligned HomeGraph thermostat model names with protobuf, using reported technical model codes and retaining hardware names for unrecognised models. Regional thermostat and Heat Link labels consistently use EU/UK.
+
+### Removed
+
+- Removed retired first- and second-generation Learning Thermostat resources from discovery and model naming.
 
 ## [1.0.0-beta.13] - 2026-12-05
 
@@ -1592,7 +1620,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.13...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.14...HEAD
+[1.0.0-beta.14]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.13...v1.0.0-beta.14
 [1.0.0-beta.13]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.12...v1.0.0-beta.13
 [1.0.0-beta.12]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.11...v1.0.0-beta.12
 [1.0.0-beta.11]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.10...v1.0.0-beta.11

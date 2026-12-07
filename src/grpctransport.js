@@ -9,7 +9,7 @@
 // when no UUID is supplied. Different logical connections must remain isolated;
 // keepalive and release manage the lifetime of each shared HTTP/2 session.
 //
-// Code version 2026.11.30
+// Code version 2026.12.07
 // Mark Hulskamp
 'use strict';
 
@@ -250,28 +250,52 @@ export default class GrpcTransport {
         endpointHost: this.#endpointHost,
       };
 
+      let pingInFlight = false;
+
       // Attach lifecycle handlers once for the pooled session.
       entry.pingTimer = setInterval(() => {
-        if (session.destroyed === true || session.closed === true) {
+        if (session.destroyed === true || session.closed === true || session.connecting === true || pingInFlight === true) {
           return;
         }
 
-        // Bound acknowledgement time so an unresponsive session is retired by its existing handlers.
-        try {
-          let timer = setTimeout(() => {
-            session.destroy(new Error('gRPC keepalive acknowledgement timed out'));
-          }, 15000);
-          let cancelTimeout = () => clearTimeout(timer);
-          session.once('close', cancelTimeout);
+        // One probe owns its deadline and close listener. A late callback must not
+        // complete twice or destroy a session that has already been retired.
+        pingInFlight = true;
+        let pending = true;
+        let timer = undefined;
+        let cancelTimeout = () => {
+          pending = false;
+          pingInFlight = false;
+          clearTimeout(timer);
+          session.off('close', cancelTimeout);
+        };
+        session.once('close', cancelTimeout);
 
+        // Bound acknowledgement time so an unresponsive session is retired by
+        // its existing error/close handlers and diagnostics.
+        timer = setTimeout(() => {
+          cancelTimeout();
+          if (session.destroyed === true || session.closed === true) {
+            return;
+          }
+          session.destroy(new Error('gRPC keepalive acknowledgement timed out'));
+        }, 15000);
+
+        try {
           session.ping((error) => {
+            if (pending === false) {
+              return;
+            }
             cancelTimeout();
-            session.off('close', cancelTimeout);
+            if (session.destroyed === true || session.closed === true) {
+              return;
+            }
             if (error !== null && error !== undefined) {
               session.destroy(error);
             }
           });
         } catch (error) {
+          cancelTimeout();
           session.destroy(error);
         }
       }, this.#pingInterval);

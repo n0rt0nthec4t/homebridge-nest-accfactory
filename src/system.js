@@ -124,8 +124,7 @@ export default class NestAccfactory {
     // This gets called from Homebridge each time it restores an accessory from its cache
     this?.log?.info?.('Loading accessory from cache:', accessory.displayName);
 
-    let informationService = accessory?.getService?.(this.api.hap.Service.AccessoryInformation);
-    if (informationService === undefined) {
+    if (accessory?.getService?.(this.api.hap.Service.AccessoryInformation) === undefined) {
       // Accessory is missing the required AccessoryInformation service
       // means it's not going to work and is likely a stale entry in the cache. Remove it and log an error.
       this?.log?.warn?.('Cached accessory "%s" is missing AccessoryInformation service. Removing from cache', accessory.displayName);
@@ -221,9 +220,6 @@ export default class NestAccfactory {
         continue;
       }
 
-      let incomingValue = change.value;
-      let fields = change.fields;
-
       // Omitted fields retain cached state; supplied undefined values remain explicit.
       // Mapping identity and home bindings also survive state-only updates.
       this.#rawData[resourceId] = {
@@ -232,13 +228,13 @@ export default class NestAccfactory {
         resourceId: change.resourceId,
         mappingId,
         home: change.home ?? this.#rawData[resourceId]?.home,
-        value: { ...this.#rawData[resourceId]?.value, ...incomingValue },
+        value: { ...this.#rawData[resourceId]?.value, ...change.value },
       };
 
       // Combine field names when the same resource appears more than once in a batch.
       let changed = changedData.get(resourceId) ?? { fields: new Set(), mappingId };
 
-      for (let field of fields) {
+      for (let field of change.fields) {
         changed.fields.add(field);
       }
 
@@ -414,13 +410,9 @@ export default class NestAccfactory {
             let selected = this.#rawData[selectedKey];
             let selectedPriority = this.#accounts.get(selected?.connection)?.sources?.get(selected?.source)?.priority ?? 0;
             if (selected !== undefined && selectedKey !== key) {
-              // Equal-priority accounts retain the existing owner, avoiding changes
-              // driven by update arrival order. Higher source priority may replace it.
-              if (
-                result.full !== true ||
-                selectedPriority > priority ||
-                (selectedPriority === priority && selected.connection !== raw.connection)
-              ) {
+              // Within an account, the device mapper owns API preference and fallback.
+              // Across accounts, retain the existing owner unless source priority improves.
+              if (result.full !== true || (selected.connection !== raw.connection && selectedPriority >= priority)) {
                 continue;
               }
             }
@@ -466,17 +458,16 @@ export default class NestAccfactory {
 
       for (let [serialNumber, result] of Object.entries(devices)) {
         let deviceData = result.data;
-        let isFull = result.full === true;
         let trackedDevice = this.#trackedDevices.get(serialNumber);
 
         // An incomplete fallback must not inherit the removed source's state or routing.
-        if (removed.has(trackedDevice?.nest_google_device_uuid) === true && isFull !== true) {
+        if (removed.has(trackedDevice?.nest_google_device_uuid) === true && result.full !== true) {
           continue;
         }
 
         if (trackedDevice === undefined) {
           // Only complete mappings with an explicit exclusion decision can establish identity.
-          if (isFull !== true || typeof deviceData.excluded !== 'boolean') {
+          if (result.full !== true || typeof deviceData.excluded !== 'boolean') {
             continue;
           }
 
@@ -528,8 +519,10 @@ export default class NestAccfactory {
           // because authentication can refresh while HomeKit registration is pending.
           if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(trackedDevice.type) === true) {
             let resource = this.#rawData[deviceData.nest_google_device_uuid];
-            let cameraAuth = this.#accounts.get(resource.connection)?.cameraAuth;
-            deviceData.apiAccess = { ...cameraAuth, resourceId: resource.resourceId };
+            deviceData.apiAccess = {
+              ...this.#accounts.get(resource.connection)?.cameraAuth,
+              resourceId: resource.resourceId,
+            };
           }
 
           let tempDevice = new deviceModule.class(this.cachedAccessories, this.api, deviceData);
@@ -585,8 +578,10 @@ export default class NestAccfactory {
         // delivering state and refresh camera credentials from the current session.
         trackedDevice.routes = result.routes;
         if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(trackedDevice.type) === true) {
-          let cameraAuth = this.#accounts.get(resourceData.connection)?.cameraAuth;
-          deviceData.apiAccess = { ...cameraAuth, resourceId: resourceData.resourceId };
+          deviceData.apiAccess = {
+            ...this.#accounts.get(resourceData.connection)?.cameraAuth,
+            resourceId: resourceData.resourceId,
+          };
         }
         await HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.UPDATE, deviceData);
       }

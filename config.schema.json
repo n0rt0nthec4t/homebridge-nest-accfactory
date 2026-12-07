@@ -141,6 +141,10 @@
             "type": "boolean",
             "default": true
           },
+          "logThermostatEvents": {
+            "type": "boolean",
+            "default": false
+          },
           "maxStreams": {
             "type": "integer",
             "default": 2,
@@ -220,8 +224,14 @@
               "type": "boolean",
               "description": "Expose the thermostat's humidity reading as a separate Apple Home sensor"
             },
+            "logThermostatEvents": {
+              "type": "boolean",
+              "default": false,
+              "description": "Write mode and target-temperature changes, including their source, to the Homebridge log"
+            },
             "logMotionEvents": {
-               "type": "boolean"
+              "type": "boolean",
+              "description": "Write detected motion events to the Homebridge log"
             },
             "motionCooldown": {
               "type": "string",
@@ -257,6 +267,11 @@
             "weather": {
               "type": "boolean",
               "description": "Show available weather readings for this home in Apple Home"
+            },
+            "logHomeAwayEvents": {
+              "type": "boolean",
+              "default": true,
+              "description": "Write changes between Home and Away to the Homebridge log"
             }
           }
         }
@@ -380,6 +395,10 @@
             {
               "key": "homes[].exclude",
               "title": "Exclude All Devices from Home"
+            },
+            {
+              "key": "homes[].logHomeAwayEvents",
+              "title": "Home/Away changes"
             }
           ]
         }
@@ -399,6 +418,22 @@
         {
           "key": "options.eveHistory",
           "title": "Device history"
+        },
+        {
+          "type": "fieldset",
+          "title": "Event logging",
+          "items": [
+            {
+              "key": "options.logMotionEvents",
+              "title": "Motion events",
+              "description": "Write detected motion events to the Homebridge log"
+            },
+            {
+              "key": "options.logThermostatEvents",
+              "title": "Thermostat changes",
+              "description": "Write mode and target-temperature changes, including their source, to the Homebridge log"
+            }
+          ]
         },
         {
           "type": "array",
@@ -459,11 +494,6 @@
           "key": "options.debug",
           "title": "Verbose logging",
           "description": "Include additional plugin diagnostics in the Homebridge log"
-        },
-        {
-          "key": "options.logMotionEvents",
-          "title": "Motion event logging",
-          "description": "Write detected motion events to the Homebridge log"
         },
         {
           "key": "options.ffmpegDebug",

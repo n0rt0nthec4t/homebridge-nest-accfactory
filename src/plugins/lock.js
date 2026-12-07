@@ -23,7 +23,7 @@ import { DATA_SOURCE, DEVICE_TYPE, PROTOBUF_RESOURCES, LOW_BATTERY_LEVEL } from 
 
 export default class NestLock extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.LOCK;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.06'; // Code version
 
   // Define lock bolt states
   static STATE = {
@@ -360,6 +360,7 @@ const LOCK_FIELD_MAP = {
   },
 
   // Naming / descriptive fields
+  model: { google: {}, googlehome: {}, defaultValue: 'x Yale Lock' },
   softwareVersion: {
     required: true,
     google: {
@@ -601,7 +602,6 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       if (mappedResult?.hasRequired === true) {
         let tempDevice = {
           type: DEVICE_TYPE.LOCK,
-          model: 'x Yale Lock',
           manufacturer: 'Nest',
           ...mappedResult.data,
         };

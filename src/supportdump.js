@@ -11,7 +11,7 @@
 // across full/delta dumps until platform shutdown. Ordinary logs and streaming
 // diagnostics remain outside this writer's redaction boundary.
 //
-// Code version 2026.12.03
+// Code version 2026.12.07
 // Mark Hulskamp
 'use strict';
 
@@ -157,6 +157,8 @@ const REDACTION = {
     // User-chosen names, room labels, and opaque service configuration.
     'name',
     'displayname',
+    'defaultnames',
+    'nicknames',
     'description',
     'title',
     'label',
@@ -168,6 +170,8 @@ const REDACTION = {
   ]),
   alias: new Set([
     // Device identity and upstream resource references.
+    'id',
+    'googleuuid',
     'serialnumber',
     'deviceserialnumber',
     'heatlinkserialnumber',
@@ -204,6 +208,7 @@ const REDACTION = {
     'geofenceid',
     'rtsfenceid',
     'whereid',
+    'roomid',
     'spokenwhereid',
   ]),
 };
@@ -316,6 +321,8 @@ function createSupportDump(log) {
             ['properties', 'traits'].includes(key) === true && typeof value.name === 'string' && Object.hasOwn(value, 'value') === true
               ? value.name
               : undefined;
+          // Provider type labels remain useful inside HomeGraph identity envelopes.
+          // Alias their identifier values without treating idType as a private ID.
           for (let field in value) {
             if (Object.hasOwn(value, field) === true) {
               if (RESOURCE_PREFIX.test(field) === true || isIP(field) !== 0) {
@@ -323,7 +330,7 @@ function createSupportDump(log) {
               }
               collect(
                 value[field],
-                rule === 'alias'
+                rule === 'alias' && field !== 'idType'
                   ? key
                   : property !== undefined && field === 'name'
                     ? 'schemaPropertyName'
@@ -421,7 +428,7 @@ function createSupportDump(log) {
             let alias = pattern === undefined ? field : field.replace(pattern, (match) => identifiers.get(match));
             result[alias] = redact(
               value[field],
-              rule === 'alias'
+              rule === 'alias' && field !== 'idType'
                 ? key
                 : property !== undefined && field === 'name'
                   ? 'schemaPropertyName'

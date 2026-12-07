@@ -1,22 +1,16 @@
 // HomeGraphAPI
 // Part of homebridge-nest-accfactory
 //
-// Handles HomeGraph discovery, trait reads and device commands for one account,
-// using an OAuth access token and a client-owned Foyer gRPC transport.
+// Discovers one account's homes/devices and maintains their accepted source cache.
+// Shares OAuth with AccountSession, owns its Foyer transport, and coordinates
+// push updates with reconciliation polling. Device commands, preferences, weather,
+// camera events and snapshot reads remain scoped to discovered account resources.
 //
-// connect()/refresh() discover resources and publish accepted field deltas;
-// get()/set() handle shared device queries and settings. getUserPreferences()
-// reads a caller-selected page within a discovered device's home.
+// onData accepts field deltas before the cache commits. Connection, token and
+// device ownership checks prevent retired work from updating a replacement.
+// GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Owns Foyer transport, source cache, snapshot requests and reconciliation polling.
-// GoogleHomePush owns receiver registration and retries; unavailable push uses polling.
-// AccountSession (or getAccessToken()) owns OAuth. Retired work cannot commit data.
-// onData({ source, changes, isCurrent }) must accept the cache update before it is
-// committed; resource kinds and optional home bindings describe the mapping view.
-// System handles accessory delivery separately. poll:false disables polling;
-// discoveryOnly:true also omits push registration and weather enrichment.
-//
-// Code version 2026.12.05
+// Code version 2026.12.07
 // Mark Hulskamp
 
 // Define node.js modules
@@ -42,6 +36,7 @@ import {
   GOOGLE_HOME_CLIENT_ENVIRONMENT,
   GOOGLE_HOME_FOYER_ENDPOINTS,
   GOOGLE_HOME_PREFERENCE_PAGE,
+  GOOGLE_HOME_PREFERENCE_ITEM,
   GOOGLE_HOME_REFERER,
   GOOGLE_HOME_USER_AGENT,
   GOOGLE_HOME_HEATLINK_MODEL,
@@ -60,20 +55,83 @@ const SNAPSHOT_TIMEOUT = 7000;
 const SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024;
 const CAMERA_HISTORY_LIMIT = 100;
 const CAMERA_EVENT_WINDOW = 15000;
-const HUMIDITY_SETTINGS = ['humidifier_state', 'dehumidifier_state', 'target_humidity_humidifier', 'target_humidity_dehumidifier'];
+const HUMIDITY_SETTINGS = ['humidifier_enabled', 'dehumidifier_enabled', 'target_humidity_humidifier', 'target_humidity_dehumidifier'];
+const PREFERENCE_ITEM_LIMIT = 4096;
+const PREFERENCE_SUBTITLE_LIMIT = 65536;
+const PUSH_REFRESH_DELAY = 250;
+const THERMOSTAT_STATUS_MODES = { 1: 'heat', 2: 'cool', 3: 'heatcool', 4: 'off', 5: 'eco' };
+// Retain the thermostat and hot-water fields consumed by device mappings.
+// Captions, opaque bytes and cloud Heat Link references are not accessory identity.
+const THERMOSTAT_STATUS_FIELDS = [
+  'deviceId',
+  'mode',
+  'availableModes',
+  'ambientTemperatureC',
+  'ambientHumidityPercent',
+  'heatSetpointC',
+  'coolSetpointC',
+  'temperatureScale',
+  'heating',
+  'cooling',
+  'ecoSetpoints',
+  'hotWater',
+];
+
+// EnergyService baselines and typed pushes describe the same thermostat state.
+// Validate both at one boundary and retain only fields consumed by device mappings.
+function readThermostatStatus(status, deviceId) {
+  if (
+    status?.constructor !== Object ||
+    status.deviceId !== deviceId ||
+    (status.mode !== undefined && Number.isInteger(status.mode) !== true) ||
+    (status.availableModes !== undefined &&
+      (Array.isArray(status.availableModes) !== true ||
+        status.availableModes.length > 32 ||
+        status.availableModes.some((mode) => Number.isInteger(mode) !== true)))
+  ) {
+    return;
+  }
+  return structuredClone(
+    Object.fromEntries(THERMOSTAT_STATUS_FIELDS.filter((key) => Object.hasOwn(status, key) === true).map((key) => [key, status[key]])),
+  );
+}
+
+// Technical-information HTML uses the same labels for a device and its paired
+// Heat Link. Parse only bounded, validated fields; callers choose the model format
+// appropriate to each block. Neither raw HTML nor app links leave this boundary.
+function readTechnicalInformation(subtitle) {
+  if (typeof subtitle !== 'string' || subtitle.length > PREFERENCE_SUBTITLE_LIMIT) {
+    return;
+  }
+  let serial = subtitle.match(/(?:^|<br\s*\/?>)\s*Serial (?:no\.?|number)\s*[:：]\s*([a-z0-9]{1,128})\s*(?=<br\s*\/?>|$)/i)?.[1];
+  if (serial === undefined) {
+    return;
+  }
+  // Google emits ASCII and full-width label separators.
+  return {
+    serialNumber: serial.toUpperCase(),
+    model: subtitle.match(/(?:^|<br\s*\/?>)\s*Model\s*[:：]\s*([a-z0-9][a-z0-9._-]*)\s*(?=<br\s*\/?>|$)/i)?.[1],
+    softwareVersion: subtitle.match(
+      /(?:^|<br\s*\/?>)\s*Software(?: version)?\s*[:：]\s*(\d{1,4}(?:[.-]\d{1,4}){0,7})\s*(?=<br\s*\/?>|$)/i,
+    )?.[1],
+    wireless: /(?:^|<br\s*\/?>)\s*Connection\s*[:：]\s*Wired and wireless\s*(?=<br\s*\/?>|$)/i.test(subtitle),
+  };
+}
 
 export default class HomeGraphAPI {
   resources = new Map(); // Device records keyed by the account's Foyer UUIDs.
   homes = new Map(); // Home records keyed by the account's structure UUIDs.
   #options = {}; // Account session, current-token callback, logging and source-change consumer.
   #connection = undefined; // Current transport, push receiver, cache commits and reconciliation timer.
+  #pushEnrollment = undefined; // Private same-account enrollment, cleared on logout and explicit shutdown.
 
   constructor(options = {}) {
     this.#options = { ...options };
+    this.#pushEnrollment = { uuid: options.uuid };
     options.session?.on('disconnect', (refreshing) => {
       // First login announces credential replacement before any transport exists.
       if (refreshing !== true || this.#connection?.transport !== undefined) {
-        this.#stop(true);
+        this.#stop(true, refreshing === true);
       }
     });
     // Resume only a client that was already started; authentication alone does not start discovery.
@@ -101,16 +159,25 @@ export default class HomeGraphAPI {
 
   // Retire callbacks before releasing transport resources. Session-driven stops retain
   // the intent to reconnect; an explicit disconnect clears it. Keep the last resource cache.
-  #stop(reconnect = false) {
+  #stop(reconnect = false, retainEnrollment = false) {
     let connection = this.#connection;
     this.#connection = reconnect === true && connection !== undefined ? {} : undefined;
     clearTimeout(connection?.timer);
+    for (let pending of connection?.pushRefreshes?.values() ?? []) {
+      clearTimeout(pending.timer);
+    }
+    connection?.pushRefreshes?.clear();
     connection?.push?.disconnect();
     for (let controller of connection?.snapshots ?? []) {
       controller.abort();
     }
     connection?.snapshots?.clear();
     connection?.transport?.release();
+    if (retainEnrollment !== true) {
+      // Logout and explicit shutdown retire credentials; an OAuth refresh keeps
+      // the same account's enrollment without keeping its old socket/callbacks.
+      this.#pushEnrollment = { uuid: this.#options.uuid };
+    }
   }
 
   // Read credentials at request time so token renewal does not require rebuilding the client.
@@ -231,7 +298,13 @@ export default class HomeGraphAPI {
       }
       let token = this.#token();
       let updates = new Map();
+      let statusUpdates = new Map();
+      let protectSettingsUpdates = new Map();
       connection.readUpdates = updates;
+      connection.statusUpdates = statusUpdates;
+      connection.protectSettingsUpdates = protectSettingsUpdates;
+      let refreshStatus = connection.statusRefresh === true;
+      connection.statusRefresh = false;
       let succeeded = false;
       try {
         // Foyer omits these Nest types unless requested explicitly, even for an authorised home.
@@ -253,6 +326,11 @@ export default class HomeGraphAPI {
         let homes = new Map();
         let resources = new Map();
         let addDevice = (device, structureId, roomId) => {
+          // Linked integrations and Cast entries are outside this plugin's device
+          // scope. Filter before identity checks, limits and subsequent trait reads.
+          if (device?.id?.thirdPartyId?.idType?.startsWith('nest') !== true) {
+            return;
+          }
           let id = device?.id?.googleUuid;
           if (typeof id !== 'string' || id === '') {
             throw new Error('Invalid HomeGraph device identity');
@@ -268,8 +346,6 @@ export default class HomeGraphAPI {
           if (resources.size >= MAX_DEVICES) {
             throw new Error('HomeGraph device limit exceeded');
           }
-          // Commands are limited to Nest-backed devices, not arbitrary third-party thermostats/locks.
-          let nest = device.id.thirdPartyId?.idType?.startsWith('nest') === true;
           let types = {
             THERMOSTAT: DEVICE_TYPE.THERMOSTAT,
             SENSOR: GOOGLE_HOME_HEATLINK_MODEL.test(device.hardware?.model ?? '') === true ? DEVICE_TYPE.HEATLINK : DEVICE_TYPE.TEMPSENSOR,
@@ -278,7 +354,7 @@ export default class HomeGraphAPI {
             CAMERA: DEVICE_TYPE.CAMERA,
             DOORBELL: DEVICE_TYPE.DOORBELL,
           };
-          let type = nest === true ? types[device.type?.replace('action.devices.types.', '')] : undefined;
+          let type = types[device.type?.replace('action.devices.types.', '')];
           resources.set(id, { id, structureId, roomId, device, metadata: { type }, source: DATA_SOURCE.HOMEGRAPH });
         };
         if (Array.isArray(graph.homes ?? []) !== true || Array.isArray(graph.unassignedDevices ?? []) !== true) {
@@ -369,9 +445,15 @@ export default class HomeGraphAPI {
           }
           homes.set(id, value.home);
         }
+        // Retire per-device read bookkeeping before carrying cached details forward.
         for (let id of connection.technicalRetry?.keys() ?? []) {
           if (resources.has(id) !== true) {
             connection.technicalRetry.delete(id);
+          }
+        }
+        for (let id of connection.protectSettingsReads?.keys() ?? []) {
+          if (resources.get(id)?.metadata.type !== DEVICE_TYPE.PROTECT) {
+            connection.protectSettingsReads.delete(id);
           }
         }
         for (let resource of resources.values()) {
@@ -403,12 +485,33 @@ export default class HomeGraphAPI {
             if (value.technicalInformation !== undefined) {
               resource.value.technicalInformation = value.technicalInformation;
             }
+            if (value.heatLinkInformation !== undefined && resource.metadata.type === DEVICE_TYPE.THERMOSTAT) {
+              resource.value.heatLinkInformation = value.heatLinkInformation;
+            }
+            // While push is unavailable the existing GetTraits reconciliation
+            // resumes ownership, rather than masking it with an old typed snapshot.
+            if (
+              value.thermostatStatus !== undefined &&
+              connection.pushReady !== false &&
+              resource.metadata.type === DEVICE_TYPE.THERMOSTAT
+            ) {
+              resource.value.thermostatStatus = value.thermostatStatus;
+            }
+            if (value.humiditySettings !== undefined && resource.metadata.type === DEVICE_TYPE.THERMOSTAT) {
+              resource.value.humiditySettings = value.humiditySettings;
+            }
             if (value.floodlightId !== undefined) {
               resource.value.floodlightId = value.floodlightId;
             }
+            if (resource.metadata.type === DEVICE_TYPE.PROTECT && value.protectSettings !== undefined) {
+              resource.value.protectSettings = value.protectSettings;
+            }
           }
         }
-        await this.#refreshDeviceInformation(connection, resources);
+        // Complete identity and initial device state before publishing discovery.
+        if ((await this.#refreshDeviceInformation(connection, resources, refreshStatus)) !== true) {
+          return;
+        }
         let accepted = await this.#commit(
           connection,
           () => {
@@ -428,6 +531,20 @@ export default class HomeGraphAPI {
                 resource.value.traits = resource.traits;
               }
             }
+            for (let [id, status] of statusUpdates) {
+              let resource = resources.get(id);
+              // A push for the old device/home must not attach to a replacement
+              // with the same routing UUID discovered by this read.
+              if (this.#isDeviceCurrent(id, resource) === true) {
+                resource.value.thermostatStatus = status;
+              }
+            }
+            for (let [id, settings] of protectSettingsUpdates) {
+              let resource = resources.get(id);
+              if (this.#isDeviceCurrent(id, resource) === true) {
+                resource.value.protectSettings = settings;
+              }
+            }
             return { homes, resources, graph };
           },
           () => isCurrent() === true && this.#token() === token,
@@ -441,6 +558,12 @@ export default class HomeGraphAPI {
       } finally {
         if (connection.readUpdates === updates) {
           connection.readUpdates = undefined;
+        }
+        if (connection.statusUpdates === statusUpdates) {
+          connection.statusUpdates = undefined;
+        }
+        if (connection.protectSettingsUpdates === protectSettingsUpdates) {
+          connection.protectSettingsUpdates = undefined;
         }
         // Schedule after completion so slow requests never accumulate polling work.
         this.#schedule(connection, succeeded);
@@ -482,6 +605,7 @@ export default class HomeGraphAPI {
   // Share one commit boundary between full reads and partial pushes. Network
   // requests stay outside this queue so MCS can continue delivering during a poll.
   async #commit(connection, update, isCurrent) {
+    // Reject a failed batch to its caller, but let later batches use the queue.
     let pending = (connection.committing ?? Promise.resolve())
       .catch(() => {})
       .then(async () => {
@@ -571,12 +695,18 @@ export default class HomeGraphAPI {
         this.resources = next.resources;
         if (next.id === undefined) {
           connection.discoveryNotified = true;
+          for (let [id, pending] of connection.pushRefreshes ?? []) {
+            if (pending.resource !== undefined && this.#isDeviceCurrent(id, pending.resource) !== true) {
+              clearTimeout(pending.timer);
+              connection.pushRefreshes.delete(id);
+            }
+          }
         }
         // Snapshot requests wait for accepted image updates from either push or polling.
         for (let [waiter, id] of connection.snapshotWaiters ?? []) {
           waiter(this.resources.get(id)?.traits);
         }
-        // Discovery retires cached reads for removed, moved or replaced cameras.
+        // Discovery retires pending reads for removed, moved or replaced cameras.
         for (let [id, read] of next.id === undefined ? (connection.cameraEvents ?? []) : []) {
           let resource = this.resources.get(id);
           if (
@@ -584,6 +714,7 @@ export default class HomeGraphAPI {
             resource?.structureId !== read.home ||
             isDeepStrictEqual(resource?.value.googleHome?.id, read.identity) !== true
           ) {
+            read.retired = true;
             connection.cameraEvents.delete(id);
           }
         }
@@ -591,6 +722,12 @@ export default class HomeGraphAPI {
         if (next.categories !== undefined && connection.readUpdates !== undefined) {
           let { id, categories } = next;
           connection.readUpdates.set(id, this.#mergeTraits(connection.readUpdates.get(id) ?? [], categories));
+        }
+        if (next.thermostatStatus !== undefined && connection.statusUpdates !== undefined) {
+          connection.statusUpdates.set(next.id, next.thermostatStatus);
+        }
+        if (next.protectSettings !== undefined && connection.protectSettingsUpdates !== undefined) {
+          connection.protectSettingsUpdates.set(next.id, next.protectSettings);
         }
         return true;
       });
@@ -602,6 +739,54 @@ export default class HomeGraphAPI {
         connection.committing = undefined;
       }
     }
+  }
+
+  // Share burst timing and single-flight ownership for account reconciliation
+  // and per-device preference reads. State payloads keep their ordered delivery.
+  #queuePushRefresh(connection, { resource, isCurrent, read }) {
+    if (isCurrent() !== true) {
+      return;
+    }
+    // A connection object cannot collide with a string device ID in this map.
+    let key = resource?.id ?? connection;
+    let pending = (connection.pushRefreshes ??= new Map());
+    let previous = pending.get(key);
+    if (previous?.reading === true && previous.current() === true) {
+      previous.again = true;
+      return;
+    }
+    clearTimeout(previous?.timer);
+    let slot = { resource, reading: false, again: false, timer: undefined, current: undefined };
+    let current = () => pending.get(key) === slot && isCurrent() === true;
+    slot.current = current;
+    pending.set(key, slot);
+    // Reset queued timers on each message; during a read, retain just one
+    // follow-up request. Every completion can retire only its own slot.
+    let run = async () => {
+      if (current() !== true) {
+        if (pending.get(key) === slot) {
+          pending.delete(key);
+        }
+        return;
+      }
+      slot.reading = true;
+      slot.again = false;
+      try {
+        await read(current);
+      } catch {
+        if (current() === true) {
+          this.#options.log?.debug?.('HomeGraph push reconciliation failed; previous state retained');
+        }
+      } finally {
+        slot.reading = false;
+        if (slot.again === true && current() === true) {
+          slot.timer = setTimeout(run, PUSH_REFRESH_DELAY);
+        } else if (pending.get(key) === slot) {
+          pending.delete(key);
+        }
+      }
+    };
+    slot.timer = setTimeout(run, PUSH_REFRESH_DELAY);
   }
 
   // Start for HomeGraph-enabled accounts or an owner-supplied receiver. Reconfigure
@@ -618,13 +803,24 @@ export default class HomeGraphAPI {
       return;
     }
     let ids = new Set(this.resources.keys());
+    let deviceOwners = new Map(
+      [...this.resources]
+        .filter(([, resource]) => [DEVICE_TYPE.THERMOSTAT, DEVICE_TYPE.PROTECT].includes(resource.metadata.type) === true)
+        .map(([id, resource]) => [id, structuredClone({ home: resource.structureId, device: resource.device.id })]),
+    );
     let token = this.#token();
-    if (connection.push !== undefined && connection.pushToken === token && isDeepStrictEqual(connection.pushIds, ids) === true) {
+    if (
+      connection.push !== undefined &&
+      connection.pushToken === token &&
+      isDeepStrictEqual(connection.pushIds, ids) === true &&
+      isDeepStrictEqual(connection.pushDeviceOwners, deviceOwners) === true
+    ) {
       return;
     }
     connection.push?.disconnect();
     connection.pushReady = undefined;
     connection.pushIds = ids;
+    connection.pushDeviceOwners = deviceOwners;
     connection.pushToken = token;
     if (ids.size === 0) {
       connection.push = undefined;
@@ -638,49 +834,126 @@ export default class HomeGraphAPI {
       transport: connection.transport,
       account: this.#options.session?.account,
       register: this.#options.registerPush,
+      enrollmentState: this.#pushEnrollment,
       onStatus: (ready) => {
-        if (isCurrent() === true) {
-          if (ready !== connection.pushReady) {
-            this.#options.log?.debug?.(
-              ready === true ? 'HomeGraph push active; polling reduced to reconciliation' : 'HomeGraph push unavailable; polling retained',
-            );
-          }
-          connection.pushReady = ready;
-          // Push availability changes normal polling cadence, not a failed
-          // discovery's retry deadline or accumulated backoff.
-          if (connection.retryDelay === undefined) {
-            this.#schedule(connection);
-          }
+        if (isCurrent() !== true) {
+          return;
+        }
+        if (ready !== connection.pushReady) {
+          this.#options.log?.debug?.(
+            ready === true ? 'HomeGraph push active; polling reduced to reconciliation' : 'HomeGraph push unavailable; polling retained',
+          );
+        }
+        connection.pushReady = ready;
+        // Push availability changes polling cadence, not discovery retry backoff.
+        if (connection.retryDelay === undefined) {
+          this.#schedule(connection);
         }
       },
-      onRefresh: (pushCurrent) => {
-        if (isCurrent() === true && pushCurrent() === true) {
-          this.refresh().catch(() => this.#options.log?.debug?.('HomeGraph push reconciliation failed; previous state retained'));
-        }
-      },
-      onData: (state, pushCurrent) =>
-        this.#commit(
+      onRefresh: (pushCurrent) =>
+        this.#queuePushRefresh(connection, {
+          isCurrent: () => isCurrent() === true && pushCurrent() === true,
+          read: async (current) => {
+            // An invalidation arriving during discovery needs a fresh read after
+            // that older snapshot, rather than merely joining its pending promise.
+            if (connection.pending !== undefined) {
+              await connection.pending;
+            }
+            if (current() === true) {
+              connection.statusRefresh = true;
+              await this.refresh();
+            }
+          },
+        }),
+      onData: async (state, pushCurrent) => {
+        let accepted = await this.#commit(
           connection,
           () => {
-            let id = state.uuid?.value;
+            let id = state.thermostatStatus?.deviceId ?? state.uuid?.value;
             let resource = this.resources.get(id);
             // Removed or unassigned foreign IDs never create resources through push.
             if (resource === undefined) {
               return { homes: this.homes, resources: this.resources, graph: connection.graph };
             }
+            if (state.thermostatStatus !== undefined) {
+              // Typed status replaces the thermostat snapshot, but only for the
+              // device/home identity captured by this push subscription.
+              if (
+                resource.metadata.type !== DEVICE_TYPE.THERMOSTAT ||
+                isDeepStrictEqual(deviceOwners.get(id), { home: resource.structureId, device: resource.device.id }) !== true
+              ) {
+                throw new Error('Invalid thermostat push');
+              }
+              let snapshot = readThermostatStatus(state.thermostatStatus, id);
+              if (snapshot === undefined) {
+                throw new Error('Invalid thermostat push');
+              }
+              let resources = new Map(this.resources);
+              resources.set(id, { ...resource, value: { ...resource.value, thermostatStatus: snapshot } });
+              return { homes: this.homes, resources, graph: connection.graph, id, thermostatStatus: snapshot };
+            }
+            // Trait pushes are partial. Merge them into the cached categories,
+            // then record accepted values so an older poll cannot overwrite them.
             let categories = this.#mergeTraits([], state.category);
             let traits = this.#mergeTraits(resource.traits, categories);
             let value = { ...resource.value, traits };
             let resources = new Map(this.resources);
             resources.set(id, { ...resource, traits, value });
-            let accepted = categories.map((category) => {
+            let acceptedCategories = categories.map((category) => {
               let values = new Map(traits.find((item) => item.name === category.name).traits.map((trait) => [trait.name, trait]));
               return { ...category, traits: category.traits.map((trait) => values.get(trait.name)) };
             });
-            return { homes: this.homes, resources, graph: connection.graph, id, categories: accepted };
+            return { homes: this.homes, resources, graph: connection.graph, id, categories: acceptedCategories };
           },
           () => isCurrent() === true && pushCurrent() === true,
-        ),
+        );
+        // Only an accepted Protect modes update can invalidate its preferences.
+        let id = state.uuid?.value;
+        let resource = this.resources.get(id);
+        if (
+          accepted !== true ||
+          isCurrent() !== true ||
+          pushCurrent() !== true ||
+          resource?.metadata.type !== DEVICE_TYPE.PROTECT ||
+          typeof resource.structureId !== 'string' ||
+          isDeepStrictEqual(deviceOwners.get(id), { home: resource.structureId, device: resource.device.id }) !== true ||
+          state.category?.some((category) => category.name === 'modes') !== true
+        ) {
+          return accepted;
+        }
+        this.#queuePushRefresh(connection, {
+          resource,
+          isCurrent: () => isCurrent() === true && pushCurrent() === true && this.#isDeviceCurrent(id, resource) === true,
+          read: async (current) => {
+            let response = await this.#request(
+              connection,
+              'UsersService',
+              'GetUserPreferences',
+              {
+                structureId: resource.structureId,
+                uuid: { value: id },
+                pageCode: [GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS],
+                field5Proto: '',
+              },
+              current,
+            );
+            if (response !== undefined && current() === true) {
+              let settings = this.#readDeviceInformation(response, id).protectSettings ?? {};
+              await this.#commit(
+                connection,
+                () => {
+                  let currentResource = this.resources.get(id);
+                  let resources = new Map(this.resources);
+                  resources.set(id, { ...currentResource, value: { ...currentResource.value, protectSettings: settings } });
+                  return { homes: this.homes, resources, graph: connection.graph, id, protectSettings: settings };
+                },
+                current,
+              );
+            }
+          },
+        });
+        return accepted;
+      },
     });
     connection.push = push;
     try {
@@ -795,10 +1068,9 @@ export default class HomeGraphAPI {
     }
   }
 
+  // Build one protocol request from a shared setting. set() owns execution/errors;
+  // the returned target guard also protects commands routed through related devices.
   async #buildSetting(resourceId, key, value, values, resource, appliedMode, isCurrent) {
-    // Build one request, reading current settings when the protocol requires a complete state.
-    // set() owns execution, accepted mode and errors.
-    // Related-device settings retain their ownership checks for the pending write.
     let request = undefined;
     let thermostatTraits = undefined;
     let targetId = resourceId;
@@ -813,14 +1085,39 @@ export default class HomeGraphAPI {
         Object.fromEntries((category.traits ?? []).map((trait) => [trait.name, trait.value])),
       ]),
     );
-    let temperature = traits.temperatureSetting;
+    // Use the same canonical view sent to device mappers, including newer typed
+    // thermostat pushes. Command validation must not consult a stale trait mode.
+    let state = this.#notificationValue({ ...resource.value, traits: resource.traits });
+    let temperature = Object.fromEntries(
+      Object.entries(state)
+        .filter(([key]) => key.startsWith('temperatureSetting.') === true)
+        .map(([key, value]) => [key.slice('temperatureSetting.'.length), value]),
+    );
     let attributes = resource?.traits?.find((category) => category.name === 'temperatureSetting')?.attributes?.properties;
-    let modes = attributes
-      ?.find((property) => property.name === 'availableThermostatModes')
-      ?.value?.array?.values?.map((mode) => mode.text);
+    let modes = state['attributes.temperatureSetting.availableThermostatModes']?.array?.values?.map((mode) => mode.text);
     let mode = appliedMode ?? temperature?.mode?.text;
 
+    // Cases select protocol requests; set() executes them and reports partial failures.
+    // Protect preferences and camera/lock controls each retain their own routing rules.
     switch (key) {
+      case 'ntp_green_led_enable': {
+        if (resource?.metadata.type !== DEVICE_TYPE.PROTECT || typeof resource.structureId !== 'string' || typeof value !== 'boolean') {
+          break;
+        }
+        if ([1, 2].includes(resource.value.protectSettings?.nightlyPromise) !== true) {
+          break;
+        }
+        service = 'UsersService';
+        method = 'SetUserPreferences';
+        // Nightly Promise is a standalone selection on the Protect settings page.
+        request = {
+          structureId: resource.structureId,
+          pageCode: GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS,
+          deviceId: { uuid: resourceId },
+          updates: [{ itemRef: { id: GOOGLE_HOME_PREFERENCE_ITEM.PROTECT_NIGHTLY_PROMISE }, selected: { state: value === true ? 1 : 2 } }],
+        };
+        break;
+      }
       case 'streaming_enabled': {
         if (
           [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL].includes(resource?.metadata?.type) !== true ||
@@ -900,6 +1197,7 @@ export default class HomeGraphAPI {
         };
         break;
       }
+      // Sensor selection and thermostat controls use the thermostat as command target.
       case 'active_sensor': {
         let sensor = resource;
         let parent = undefined;
@@ -1021,14 +1319,11 @@ export default class HomeGraphAPI {
         // Range writes send only requested properties, so a later write cannot resend
         // a stale companion threshold. Observed companions are used only for validation.
         if (mode === 'heatcool') {
-          if (
-            key === 'target_temperature' ||
-            (key === 'target_temperature_high' && Object.hasOwn(values, 'target_temperature_low') === true)
-          ) {
-            if (key === 'target_temperature_high') {
-              return { skip: true };
-            }
+          if (key === 'target_temperature') {
             break;
+          }
+          if (key === 'target_temperature_high' && Object.hasOwn(values, 'target_temperature_low') === true) {
+            return { skip: true }; // The low-setting case sends the paired range once.
           }
           let hasLow = Object.hasOwn(values, 'target_temperature_low');
           let hasHigh = Object.hasOwn(values, 'target_temperature_high');
@@ -1046,7 +1341,7 @@ export default class HomeGraphAPI {
           ) {
             break;
           }
-          // APK mapping uses unsuffixed write names; the observed Celsius names have a C suffix.
+          // Write properties use unsuffixed names; Celsius read properties have a C suffix.
           thermostatTraits = [
             ...(hasLow === true ? [{ name: 'thermostatTemperatureSetpointLow', value: { number: low } }] : []),
             ...(hasHigh === true ? [{ name: 'thermostatTemperatureSetpointHigh', value: { number: high } }] : []),
@@ -1079,69 +1374,40 @@ export default class HomeGraphAPI {
         request = { deviceId: resourceId, duration: { seconds: value.state === true ? duration : 0 } };
         break;
       }
-      case 'humidifier_state':
-      case 'dehumidifier_state':
+      case 'humidifier_enabled':
+      case 'dehumidifier_enabled':
       case 'target_humidity_humidifier':
       case 'target_humidity_dehumidifier': {
-        // State and target share one complete-state request; companions are consumed together.
+        // Enable and target share one complete request; companions are consumed together.
         if (HUMIDITY_SETTINGS.find((name) => Object.hasOwn(values, name) === true) !== key) {
           return { skip: true };
         }
-        let type = key.startsWith('target_') === true ? key.slice('target_humidity_'.length) : key.slice(0, -6);
-        let stateKey = type + '_state';
+        let type = key.startsWith('target_') === true ? key.slice('target_humidity_'.length) : key.slice(0, -8);
+        let enabledKey = type + '_enabled';
         let targetKey = 'target_humidity_' + type;
-        let state = values[stateKey];
+        let controlEnabled = values[enabledKey];
         let target = values[targetKey];
         if (
           resource?.metadata?.type !== DEVICE_TYPE.THERMOSTAT ||
-          HUMIDITY_SETTINGS.some((name) => Object.hasOwn(values, name) === true && [stateKey, targetKey].includes(name) !== true) ===
+          HUMIDITY_SETTINGS.some((name) => Object.hasOwn(values, name) === true && [enabledKey, targetKey].includes(name) !== true) ===
             true ||
-          (state !== undefined && typeof state !== 'boolean') ||
+          (controlEnabled !== undefined && typeof controlEnabled !== 'boolean') ||
           (target === undefined
-            ? typeof state !== 'boolean'
+            ? typeof controlEnabled !== 'boolean'
             : typeof target !== 'number' || Number.isFinite(target) !== true || target < 0 || target > 100)
         ) {
           throw new Error('Invalid or unsupported thermostat humidity setting');
         }
-        let preferences = await this.getUserPreferences(
-          resource.structureId,
-          resourceId,
-          GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_FEATURE_SETTINGS,
-        );
-        let items = [preferences?.item];
-        let link = undefined;
-        for (let index = 0; index < items.length; index++) {
-          let item = items[index];
-          if (item === undefined) {
-            continue;
-          }
-          if (item.itemRef?.id === 441) {
-            if (link !== undefined || (item.itemRef.associatedId !== undefined && item.itemRef.associatedId.value !== resourceId)) {
-              throw new Error('Ambiguous thermostat humidity settings');
-            }
-            link = item.appLink;
-          }
-          if (items.length + (item.subitems?.length ?? 0) > 4096) {
-            throw new Error('Thermostat humidity preferences exceed the item limit');
-          }
-          items.push(...(item.subitems ?? []));
-        }
-        if (targetCurrent() !== true || typeof link !== 'string' || link.length > 8192) {
+        let preferences = await this.getUserPreferences(resource.structureId, resourceId, GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_SETTINGS);
+        if (targetCurrent() !== true) {
           throw new Error('Thermostat humidity settings are unavailable');
         }
-        let parameters = undefined;
-        try {
-          parameters = new URL(link).searchParams;
-        } catch {
-          throw new Error('Invalid thermostat humidity settings link');
-        }
-        let enabled = parameters.get('enabled');
-        state ??= enabled === 'true';
-        target ??= Number(parameters.get('humidity_level'));
-        // Apply the humidity limits for the configured control type.
+        let settings = this.#readDeviceInformation(preferences, resourceId).humiditySettings;
+        controlEnabled ??= settings?.enabled;
+        target ??= settings?.target;
         if (
-          parameters.get('type') !== type ||
-          ['true', 'false'].includes(enabled) !== true ||
+          settings?.type !== type ||
+          typeof controlEnabled !== 'boolean' ||
           Number.isFinite(target) !== true ||
           target < (type === 'humidifier' ? 10 : 30) ||
           target > (type === 'humidifier' ? 60 : 80)
@@ -1150,7 +1416,7 @@ export default class HomeGraphAPI {
         }
         request = {
           hgsDeviceId: resourceId,
-          humidityControlEnabled: state,
+          humidityControlEnabled: controlEnabled,
           humidityControlValue: target,
           humidityType: type === 'humidifier' ? 'HUMIDITY_TYPE_HUMIDIFIER' : 'HUMIDITY_TYPE_DEHUMIDIFIER',
         };
@@ -1187,12 +1453,12 @@ export default class HomeGraphAPI {
         break;
     }
     if (thermostatTraits !== undefined) {
-      // Mode and temperature properties share the APK's UpdateTraits routing.
+      // Mode and temperature properties share the thermostat's UpdateTraits routing.
       let source = resource?.device?.id?.thirdPartyId?.idType;
       if (typeof source === 'string' && source.trim() !== '') {
         // Generic write properties use the thermostat's unit, unlike the C-suffixed
         // read properties. Convert HomeKit Celsius without changing the device's unit.
-        let fahrenheit = attributes?.find((property) => property.name === 'temperatureUnit')?.value?.text === 'F';
+        let fahrenheit = state['attributes.temperatureSetting.temperatureUnit']?.text === 'F';
         let changes = thermostatTraits.map((trait) =>
           fahrenheit === true && typeof trait.value.number === 'number'
             ? { ...trait, value: { number: adjustTemperature(trait.value.number, 'C', 'F', false) } }
@@ -1512,6 +1778,7 @@ export default class HomeGraphAPI {
         redirect: 'error',
         retry: 1,
         timeout: SNAPSHOT_TIMEOUT,
+        maxResponseBytes: SNAPSHOT_MAX_BYTES,
         signal,
       });
       if (Number(response.headers.get('content-length')) > SNAPSHOT_MAX_BYTES) {
@@ -1519,17 +1786,8 @@ export default class HomeGraphAPI {
         throw new Error('Snapshot exceeds image size limit');
       }
 
-      // Bound the streamed body even when Content-Length is missing or inaccurate.
-      let chunks = [];
-      let size = 0;
-      for await (let chunk of response.body) {
-        size += chunk.length;
-        if (size > SNAPSHOT_MAX_BYTES) {
-          throw new Error('Snapshot exceeds image size limit');
-        }
-        chunks.push(chunk);
-      }
-      let buffer = Buffer.concat(chunks, size);
+      // fetchWrapper bounds actual streamed bytes, including replies without Content-Length.
+      let buffer = Buffer.from(await response.arrayBuffer());
       // HomeKit expects JPEG snapshots; reject empty bodies and HTML/error responses.
       return isCurrent() === true && buffer.length >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255 ? buffer : undefined;
     } catch {
@@ -1558,8 +1816,8 @@ export default class HomeGraphAPI {
     return cached.token;
   }
 
-  // One camera-scoped timeline read supplies detection tracks directly. Coalesce
-  // overlapping polls and bound each attempt like protobuf camera history reads.
+  // Share in-flight timeline reads only, matching protobuf camera history reads.
+  // Each later poll fetches fresh history after the previous request settles.
   async #getCameraEvents(id) {
     let connection = this.#connection;
     let resource = this.resources.get(id);
@@ -1574,14 +1832,11 @@ export default class HomeGraphAPI {
     let caches = (connection.cameraEvents ??= new Map());
     let read = caches.get(id);
     let now = Date.now();
-    if (
-      read === undefined ||
-      read.token !== token ||
-      read.home !== home ||
-      isDeepStrictEqual(read.identity, identity) !== true ||
-      (read.done === true && now - read.at >= POLL_INTERVAL)
-    ) {
-      read = { token, home, identity, at: now };
+    if (read === undefined || read.token !== token || read.home !== home || isDeepStrictEqual(read.identity, identity) !== true) {
+      if (read !== undefined) {
+        read.retired = true;
+      }
+      read = { token, home, identity, retired: false };
       let pending = read;
       caches.set(id, pending);
       pending.promise = this.#request(
@@ -1599,17 +1854,13 @@ export default class HomeGraphAPI {
         },
         () => isCurrent() === true && caches.get(id) === pending,
         { timeout: 4000, retry: 1 },
-      )
-        .catch((error) => {
-          // A failed read must not prevent the next scheduled poll from retrying.
-          if (caches.get(id) === pending) {
-            caches.delete(id);
-          }
-          throw error;
-        })
-        .finally(() => {
-          pending.done = true;
-        });
+      ).finally(() => {
+        // Success and failure both release this slot. Old completions must not
+        // clear a replacement read, and retirement remains visible to waiters.
+        if (caches.get(id) === pending) {
+          caches.delete(id);
+        }
+      });
     }
     let response = undefined;
     try {
@@ -1621,7 +1872,7 @@ export default class HomeGraphAPI {
       }
       throw error;
     }
-    if (response === undefined || isCurrent() !== true || caches.get(id) !== read) {
+    if (response === undefined || isCurrent() !== true || read.retired === true) {
       return [];
     }
     let events = new Map();
@@ -1738,8 +1989,9 @@ export default class HomeGraphAPI {
 
   // Publish each named Foyer trait as an ordinary top-level bucket, just as Observe
   // publishes trait labels. System's existing shallow merge then preserves siblings.
-  // Structured trait values and lists remain atomic; only the transport envelope is flattened.
-  // The API's own resource cache retains the original category/trait representation.
+  // The API cache retains source-native snapshots. Normalise the verified overlap
+  // between typed thermostat status and traits here, so HomeKit and commands use
+  // the same state without teaching System about either transport representation.
   #notificationValue(value) {
     let { traits, ...result } = value;
     for (let category of traits ?? []) {
@@ -1756,17 +2008,60 @@ export default class HomeGraphAPI {
         result['attributes.' + category.name + '.' + property.name] = property.value;
       }
     }
+    let status = value.thermostatStatus;
+    if (status !== undefined) {
+      let mode = THERMOSTAT_STATUS_MODES[status.mode];
+      result['temperatureSetting.mode'] = mode === undefined ? undefined : { text: mode };
+      // These are status snapshots, not sparse trait deltas. Clear omitted targets
+      // (notably when Off) instead of reviving old setpoints from GetTraits.
+      // Eco uses its own stored range; -9999 is the observed disabled sentinel.
+      let setpoints = mode === 'eco' ? status.ecoSetpoints : status;
+      for (let [field, property] of [
+        ['heatSetpointC', 'thermostatTemperatureSetpointLowC'],
+        ['coolSetpointC', 'thermostatTemperatureSetpointHighC'],
+        ['ambientTemperatureC', 'ambientAirTemperatureC'],
+      ]) {
+        let wrapper = field === 'ambientTemperatureC' ? status[field] : setpoints?.[field];
+        let number = wrapper !== null && typeof wrapper === 'object' ? (wrapper.value ?? 0) : undefined;
+        result['temperatureSetting.' + property] =
+          typeof number === 'number' && Number.isFinite(number) === true && number !== -9999 ? { number } : undefined;
+      }
+      result['temperatureSetting.thermostatTemperatureSetpointC'] =
+        mode === 'heat'
+          ? result['temperatureSetting.thermostatTemperatureSetpointLowC']
+          : mode === 'cool'
+            ? result['temperatureSetting.thermostatTemperatureSetpointHighC']
+            : undefined;
+      let humidity =
+        status.ambientHumidityPercent !== null && typeof status.ambientHumidityPercent === 'object'
+          ? (status.ambientHumidityPercent.value ?? 0)
+          : undefined;
+      // Typed humidity is a percentage; GetTraits and the existing field map use
+      // a fraction. An absent wrapper stays unknown, while an empty wrapper is 0.
+      result['temperatureSetting.ambientAirHumidity'] =
+        typeof humidity === 'number' && humidity >= 0 && humidity <= 100 ? { number: humidity / 100 } : undefined;
+      result['temperatureSetting.activeThermostatMode'] =
+        mode === undefined ? undefined : { text: status.heating === true ? 'heat' : status.cooling === true ? 'cool' : 'none' };
+      if ([1, 2].includes(status.temperatureScale) === true) {
+        result['attributes.temperatureSetting.temperatureUnit'] = { text: status.temperatureScale === 2 ? 'F' : 'C' };
+      }
+      let modes = status.availableModes?.map((code) => THERMOSTAT_STATUS_MODES[code]).filter((name) => name !== undefined);
+      if (modes?.length > 0) {
+        result['attributes.temperatureSetting.availableThermostatModes'] = { array: { values: modes.map((text) => ({ text })) } };
+      }
+    }
     return result;
   }
 
-  // Fetch missing identity before publishing discovery. Refresh already coalesces
-  // reads; failures retain per-device backoff without rejecting other devices.
-  async #refreshDeviceInformation(connection, resources) {
+  // Gather identity and initial preference/status baselines before discovery commits.
+  // Identity failures retain per-device backoff; optional state failures keep the
+  // previous value. Push refreshes own subsequent settings/status reads.
+  async #refreshDeviceInformation(connection, resources, refreshStatus) {
     let token = this.#token();
     let isCurrent = () => this.#connection === connection && this.#token() === token;
     for (let resource of resources.values()) {
       if (isCurrent() !== true) {
-        return;
+        return false;
       }
       let model = resource.device.hardware?.model;
       if (
@@ -1790,7 +2085,7 @@ export default class HomeGraphAPI {
             structureId: resource.structureId,
             pageCode: [
               resource.metadata.type === DEVICE_TYPE.THERMOSTAT
-                ? GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_DEVICE_INFORMATION
+                ? GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_SETTINGS
                 : resource.metadata.type === DEVICE_TYPE.LOCK
                   ? GOOGLE_HOME_PREFERENCE_PAGE.LOCK_DEVICE_INFORMATION
                   : GOOGLE_HOME_PREFERENCE_PAGE.DEVICE_INFORMATION,
@@ -1807,7 +2102,7 @@ export default class HomeGraphAPI {
         if (returnedId !== undefined && returnedId !== resource.id) {
           throw new Error('Unexpected technical-information device');
         }
-        let details = this.#readDeviceInformation(response);
+        let details = this.#readDeviceInformation(response, resource.metadata.type === DEVICE_TYPE.THERMOSTAT ? resource.id : undefined);
         if (resource.metadata.type !== DEVICE_TYPE.CAMERA) {
           delete details.floodlightId;
         }
@@ -1825,45 +2120,201 @@ export default class HomeGraphAPI {
         (connection.technicalRetry ??= new Map()).set(resource.id, Date.now() + 60000);
       }
     }
-  }
-
-  // Preference item 238 (1360 on other settings pages) contains the captured HTML
-  // Technical Information block. Decode physical identity, a technical model code and
-  // the floodlight association only; never publish settings pages or app links.
-  #readDeviceInformation(response) {
-    let details = {};
-    let pending = [response?.item];
-    let visited = 0;
-    while (pending.length > 0 && ++visited <= 4096) {
-      let item = pending.pop();
-      if (item === undefined) {
+    // Read Nightly Promise initially; subsequent modes pushes trigger a
+    // coalesced read for that Protect. Ordinary reconciliation does not poll it.
+    for (let resource of resources.values()) {
+      let previousRead = connection.protectSettingsReads?.get(resource.id);
+      if (
+        this.#options.discoveryOnly === true ||
+        resource.metadata.type !== DEVICE_TYPE.PROTECT ||
+        typeof resource.structureId !== 'string' ||
+        (previousRead?.home === resource.structureId && isDeepStrictEqual(previousRead.identity, resource.device.id) === true)
+      ) {
         continue;
       }
-      // The associated ID belongs to the floodlight settings entry, not the camera's
-      // technical-information item. Retain it independently of physical identity.
-      if (item.itemRef?.id === 1118 && typeof item.itemRef.associatedId?.value === 'string' && item.itemRef.associatedId.value !== '') {
-        details.floodlightId = item.itemRef.associatedId.value;
-      }
-      if (
-        details.technicalInformation === undefined &&
-        [238, 1360].includes(item.itemRef?.id) === true &&
-        typeof item.subtitle === 'string' &&
-        item.subtitle.length <= 65536
-      ) {
-        // Google emits ASCII and full-width label separators; identity values retain the same validation.
-        let serial = item.subtitle.match(/(?:^|<br\s*\/?>)\s*Serial (?:no\.?|number)\s*[:：]\s*([a-z0-9]{1,128})\s*(?=<br\s*\/?>|$)/i)?.[1];
-        if (serial !== undefined) {
-          // Model codes distinguish variants that share a generic hardware display name.
-          let model = item.subtitle.match(/(?:^|<br\s*\/?>)\s*Model\s*[:：]\s*(NEST_[A-Z0-9_]+\.\d{1,4})\s*(?=<br\s*\/?>|$)/)?.[1];
-          details.technicalInformation = { serialNumber: serial.toUpperCase(), ...(model !== undefined ? { model } : {}) };
+      let settingsRead = { home: resource.structureId, identity: structuredClone(resource.device.id) };
+      (connection.protectSettingsReads ??= new Map()).set(resource.id, settingsRead);
+      try {
+        let response = await this.#request(connection, 'UsersService', 'GetUserPreferences', {
+          structureId: resource.structureId,
+          uuid: { value: resource.id },
+          pageCode: [GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS],
+          field5Proto: '',
+        });
+        if (response === undefined || isCurrent() !== true) {
+          return false;
         }
+        let settings = this.#readDeviceInformation(response, resource.id).protectSettings;
+        // Preserve only the verified selection. Missing/unknown values remain
+        // unknown; they must not manufacture an Off value or retain an old On.
+        resource.value.protectSettings = settings ?? {};
+      } catch {
+        this.#options.log?.debug?.('HomeGraph Protect settings unavailable; existing state retained');
       }
-      for (let child of item.subitems ?? []) {
-        if (pending.length >= 4096) {
+    }
+    // One baseline per identified thermostat and a fresh read after push
+    // reconnects. Ordinary polling/discovery-only reads add no status loop.
+    for (let resource of resources.values()) {
+      if (
+        this.#options.discoveryOnly === true ||
+        resource.metadata.type !== DEVICE_TYPE.THERMOSTAT ||
+        resource.value.technicalInformation === undefined ||
+        (refreshStatus !== true &&
+          this.#isDeviceCurrent(resource.id, resource) === true &&
+          this.resources.get(resource.id).value.technicalInformation !== undefined)
+      ) {
+        continue;
+      }
+      try {
+        let response = await this.#request(connection, 'EnergyService', 'GetThermostatStatus', { deviceId: resource.id });
+        if (response === undefined) {
+          return false;
+        }
+        let status = readThermostatStatus(response.thermostatStatus, resource.id);
+        if (status === undefined) {
+          throw new Error('Unexpected thermostat status');
+        }
+        resource.value.thermostatStatus = status;
+      } catch {
+        this.#options.log?.debug?.('HomeGraph thermostat status unavailable; existing state retained');
+      }
+    }
+    return isCurrent();
+  }
+
+  // Read bounded preference trees without retaining links or unrelated content.
+  // An EU thermostat's technical item anchors the following Heat Link block;
+  // sibling order preserves that association within its section.
+  #readDeviceInformation(response, deviceId = undefined) {
+    let details = {};
+    let pending = [[response?.item]];
+    let itemCount = 1;
+    while (pending.length > 0) {
+      let thermostatSerial = undefined;
+      for (let item of pending.pop()) {
+        if (item === undefined) {
+          continue;
+        }
+        let children = item.subitems ?? [];
+        itemCount += children.length;
+        if (itemCount > PREFERENCE_ITEM_LIMIT) {
           return {};
         }
-        pending.push(child);
+        if (children.length > 0) {
+          pending.push(children);
+        }
+        let itemId = item.itemRef?.id;
+        if (itemId === GOOGLE_HOME_PREFERENCE_ITEM.PROTECT_NIGHTLY_PROMISE && deviceId !== undefined) {
+          let owner = response.item?.itemRef?.associatedId?.value;
+          let itemOwner = item.itemRef.associatedId?.value;
+          if (
+            details.protectSettings !== undefined ||
+            (owner !== undefined && owner !== deviceId) ||
+            (itemOwner !== undefined && itemOwner !== deviceId)
+          ) {
+            throw new Error('Ambiguous Protect preferences');
+          }
+          // The captured selection is 1=On and 2=Off. Keep unknown values unknown.
+          let state = item.selected?.state;
+          details.protectSettings = [1, 2].includes(state) === true ? { nightlyPromise: state } : {};
+          continue;
+        }
+        if (itemId === GOOGLE_HOME_PREFERENCE_ITEM.THERMOSTAT_HUMIDITY_SETTINGS && deviceId !== undefined) {
+          thermostatSerial = undefined;
+          // Invalid optional humidity data must not discard the thermostat's identity.
+          // A null marker also prevents a later duplicate from reviving invalid settings.
+          try {
+            // Keep only validated settings; preference links can contain private data.
+            let owner = response.item?.itemRef?.associatedId?.value;
+            if (
+              details.humiditySettings !== undefined ||
+              (owner !== undefined && owner !== deviceId) ||
+              (item.itemRef.associatedId !== undefined && item.itemRef.associatedId.value !== deviceId)
+            ) {
+              throw new Error('Ambiguous thermostat humidity settings');
+            }
+            if (item.appLink === undefined || item.appLink === '') {
+              details.humiditySettings = { type: 'none' };
+              continue;
+            }
+            if (typeof item.appLink !== 'string' || item.appLink.length > 8192) {
+              throw new Error('Invalid thermostat humidity settings');
+            }
+            let parameters = new URL(item.appLink).searchParams;
+            let type = parameters.get('type');
+            if (type === 'none') {
+              details.humiditySettings = { type };
+              continue;
+            }
+            let enabled = parameters.get('enabled');
+            let target = Number(parameters.get('humidity_level'));
+            if (
+              ['humidifier', 'dehumidifier'].includes(type) !== true ||
+              ['true', 'false'].includes(enabled) !== true ||
+              Number.isFinite(target) !== true ||
+              target < (type === 'humidifier' ? 10 : 30) ||
+              target > (type === 'humidifier' ? 60 : 80)
+            ) {
+              throw new Error('Invalid thermostat humidity settings');
+            }
+            details.humiditySettings = { type, enabled: enabled === 'true', target };
+            continue;
+          } catch {
+            details.humiditySettings = null;
+          }
+          continue;
+        }
+        if (
+          itemId === GOOGLE_HOME_PREFERENCE_ITEM.FLOODLIGHT_SETTINGS &&
+          typeof item.itemRef.associatedId?.value === 'string' &&
+          item.itemRef.associatedId.value !== ''
+        ) {
+          details.floodlightId = item.itemRef.associatedId.value;
+        }
+        if (
+          itemId === GOOGLE_HOME_PREFERENCE_ITEM.TECHNICAL_INFORMATION ||
+          itemId === GOOGLE_HOME_PREFERENCE_ITEM.TECHNICAL_INFORMATION_ALTERNATE
+        ) {
+          thermostatSerial = undefined;
+          if (deviceId !== undefined && item.itemRef.associatedId !== undefined && item.itemRef.associatedId.value !== deviceId) {
+            continue;
+          }
+          let information = readTechnicalInformation(item.subtitle);
+          if (information === undefined) {
+            continue;
+          }
+          let model = /^NEST_[A-Z0-9_]+\.\d{1,4}$/.test(information.model ?? '') === true ? information.model : undefined;
+          details.technicalInformation ??= { serialNumber: information.serialNumber, ...(model !== undefined ? { model } : {}) };
+          if (
+            typeof deviceId === 'string' &&
+            itemId === GOOGLE_HOME_PREFERENCE_ITEM.TECHNICAL_INFORMATION &&
+            /^NEST_[A-Z0-9_]*_WITH_HEAT_LINK\.\d{1,4}$/.test(model ?? '') === true
+          ) {
+            thermostatSerial = information.serialNumber;
+          }
+          continue;
+        }
+        if (itemId !== undefined || item.itemRef?.associatedId !== undefined || children.length > 0) {
+          thermostatSerial = undefined;
+        }
+        if (thermostatSerial === undefined || typeof item.subtitle !== 'string' || item.subtitle.trim() === '') {
+          continue;
+        }
+        let information = readTechnicalInformation(item.subtitle);
+        if (details.heatLinkInformation === undefined && information?.wireless === true && information.serialNumber !== thermostatSerial) {
+          let model = information.model?.length <= 64 ? information.model : undefined;
+          details.heatLinkInformation = {
+            serialNumber: information.serialNumber,
+            ...(model !== undefined ? { model } : {}),
+            ...(information.softwareVersion !== undefined ? { softwareVersion: information.softwareVersion } : {}),
+          };
+        }
+        // A non-empty subtitle consumes this association even when it is invalid.
+        thermostatSerial = undefined;
       }
+    }
+    if (details.humiditySettings === null) {
+      delete details.humiditySettings;
     }
     return details;
   }

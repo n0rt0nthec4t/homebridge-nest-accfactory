@@ -8,7 +8,7 @@
 // processConfig() mutates runtime configuration only. Homebridge owns saving;
 // obsolete formats are reported without converting or writing credential files.
 //
-// Code version 2026.12.05
+// Code version 2026.12.06
 // Mark Hulskamp
 'use strict';
 
@@ -47,6 +47,7 @@ function processConfig(config, log) {
   options.eveHistory = config.options?.eveHistory !== false; // Default to true if not explicitly set to false
   options.exclude = config.options?.exclude === true; // Default to false if not explicitly set to true
   options.logMotionEvents = config.options?.logMotionEvents !== false; // Default to true if not explicitly set to false
+  options.logThermostatEvents = config.options?.logThermostatEvents === true; // Routine thermostat events are opt-in
 
   // Verbose Logging. Independent of Homebridge debug mode.
   options.debug = config.options?.debug === true;

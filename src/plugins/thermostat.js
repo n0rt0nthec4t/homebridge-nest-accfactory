@@ -47,7 +47,7 @@ import {
 
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.07'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;
@@ -310,7 +310,13 @@ export default class NestThermostat extends HomeKitDevice {
         },
         onSet: async (value) => {
           await this.set({ uuid: this.deviceData.nest_google_device_uuid, eco_mode: value === true ? 'manual' : 'off' });
-          this?.log?.info?.('Set Eco Mode on thermostat "%s" to "%s"', this.deviceData.description, value === true ? 'On' : 'Off');
+          if (this.deviceData.logThermostatEvents === true) {
+            this?.log?.info?.(
+              'HomeKit requested Eco mode "%s" on "%s"',
+              value === true ? 'On' : 'Off',
+              this.deviceData.description,
+            );
+          }
         },
       },
     );
@@ -570,7 +576,7 @@ export default class NestThermostat extends HomeKitDevice {
     // Update current mode, temperatures and log any changes
     if (deviceData.target_temperature_low !== undefined && deviceData.target_temperature_low !== this.deviceData.target_temperature_low) {
       this.#logTemperatureChange(
-        'Thermostat',
+        'Nest/Google',
         'heating',
         deviceData.target_temperature_low,
         hvacMode.includes('ECO') === true,
@@ -583,7 +589,7 @@ export default class NestThermostat extends HomeKitDevice {
       deviceData.target_temperature_high !== this.deviceData.target_temperature_high
     ) {
       this.#logTemperatureChange(
-        'Thermostat',
+        'Nest/Google',
         'cooling',
         deviceData.target_temperature_high,
         hvacMode.includes('ECO') === true,
@@ -592,7 +598,7 @@ export default class NestThermostat extends HomeKitDevice {
     }
 
     if (hvacMode !== previousHvacMode) {
-      this.#logModeChange('Thermostat', deviceData.hvac_mode);
+      this.#logModeChange('Nest/Google', deviceData.hvac_mode);
     }
 
     if (deviceData.can_heat === true && (hvacMode === 'HEAT' || hvacMode === 'ECOHEAT')) {
@@ -769,7 +775,8 @@ export default class NestThermostat extends HomeKitDevice {
 
       this.humidifierDehumidifierService.updateCharacteristic(
         this.hap.Characteristic.Active,
-        deviceData.humidifier_state === true || deviceData.dehumidifier_state === true
+        deviceData.humidifier_enabled === true ||
+          deviceData.dehumidifier_enabled === true
           ? this.hap.Characteristic.Active.ACTIVE
           : this.hap.Characteristic.Active.INACTIVE,
       );
@@ -780,7 +787,25 @@ export default class NestThermostat extends HomeKitDevice {
           ? this.hap.Characteristic.CurrentHumidifierDehumidifierState.HUMIDIFYING
           : deviceData.dehumidifier_state === true
             ? this.hap.Characteristic.CurrentHumidifierDehumidifierState.DEHUMIDIFYING
-            : this.hap.Characteristic.CurrentHumidifierDehumidifierState.INACTIVE,
+            : deviceData.humidifier_enabled === true || deviceData.dehumidifier_enabled === true
+              ? this.hap.Characteristic.CurrentHumidifierDehumidifierState.IDLE
+              : this.hap.Characteristic.CurrentHumidifierDehumidifierState.INACTIVE,
+      );
+
+      // The configured mode follows enabled controls, independently of equipment activity.
+      this.humidifierDehumidifierService.updateCharacteristic(
+        this.hap.Characteristic.TargetHumidifierDehumidifierState,
+        deviceData.humidifier_enabled === true &&
+          deviceData.dehumidifier_enabled === false
+          ? this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER
+          : deviceData.dehumidifier_enabled === true &&
+              deviceData.humidifier_enabled === false
+            ? this.hap.Characteristic.TargetHumidifierDehumidifierState.DEHUMIDIFIER
+            : deviceData.has_humidifier === true && deviceData.has_dehumidifier === true
+              ? this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER_OR_DEHUMIDIFIER
+              : deviceData.has_humidifier === true
+                ? this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER
+                : this.hap.Characteristic.TargetHumidifierDehumidifierState.DEHUMIDIFIER,
       );
 
       // Update humidity characteristics if available
@@ -1102,6 +1127,7 @@ export default class NestThermostat extends HomeKitDevice {
       throw new this.hap.HapStatusError(this.hap.HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
     }
     if (targetKey !== undefined) {
+      let previousTemperature = this.deviceData[targetKey];
       try {
         await this.set({
           uuid: this.deviceData.nest_google_device_uuid,
@@ -1120,13 +1146,15 @@ export default class NestThermostat extends HomeKitDevice {
         }
         throw error;
       }
-      this.#logTemperatureChange(
-        'HomeKit',
-        modeLabel,
-        temperature,
-        this.deviceData.hvac_mode?.toUpperCase?.().includes('ECO') === true,
-        this.deviceData.temperature_scale?.toUpperCase?.() === 'F' ? 'F' : 'C',
-      );
+      if (temperature !== previousTemperature) {
+        this.#logTemperatureChange(
+          'HomeKit',
+          modeLabel,
+          temperature,
+          this.deviceData.hvac_mode?.toUpperCase?.().includes('ECO') === true,
+          this.deviceData.temperature_scale?.toUpperCase?.() === 'F' ? 'F' : 'C',
+        );
+      }
     }
     this.thermostatService.updateCharacteristic(characteristic, temperature);
   }
@@ -1185,39 +1213,37 @@ export default class NestThermostat extends HomeKitDevice {
     }
 
     let isActive = state === this.hap.Characteristic.Active.ACTIVE || state === true;
-    let humidifier_state = false;
-    let dehumidifier_state = false;
+    let humidifier_enabled = false;
+    let dehumidifier_enabled = false;
     let modeName = 'humidifier/dehumidifier';
 
     if (mode === this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER) {
-      humidifier_state = isActive === true;
+      humidifier_enabled = isActive === true;
       modeName = 'humidifier';
     }
 
     if (mode === this.hap.Characteristic.TargetHumidifierDehumidifierState.DEHUMIDIFIER) {
-      dehumidifier_state = isActive === true;
+      dehumidifier_enabled = isActive === true;
       modeName = 'dehumidifier';
     }
 
     if (mode === this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER_OR_DEHUMIDIFIER) {
-      humidifier_state = isActive === true;
-      dehumidifier_state = isActive === true;
+      humidifier_enabled = isActive === true;
+      dehumidifier_enabled = isActive === true;
       modeName = 'humidifier/dehumidifier';
     }
 
     if (this.deviceData.has_humidifier === true) {
       await this.set({
         uuid: this.deviceData.nest_google_device_uuid,
-        humidifier_state: humidifier_state === true,
-        target_humidity_humidifier: this.deviceData.target_humidity_humidifier,
+        humidifier_enabled,
       });
     }
 
     if (this.deviceData.has_dehumidifier === true) {
       await this.set({
         uuid: this.deviceData.nest_google_device_uuid,
-        dehumidifier_state: dehumidifier_state === true,
-        target_humidity_dehumidifier: this.deviceData.target_humidity_dehumidifier,
+        dehumidifier_enabled,
       });
     }
 
@@ -1322,7 +1348,8 @@ export default class NestThermostat extends HomeKitDevice {
 
     this.addCharacteristic(this.humidifierDehumidifierService, this.hap.Characteristic.Active, {
       initialValue:
-        deviceData.humidifier_state === true || deviceData.dehumidifier_state === true
+        deviceData.humidifier_enabled === true ||
+        deviceData.dehumidifier_enabled === true
           ? this.hap.Characteristic.Active.ACTIVE
           : this.hap.Characteristic.Active.INACTIVE,
       onSet: (value) =>
@@ -1331,7 +1358,8 @@ export default class NestThermostat extends HomeKitDevice {
           this.humidifierDehumidifierService.getCharacteristic(this.hap.Characteristic.TargetHumidifierDehumidifierState).value,
         ),
       onGet: () => {
-        return this.deviceData.humidifier_state === true || this.deviceData.dehumidifier_state === true
+        return this.deviceData.humidifier_enabled === true ||
+          this.deviceData.dehumidifier_enabled === true
           ? this.hap.Characteristic.Active.ACTIVE
           : this.hap.Characteristic.Active.INACTIVE;
       },
@@ -1343,7 +1371,9 @@ export default class NestThermostat extends HomeKitDevice {
           ? this.hap.Characteristic.CurrentHumidifierDehumidifierState.HUMIDIFYING
           : deviceData.dehumidifier_state === true
             ? this.hap.Characteristic.CurrentHumidifierDehumidifierState.DEHUMIDIFYING
-            : this.hap.Characteristic.CurrentHumidifierDehumidifierState.INACTIVE,
+            : deviceData.humidifier_enabled === true || deviceData.dehumidifier_enabled === true
+              ? this.hap.Characteristic.CurrentHumidifierDehumidifierState.IDLE
+              : this.hap.Characteristic.CurrentHumidifierDehumidifierState.INACTIVE,
       onGet: () => {
         if (this.deviceData.humidifier_state === true) {
           return this.hap.Characteristic.CurrentHumidifierDehumidifierState.HUMIDIFYING;
@@ -1352,7 +1382,9 @@ export default class NestThermostat extends HomeKitDevice {
           return this.hap.Characteristic.CurrentHumidifierDehumidifierState.DEHUMIDIFYING;
         }
 
-        return this.hap.Characteristic.CurrentHumidifierDehumidifierState.INACTIVE;
+        return this.deviceData.humidifier_enabled === true || this.deviceData.dehumidifier_enabled === true
+          ? this.hap.Characteristic.CurrentHumidifierDehumidifierState.IDLE
+          : this.hap.Characteristic.CurrentHumidifierDehumidifierState.INACTIVE;
       },
     });
 
@@ -1368,9 +1400,11 @@ export default class NestThermostat extends HomeKitDevice {
         ].filter((mode) => mode !== false),
       },
       initialValue:
-        deviceData.humidifier_state === true && deviceData.dehumidifier_state === false
+        deviceData.humidifier_enabled === true &&
+        deviceData.dehumidifier_enabled === false
           ? this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER
-          : deviceData.dehumidifier_state === true && deviceData.humidifier_state === false
+          : deviceData.dehumidifier_enabled === true &&
+              deviceData.humidifier_enabled === false
             ? this.hap.Characteristic.TargetHumidifierDehumidifierState.DEHUMIDIFIER
             : hasHumidifier === true && hasDehumidifier === true
               ? this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER_OR_DEHUMIDIFIER
@@ -1389,10 +1423,16 @@ export default class NestThermostat extends HomeKitDevice {
             : this.deviceData.has_humidifier === true
               ? this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER
               : this.hap.Characteristic.TargetHumidifierDehumidifierState.DEHUMIDIFIER;
-        if (this.deviceData.humidifier_state === true && this.deviceData.dehumidifier_state === false) {
+        if (
+          this.deviceData.humidifier_enabled === true &&
+          this.deviceData.dehumidifier_enabled === false
+        ) {
           target_mode = this.hap.Characteristic.TargetHumidifierDehumidifierState.HUMIDIFIER;
         }
-        if (this.deviceData.dehumidifier_state === true && this.deviceData.humidifier_state === false) {
+        if (
+          this.deviceData.dehumidifier_enabled === true &&
+          this.deviceData.humidifier_enabled === false
+        ) {
           target_mode = this.hap.Characteristic.TargetHumidifierDehumidifierState.DEHUMIDIFIER;
         }
 
@@ -1418,30 +1458,30 @@ export default class NestThermostat extends HomeKitDevice {
 
   #setupHumidifierThreshold(deviceData = this.deviceData) {
     this.addCharacteristic(this.humidifierDehumidifierService, this.hap.Characteristic.RelativeHumidityHumidifierThreshold, {
-      initialValue:
-        Number.isFinite(Number(deviceData.target_humidity_humidifier)) === true ? Number(deviceData.target_humidity_humidifier) : null,
+      initialValue: Number.isFinite(deviceData.target_humidity_humidifier) === true ? deviceData.target_humidity_humidifier : undefined,
       onSet: (value) => {
         return this.setHumidifierDehumidifierThreshold(this.hap.Characteristic.RelativeHumidityHumidifierThreshold, value);
       },
       onGet: () => {
-        return Number.isFinite(Number(this.deviceData.target_humidity_humidifier)) === true
-          ? Number(this.deviceData.target_humidity_humidifier)
-          : null;
+        if (Number.isFinite(this.deviceData.target_humidity_humidifier) !== true) {
+          throw new Error('Humidifier target humidity is unavailable');
+        }
+        return this.deviceData.target_humidity_humidifier;
       },
     });
   }
 
   #setupDehumidifierThreshold(deviceData = this.deviceData) {
     this.addCharacteristic(this.humidifierDehumidifierService, this.hap.Characteristic.RelativeHumidityDehumidifierThreshold, {
-      initialValue:
-        Number.isFinite(Number(deviceData.target_humidity_dehumidifier)) === true ? Number(deviceData.target_humidity_dehumidifier) : null,
+      initialValue: Number.isFinite(deviceData.target_humidity_dehumidifier) === true ? deviceData.target_humidity_dehumidifier : undefined,
       onSet: (value) => {
         return this.setHumidifierDehumidifierThreshold(this.hap.Characteristic.RelativeHumidityDehumidifierThreshold, value);
       },
       onGet: () => {
-        return Number.isFinite(Number(this.deviceData.target_humidity_dehumidifier)) === true
-          ? Number(this.deviceData.target_humidity_dehumidifier)
-          : null;
+        if (Number.isFinite(this.deviceData.target_humidity_dehumidifier) !== true) {
+          throw new Error('Dehumidifier target humidity is unavailable');
+        }
+        return this.deviceData.target_humidity_dehumidifier;
       },
     });
   }
@@ -1511,60 +1551,40 @@ export default class NestThermostat extends HomeKitDevice {
   }
 
   #logTemperatureChange(source, modeLabel, temperature, isEco, scale) {
-    if (Number.isFinite(Number(temperature)) !== true) {
+    // Routine events are opt-in at every source; debug mode must not bypass this preference.
+    if (this.deviceData.logThermostatEvents !== true || Number.isFinite(Number(temperature)) !== true) {
       return;
     }
 
     temperature = Number(temperature);
-
     let unitScale = typeof scale === 'string' ? scale.toUpperCase() : this.deviceData.temperature_scale?.toUpperCase?.();
-    let isFahrenheit = unitScale === 'F';
-    let tempDisplay = (isFahrenheit ? (temperature * 9) / 5 + 32 : temperature).toFixed(1);
-    let tempUnit = isFahrenheit ? '°F' : '°C';
-    let ecoPrefix = isEco === true ? 'eco mode ' : '';
-
-    modeLabel = modeLabel.charAt(0).toUpperCase() + modeLabel.slice(1).toLowerCase();
-
-    if (source === 'Thermostat') {
-      this?.log?.debug?.(
-        '%s%s temperature on "%s" changed to "%s %s"',
-        ecoPrefix,
-        modeLabel,
-        this.deviceData.description,
-        tempDisplay,
-        tempUnit,
-      );
+    let tempDisplay = (unitScale === 'F' ? (temperature * 9) / 5 + 32 : temperature).toFixed(1);
+    let tempUnit = unitScale === 'F' ? '°F' : '°C';
+    let target = modeLabel.toLowerCase() === 'target' ? 'target temperature' : modeLabel.toLowerCase() + ' target';
+    if (isEco === true) {
+      target = 'Eco ' + target;
+    }
+    if (source === 'HomeKit') {
+      this?.log?.info?.('HomeKit requested a %s of "%s %s" on "%s"', target, tempDisplay, tempUnit, this.deviceData.description);
     } else {
-      this?.log?.info?.(
-        'Set %s%s temperature on "%s" to "%s %s"',
-        ecoPrefix,
-        modeLabel,
-        this.deviceData.description,
-        tempDisplay,
-        tempUnit,
-      );
+      target = target.charAt(0).toUpperCase() + target.slice(1);
+      this?.log?.info?.('%s on "%s" was changed to "%s %s"', target, this.deviceData.description, tempDisplay, tempUnit);
     }
   }
 
   #logModeChange(source, modeLabel) {
-    if (typeof modeLabel !== 'string' || modeLabel.trim() === '') {
+    if (this.deviceData.logThermostatEvents !== true || typeof modeLabel !== 'string' || modeLabel.trim() === '') {
       return;
     }
 
+    // Command acceptance is a request, while cloud reports do not identify who changed it.
     modeLabel = modeLabel.charAt(0).toUpperCase() + modeLabel.slice(1).toLowerCase();
-
-    if (source === 'Thermostat') {
-      this?.log?.debug?.(
-        'Mode on "%s" changed to "%s"',
-        this.deviceData.description,
-        modeLabel.toLowerCase().includes('range') === true ? 'Heat/Cool' : modeLabel,
-      );
+    modeLabel =
+      { range: 'Heat/Cool', ecoheat: 'Eco Heat', ecocool: 'Eco Cool', ecorange: 'Eco Heat/Cool' }[modeLabel.toLowerCase()] ?? modeLabel;
+    if (source === 'HomeKit') {
+      this?.log?.info?.('HomeKit requested "%s" mode on "%s"', modeLabel, this.deviceData.description);
     } else {
-      this?.log?.info?.(
-        'Set mode on "%s" to "%s"',
-        this.deviceData.description,
-        modeLabel.toLowerCase().includes('range') === true ? 'Heat/Cool' : modeLabel,
-      );
+      this?.log?.info?.('"%s" mode was set on "%s"', modeLabel, this.deviceData.description);
     }
   }
 }
@@ -1619,12 +1639,6 @@ const THERMOSTAT_FIELD_MAP = {
       translate: ({ raw }) => {
         let typeName = raw?.value?.device_info?.typeName ?? '';
 
-        if (typeName === 'nest.resource.NestLearningThermostat1Resource') {
-          return 'Learning Thermostat (1st gen)';
-        }
-        if (typeName === 'nest.resource.NestLearningThermostat2Resource' || typeName === 'nest.resource.NestAmber1DisplayResource') {
-          return 'Learning Thermostat (2nd gen)';
-        }
         if (
           typeName === 'nest.resource.NestLearningThermostat3Resource' ||
           typeName === 'nest.resource.NestLearningThermostat3v2Resource' ||
@@ -1646,7 +1660,24 @@ const THERMOSTAT_FIELD_MAP = {
       },
     },
     prefer: 'googlehome',
-    googlehome: { fields: ['googleHome'], translate: ({ raw }) => raw.value.googleHome?.hardware?.model },
+    googlehome: {
+      fields: ['technicalInformation', 'googleHome'],
+      translate: ({ raw }) => {
+        // Technical model families identify the thermostat generation; the
+        // numeric suffix varies within the same reported product family.
+        let model = raw.value.technicalInformation?.model;
+        if (model?.startsWith('NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK') === true) {
+          return 'Learning Thermostat (3rd gen, EU/UK)';
+        }
+        if (model?.startsWith('NEST_THERMOSTAT_3_DISPLAY') === true) {
+          return 'Learning Thermostat (3rd gen)';
+        }
+        if (model?.startsWith('NEST_THERMOSTAT_E_DISPLAY') === true) {
+          return 'Thermostat E (1st gen)';
+        }
+        return raw.value.googleHome?.hardware?.model;
+      },
+    },
   },
 
   softwareVersion: {
@@ -1884,12 +1915,24 @@ const THERMOSTAT_FIELD_MAP = {
       fields: ['hvac_equipment_capabilities'],
       translate: ({ raw }) => raw?.value?.hvac_equipment_capabilities?.hasHumidifier === true,
     },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['humiditySettings'],
+      translate: ({ raw }) => ['humidifier', 'dehumidifier', 'none'].includes(raw.value.humiditySettings?.type) === true
+        ? raw.value.humiditySettings?.type === 'humidifier' : undefined,
+    },
   },
 
   has_dehumidifier: {
     google: {
       fields: ['hvac_equipment_capabilities'],
       translate: ({ raw }) => raw?.value?.hvac_equipment_capabilities?.hasDehumidifier === true,
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['humiditySettings'],
+      translate: ({ raw }) => ['humidifier', 'dehumidifier', 'none'].includes(raw.value.humiditySettings?.type) === true
+        ? raw.value.humiditySettings?.type === 'dehumidifier' : undefined,
     },
   },
 
@@ -1976,21 +2019,99 @@ const THERMOSTAT_FIELD_MAP = {
 
   target_humidity_humidifier: {
     google: {
-      fields: ['humidity_control_settings'],
-      translate: ({ raw }) =>
-        Number.isFinite(Number(raw?.value?.humidity_control_settings?.humidifierTargetHumidity?.value)) === true
-          ? Number(raw.value.humidity_control_settings.humidifierTargetHumidity.value)
-          : undefined,
+      fields: ['humidity_control_settings', 'hvac_equipment_capabilities'],
+      translate: ({ raw }) => {
+        let settings = raw?.value?.humidity_control_settings;
+        let target = settings?.humidifierTargetHumidity?.value;
+        // A shared target belongs to the only configured humidity control.
+        // Separate populated targets take precedence; empty messages do not.
+        if (
+          target === undefined &&
+          raw?.value?.hvac_equipment_capabilities?.hasHumidifier === true &&
+          raw.value.hvac_equipment_capabilities.hasDehumidifier !== true
+        ) {
+          target = settings?.targetHumidity?.value;
+        }
+        return Number.isFinite(target) === true && target >= 0 && target <= 100 ? target : undefined;
+      },
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['humiditySettings'],
+      translate: ({ raw }) => raw.value.humiditySettings?.type === 'humidifier' ? raw.value.humiditySettings.target : undefined,
+    },
+  },
+
+  humidifier_enabled: {
+    google: {
+      fields: ['humidity_control_settings', 'hvac_equipment_capabilities'],
+      translate: ({ raw }) => {
+        let settings = raw?.value?.humidity_control_settings;
+        let target = settings?.humidifierTargetHumidity;
+        if (
+          target?.value === undefined &&
+          raw?.value?.hvac_equipment_capabilities?.hasHumidifier === true &&
+          raw.value.hvac_equipment_capabilities.hasDehumidifier !== true
+        ) {
+          target = settings?.targetHumidity;
+        }
+        // An omitted proto3 enabled scalar is false; an absent target is unknown.
+        return Number.isFinite(target?.value) === true && target.value >= 0 && target.value <= 100 ? target.enabled === true : undefined;
+      },
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['humiditySettings'],
+      translate: ({ raw }) => raw.value.humiditySettings?.type === 'humidifier' ? raw.value.humiditySettings.enabled : undefined,
     },
   },
 
   target_humidity_dehumidifier: {
     google: {
-      fields: ['humidity_control_settings'],
-      translate: ({ raw }) =>
-        Number.isFinite(Number(raw?.value?.humidity_control_settings?.dehumidifierTargetHumidity?.value)) === true
-          ? Number(raw.value.humidity_control_settings.dehumidifierTargetHumidity.value)
-          : undefined,
+      fields: ['humidity_control_settings', 'hvac_equipment_capabilities'],
+      translate: ({ raw }) => {
+        let settings = raw?.value?.humidity_control_settings;
+        let target = settings?.dehumidifierTargetHumidity?.value;
+        // A shared target belongs to the only configured humidity control.
+        // Separate populated targets take precedence; empty messages do not.
+        if (
+          target === undefined &&
+          raw?.value?.hvac_equipment_capabilities?.hasDehumidifier === true &&
+          raw.value.hvac_equipment_capabilities.hasHumidifier !== true
+        ) {
+          target = settings?.targetHumidity?.value;
+        }
+        return Number.isFinite(target) === true && target >= 0 && target <= 100 ? target : undefined;
+      },
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['humiditySettings'],
+      translate: ({ raw }) => raw.value.humiditySettings?.type === 'dehumidifier' ? raw.value.humiditySettings.target : undefined,
+    },
+  },
+
+  dehumidifier_enabled: {
+    google: {
+      fields: ['humidity_control_settings', 'hvac_equipment_capabilities'],
+      translate: ({ raw }) => {
+        let settings = raw?.value?.humidity_control_settings;
+        let target = settings?.dehumidifierTargetHumidity;
+        if (
+          target?.value === undefined &&
+          raw?.value?.hvac_equipment_capabilities?.hasDehumidifier === true &&
+          raw.value.hvac_equipment_capabilities.hasHumidifier !== true
+        ) {
+          target = settings?.targetHumidity;
+        }
+        // An omitted proto3 enabled scalar is false; an absent target is unknown.
+        return Number.isFinite(target?.value) === true && target.value >= 0 && target.value <= 100 ? target.enabled === true : undefined;
+      },
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['humiditySettings'],
+      translate: ({ raw }) => raw.value.humiditySettings?.type === 'dehumidifier' ? raw.value.humiditySettings.enabled : undefined,
     },
   },
 
@@ -2614,9 +2735,9 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           ...mappedResult.data,
         };
 
-        // EU thermostat variants with hot water control
+        // EU/UK thermostat variants with hot water control
         if (tempDevice.has_hot_water_control === true) {
-          tempDevice.model = tempDevice.model?.replace?.(/\bgen\)/, 'gen, EU)');
+          tempDevice.model = tempDevice.model?.replace?.(/\bgen\)/, 'gen, EU/UK)');
         }
 
         // Respect requested device type if specified
@@ -2636,6 +2757,10 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         tempDevice.eveHistory =
           deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
         tempDevice.humiditySensor = deviceOptions?.humiditySensor === true;
+        tempDevice.logThermostatEvents =
+          deviceOptions?.logThermostatEvents !== undefined
+            ? deviceOptions.logThermostatEvents === true
+            : config?.options?.logThermostatEvents === true;
 
         // Process fan running duration. We only allow values matching the app
         tempDevice.fan_duration = parseDurationToSeconds(deviceOptions?.fanDuration, {

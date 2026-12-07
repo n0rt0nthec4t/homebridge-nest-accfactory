@@ -31,6 +31,79 @@ const traits = {
   remote_comfort_sensing_settings: { activeRcsSelection: { activeRcsSensor: { resourceId: 'DEVICE_SENSOR' } } },
 };
 
+for (let [field, settings, capabilities, control] of [
+  [
+    'targetHumidity',
+    { targetHumidity: { enabled: true, value: 50 }, humidifierTargetHumidity: {}, quietEndSecondsInDay: 18000 },
+    { hasHumidifier: true },
+    'humidifier',
+  ],
+  [
+    'humidifierTargetHumidity',
+    { targetHumidity: { enabled: false, value: 50 }, humidifierTargetHumidity: { enabled: true, value: 45 } },
+    { hasHumidifier: true, hasDehumidifier: true },
+    'humidifier',
+  ],
+  [
+    'humidifierTargetHumidity',
+    { humidifierTargetHumidity: { enabled: false, value: 40 }, dehumidifierTargetHumidity: { enabled: true, value: 60 } },
+    { hasHumidifier: true, hasDehumidifier: true },
+    'humidifier',
+  ],
+  [
+    'targetHumidity',
+    { targetHumidity: { enabled: true, value: 60 }, dehumidifierTargetHumidity: {}, quietEndSecondsInDay: 18000 },
+    { hasDehumidifier: true },
+    'dehumidifier',
+  ],
+  [
+    'dehumidifierTargetHumidity',
+    { targetHumidity: { enabled: false, value: 50 }, dehumidifierTargetHumidity: { enabled: true, value: 60 } },
+    { hasHumidifier: true, hasDehumidifier: true },
+    'dehumidifier',
+  ],
+]) {
+  for (let values of [
+    { ['target_humidity_' + control]: 55 },
+    { [control + '_enabled']: false },
+    { [control + '_enabled']: true, ['target_humidity_' + control]: 50 },
+  ]) {
+    test(control + ' writes select observed ' + field + ': ' + JSON.stringify(values), async (context) => {
+      let flow = await platformHarness(context, {
+        value: { humidity_control_settings: settings, hvac_equipment_capabilities: capabilities },
+      });
+      let before = structuredClone(flow.raw.DEVICE_TEST.value);
+      await flow.device.set({ uuid: 'DEVICE_TEST', ...values });
+      let path = field === 'targetHumidity' ? 'target_humidity.' : control + '_target_humidity.';
+      let expected = structuredClone(settings[field]);
+      let concrete = getProtoType(schema, 'nest.trait.hvac.HumidityControlSettingsTrait');
+      for (let [index, [key, value]] of Object.entries(values).entries()) {
+        let member = key === control + '_enabled' ? 'enabled' : 'value';
+        expected[member] = value;
+        let update = flow.commands[index][3].batchUpdateStateRequest[0];
+        assert.deepEqual(update.stateMask.paths, [path + member]);
+        assert.deepEqual(update.state.value[field], expected);
+        assert.equal(update.state.value.quietEndSecondsInDay, settings.quietEndSecondsInDay);
+        let decoded = concrete.decode(concrete.encode(concrete.fromObject(update.state.value)).finish());
+        assert.equal(decoded[field][member], value);
+      }
+      assert.deepEqual(flow.raw.DEVICE_TEST.value, before);
+    });
+  }
+}
+for (let control of ['humidifier', 'dehumidifier']) {
+  test('ambiguous shared humidity target rejects ' + control + ' writes', async (context) => {
+    let flow = await platformHarness(context, {
+      value: {
+        humidity_control_settings: { targetHumidity: { value: 50, enabled: true } },
+        hvac_equipment_capabilities: { hasHumidifier: true, hasDehumidifier: true },
+      },
+    });
+    await assert.rejects(flow.device.set({ uuid: 'DEVICE_TEST', ['target_humidity_' + control]: 55 }));
+    await assert.rejects(flow.device.set({ uuid: 'DEVICE_TEST', [control + '_enabled']: true }));
+    assert.equal(flow.commands.length, 0);
+  });
+}
 for (let [values, paths] of [
   [{ target_temperature_low: 19 }, ['target_temperature.heating_target', actor]],
   [{ target_temperature_high: 26 }, ['target_temperature.cooling_target', actor]],
@@ -51,8 +124,8 @@ for (let [values, paths] of [
   [{ hot_water_boost_active: { state: false } }, ['boost_timer_end']],
   [{ hot_water_temperature: 55 }, ['temperature.value']],
   [{ auto_relock_duration: 0 }, ['auto_relock_duration.seconds']],
-  [{ humidifier_state: false }, ['humidifier_target_humidity.enabled']],
-  [{ dehumidifier_state: false }, ['dehumidifier_target_humidity.enabled']],
+  [{ humidifier_enabled: false }, ['humidifier_target_humidity.enabled']],
+  [{ dehumidifier_enabled: false }, ['dehumidifier_target_humidity.enabled']],
   [{ target_humidity_humidifier: 45 }, ['humidifier_target_humidity.value']],
   [{ target_humidity_dehumidifier: 65 }, ['dehumidifier_target_humidity.value']],
   [{ active_sensor: true }, ['rcs_control_mode', 'active_rcs_selection']],
@@ -150,7 +223,7 @@ for (let [name, first, second, label, field] of [
   ],
   [
     'humidity enabled/target',
-    { humidifier_state: true },
+    { humidifier_enabled: true },
     { target_humidity_humidifier: 45 },
     'humidity_control_settings',
     'humidifierTargetHumidity',

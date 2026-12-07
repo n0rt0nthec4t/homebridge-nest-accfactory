@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.12.05
+// Code version 2026.12.07
 // Mark Hulskamp
 'use strict';
 
@@ -64,10 +64,7 @@ export const DAYS_OF_WEEK_SHORT = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SU
 
 export const PROTOBUF_RESOURCES = {
   THERMOSTAT: [
-    'nest.resource.NestAmber1DisplayResource',
     'nest.resource.NestAmber2DisplayResource',
-    'nest.resource.NestLearningThermostat1Resource',
-    'nest.resource.NestLearningThermostat2Resource',
     'nest.resource.NestLearningThermostat3Resource',
     'nest.resource.NestLearningThermostat3v2Resource',
     'nest.resource.NestAgateDisplayResource',
@@ -217,9 +214,18 @@ export const GOOGLE_HOME_FOYER_ENDPOINTS = {
 // Preference pages currently requested through Foyer UsersService.GetUserPreferences.
 export const GOOGLE_HOME_PREFERENCE_PAGE = {
   DEVICE_INFORMATION: 25,
-  THERMOSTAT_DEVICE_INFORMATION: 18,
+  THERMOSTAT_SETTINGS: 18,
   LOCK_DEVICE_INFORMATION: 11,
-  THERMOSTAT_FEATURE_SETTINGS: 70,
+  PROTECT_SETTINGS: 198,
+};
+
+// Item references inside preference pages; these are not page codes.
+export const GOOGLE_HOME_PREFERENCE_ITEM = {
+  TECHNICAL_INFORMATION: 238,
+  TECHNICAL_INFORMATION_ALTERNATE: 1360,
+  FLOODLIGHT_SETTINGS: 1118,
+  THERMOSTAT_HUMIDITY_SETTINGS: 441,
+  PROTECT_NIGHTLY_PROMISE: 2101,
 };
 
 // Google Home browser requests use a Safari profile; Nest native requests retain NEST_USER_AGENT.

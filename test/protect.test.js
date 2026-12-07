@@ -148,6 +148,7 @@ for (let order of ['protobuf-first', 'homegraph-first']) {
           device_info: { typeName: 'nest.resource.NestProtect2LinePoweredResource', pairerId: { resourceId: 'STRUCTURE_PROTO' } },
           configuration_done: { deviceReady: true },
           label: { label: 'Protect' },
+          night_time_promise_settings: { greenLedEnabled: true },
           legacy_protect_device_settings: { replaceByDate: { seconds: '1887519600' } },
         },
       },
@@ -157,6 +158,10 @@ for (let order of ['protobuf-first', 'homegraph-first']) {
     assert.equal(map(raw).data.nest_google_device_uuid, getResourceKey('account', 'HomeGraph', 'protect'));
     assert.equal(map(raw, new Map([['DEVICE_PROTO', {}]])).data.nest_google_device_uuid, getResourceKey('account', 'HomeGraph', 'protect'));
     let preferred = raw[getResourceKey('account', 'HomeGraph', 'protect')].value;
+    preferred.protectSettings = { nightlyPromise: 2 };
+    assert.equal(map(raw).data.ntp_green_led_enable, false);
+    preferred.protectSettings = {};
+    assert.equal(map(raw).data.ntp_green_led_enable, true, 'unknown HomeGraph selection retains protobuf fallback');
     raw.DEVICE_PROTO.value.liveness = { status: 'LIVENESS_DEVICE_STATUS_ONLINE' };
     preferred['deviceStatus.online'].boolean = false;
     assert.equal(map(raw, new Map([['DEVICE_PROTO', {}]])).data.online, false);
@@ -175,5 +180,18 @@ for (let status of ['SELF_TEST_STATUS_COMPLETED', 'SELF_TEST_STATUS_UNSPECIFIED'
     fields.audioTest.structValue.fields.status = { stringValue: status };
     let result = map(raw, new Map([[getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE'), {}]]));
     assert.equal(result.data.self_test_in_progress, status === 'SELF_TEST_STATUS_COMPLETED' ? false : undefined);
+  });
+}
+
+for (let [state, expected] of [[1, true], [2, false], [0, undefined], [3, undefined], ['1', undefined], [undefined, undefined]]) {
+  test('HomeGraph Nightly Promise maps only verified selections: ' + state, () => {
+    let raw = protectHomeGraphFixture();
+    let id = getResourceKey('account', 'HomeGraph', 'protect');
+    raw[id].value.protectSettings = { nightlyPromise: state };
+    let original = structuredClone(raw);
+    let result = map(raw, new Map([[id, { fields: new Set(['protectSettings']) }]]));
+    assert.equal(result.data.ntp_green_led_enable, expected);
+    assert.equal(result.data.serialNumber, '06TESTPROTECT');
+    assert.deepEqual(raw, original);
   });
 }

@@ -34,7 +34,7 @@ function hasSafetySummaryFailure(raw, failureType) {
 
 export default class NestProtect extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.PROTECT;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.07'; // Code version
 
   batteryService = undefined;
   smokeService = undefined;
@@ -290,7 +290,7 @@ export default class NestProtect extends HomeKitDevice {
         //this?.log?.info?.('Eve Smoke Alarm test', (message.alarmtest === true ? 'start' : 'stop'));
       }
       if (typeof message?.statusled === 'boolean') {
-        this.set({ uuid: this.deviceData.nest_google_device_uuid, ntp_green_led_enable: message.statusled });
+        return this.set({ uuid: this.deviceData.nest_google_device_uuid, ntp_green_led_enable: message.statusled });
       }
     }
   }
@@ -581,6 +581,12 @@ const PROTECT_FIELD_MAP = {
     google: {
       fields: ['night_time_promise_settings'],
       translate: ({ raw }) => raw?.value?.night_time_promise_settings?.greenLedEnabled === true,
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['protectSettings'],
+      translate: ({ raw }) => [1, 2].includes(raw.value.protectSettings?.nightlyPromise) === true
+        ? raw.value.protectSettings.nightlyPromise === 1 : undefined,
     },
   },
 

@@ -8,6 +8,7 @@ import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { importSource } from './helpers/import-source.js';
+import { getProtoRoot } from '../src/protobuf.js';
 
 let location = new URL('../src/grpctransport.js', import.meta.url);
 let timers =
@@ -533,6 +534,75 @@ test('releasing a session clears an unanswered keepalive deadline', async (conte
   assert.equal(destroy.mock.callCount(), 1);
 });
 
+test('keepalive waits for connection establishment before probing', async (context) => {
+  let flow = setup(context);
+  await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
+  let session = flow.sessions[0];
+  let ping = context.mock.method(session, 'ping');
+  session.connecting = true;
+  context.mock.timers.tick(60000);
+  assert.equal(ping.mock.callCount(), 0);
+  session.connecting = false;
+  context.mock.timers.tick(60000);
+  assert.equal(ping.mock.callCount(), 1);
+  assert.notEqual(session.destroyed, true);
+});
+
+test('short keepalive intervals allow only one outstanding probe without extending its deadline', async (context) => {
+  let flow = setup(context, undefined, { pingInterval: 5000 });
+  await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
+  let session = flow.sessions[0];
+  let ping = context.mock.method(session, 'ping', () => {});
+  context.mock.timers.tick(5000);
+  context.mock.timers.tick(14999);
+  assert.equal(ping.mock.callCount(), 1);
+  assert.notEqual(session.destroyed, true);
+  context.mock.timers.tick(1);
+  assert.equal(session.destroyed, true);
+});
+
+test('keepalive acknowledgement permits the next probe at the configured interval', async (context) => {
+  let flow = setup(context, undefined, { pingInterval: 5000 });
+  await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
+  let session = flow.sessions[0];
+  let acknowledge = undefined;
+  let ping = context.mock.method(session, 'ping', (callback) => {
+    acknowledge = callback;
+  });
+  context.mock.timers.tick(5000);
+  context.mock.timers.tick(5000);
+  assert.equal(ping.mock.callCount(), 1);
+  acknowledge(null);
+  context.mock.timers.tick(5000);
+  assert.equal(ping.mock.callCount(), 2);
+  acknowledge(null);
+});
+
+for (let retirement of ['release', 'deadline']) {
+  test('late ping error after ' + retirement + ' does not destroy its session twice', async (context) => {
+    let flow = setup(context);
+    await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
+    let session = flow.sessions[0];
+    let acknowledge = undefined;
+    session.ping = (callback) => {
+      acknowledge = callback;
+    };
+    let destroy = context.mock.method(session, 'destroy');
+    context.mock.timers.tick(60000);
+    if (retirement === 'release') {
+      flow.transport.release();
+    } else {
+      context.mock.timers.tick(15000);
+    }
+    assert.equal(destroy.mock.callCount(), 1);
+    acknowledge(new Error('Fixture cancelled ping'));
+    assert.equal(destroy.mock.callCount(), 1);
+    assert.equal((await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {})).status, 0);
+    assert.equal(flow.sessions.length, 2);
+    assert.notEqual(flow.sessions[1].destroyed, true);
+  });
+}
+
 test('GOAWAY diagnostics identify ping policy without exposing arbitrary peer data', async (context) => {
   let calls = [];
   let flow = setup(context, undefined, { log: { debug: (...args) => calls.push(args) } });
@@ -561,4 +631,146 @@ test('unary timeout diagnostics distinguish absent HTTP headers', async (context
   await pending;
   let notice = calls.find((args) => args[0].startsWith('gRPC stream closed'));
   assert.equal(notice.at(-1), 'none');
+});
+
+// Request framing, bounded buffering and per-request failure recovery.
+test('gRPC failures clean up only the request and preserve the pooled connection', async (t) => {
+  for (let failure of ['clone', 'encode', 'write', 'stream']) {
+    await t.test(failure, async (t) => {
+      let opened = 0;
+      let destroyed = 0;
+      let session = new EventEmitter();
+      session.ping = () => {};
+      session.destroy = () => {
+        session.destroyed = true;
+        session.emit('close');
+      };
+      session.request = () => {
+        opened++;
+        let request = new EventEmitter();
+        request.cork = request.uncork = () => {};
+        request.write = () => {
+          if (failure === 'write') {
+            throw new Error('Write failed');
+          }
+        };
+        request.end = () => globalThis.queueMicrotask(() => request.emit('error', new Error('Stream failed')));
+        request.destroy = () => {
+          destroyed++;
+          request.emit('close');
+        };
+        return request;
+      };
+      t.mock.method(http2, 'connect', () => session);
+      let transport = new Grpc({
+        protoPath: fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url)),
+        endpointHost: 'https://grpc-cleanup-test.invalid',
+        getAuthHeader: () => 'test',
+      });
+      try {
+        let values = failure === 'clone' ? { bad: () => {} } : failure === 'encode' ? { resourceRequest: 'invalid' } : {};
+        let result = await transport.command('nestlabs.gateway.v1.', 'ResourceApi', 'SendCommand', values);
+        assert.equal(result.status, Grpc.STATUS.UNAVAILABLE);
+        assert.equal(typeof result.error, 'string');
+        assert.equal(opened, failure === 'clone' || failure === 'encode' ? 0 : 1);
+        assert.equal(destroyed, opened);
+        assert.notEqual(session.destroyed, true);
+      } finally {
+        transport.release();
+      }
+    });
+  }
+});
+
+test('gRPC response buffering and terminal status handling', async (t) => {
+  let protoPath = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+  let responseType = getProtoRoot(protoPath).lookupType('nestlabs.gateway.v1.SendCommandResponse');
+  let expected = { resourceRequest: { resourceId: 'x'.repeat(20000) } };
+  let payload = responseType.encode(responseType.fromObject(expected)).finish();
+  let frame = Buffer.alloc(5 + payload.length);
+  frame.writeUInt32BE(payload.length, 1);
+  frame.set(payload, 5);
+  let emptyFrame = Buffer.alloc(5);
+  let cases = [
+    { name: 'grows beyond one doubling', chunks: [frame], data: [expected] },
+    {
+      name: 'retains split header and payload',
+      chunks: [frame.subarray(0, 2), frame.subarray(2, 8000), frame.subarray(8000)],
+      data: [expected],
+    },
+    {
+      name: 'compacts consumed frames before growth',
+      chunks: [Buffer.concat([emptyFrame, frame.subarray(0, 100)]), frame.subarray(100)],
+      data: [{}, expected],
+    },
+    { name: 'accepts exact buffer maximum', chunks: [frame], bufferMax: frame.length, data: [expected] },
+    { name: 'rejects data above maximum', chunks: [frame], bufferMax: frame.length - 1, status: 8, code: 'BUFFER_LIMIT_EXCEEDED' },
+    {
+      name: 'rejects oversized advertised payload',
+      chunks: [frame.subarray(0, 5)],
+      bufferMax: 1000,
+      status: 8,
+      code: 'BUFFER_LIMIT_EXCEEDED',
+    },
+    { name: 'rejects compressed frames', chunks: [Buffer.from([1, 0, 0, 0, 0])], status: 12, code: 'GRPC_COMPRESSED_RESPONSE' },
+    { name: 'preserves unary cancellation', chunks: [], trailerStatus: 1, status: 1, code: 'GRPC_STATUS_1' },
+    { name: 'normalises observe cancellation', chunks: [], trailerStatus: 1, observe: true },
+    { name: 'normalises expected observe deadline', chunks: [], trailerStatus: 4, trailerMessage: 'context timed out', observe: true },
+    { name: 'preserves unexpected observe failure', chunks: [], trailerStatus: 14, observe: true, status: 14, code: 'GRPC_STATUS_14' },
+  ];
+
+  for (let scenario of cases) {
+    await t.test(scenario.name, async (t) => {
+      let session = new EventEmitter();
+      session.ping = () => {};
+      session.destroy = () => {
+        session.destroyed = true;
+        session.emit('close');
+      };
+      session.request = (headers) => {
+        assert.equal(Object.hasOwn(headers, 'referer'), false, 'native requests do not acquire the Google Home referer');
+        assert.equal(Object.hasOwn(headers, 'origin'), false, 'native requests do not acquire the Google Home origin');
+        let request = new EventEmitter();
+        request.cork = request.uncork = request.write = request.destroy = () => {};
+        request.close = () => {
+          if (request.closed !== true) {
+            request.closed = true;
+            request.emit('close');
+          }
+        };
+        // Deliver events after executeStream has installed its close listener.
+        request.end = () =>
+          globalThis.queueMicrotask(() => {
+            request.emit('response', { ':status': 200, 'content-type': 'application/grpc' });
+            for (let chunk of scenario.chunks) {
+              request.emit('data', chunk);
+            }
+            request.emit('trailers', { 'grpc-status': String(scenario.trailerStatus ?? 0), 'grpc-message': scenario.trailerMessage ?? '' });
+            request.close();
+          });
+        return request;
+      };
+      t.mock.method(http2, 'connect', () => session);
+      let transport = new Grpc({
+        protoPath,
+        endpointHost: 'https://grpc-test.invalid',
+        getAuthHeader: () => 'test',
+        bufferMax: scenario.bufferMax,
+      });
+      try {
+        let result =
+          scenario.observe === true
+            ? await transport.observe('nestlabs.gateway.v1.', 'ResourceApi', 'SendCommand', {}, () => {})
+            : await transport.command('nestlabs.gateway.v1.', 'ResourceApi', 'SendCommand', {});
+        assert.equal(result.status, scenario.status ?? Grpc.STATUS.OK);
+        assert.equal(result.code, scenario.code);
+        if (scenario.data !== undefined) {
+          assert.deepEqual(result.data, scenario.data);
+        }
+      } finally {
+        transport.release();
+      }
+      assert.equal(session.destroyed, true);
+    });
+  }
 });

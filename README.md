@@ -340,6 +340,8 @@ The example below is **one plugin entry**, placed inside Homebridge's `platforms
 
 ### Global Options
 
+In the UI, event logging defaults are under **Devices → Global defaults → Event logging**. Verbose logging, video processing logs and support dumps remain under **Options → Diagnostics and Troubleshooting**.
+
 These settings apply to all devices. Most can be customised using device overrides; see the exceptions below. In `config.json`, place them under `"options"`.
 
 | Name                 | Description                                                                                    | Default             |
@@ -351,7 +353,8 @@ These settings apply to all devices. Most can be customised using device overrid
 | ffmpegHWAccel        | Enable video hardware acceleration for camera(s) and doorbell(s) where supported               | false               |
 | ffmpegPath           | Where to find FFmpeg; leave unset to let the plugin find it automatically                     | Automatic detection |
 | ffmpegTranscode      | Re-encode live camera video for compatibility; uses more CPU                                   | false               |
-| logMotionEvents      | Enable logging of motion events for camera(s), doorbell(s) and Nest Protect device(s)          | true                |
+| logMotionEvents      | Log supported camera, doorbell and Nest Protect motion events unless overridden per device    | true                |
+| logThermostatEvents  | Log thermostat mode and target-temperature changes with their source unless overridden per device | false           |
 | maxStreams           | Maximum simultaneous live views per camera (1–4); HKSV recording is separate                                              | 2                   |
 | supportDump          | Log Nest/Google device data to help investigate a problem                                      | false               |
 
@@ -363,14 +366,14 @@ Device overrides allow you to customise settings for individual devices rather t
 
 In **Accounts**, select **Discover homes and devices** to find homes and devices associated with your enabled accounts, including virtual Weather and Home/Away devices. Under **Device Settings → Device Overrides**, select a discovered device to customise its settings. The available options will depend on the type of device selected.
 
-Before discovery, or if discovery fails, you can manually add a device using its serial number. Serial numbers are not case-sensitive.
+When no devices have been discovered, you can manually add a device using its serial number. Once devices are discovered, use their tiles or the separate **Add a discovered device** picker. Serial numbers are not case-sensitive.
 
-By default, devices inherit applicable home and global settings. Muted checkboxes indicate that the default setting is being used. Changing a setting creates an override for that device.
+By default, devices inherit applicable home and global settings. Motion and thermostat event logging use the corresponding global default unless explicitly set for a device. A subtle outline marks controls with an explicit device override, even when the value matches the default. Changing a setting creates an override for that device.
 
 Some device-specific options include:
 
 - **Cameras and doorbells:** Cooldown durations can be set between 0 and 300 seconds. Leave these blank to use the default.
-- **Thermostats:** Fan duration can be selected from supported Nest presets or left at the device default.
+- **Thermostats:** Fan duration can be selected from supported Nest presets or left at the device default. **Log events** follows the global thermostat event logging setting, which defaults to off. Enable it to log HomeKit requests and mode or target-temperature updates reported by Nest/Google. HomeKit requests include commands from Apple Home and the Homebridge Accessories menu. When disabled, these routine messages are suppressed at both normal and debug levels. Errors and warnings remain visible.
 - **Heat Links:** Hot-water boost duration offers 30 minutes, 1 hour or 2 hours. Temperature limits use Celsius in half-degree steps. Leave overrides blank to use the defaults: 30 minutes and 30–70°C. Temperature control requires a compatible Heat Link.
 
 Most device overrides take priority over global settings. However, camera debugging, hardware acceleration and transcoding remain enabled for all cameras when enabled globally. To enable these features for selected cameras only, leave them disabled globally and enable them individually.
@@ -393,8 +396,9 @@ Device names shown in the settings are provided by Nest or Google. You can also 
 | hotwaterMinTemp      | Lower hot-water target limit in °C, where temperature control is supported                     | 30                           |
 | humiditySensor       | Enable a separate humidity sensor for thermostat(s) where supported                            | false                        |
 | logMotionEvents      | Log supported camera, doorbell and Nest Protect motion events                                  | Inherits global setting      |
+| logThermostatEvents  | Log thermostat mode and target-temperature changes, including their source                    | Inherits global setting      |
 | maxStreams           | Maximum simultaneous live views for this camera or doorbell (1–4); HKSV is separate           | Inherits global setting      |
-| motionCooldown       | How long motion remains active after the latest event                                           | 30s                          |
+| motionCooldown       | How long motion remains active after the latest event                                           | `30s`                          |
 | name                 | Optional label to help identify this device entry                                              |                              |
 | serialNumber         | Device serial number this configuration applies to                                             |                              |
 
@@ -402,7 +406,7 @@ Duration options accept strings such as `"60s"`, `"30m"` or `"1h"`. Plain numeri
 
 ### Home Settings
 
-Use **Home Settings** in the Homebridge UI to enable weather information or exclude devices in a particular home. After discovery from **Accounts**, choose a home from the picker. Before discovery, or if discovery fails, you can enter its name manually. Homes with the same name share these settings, including across accounts. If editing `config.json`, add an entry to `"homes"` using the home's name from Nest or Google Home. Upper- and lower-case letters and spaces at the start or end of the name are ignored.
+Use **Home Settings** in the Homebridge UI to enable weather information, configure Home/Away logging or exclude devices in a particular home. After discovery from **Accounts**, choose a home from the picker. Before discovery, or if discovery fails, you can enter its name manually. Homes with the same name share these settings, including across accounts. If editing `config.json`, add an entry to `"homes"` using the home's name from Nest or Google Home. Upper- and lower-case letters and spaces at the start or end of the name are ignored.
 
 | Name                 | Description                                                                                    | Default                 |
 | -------------------- | ---------------------------------------------------------------------------------------------- | ----------------------- |
@@ -410,6 +414,7 @@ Use **Home Settings** in the Homebridge UI to enable weather information or excl
 | name                 | Home name from Nest/Google Home                                                                | Required                |
 | exclude              | Exclude devices in this home unless explicitly included by a device override                   | Inherits global setting |
 | weather              | Virtual weather station for this Home                                                          | false                   |
+| logHomeAwayEvents    | Log Home/Away changes for this home                                                            | true                    |
 
 ## Support Policy
 

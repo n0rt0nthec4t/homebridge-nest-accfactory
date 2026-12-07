@@ -12,7 +12,7 @@
 // buildDeviceIdentity() selects and validates identity fields from their maps.
 // getDeviceHKCategory() maps supported device types to HomeKit categories.
 //
-// Code version 2026.11.30
+// Code version 2026.12.06
 // Mark Hulskamp
 'use strict';
 
@@ -85,7 +85,7 @@ async function loadDeviceModules(log, pluginDir = '') {
 }
 
 // Resolve a device serial before operational traits or a name are available.
-// Returns { serialNumber, name, type, homeName? }; discovery requires the first three, while runtime
+// Returns { serialNumber, name, type, homeName?, model?, softwareVersion? }; discovery requires the first three, while runtime
 // may retain a serial-only candidate until its sources can be mapped together.
 function buildDeviceIdentity(fieldMap, context, deviceType) {
   let type = fieldMap?.type === undefined ? deviceType : resolveMappedField('type', fieldMap.type, context);
@@ -103,16 +103,21 @@ function buildDeviceIdentity(fieldMap, context, deviceType) {
   // normalized home metadata supplies only its name, never source routing IDs.
   let homeId = resolveMappedField('nest_google_home_uuid', fieldMap?.nest_google_home_uuid, context);
   let homeName = context.rawData?.[homeId]?.home?.name;
+  // Descriptive metadata is optional and uses the plugin's source-specific mappings.
+  let model = resolveMappedField('model', fieldMap?.model, context);
+  let softwareVersion = resolveMappedField('softwareVersion', fieldMap?.softwareVersion, context);
   return {
     serialNumber: serialNumber.trim().toUpperCase(),
     name: typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined,
     type,
+    ...(typeof model === 'string' && model.trim() !== '' ? { model: model.trim() } : {}),
+    ...(typeof softwareVersion === 'string' && softwareVersion.trim() !== '' ? { softwareVersion: softwareVersion.trim() } : {}),
     ...(typeof homeName === 'string' && homeName.trim() !== '' ? { homeName: homeName.trim() } : {}),
   };
 }
 
 // Read an accumulated normalized resource cache, using the registered plugins.
-// Returns [{ serialNumber, name, type, homeName? }]. Accounts optionally supplies the existing
+// Returns [{ serialNumber, name, type, homeName?, model?, softwareVersion? }]. Accounts optionally supplies the existing
 // source priorities; credentials, raw traits and routing IDs never enter the result.
 function discoverDevices(rawData, deviceModules, accounts = undefined, log = undefined) {
   if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData) === true || deviceModules instanceof Map !== true) {
@@ -163,6 +168,10 @@ function discoverDevices(rawData, deviceModules, accounts = undefined, log = und
                 serialNumber: identity.serialNumber,
                 name: identity.name,
                 type: identity.type,
+                ...(typeof identity.model === 'string' && identity.model.trim() !== '' ? { model: identity.model.trim() } : {}),
+                ...(typeof identity.softwareVersion === 'string' && identity.softwareVersion.trim() !== ''
+                  ? { softwareVersion: identity.softwareVersion.trim() }
+                  : {}),
                 ...(typeof identity.homeName === 'string' && identity.homeName.trim() !== '' ? { homeName: identity.homeName.trim() } : {}),
               },
             });

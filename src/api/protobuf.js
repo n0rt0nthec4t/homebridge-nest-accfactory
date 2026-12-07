@@ -14,7 +14,7 @@
 // enriched here before notifying consumers. Camera Foyer signalling
 // belongs to the WebRTC transport, not this account transport.
 //
-// Code version 2026.12.05
+// Code version 2026.12.07
 // Mark Hulskamp
 
 // Define node.js modules
@@ -291,6 +291,11 @@ export default class GoogleProtobufAPI {
             change.kind = change.resourceId.split('_', 1)[0];
             change.mappingId = change.resourceId;
             if (change.remove === true) {
+              let read = observation.cameraEvents?.get(change.resourceId);
+              if (read !== undefined) {
+                read.retired = true;
+                observation.cameraEvents.delete(change.resourceId);
+              }
               this.resources.delete(change.resourceId);
             } else {
               this.resources.set(change.resourceId, {
@@ -909,55 +914,52 @@ export default class GoogleProtobufAPI {
         }
         break;
 
-      case 'dehumidifier_state':
-        if (typeof value === 'boolean' && resource?.value?.hvac_equipment_capabilities?.hasDehumidifier === true) {
-          // Humidity controls below share one trait but keep separate equipment
-          // targets. Merge each nested object so enable and percentage writes retain
-          // one another, including earlier accepted writes from this same SET.
-          setUpdateTrait('humidity_control_settings', 'type.nestlabs.com/nest.trait.hvac.HumidityControlSettingsTrait');
-          updateElement.state.value.dehumidifierTargetHumidity = {
-            ...(updateElement.state.value.dehumidifierTargetHumidity ?? {}),
-            enabled: value,
-          };
-          updateElement.stateMask.paths.push('dehumidifier_target_humidity.enabled');
-        }
-        break;
-
+      case 'dehumidifier_enabled':
       case 'target_humidity_dehumidifier':
-        if (isNumeric(value, { min: 0, max: 100 }) === true && resource?.value?.hvac_equipment_capabilities?.hasDehumidifier === true) {
-          // Set dehumidifier target humidity on the target thermostat
+      case 'humidifier_enabled':
+      case 'target_humidity_humidifier': {
+        let dehumidifier = key.includes('dehumidifier');
+        let enabled = key.startsWith('target_humidity_') === false;
+        let capabilities = resource?.value?.hvac_equipment_capabilities;
+        if (
+          (enabled === true ? typeof value === 'boolean' : isNumeric(value, { min: 0, max: 100 }) === true) &&
+          (dehumidifier === true ? capabilities?.hasDehumidifier === true : capabilities?.hasHumidifier === true)
+        ) {
+          // Select the same target as the mapper. Mask only the changed member so
+          // enable, percentage and unrelated settings remain independent.
+          let settings = resource.value.humidity_control_settings;
+          let field = dehumidifier === true ? 'dehumidifierTargetHumidity' : 'humidifierTargetHumidity';
+          let path = dehumidifier === true ? 'dehumidifier_target_humidity.' : 'humidifier_target_humidity.';
+          if (
+            settings?.[field]?.value === undefined &&
+            Number.isFinite(settings?.targetHumidity?.value) === true &&
+            settings.targetHumidity.value >= 0 &&
+            settings.targetHumidity.value <= 100 &&
+            (dehumidifier === true ? capabilities.hasHumidifier !== true : capabilities.hasDehumidifier !== true)
+          ) {
+            field = 'targetHumidity';
+            path = 'target_humidity.';
+          }
+          // A shared target cannot identify either side of dual-control equipment.
+          if (
+            field !== 'targetHumidity' &&
+            settings?.[field]?.value === undefined &&
+            settings?.targetHumidity?.value !== undefined &&
+            capabilities.hasHumidifier === true &&
+            capabilities.hasDehumidifier === true
+          ) {
+            break;
+          }
+          let member = enabled === true ? 'enabled' : 'value';
           setUpdateTrait('humidity_control_settings', 'type.nestlabs.com/nest.trait.hvac.HumidityControlSettingsTrait');
-          updateElement.state.value.dehumidifierTargetHumidity = {
-            ...(updateElement.state.value.dehumidifierTargetHumidity ?? {}),
-            value: Number(value),
+          updateElement.state.value[field] = {
+            ...(updateElement.state.value[field] ?? {}),
+            [member]: enabled === true ? value : Number(value),
           };
-          updateElement.stateMask.paths.push('dehumidifier_target_humidity.value');
+          updateElement.stateMask.paths.push(path + member);
         }
         break;
-
-      case 'humidifier_state':
-        if (typeof value === 'boolean' && resource?.value?.hvac_equipment_capabilities?.hasHumidifier === true) {
-          // Set humidifier on/off on the target thermostat
-          setUpdateTrait('humidity_control_settings', 'type.nestlabs.com/nest.trait.hvac.HumidityControlSettingsTrait');
-          updateElement.state.value.humidifierTargetHumidity = {
-            ...(updateElement.state.value.humidifierTargetHumidity ?? {}),
-            enabled: value,
-          };
-          updateElement.stateMask.paths.push('humidifier_target_humidity.enabled');
-        }
-        break;
-
-      case 'target_humidity_humidifier':
-        if (isNumeric(value, { min: 0, max: 100 }) === true && resource?.value?.hvac_equipment_capabilities?.hasHumidifier === true) {
-          // Set humidifier target humidity on the target thermostat
-          setUpdateTrait('humidity_control_settings', 'type.nestlabs.com/nest.trait.hvac.HumidityControlSettingsTrait');
-          updateElement.state.value.humidifierTargetHumidity = {
-            ...(updateElement.state.value.humidifierTargetHumidity ?? {}),
-            value: Number(value),
-          };
-          updateElement.stateMask.paths.push('humidifier_target_humidity.value');
-        }
-        break;
+      }
     }
 
     return {
@@ -1293,6 +1295,7 @@ export default class GoogleProtobufAPI {
           redirect: 'error',
           retry: 2,
           timeout: SNAPSHOT_FETCH_TIMEOUT,
+          maxResponseBytes: SNAPSHOT_MAX_BYTES,
           signal,
         });
         // Apply the same image-byte limit as HomeGraph before buffering the body.
@@ -1301,17 +1304,8 @@ export default class GoogleProtobufAPI {
           throw new Error('Snapshot exceeds image size limit');
         }
 
-        // Content-Length can be absent or inaccurate, so also bound streamed bytes.
-        let chunks = [];
-        let size = 0;
-        for await (let chunk of response.body) {
-          size += chunk.length;
-          if (size > SNAPSHOT_MAX_BYTES) {
-            throw new Error('Snapshot exceeds image size limit');
-          }
-          chunks.push(chunk);
-        }
-        let image = Buffer.concat(chunks, size);
+        // fetchWrapper bounds actual streamed bytes, including replies without Content-Length.
+        let image = Buffer.from(await response.arrayBuffer());
 
         if (image.length > 0) {
           snapshot = image;
@@ -1321,7 +1315,13 @@ export default class GoogleProtobufAPI {
       } catch (error) {
         // A replaced live-image URL can answer HTTP 400. Request one new upload
         // through the existing freshness flow, sharing the original deadline.
-        if (error?.status === 400 && retryUpload === true && signal.aborted === false && Date.now() < refreshUntil) {
+        if (
+          error?.code !== 'ERR_RESPONSE_TOO_LARGE' &&
+          error?.status === 400 &&
+          retryUpload === true &&
+          signal.aborted === false &&
+          Date.now() < refreshUntil
+        ) {
           return await this.#getCameraSnapshot(resourceId, signal, refreshUntil, false);
         }
 
@@ -1335,9 +1335,11 @@ export default class GoogleProtobufAPI {
           ['ABORT_ERR', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT'].includes(code) !== true
         ) {
           let diagnostic =
-            ['Untrusted snapshot image reference', 'Snapshot exceeds image size limit'].includes(error?.message) === true
-              ? error.message
-              : 'Snapshot request failed';
+            code === 'ERR_RESPONSE_TOO_LARGE'
+              ? 'Snapshot exceeds image size limit'
+              : ['Untrusted snapshot image reference', 'Snapshot exceeds image size limit'].includes(error?.message) === true
+                  ? error.message
+                  : 'Snapshot request failed';
           this.#options.log?.debug?.(
             'Snapshot fetch failed for device uuid "%s": %s (HTTP status=%s)',
             resourceId,
@@ -1360,41 +1362,96 @@ export default class GoogleProtobufAPI {
   }
 
   async #getCameraEvents(resourceId) {
-    // Keep both bounds and their seconds/nanoseconds components on one clock
-    // sample, including when a query starts at a seconds rollover.
-    let queryEnd = Date.now();
-    let queryStart = queryEnd - 15000;
-    let grpcResult = await this.#observation?.transport.command(
-      'nestlabs.gateway.v1.',
-      'ResourceApi',
-      'SendCommand',
-      {
-        resourceRequest: {
-          resourceId,
-          requestId: crypto.randomUUID(),
-        },
-        resourceCommands: [
+    // Share only in-flight work for the same device and ownership. Observe may
+    // replace ordinary trait records while a read is pending, so compare physical
+    // identity and home instead of requiring the record object to stay unchanged.
+    let observation = this.#observation;
+    let account = this.#options.session.account;
+    let reads = (observation.cameraEvents ??= new Map());
+    let read = reads.get(resourceId);
+    if (read === undefined || read.isCurrent() !== true) {
+      if (read !== undefined) {
+        read.retired = true;
+      }
+      let resource = this.resources.get(resourceId);
+      let token = account.token;
+      let serialNumber = resource.value.device_identity?.serialNumber;
+      let typeName = resource.value.device_info?.typeName;
+      let home = resource.value.device_info?.pairerId?.resourceId;
+      let pending = { retired: false, promise: undefined, isCurrent: undefined };
+      pending.isCurrent = () => {
+        let current = this.resources.get(resourceId);
+        return (
+          pending.retired === false &&
+          this.#observation === observation &&
+          this.#options.session.account === account &&
+          account.authorised === true &&
+          account.token === token &&
+          current !== undefined &&
+          current.value.device_identity?.serialNumber === serialNumber &&
+          current.value.device_info?.typeName === typeName &&
+          current.value.device_info?.pairerId?.resourceId === home
+        );
+      };
+      reads.set(resourceId, pending);
+      read = pending;
+      // Keep both bounds and their seconds/nanoseconds components on one clock
+      // sample, including when a query starts at a seconds rollover.
+      let queryEnd = Date.now();
+      let queryStart = queryEnd - 15000;
+      pending.promise = observation.transport
+        .command(
+          'nestlabs.gateway.v1.',
+          'ResourceApi',
+          'SendCommand',
           {
-            traitLabel: 'camera_observation_history',
-            command: {
-              type_url: 'type.nestlabs.com/nest.trait.history.CameraObservationHistoryTrait.CameraObservationHistoryRequest',
-              value: {
-                // We want camera history from up to 15 seconds ago until now
-                queryStartTime: {
-                  seconds: Math.floor(queryStart / 1000),
-                  nanos: (queryStart % 1000) * 1e6,
-                },
-                queryEndTime: {
-                  seconds: Math.floor(queryEnd / 1000),
-                  nanos: (queryEnd % 1000) * 1e6,
+            resourceRequest: {
+              resourceId,
+              requestId: crypto.randomUUID(),
+            },
+            resourceCommands: [
+              {
+                traitLabel: 'camera_observation_history',
+                command: {
+                  type_url: 'type.nestlabs.com/nest.trait.history.CameraObservationHistoryTrait.CameraObservationHistoryRequest',
+                  value: {
+                    // We want camera history from up to 15 seconds ago until now
+                    queryStartTime: {
+                      seconds: Math.floor(queryStart / 1000),
+                      nanos: (queryStart % 1000) * 1e6,
+                    },
+                    queryEndTime: {
+                      seconds: Math.floor(queryEnd / 1000),
+                      nanos: (queryEnd % 1000) * 1e6,
+                    },
+                  },
                 },
               },
-            },
+            ],
           },
-        ],
-      },
-      { timeout: 4000 },
-    );
+          { timeout: 4000 },
+        )
+        .finally(() => {
+          // Only the owner may clear this slot; an old completion must not remove
+          // a replacement read. Completed results are not cached between polls.
+          if (reads.get(resourceId) === pending) {
+            reads.delete(resourceId);
+          }
+        });
+    }
+
+    let grpcResult = undefined;
+    try {
+      grpcResult = await read.promise;
+    } catch (error) {
+      if (read.isCurrent() !== true) {
+        return [];
+      }
+      throw error;
+    }
+    if (read.isCurrent() !== true) {
+      return [];
+    }
 
     let commandResponse = Array.isArray(grpcResult?.data) === true ? grpcResult.data[0] : undefined;
 

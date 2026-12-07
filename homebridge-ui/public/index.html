@@ -7,22 +7,21 @@
   <p id="settings-status" role="status" aria-live="polite"></p>
   <section id="settings-form" aria-label="Plugin settings">
     <fieldset id="settings-fields">
-      <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
-        <button id="tab-accounts" type="button" role="tab" aria-controls="accounts-settings" aria-selected="true" tabindex="0"><img src="icons/accounts.png" alt="" width="20" height="20"><span>Accounts</span></button>
-        <button id="tab-homes" type="button" role="tab" aria-controls="homes-settings" aria-selected="false" tabindex="-1"><img src="icons/homes.png" alt="" width="20" height="20"><span>Homes</span></button>
-        <button id="tab-devices" type="button" role="tab" aria-controls="devices-settings" aria-selected="false" tabindex="-1"><img src="icons/devices.png" alt="" width="20" height="20"><span>Devices</span></button>
-        <button id="tab-options" type="button" role="tab" aria-controls="options-settings" aria-selected="false" tabindex="-1"><img src="icons/options.png" alt="" width="20" height="20"><span>Options</span></button>
+      <nav class="settings-tabs" aria-label="Settings navigation">
+        <div class="settings-tab-list" role="tablist" aria-label="Settings sections">
+          <button id="tab-accounts" type="button" role="tab" aria-controls="accounts-settings" aria-selected="true" tabindex="0"><img src="icons/accounts.png" alt="" width="20" height="20"><span>Accounts</span></button>
+          <button id="tab-homes" type="button" role="tab" aria-controls="homes-settings" aria-selected="false" tabindex="-1"><img src="icons/homes.png" alt="" width="20" height="20"><span>Homes</span></button>
+          <button id="tab-devices" type="button" role="tab" aria-controls="devices-settings" aria-selected="false" tabindex="-1"><img src="icons/devices.png" alt="" width="20" height="20"><span>Devices</span></button>
+          <button id="tab-options" type="button" role="tab" aria-controls="options-settings" aria-selected="false" tabindex="-1"><img src="icons/options.png" alt="" width="20" height="20"><span>Options</span></button>
+        </div>
+        <button id="discover-devices" type="button" class="discovery-refresh" aria-label="Refresh homes and devices" title="Refresh homes and devices" aria-busy="false"><span class="refresh-icon" aria-hidden="true">↻</span></button>
       </nav>
+      <p id="device-discovery-status" class="section-description" role="status" aria-live="polite"></p>
       <section id="accounts-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-accounts">
         <div id="connection-toolbar" class="section-actions">
-          <button id="discover-devices" type="button" class="btn btn-secondary" aria-label="Discover homes and devices" aria-busy="false">
-              <span class="discovery-idle" aria-hidden="true"><span class="refresh-icon" aria-hidden="true">↻</span><span>Discover</span></span>
-              <span class="discovery-busy" aria-hidden="true"><span class="button-spinner"></span>Discovering…</span>
-            </button>
-            <button id="open-connection" type="button" class="btn btn-secondary"><img class="toolbar-icon" src="icons/add-account.png" alt="" width="22" height="22"><span>Connect account</span></button>
+          <button id="open-connection" type="button" class="btn btn-secondary"><img class="toolbar-icon" src="icons/add-account.png" alt="" width="22" height="22"><span>Connect account</span></button>
         </div>
         <div class="card-content">
-        <p id="device-discovery-status" class="section-description" role="status" aria-live="polite"></p>
           <div id="account-gallery" class="device-grid"></div>
           <div id="account-list-host"><div id="accounts-list"></div></div>
           <div id="manual-account-editor" class="editor-panel" hidden></div>
@@ -37,7 +36,7 @@
           <div id="home-picker-field" class="field" hidden><label for="home-picker">Add a discovered home</label><select id="home-picker" class="form-control" disabled><option value="">Select a home</option></select></div>
           </details>
           <div id="home-list-host"><div id="homes-list"></div></div>
-          <div class="section-actions"><button id="add-home" type="button" class="btn btn-secondary">+ Add home</button></div>
+          <div class="section-actions"><button id="add-home" type="button" class="btn btn-secondary"><svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg><span>Add home</span></button></div>
         </div>
       </section>
       <section id="devices-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-devices" hidden>
@@ -51,16 +50,15 @@
         </details>
         <div class="card-content">
           <div id="device-list-host"><div id="devices-list"></div></div>
-          <details id="device-tools" class="device-tools"><summary>More device settings</summary>
+          <details id="device-tools" class="device-tools"><summary id="global-defaults-heading">Global defaults</summary>
           <section class="global-defaults" aria-labelledby="global-defaults-heading">
-            <h3 id="global-defaults-heading">Global defaults</h3>
             <p class="section-description">Applies unless overridden for a home or device</p>
             <div id="global-device-settings" class="field-grid"></div>
           </section>
           <p class="section-description">To override these defaults for an individual device, select its tile above</p>
-          <div id="device-picker-field" class="field" hidden><label for="device-picker">Add a discovered device</label><select id="device-picker" class="form-control" disabled><option value="">Select a device</option></select></div>
           </details>
-          <div class="section-actions"><button id="add-device" type="button" class="btn btn-secondary">+ Add manual device override</button></div>
+          <div id="device-picker-field" class="field" hidden><label for="device-picker">Add a discovered device</label><select id="device-picker" class="form-control" disabled><option value="">Select a device</option></select></div>
+          <div class="section-actions"><button id="add-device" type="button" class="btn btn-secondary"><svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg><span>Add device manually</span></button></div>
         </div>
       </section>
       <section id="options-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-options" hidden>

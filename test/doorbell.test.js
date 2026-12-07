@@ -1,5 +1,6 @@
 // Verify Quiet Time suppression, chime-independent ringing, cooldown and retired switch cleanup without media or network services.
 import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
 import { importSource } from './helpers/import-source.js';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -52,32 +53,32 @@ function setup(t, data = {}, cached = new Map()) {
   return doorbell;
 }
 
-for (let chimeEnabled of [undefined, true, false]) {
-  for (let override of [undefined, false, true]) {
-    for (let quietTime of [false, true]) {
-      test('doorbell delivery: chime=' + chimeEnabled + ', override=' + override + ', quiet=' + quietTime, async (t) => {
-        let doorbell = setup(t, {
-          indoor_chime_enabled: chimeEnabled,
-          ignoreIndoorChime: override,
-          quiet_time_ends: quietTime === true ? Date.now() / 1000 + 600 : 0,
-        });
-        let update = { ...doorbell.deviceData, events: [{ types: ['doorbell'], start_time: 1795640000000 }] };
-        let expectedRings = quietTime === false ? 1 : 0;
-        doorbell.onUpdate(update);
-        doorbell.onUpdate(update);
-        assert.equal(doorbell.controller.ringDoorbell.mock.callCount(), expectedRings);
-        assert.equal(doorbell.history.mock.callCount(), 2);
-        await doorbell.onTimer({ timer: TIMERS.DOORBELL_COOLDOWN.name });
-        doorbell.onUpdate(update);
-        assert.equal(doorbell.controller.ringDoorbell.mock.callCount(), expectedRings);
-        assert.equal(doorbell.history.mock.callCount(), 2);
-        update.events[0].start_time += 61000;
-        doorbell.onUpdate(update);
-        assert.equal(doorbell.controller.ringDoorbell.mock.callCount(), expectedRings * 2);
-        assert.equal(doorbell.history.mock.callCount(), 4);
-      });
-    }
-  }
+// Legacy chime settings must not control delivery; Quiet Time still does.
+for (let [label, legacy, quietTime, expectedRings] of [
+  ['normal delivery', {}, false, 1],
+  ['Quiet Time', {}, true, 0],
+  ['disabled legacy chime', { indoor_chime_enabled: false, ignoreIndoorChime: false }, false, 1],
+  ['legacy override during Quiet Time', { indoor_chime_enabled: true, ignoreIndoorChime: true }, true, 0],
+]) {
+  test('doorbell delivery: ' + label, async (t) => {
+    let doorbell = setup(t, {
+      ...legacy,
+      quiet_time_ends: quietTime === true ? Date.now() / 1000 + 600 : 0,
+    });
+    let update = { ...doorbell.deviceData, events: [{ types: ['doorbell'], start_time: 1795640000000 }] };
+    doorbell.onUpdate(update);
+    doorbell.onUpdate(update);
+    assert.equal(doorbell.controller.ringDoorbell.mock.callCount(), expectedRings);
+    assert.equal(doorbell.history.mock.callCount(), 2);
+    await doorbell.onTimer({ timer: TIMERS.DOORBELL_COOLDOWN.name });
+    doorbell.onUpdate(update);
+    assert.equal(doorbell.controller.ringDoorbell.mock.callCount(), expectedRings);
+    assert.equal(doorbell.history.mock.callCount(), 2);
+    update.events[0].start_time += 61000;
+    doorbell.onUpdate(update);
+    assert.equal(doorbell.controller.ringDoorbell.mock.callCount(), expectedRings * 2);
+    assert.equal(doorbell.history.mock.callCount(), 4);
+  });
 }
 
 test('active Quiet Time suppresses rings without a switch or expiry timer', (t) => {
@@ -143,7 +144,7 @@ for (let [value, expected] of [
   [{ 'quietTime.quietTimeEnabled': { boolean: true }, 'quietTime.endTime': { number: NaN } }, undefined],
   [{ 'quietTime.quietTimeEnabled': { boolean: true }, 'quietTime.endTime': { number: Infinity } }, undefined],
 ]) {
-  test('Google Home Quiet Time maps explicit state and valid seconds: ' + JSON.stringify(value), () => {
+  test('Google Home Quiet Time maps explicit state and valid seconds: ' + inspect(value, { breakLength: Infinity }), () => {
     let map = processRawData();
     assert.equal(getMappedValue(map.quiet_time_ends.googlehome, { raw: { value } }), expected);
   });

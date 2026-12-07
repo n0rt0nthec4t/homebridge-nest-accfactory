@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.05
+// Code version 2026.12.06
 // Mark Hulskamp
 
 // Define our modules
@@ -129,6 +129,7 @@ export async function startSettings(homebridge, document) {
   // Define DOM helpers. Labels use textContent so account/configuration text is
   // never interpreted as HTML inside the settings iframe.
   const get = (id) => document.getElementById(id);
+  const discoveryAction = get('discover-devices');
 
   const node = (tag, className, text) => {
     const item = document.createElement(tag);
@@ -447,7 +448,7 @@ export async function startSettings(homebridge, document) {
   // Header switches present the positive inclusion state while configuration
   // retains its existing exclude key. Merely displaying inheritance never writes it.
   const inclusionControl = (kind, name, excluded, inherited, update) => {
-    const control = node('div', 'editor-inclusion' + (inherited === true ? ' inherited-setting' : ''));
+    const control = node('div', 'editor-inclusion' + (inherited === true ? ' inherited-setting' : ' overridden-setting'));
     control.setAttribute('data-option', 'exclude');
     const caption = node('label', 'editor-enabled');
     const input = node('input');
@@ -461,7 +462,7 @@ export async function startSettings(homebridge, document) {
       'aria-description',
       inherited === true ? 'Using default setting' : kind === 'home' ? 'Home override' : 'Device override',
     );
-    control.title = inherited === true ? 'Using default setting' : '';
+    control.title = inherited === true ? 'Using default setting' : kind === 'home' ? 'Home override' : 'Device override';
     caption.htmlFor = id;
     const status = node('span', undefined, input.checked === true ? 'Enabled' : 'Disabled');
     caption.append(input, status);
@@ -475,8 +476,8 @@ export async function startSettings(homebridge, document) {
     input.setAttribute('aria-describedby', help.id);
     input.addEventListener('change', () => {
       status.textContent = input.checked === true ? 'Enabled' : 'Disabled';
-      control.className = 'editor-inclusion';
-      control.title = '';
+      control.className = 'editor-inclusion overridden-setting';
+      control.title = kind === 'home' ? 'Home override' : 'Device override';
       input.setAttribute('aria-description', kind === 'home' ? 'Home override' : 'Device override');
       update(input.checked !== true);
     });
@@ -492,6 +493,7 @@ export async function startSettings(homebridge, document) {
     wrapper.setAttribute('data-option', key);
     const id = 'setting-' + ++fieldNumber;
     const scope = parent.closest('.override-row')?.settingScope ?? 'options';
+    const overrideLabel = scope.startsWith('home:') === true ? 'Home override' : 'Device override';
     const caption = node('label', 'setting-label', label);
     caption.htmlFor = id;
     let input = undefined;
@@ -566,11 +568,11 @@ export async function startSettings(homebridge, document) {
     }
     wrapper.append(details, input);
     if (definition.inherited !== undefined) {
-      // Inheritance changes presentation only; the checkbox keeps its effective
+      // Inheritance changes presentation only; the control keeps its effective
       // value and remains editable. The description also exposes it without colour.
-      wrapper.className = fieldClasses + (definition.inherited === true ? ' inherited-setting' : '');
-      wrapper.title = definition.inherited === true ? 'Using default setting' : '';
-      input.setAttribute('aria-description', definition.inherited === true ? 'Using default setting' : 'Device override');
+      wrapper.className = fieldClasses + (definition.inherited === true ? ' inherited-setting' : ' overridden-setting');
+      wrapper.title = definition.inherited === true ? 'Using default setting' : overrideLabel;
+      input.setAttribute('aria-description', definition.inherited === true ? 'Using default setting' : overrideLabel);
     }
 
     const updateField = () => {
@@ -607,9 +609,9 @@ export async function startSettings(homebridge, document) {
 
       set(next);
       if (definition.inherited !== undefined) {
-        wrapper.className = fieldClasses;
-        wrapper.title = '';
-        input.setAttribute('aria-description', 'Device override');
+        wrapper.className = fieldClasses + (next === undefined ? ' inherited-setting' : ' overridden-setting');
+        wrapper.title = next === undefined ? 'Using default setting' : overrideLabel;
+        input.setAttribute('aria-description', next === undefined ? 'Using default setting' : overrideLabel);
       }
     };
     input.addEventListener('change', updateField);
@@ -639,7 +641,7 @@ export async function startSettings(homebridge, document) {
     block().options ??= {};
     setValue(block().options, key, value);
     changed();
-    if (['eveHistory', 'exclude'].includes(key) === true) {
+    if (['eveHistory', 'exclude', 'logMotionEvents', 'logThermostatEvents'].includes(key) === true) {
       renderDevices();
     }
     if (key === 'ffmpegPath') {
@@ -653,7 +655,7 @@ export async function startSettings(homebridge, document) {
 
   // Define the option schema shared by global device settings and plugin options.
   const optionDefinitions = schema.schema.properties.options.properties;
-  // Shared labels and descriptions come from the schema for both global and per-device settings.
+  // Video and diagnostic labels are shared with device overrides; event logging has device-specific copy.
   const optionEntries = new Map(
     schema.layout.find((section) => section.title === 'Options').items.map((entry) => [entry.key.slice(8), entry]),
   );
@@ -743,17 +745,34 @@ export async function startSettings(homebridge, document) {
     get('global-device-settings').replaceChildren();
     get('options-fields').replaceChildren();
     const deviceSettings = schema.layout.find((section) => section.title === 'Device Settings');
-    for (const entry of deviceSettings.items.filter((item) => item.key?.startsWith('options.') === true)) {
-      const key = entry.key.slice(8);
-      field(get('global-device-settings'), key, entry.title, optionDefinitions[key], block().options?.[key], (value) =>
-        writeOption(key, value),
-      );
+    for (const group of deviceSettings.items) {
+      const entries = (group.type === 'fieldset' ? group.items : [group]).filter((entry) => entry.key?.startsWith('options.') === true);
+      if (entries.length === 0) {
+        continue;
+      }
+      let parent = get('global-device-settings');
+      if (group.type === 'fieldset') {
+        const section = node('section', 'global-settings-group');
+        const heading = node('h4', undefined, group.title);
+        heading.id = 'global-defaults-' + group.title.toLowerCase().replaceAll(' ', '-');
+        section.setAttribute('aria-labelledby', heading.id);
+        section.append(heading);
+        parent.append(section);
+        parent = section;
+      }
+      for (const entry of entries) {
+        const key = entry.key.slice(8);
+        field(
+          parent, key, entry.title, { ...optionDefinitions[key], description: entry.description ?? optionDefinitions[key].description },
+          block().options?.[key], (value) => writeOption(key, value),
+        );
+      }
     }
 
     // Schema definitions retain limits, defaults and presentation across editors.
     for (const [title, icon, keys] of [
       ['Video Processing and Streaming', 'streaming', ['ffmpegPath', 'maxStreams', 'ffmpegHWAccel', 'ffmpegTranscode']],
-      ['Diagnostics and Troubleshooting', 'logging', ['debug', 'logMotionEvents', 'ffmpegDebug', 'supportDump']],
+      ['Diagnostics and Troubleshooting', 'logging', ['debug', 'ffmpegDebug', 'supportDump']],
     ]) {
       const section = node('section', 'options-group options-group-' + icon);
       const heading = node('h3', 'options-group-heading', title);
@@ -857,10 +876,11 @@ export async function startSettings(homebridge, document) {
     picker.disabled = discovering === true || picker.children.length <= 1;
     get('home-picker-field').hidden = picker.children.length <= 1;
     get('home-tools').hidden = picker.children.length <= 1;
-    // Once inventory is available, additions use the discovered pickers. Account
-    // changes or a failed discovery restore manual entry without removing overrides.
+    // Home additions use the picker after discovery; account changes or failed
+    // discovery restore manual home entry without removing overrides.
     get('add-home').hidden = discoveryAvailable === true;
-    get('add-device').hidden = discoveryAvailable === true;
+    // A known device inventory uses tiles and the picker; manual entry is only a fallback when it is empty.
+    get('add-device').hidden = discoveredDevices.size > 0;
     const list = get('homes-list');
 
     list.replaceChildren();
@@ -967,6 +987,15 @@ export async function startSettings(homebridge, document) {
         (value) => {
           updateHome('elevation', value);
         },
+      );
+
+      field(
+        grid,
+        'logHomeAwayEvents',
+        'Home/Away changes',
+        { ...schema.schema.properties.homes.items.properties.logHomeAwayEvents, inherited: home.logHomeAwayEvents === undefined },
+        home.logHomeAwayEvents,
+        (value) => updateHome('logHomeAwayEvents', value),
       );
 
       list.append(row);
@@ -1305,8 +1334,11 @@ export async function startSettings(homebridge, document) {
       const title = node('div', 'editor-title');
       title.append(node('h4', undefined, identity?.name ?? 'Device settings'));
       if (identity !== undefined) {
-        // Keep the discovered name and serial read-only.
-        title.append(node('p', 'device-meta', identity.type + ' · Serial ' + identity.serialNumber));
+        // Keep discovered identity read-only; the type remains useful when a model is unavailable.
+        title.append(
+          node('p', 'device-model', identity.model ?? identity.type),
+          node('p', 'device-meta', 'Serial ' + identity.serialNumber),
+        );
       }
       heading.append(title, inclusion.control);
       row.append(heading, inclusion.help);
@@ -1338,19 +1370,22 @@ export async function startSettings(homebridge, document) {
           updateDevice('name', value);
         });
       }
-      field(
-        grid,
-        'eveHistory',
-        'Device history',
-        {
-          ...definitions.eveHistory,
-          inherited: device.eveHistory === undefined,
-        },
-        device.eveHistory ?? block().options?.eveHistory ?? optionDefinitions.eveHistory.default,
-        (value) => {
-          updateDevice('eveHistory', value);
-        },
-      );
+      // Home/Away reports occupancy but does not record device history.
+      if (identity?.type !== DEVICE_TYPE.HOMEAWAY) {
+        field(
+          grid,
+          'eveHistory',
+          'Device history',
+          {
+            ...definitions.eveHistory,
+            inherited: Object.hasOwn(device, 'eveHistory') === false,
+          },
+          device.eveHistory ?? block().options?.eveHistory ?? optionDefinitions.eveHistory.default,
+          (value) => {
+            updateDevice('eveHistory', value);
+          },
+        );
+      }
 
       // Only expose options implemented by the identified plugin. Undiscovered
       // serials retain the common controls and all existing unknown overrides.
@@ -1359,10 +1394,10 @@ export async function startSettings(homebridge, document) {
         camera === true
           ? ['motionCooldown', 'maxStreams', 'logMotionEvents', 'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']
           : identity?.type === DEVICE_TYPE.THERMOSTAT
-            ? ['humiditySensor', 'fanDuration']
+            ? ['humiditySensor', 'fanDuration', 'logThermostatEvents']
             : identity?.type === DEVICE_TYPE.HEATLINK
               ? ['hotwaterBoostTime', 'hotwaterMinTemp', 'hotwaterMaxTemp']
-              : identity?.type === DEVICE_TYPE.PROTECT
+              : identity?.type === DEVICE_TYPE.PROTECT && identity.model?.endsWith(', wired)') === true
                 ? ['logMotionEvents']
                 : [];
       if (identity?.type === DEVICE_TYPE.DOORBELL) {
@@ -1379,6 +1414,7 @@ export async function startSettings(homebridge, document) {
           hotwaterMinTemp: 'Minimum hot water temperature',
           hotwaterMaxTemp: 'Maximum hot water temperature',
         };
+        const eventLogging = ['logMotionEvents', 'logThermostatEvents'].includes(key);
         const cooldown = ['motionCooldown', 'doorbellCooldown'].includes(key);
         const presets = key === 'fanDuration' ? FAN_DURATION_TIMES : key === 'hotwaterBoostTime' ? HOTWATER_BOOST_TIMES : undefined;
         const temperature = ['hotwaterMinTemp', 'hotwaterMaxTemp'].includes(key);
@@ -1424,8 +1460,12 @@ export async function startSettings(homebridge, document) {
         field(
           grid,
           key,
-          sharedOption?.title ?? labels[key],
-          { ...definition, description: sharedOption?.description ?? definition.description },
+          eventLogging === true ? 'Log events' : (sharedOption?.title ?? labels[key]),
+          {
+            ...definition,
+            description: eventLogging === true ? definition.description : (sharedOption?.description ?? definition.description),
+            inherited: Object.hasOwn(device, key) === false,
+          },
           displayValue,
           (next) => {
             // Preserve string-valued duration and temperature overrides in configuration.
@@ -1792,7 +1832,7 @@ export async function startSettings(homebridge, document) {
     }
     renderAccountGallery();
     get('open-connection').disabled = connectionBusy() === true;
-    get('discover-devices').disabled = connectionBusy();
+    discoveryAction.disabled = connectionBusy();
     list.replaceChildren();
 
     for (const [accountIndex, account] of accounts().entries()) {
@@ -1992,6 +2032,10 @@ export async function startSettings(homebridge, document) {
         serialNumber: device.serialNumber.trim().toUpperCase(),
         name: device.name,
         type: device.type,
+        ...(typeof device.model === 'string' && device.model.trim() !== '' ? { model: device.model.trim() } : {}),
+        ...(typeof device.softwareVersion === 'string' && device.softwareVersion.trim() !== ''
+          ? { softwareVersion: device.softwareVersion.trim() }
+          : {}),
         ...(typeof device.homeName === 'string' && device.homeName.trim() !== '' ? { homeName: device.homeName.trim() } : {}),
       }));
     const homes = (Array.isArray(result.homes) === true ? result.homes : [])
@@ -2105,90 +2149,52 @@ export async function startSettings(homebridge, document) {
     discovering = true;
     selectedOverride = undefined;
     discoveryAvailable = false;
-    const action = get('discover-devices');
-    action.disabled = true;
-    action.setAttribute('aria-busy', 'true');
-    action.setAttribute('aria-label', 'Discovering homes and devices');
+    discoveryAction.disabled = true;
+    discoveryAction.setAttribute('aria-busy', 'true');
+    discoveryAction.setAttribute('aria-label', 'Refreshing homes and devices');
     status.textContent = '';
     get('home-discovery-progress').hidden = false;
     get('device-discovery-progress').hidden = false;
     renderDevices();
-    const manualChecks =
-      automatic === true
-        ? []
-        : accounts().flatMap((account, index) => {
-            if (account.exclude === true) {
-              return [];
-            }
-            const progress = { fingerprint: fingerprint(account), state: 'pending' };
-            connectionStates.set(index, progress);
-            return [{ index, progress }];
-          });
-    if (automatic === false) {
-      renderAccounts();
-    }
     try {
-      let result = undefined;
-      if (automatic === true) {
-        let complete = true;
-        let received = false;
-        const pending = [...accounts().entries()].filter(([, account]) => account.exclude !== true);
-        let next = 0;
-        // Bounded workers let fast accounts populate tiles while a slower account
-        // is still loading. Each response remains scoped to its startup snapshot.
-        await Promise.all(
-          Array.from({ length: Math.min(3, pending.length) }, async () => {
-            while (next < pending.length) {
-              const [index, account] = pending[next++];
-              if (request !== discoveryRequest || snapshot !== JSON.stringify(accounts())) {
-                break;
-              }
-              await checkConnection(index, undefined, (reply) => {
-                if (request !== discoveryRequest || snapshot !== JSON.stringify(accounts())) {
-                  return false;
-                }
-                const available = acceptAccountInventory(account, reply);
-                complete = complete === true && available === true && reply.discoveryStatus === 'success';
-                if (available === true) {
-                  received = true;
-                  publishAccountInventories();
-                }
-                return true;
-              });
-              // Network failures do not call the inventory callback.
-              if (connectionStates.get(index)?.state !== 'success') {
-                complete = false;
-              }
+      let complete = true;
+      let received = false;
+      let timedOut = false;
+      const pending = [...accounts().entries()].filter(([, account]) => account.exclude !== true);
+      let next = 0;
+      // Startup and refresh share the same bounded per-account read. Publish fast
+      // accounts immediately while each response remains scoped to this snapshot.
+      await Promise.all(
+        Array.from({ length: Math.min(3, pending.length) }, async () => {
+          while (next < pending.length) {
+            const [index, account] = pending[next++];
+            if (settingsClosed === true || request !== discoveryRequest || snapshot !== JSON.stringify(accounts())) {
+              break;
             }
-          }),
-        );
-        result = {
-          devices: [...discoveredDevices.values()],
-          homes: [...discoveredHomes.values()],
-          status: received === true ? (complete === true ? 'success' : 'partial') : 'failed',
-        };
-      } else {
-        result = await homebridge.request('/devices/discover', { accounts: structuredClone(selected), accountResults: true });
-        const replies = new Map((result.accounts ?? []).map((reply) => [reply.index, reply]));
-        for (const [inputIndex, { index, progress }] of manualChecks.entries()) {
-          if (
-            settingsClosed === true ||
-            request !== discoveryRequest ||
-            connectionStates.get(index) !== progress ||
-            accounts()[index]?.exclude === true ||
-            fingerprint(accounts()[index]) !== progress.fingerprint
-          ) {
-            continue;
+            const state = await checkConnection(index, undefined, (reply) => {
+              if (settingsClosed === true || request !== discoveryRequest || snapshot !== JSON.stringify(accounts())) {
+                return false;
+              }
+              const available = acceptAccountInventory(account, reply);
+              complete = complete === true && available === true && reply.discoveryStatus === 'success';
+              timedOut ||= reply.discoveryStatus === 'timeout';
+              if (available === true) {
+                received = true;
+                publishAccountInventories();
+              }
+              return true;
+            });
+            // Network failures do not call the inventory callback.
+            if (state !== 'success') {
+              complete = false;
+            }
+            timedOut ||= state === 'timeout';
           }
-          const reply = replies.get(inputIndex);
-          // Authentication and inventory completeness are separate outcomes.
-          // Older hosts may omit verification, so retain their status fallback.
-          const verification = reply?.verification ?? reply?.status ?? result.status;
-          const state =
-            ['success', 'partial'].includes(verification) === true ? 'success' : verification === 'timeout' ? 'timeout' : 'failed';
-          connectionStates.set(index, { fingerprint: progress.fingerprint, state });
-        }
-      }
+        }),
+      );
+      const result = {
+        status: received === true ? (complete === true ? 'success' : 'partial') : timedOut === true ? 'timeout' : 'failed',
+      };
       if (request !== discoveryRequest) {
         return;
       }
@@ -2196,22 +2202,12 @@ export async function startSettings(homebridge, document) {
         status.textContent = 'Accounts changed. Discover homes and devices again.';
         return;
       }
-      if (Array.isArray(result?.devices) !== true || ['success', 'partial'].includes(result.status) !== true) {
+      if (['success', 'partial'].includes(result.status) !== true) {
         status.textContent =
           result?.status === 'timeout'
             ? 'Discovery timed out. Try again or add a home or device manually.'
             : 'Unable to discover homes and devices. Check account connections or add a home or device manually.';
         return;
-      }
-      if (automatic === false) {
-        // Merge partial snapshots into each account's previous inventory.
-        // Only a complete response proves that a missing identity was removed.
-        for (const inventory of Array.isArray(result.accounts) === true ? result.accounts : []) {
-          if (Number.isInteger(inventory.index) === true && selected[inventory.index] !== undefined) {
-            acceptAccountInventory(selected[inventory.index], inventory);
-          }
-        }
-        result = publishAccountInventories();
       }
       status.textContent =
         result.status === 'partial'
@@ -2220,30 +2216,21 @@ export async function startSettings(homebridge, document) {
             ? 'No homes or devices found.'
             : '';
     } catch {
-      for (const { index, progress } of manualChecks) {
-        if (settingsClosed === false && request === discoveryRequest && connectionStates.get(index) === progress) {
-          connectionStates.set(index, { fingerprint: progress.fingerprint, state: 'failed' });
-        }
-      }
       status.textContent = 'Unable to discover homes and devices. Try again or add a home or device manually.';
     } finally {
-      for (const { index, progress } of manualChecks) {
-        if (connectionStates.get(index) === progress) {
-          connectionStates.delete(index);
-        }
-      }
       discovering = false;
       renderAccounts();
-      action.disabled = connectionBusy() === true;
-      action.setAttribute('aria-busy', 'false');
-      action.setAttribute('aria-label', 'Discover homes and devices');
+      discoveryAction.disabled = connectionBusy();
+      discoveryAction.setAttribute('aria-busy', 'false');
+      discoveryAction.setAttribute('aria-label', 'Refresh homes and devices');
       get('home-discovery-progress').hidden = true;
       get('device-discovery-progress').hidden = true;
       renderDevices();
     }
   }
 
-  get('discover-devices').addEventListener('click', async (event) => {
+  // The global action refreshes both inventories without changing the selected tab.
+  discoveryAction.addEventListener('click', async (event) => {
     event?.preventDefault();
     event?.stopPropagation();
     await discoverInventory();

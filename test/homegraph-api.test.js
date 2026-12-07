@@ -116,7 +116,7 @@ function setup(context, options = {}) {
               : method === 'GetTraits'
                 ? { device: flow.traits }
                 : method === 'GetUserPreferences'
-                  ? { item: { name: 'Technical Information' } }
+                  ? (flow.preferences ?? { item: { name: 'Technical Information' } })
                   : {},
           ),
         ],
@@ -595,7 +595,7 @@ for (let [id, values, method, expected] of [
     { deviceId: 'thermostat', runTimeSeconds: { value: 0 } },
   ],
 ]) {
-  test('known SET maps ' + JSON.stringify(values), async (context) => {
+  test('known SET maps ' + id + ': ' + JSON.stringify(values), async (context) => {
     let flow = setup(context);
     await flow.client.connect();
     let before = structuredClone(flow.client.resources);
@@ -720,7 +720,7 @@ for (let reason of ['homes', 'unassigned', 'home-id', 'duplicate-home', 'device-
       flow.graph.homes.push(structuredClone(flow.graph.homes[0]));
     }
     if (reason === 'device-id') {
-      flow.graph.homes[0].devices[0].id = {};
+      delete flow.graph.homes[0].devices[0].id.googleUuid;
     }
     if (reason === 'conflicting-home') {
       flow.graph.homes.push({ uuid: 'foreign', devices: [device('sensor', 'SENSOR')] });
@@ -855,7 +855,7 @@ for (let [mode, values, expected] of [
     },
   ],
 ]) {
-  test('generic setpoints preserve a Fahrenheit thermostat unit: ' + JSON.stringify(values), async (context) => {
+  test('generic setpoints preserve a Fahrenheit thermostat unit: ' + mode + '/' + JSON.stringify(values), async (context) => {
     let flow = setup(context);
     let category = flow.traits[0].category[0];
     category.traits.find((trait) => trait.name === 'mode').value.text = mode;
@@ -1060,7 +1060,7 @@ test('humidity target writes preserve enabled state without sending unrelated se
   await flow.client.set('thermostat', { target_humidity_humidifier: 40 });
   let calls = flow.transports[0].command.mock.calls.map((call) => call.arguments.slice(1));
   assert.deepEqual(calls, [
-    ['UsersService', 'GetUserPreferences', { structureId: 'home', pageCode: [70], uuid: { value: 'thermostat' }, field5Proto: '' }, {}],
+    ['UsersService', 'GetUserPreferences', { structureId: 'home', pageCode: [18], uuid: { value: 'thermostat' }, field5Proto: '' }, {}],
     [
       'EnergyService',
       'SetHumidity',
@@ -1079,7 +1079,7 @@ test('humidity target writes preserve enabled state without sending unrelated se
 for (let type of ['humidifier', 'dehumidifier']) {
   test('HomeGraph combines ' + type + ' state and target into one RPC and preserves explicit disable', async (context) => {
     let flow = await humiditySetup(context, { type, humidity_level: '55' });
-    await flow.client.set('thermostat', { ['target_humidity_' + type]: 50, [type + '_state']: false });
+    await flow.client.set('thermostat', { ['target_humidity_' + type]: 50, [type + '_enabled']: false });
     let writes = flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'SetHumidity');
     assert.equal(writes.length, 1);
     assert.deepEqual(writes[0].arguments[3], {
@@ -1088,7 +1088,7 @@ for (let type of ['humidifier', 'dehumidifier']) {
       humidityControlValue: 50,
       humidityType: type === 'humidifier' ? 'HUMIDITY_TYPE_HUMIDIFIER' : 'HUMIDITY_TYPE_DEHUMIDIFIER',
     });
-    await flow.client.set('thermostat', { [type + '_state']: true, ['target_humidity_' + type]: undefined });
+    await flow.client.set('thermostat', { [type + '_enabled']: true, ['target_humidity_' + type]: undefined });
     let request = flow.transports[0].command.mock.calls.at(-1).arguments[3];
     assert.equal(request.humidityControlValue, 55);
     assert.equal(request.humidityControlEnabled, true);
@@ -1104,7 +1104,9 @@ test('humidity changes retain disabled state and permit dehumidifier targets abo
 });
 
 for (let values of [
-  { humidifier_state: 1 },
+  { humidifier_state: true },
+  { dehumidifier_state: false },
+  { humidifier_enabled: 1 },
   { target_humidity_humidifier: null },
   { target_humidity_humidifier: undefined },
   { target_humidity_humidifier: '40' },
@@ -1131,18 +1133,23 @@ for (let parameters of [
 ]) {
   test('unavailable or invalid humidity preferences block writes: ' + JSON.stringify(parameters), async (context) => {
     let flow = await humiditySetup(context, parameters);
-    await assert.rejects(flow.client.set('thermostat', { humidifier_state: true }), AggregateError);
+    await assert.rejects(flow.client.set('thermostat', { humidifier_enabled: true }), AggregateError);
     assert.equal(flow.transports[0].command.mock.callCount(), 1);
   });
 }
 
 test('humidity writes ignore unrelated quiet-time preferences', async (context) => {
   let flow = await humiditySetup(context, {
-    humidifier_quiet_time_enabled: 'unknown', humidifier_quiet_time_start: '86400', humidifier_quiet_time_end: '-1',
+    humidifier_quiet_time_enabled: 'unknown',
+    humidifier_quiet_time_start: '86400',
+    humidifier_quiet_time_end: '-1',
   });
-  await flow.client.set('thermostat', { humidifier_state: true });
+  await flow.client.set('thermostat', { humidifier_enabled: true });
   assert.deepEqual(flow.transports[0].command.mock.calls.at(-1).arguments[3], {
-    hgsDeviceId: 'thermostat', humidityControlEnabled: true, humidityControlValue: 35, humidityType: 'HUMIDITY_TYPE_HUMIDIFIER',
+    hgsDeviceId: 'thermostat',
+    humidityControlEnabled: true,
+    humidityControlValue: 35,
+    humidityType: 'HUMIDITY_TYPE_HUMIDIFIER',
   });
 });
 
@@ -1168,7 +1175,7 @@ for (let reason of ['missing', 'malformed', 'duplicate', 'oversized', 'foreign',
     if (reason === 'limit') {
       item.subitems = Array.from({ length: 4097 }, () => ({}));
     }
-    await assert.rejects(flow.client.set('thermostat', { humidifier_state: true }), (error) => {
+    await assert.rejects(flow.client.set('thermostat', { humidifier_enabled: true }), (error) => {
       assert.equal(error instanceof AggregateError, true);
       assert.equal(error.message.includes('fixture-secret'), false);
       return true;
@@ -1183,7 +1190,7 @@ for (let reason of ['token', 'identity', 'home', 'removed', 'connection']) {
     let reply = Promise.withResolvers();
     let transport = flow.transports[0];
     transport.command = context.mock.fn(() => reply.promise);
-    let pending = flow.client.set('thermostat', { humidifier_state: false });
+    let pending = flow.client.set('thermostat', { humidifier_enabled: false });
     if (reason === 'token') {
       flow.session.account.cameraAuth.oauth2 = 'replacement-fixture';
     }
@@ -1216,7 +1223,7 @@ test('humidity writes support devices without quiet times and reject unsupported
   assert.equal(Object.hasOwn(flow.transports[0].command.mock.calls.at(-1).arguments[3], 'quietTimesEnabled'), false);
   for (let [values, reads] of [
     [{ target_humidity_humidifier: 61 }, 1],
-    [{ humidifier_state: true, dehumidifier_state: false }, 0],
+    [{ humidifier_enabled: true, dehumidifier_enabled: false }, 0],
     [{ target_humidity_humidifier: 40, target_humidity_dehumidifier: 50 }, 0],
   ]) {
     let count = flow.transports[0].command.mock.callCount();
@@ -1227,12 +1234,12 @@ test('humidity writes support devices without quiet times and reject unsupported
 
 test('humidity commands reject unrelated devices and propagate backend rejection', async (context) => {
   let flow = await humiditySetup(context);
-  await assert.rejects(flow.client.set('sensor', { humidifier_state: true }), AggregateError);
+  await assert.rejects(flow.client.set('sensor', { humidifier_enabled: true }), AggregateError);
   assert.equal(flow.transports[0].command.mock.callCount(), 0);
   let command = flow.transports[0].command;
   flow.transports[0].command = (...args) =>
     args[2] === 'SetHumidity' ? Promise.resolve({ status: 7, data: [], message: 'Bearer fixture-secret' }) : command(...args);
-  await assert.rejects(flow.client.set('thermostat', { humidifier_state: false }), (error) => {
+  await assert.rejects(flow.client.set('thermostat', { humidifier_enabled: false }), (error) => {
     assert.equal(error instanceof AggregateError, true);
     assert.equal(error.message.includes('fixture-secret'), false);
     return true;
@@ -1440,6 +1447,29 @@ for (let value of [
   });
 }
 
+test('oversized snapshot HTTP error bodies are cancelled and remain private', async (context) => {
+  let cancelled = false;
+  let flow = await cameraSetup(context);
+  flow.fetch.mock.mockImplementation(
+    async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(Buffer.alloc(1024 * 1024, 'fixture-private-error'));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 400 },
+      ),
+  );
+  await assert.rejects(flow.client.get('camera', 'camera_snapshot'), /^Error: HomeGraph camera snapshot request failed$/);
+  await setImmediate();
+  assert.equal(cancelled, true);
+  assert.equal(flow.fetch.mock.callCount(), 1);
+});
+
 test('snapshot failures redact HTTP response details and image URLs', async (context) => {
   let flow = await cameraSetup(context);
   flow.fetch.mock.mockImplementation(async () => {
@@ -1521,6 +1551,240 @@ test('retired Olive replies do not start image downloads or cache credentials', 
 });
 
 const pushRegistration = async () => ({ uuid: 'account', androidId: '123', securityToken: '456' });
+
+async function typedThermostat(context, options = {}) {
+  let batches = [];
+  let flow = setup(context, { registerPush: pushRegistration, onData: (batch) => batches.push(batch), ...options });
+  flow.batches = batches;
+  flow.status = {
+    deviceId: 'thermostat',
+    mode: 1,
+    availableModes: [1, 2, 3, 4, 5],
+    temperatureScale: 1,
+    ambientTemperatureC: { value: 21 },
+    ambientHumidityPercent: { value: 45.5 },
+    heatSetpointC: { value: 20 },
+    heating: true,
+  };
+  flow.graph.homes[0].devices[0].hardware = { model: 'Nest Thermostat E' };
+  let create = runtime.create;
+  runtime.create = (options) => {
+    let transport = create(options);
+    let command = transport.command;
+    transport.command = context.mock.fn((...args) => {
+      if (args[2] === 'GetUserPreferences') {
+        return { status: 0, data: [{ item: { itemRef: { id: 238 }, subtitle: 'Serial no.: TYPED123' } }] };
+      }
+      if (args[2] === 'GetThermostatStatus') {
+        return { status: 0, data: [{ thermostatStatus: structuredClone(flow.status) }] };
+      }
+      return command(...args);
+    });
+    return transport;
+  };
+  await flow.client.connect();
+  return flow;
+}
+
+test('typed thermostat baseline and pushes publish one canonical view without another polling loop', async (context) => {
+  let flow = await typedThermostat(context);
+  let changed = flow.batches[0].changes.find((change) => change.resourceId === 'thermostat').value;
+  assert.deepEqual(changed['temperatureSetting.mode'], { text: 'heat' });
+  assert.deepEqual(changed['temperatureSetting.ambientAirHumidity'], { number: 0.455 });
+  assert.deepEqual(changed['temperatureSetting.activeThermostatMode'], { text: 'heat' });
+  let transport = flow.transports[0];
+  let count = () => transport.command.mock.calls.filter((call) => call.arguments[2] === 'GetThermostatStatus').length;
+  assert.equal(count(), 1);
+  await flow.client.refresh();
+  assert.equal(count(), 1, 'routine graph reconciliation does not poll status');
+  let status = {
+    deviceId: 'thermostat',
+    mode: 2,
+    availableModes: [1, 2, 3, 4, 5],
+    temperatureScale: 2,
+    ambientTemperatureC: { value: 22 },
+    ambientHumidityPercent: {},
+    coolSetpointC: { value: 25 },
+    displayInfo: { headerMessage: 'SECRET_NAME', errorLearnMoreLinkUrl: 'https://private.invalid?token=SECRET' },
+    currentAtomProto: 'SECRET_BYTES',
+    hotWater: { hotWaterState: 6 },
+    associatedHeatLink: { deviceId: 'PRIVATE_LINK' },
+  };
+  await flow.pushes[0].options.onData({ thermostatStatus: status }, () => true);
+  changed = flow.batches.at(-1).changes[0].value;
+  assert.deepEqual(changed['temperatureSetting.mode'], { text: 'cool' });
+  assert.deepEqual(changed['temperatureSetting.thermostatTemperatureSetpointC'], { number: 25 });
+  assert.deepEqual(changed['temperatureSetting.ambientAirHumidity'], { number: 0 });
+  assert.deepEqual(changed['temperatureSetting.activeThermostatMode'], { text: 'none' }, 'omitted proto3 activity flags are false');
+  assert.equal(changed['temperatureSetting.thermostatTemperatureSetpointLowC'], undefined);
+  assert.equal(JSON.stringify(flow.client.resources.get('thermostat').value).includes('SECRET'), false);
+  assert.deepEqual(flow.client.resources.get('thermostat').value.thermostatStatus.hotWater, { hotWaterState: 6 });
+  let notifications = flow.batches.length;
+  await flow.pushes[0].options.onData({ thermostatStatus: status }, () => true);
+  assert.equal(flow.batches.length, notifications, 'duplicate snapshots do not repeat device updates');
+  assert.equal(count(), 1);
+  await flow.client.set('thermostat', { target_temperature: 25.5 });
+  assert.deepEqual(
+    transport.command.mock.calls.at(-1).arguments[3].request[0].categories[0].traits,
+    [{ name: 'thermostatTemperatureSetpoint', value: { number: 77.9 } }],
+    'commands use the pushed mode and Fahrenheit unit',
+  );
+  await flow.pushes[0].options.onData({ thermostatStatus: { deviceId: 'thermostat', mode: 4 } }, () => true);
+  changed = flow.batches.at(-1).changes[0].value;
+  assert.deepEqual(changed['temperatureSetting.mode'], { text: 'off' });
+  assert.equal(changed['temperatureSetting.thermostatTemperatureSetpointC'], undefined);
+  assert.equal(changed['temperatureSetting.thermostatTemperatureSetpointHighC'], undefined);
+  await assert.rejects(flow.client.set('thermostat', { target_temperature: 23 }), AggregateError);
+});
+
+test('typed thermostat push accepted during a baseline read wins the late RPC reply', async (context) => {
+  let flow = await typedThermostat(context);
+  let pending = Promise.withResolvers();
+  let transport = flow.transports[0];
+  let original = transport.command;
+  transport.command = (...args) => (args[2] === 'GetThermostatStatus' ? pending.promise : original(...args));
+  flow.pushes[0].options.onRefresh(() => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  await flow.pushes[0].options.onData({ thermostatStatus: { deviceId: 'thermostat', mode: 2, coolSetpointC: { value: 26 } } }, () => true);
+  pending.resolve({ status: 0, data: [{ thermostatStatus: { deviceId: 'thermostat', mode: 1, heatSetpointC: { value: 19 } } }] });
+  await flow.client.refresh();
+  assert.equal(flow.client.resources.get('thermostat').value.thermostatStatus.mode, 2);
+  assert.equal(flow.client.resources.get('thermostat').value.thermostatStatus.coolSetpointC.value, 26);
+});
+
+test('typed Eco limits, wrapper defaults and unknown modes do not revive stale trait targets', async (context) => {
+  let flow = await typedThermostat(context);
+  let push = flow.pushes[0];
+  await push.options.onData(
+    {
+      thermostatStatus: {
+        deviceId: 'thermostat',
+        mode: 5,
+        ambientTemperatureC: {},
+        heatSetpointC: { value: 20 },
+        coolSetpointC: { value: 25 },
+        ecoSetpoints: { heatSetpointC: { value: 15 }, coolSetpointC: { value: -9999 } },
+      },
+    },
+    () => true,
+  );
+  let changed = flow.batches.at(-1).changes[0].value;
+  assert.deepEqual(changed['temperatureSetting.mode'], { text: 'eco' });
+  assert.deepEqual(changed['temperatureSetting.ambientAirTemperatureC'], { number: 0 });
+  assert.deepEqual(changed['temperatureSetting.thermostatTemperatureSetpointLowC'], { number: 15 });
+  assert.equal(changed['temperatureSetting.thermostatTemperatureSetpointHighC'], undefined);
+  assert.equal(changed['temperatureSetting.ambientAirHumidity'], undefined);
+  await push.options.onData({ thermostatStatus: { deviceId: 'thermostat', mode: 99 } }, () => true);
+  changed = flow.batches.at(-1).changes[0].value;
+  assert.equal(changed['temperatureSetting.mode'], undefined);
+  assert.equal(changed['temperatureSetting.activeThermostatMode'], undefined);
+  assert.equal(changed['temperatureSetting.thermostatTemperatureSetpointLowC'], undefined);
+  await assert.rejects(flow.client.set('thermostat', { target_temperature: 23 }), AggregateError);
+});
+
+for (let failure of ['unsupported', 'wrong device', 'retired session']) {
+  test('typed thermostat baseline preserves accepted state on ' + failure, async (context) => {
+    let flow = await typedThermostat(context);
+    let before = structuredClone(flow.client.resources.get('thermostat').value);
+    let pending = Promise.withResolvers();
+    let transport = flow.transports[0];
+    let original = transport.command;
+    transport.command = (...args) => (args[2] === 'GetThermostatStatus' ? pending.promise : original(...args));
+    flow.pushes[0].options.onRefresh(() => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    if (failure === 'retired session') {
+      flow.client.disconnect();
+    }
+    pending.resolve(
+      failure === 'unsupported'
+        ? { status: 12 }
+        : {
+            status: 0,
+            data: [
+              {
+                thermostatStatus: {
+                  deviceId: failure === 'wrong device' ? 'foreign' : 'thermostat',
+                  mode: 4,
+                },
+              },
+            ],
+          },
+    );
+    if (failure === 'retired session') {
+      await flushPush();
+    } else {
+      await flow.client.refresh();
+    }
+    assert.deepEqual(flow.client.resources.get('thermostat').value, before);
+  });
+}
+
+test('typed snapshots survive ordinary reads, fall back to traits while push is down and refresh after reconnect', async (context) => {
+  let flow = await typedThermostat(context);
+  let push = flow.pushes[0];
+  await push.options.onData({ thermostatStatus: { deviceId: 'thermostat', mode: 4 } }, () => true);
+  await flow.client.refresh();
+  assert.equal(flow.client.resources.get('thermostat').value.thermostatStatus.mode, 4);
+  push.options.onStatus(false);
+  await flow.client.refresh();
+  assert.equal(flow.client.resources.get('thermostat').value.thermostatStatus, undefined);
+  assert.deepEqual(flow.batches.at(-1).changes[0].value['temperatureSetting.mode'], { text: 'cool' });
+  push.options.onStatus(true);
+  push.options.onRefresh(() => true);
+  context.mock.timers.tick(250);
+  await flow.client.refresh();
+  assert.equal(flow.client.resources.get('thermostat').value.thermostatStatus.mode, 1);
+});
+
+for (let invalid of ['other device', 'other type', 'too many modes', 'bad modes', 'bad mode', 'retired callback', 'owner replacement']) {
+  test('typed thermostat ingestion rejects invalid or superseded input: ' + invalid, async (context) => {
+    let flow = await typedThermostat(context);
+    let push = flow.pushes[0];
+    let state = { deviceId: 'thermostat', mode: 2, coolSetpointC: { value: 25 } };
+    if (invalid === 'other device') {
+      state.deviceId = 'foreign';
+    }
+    if (invalid === 'other type') {
+      state.deviceId = 'lock';
+    }
+    if (invalid === 'too many modes') {
+      state.availableModes = Array(33).fill(1);
+    }
+    if (invalid === 'bad modes') {
+      state.availableModes = ['heat'];
+    }
+    if (invalid === 'bad mode') {
+      state.mode = 'cool';
+    }
+    if (invalid === 'owner replacement') {
+      flow.client.resources.get('thermostat').device.id.thirdPartyId.id = 'replacement';
+    }
+    let before = structuredClone(flow.client.resources.get('thermostat').value);
+    let run = () => push.options.onData({ thermostatStatus: state }, () => invalid !== 'retired callback');
+    if (['other device', 'retired callback'].includes(invalid) === true) {
+      await run();
+    } else {
+      await assert.rejects(run(), /Invalid thermostat push/);
+    }
+    assert.deepEqual(flow.client.resources.get('thermostat').value, before);
+    if (invalid === 'owner replacement') {
+      flow.graph.homes[0].devices[0].id.thirdPartyId.id = 'replacement';
+      await flow.client.refresh();
+      assert.equal(push.disconnect.mock.callCount(), 1, 'ownership changes retire the old receiver even when UUIDs are unchanged');
+      assert.equal(await push.options.onData({ thermostatStatus: state }, () => true), false);
+    }
+  });
+}
+
+test('identity-only discovery does not request a typed thermostat baseline', async (context) => {
+  let flow = await typedThermostat(context, { discoveryOnly: true });
+  assert.equal(
+    flow.transports[0].command.mock.calls.some((call) => call.arguments[2] === 'GetThermostatStatus'),
+    false,
+  );
+});
 const pushed = (id, name, values) => ({ uuid: { value: id }, category: [category(name, values)] });
 const traitValue = (client, id, name, key) =>
   client.resources
@@ -1792,6 +2056,7 @@ test('push reconfigures for discovery and rejects callbacks from removed subscri
   assert.equal(flow.pushes.length, 2);
   assert.equal(old.disconnect.mock.callCount(), 1);
   assert.deepEqual(flow.pushes[1].ids, ['sensor']);
+  assert.equal(flow.pushes[1].options.enrollmentState, old.options.enrollmentState);
   assert.equal(await old.options.onData(pushed('thermostat', 'temperatureSetting', { mode: { text: 'heat' } }), () => true), false);
   assert.equal(flow.client.resources.has('thermostat'), false);
   flow.graph.homes[0].devices = [];
@@ -1810,6 +2075,31 @@ test('token replacement retires the old push source and registers the current ac
   await flow.client.refresh();
   assert.equal(flow.pushes.length, 2);
   assert.equal(old.disconnect.mock.callCount(), 1);
+  assert.equal(flow.pushes[1].options.enrollmentState, old.options.enrollmentState);
+});
+
+test('session refresh retains enrollment while explicit disconnect and logout retire it', async (context) => {
+  let flow = setup(context, { registerPush: pushRegistration });
+  await flow.client.connect();
+  let first = flow.pushes[0];
+  let enrollment = first.options.enrollmentState;
+  assert.equal(enrollment.uuid, 'account');
+  flow.session.emit('disconnect', true);
+  flow.session.account.cameraAuth.oauth2 = 'replacement';
+  flow.session.emit('authorised');
+  await flushPush();
+  assert.equal(flow.pushes.length, 2);
+  assert.equal(flow.pushes[1].options.enrollmentState, enrollment);
+  assert.equal(first.disconnect.mock.callCount(), 1);
+  assert.equal(await first.options.onData(pushed('thermostat', 'temperatureSetting', { mode: { text: 'heat' } }), () => true), false);
+  flow.client.disconnect();
+  await flow.client.connect();
+  assert.notEqual(flow.pushes.at(-1).options.enrollmentState, enrollment);
+  let previous = flow.pushes.at(-1).options.enrollmentState;
+  flow.session.emit('disconnect', false);
+  flow.session.emit('authorised');
+  await flushPush();
+  assert.notEqual(flow.pushes.at(-1).options.enrollmentState, previous);
 });
 
 test('initial push failure preserves polling without creating a second retry owner', async (context) => {
@@ -1850,6 +2140,7 @@ test('invalidation coalesces with an in-flight refresh and failure remains diagn
   push.options.onRefresh(() => false);
   assert.equal(read.mock.callCount(), 0);
   push.options.onRefresh(() => true);
+  context.mock.timers.tick(250);
   await flushPush();
   assert.equal(read.mock.callCount(), 1);
   assert.equal(
@@ -2426,12 +2717,146 @@ test('thermostat discovery reads page 18 physical identity and caches only the s
   delete flow.graph.homes[0].devices[1].hardware;
   await flow.client.connect();
   await flushPush();
-  assert.deepEqual(reads, [{ structureId: 'home', pageCode: [18], uuid: { value: 'thermostat' }, field5Proto: '' }]);
+  assert.deepEqual(
+    reads,
+    [18].map((page) => ({
+      structureId: 'home',
+      pageCode: [page],
+      uuid: { value: 'thermostat' },
+      field5Proto: '',
+    })),
+  );
   assert.deepEqual(flow.client.resources.get('thermostat').value.technicalInformation, { serialNumber: 'THERMO123' });
   await flow.client.refresh();
   await flushPush();
   assert.equal(reads.length, 1);
 });
+
+for (let heading of [false, true]) {
+  test('thermostat page 18 retains a wireless Heat Link identity without another resource: heading=' + heading, async (context) => {
+    let reads = 0;
+    let flow = sensorPreferences(context, async () => {
+      reads++;
+      return {
+        status: 0,
+        data: [
+          {
+            item: {
+              itemRef: { associatedId: { value: 'thermostat' } },
+              subitems: [
+                {
+                  subitems: [
+                    { itemRef: { id: 238 }, subtitle: 'Model: NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.7<br/>Serial no.: THERMO123' },
+                    ...(heading === true ? [{ name: 'Heat Link' }] : []),
+                    {
+                      subtitle:
+                        'Connection: Wired and wireless<br/>Model: Amber-2.5<br/>Serial no.: HEATLINK123<br/>Software version: 2.1.2-1',
+                      appLink: 'googlehome://settings?token=PRIVATE',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+    flow.graph.homes[0].devices[0].hardware = { model: 'Nest Learning Thermostat (3rd gen)', softwareVersion: '6.5-14' };
+    delete flow.graph.homes[0].devices[1].hardware;
+    await flow.client.connect();
+    let resource = flow.client.resources.get('thermostat');
+    assert.deepEqual(resource.value.technicalInformation, {
+      serialNumber: 'THERMO123',
+      model: 'NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.7',
+    });
+    assert.deepEqual(resource.value.heatLinkInformation, { serialNumber: 'HEATLINK123', model: 'Amber-2.5', softwareVersion: '2.1.2-1' });
+    assert.equal(flow.client.resources.size, 3, 'Heat Link identity remains attached to the actual thermostat resource');
+    assert.equal(JSON.stringify(resource.value).includes('PRIVATE'), false);
+    assert.equal(JSON.stringify(resource.value).includes('Connection:'), false);
+    await flow.client.refresh();
+    assert.equal(reads, 1, 'ordinary reconciliation reuses accepted identity without more preference probes');
+    assert.equal(flow.client.resources.get('thermostat').value.heatLinkInformation.serialNumber, 'HEATLINK123');
+    // A replacement device cannot inherit the previous physical Heat Link.
+    flow.graph.homes[0].devices[0].id.thirdPartyId.id = 'replacement';
+    await flow.client.refresh();
+    assert.equal(reads, 2);
+  });
+}
+
+for (let invalid of [
+  'wired only',
+  'missing serial',
+  'same serial',
+  'other model',
+  'other device',
+  'foreign page',
+  'foreign technical item',
+  'referenced sibling',
+  'foreign sibling',
+  'unrelated subtitle',
+  'oversized subtitle',
+  'nested block',
+  'separate section',
+  'missing thermostat serial',
+]) {
+  test('thermostat discovery rejects an unverified paired Heat Link: ' + invalid, async (context) => {
+    let info = { itemRef: { id: 238 }, subtitle: 'Model: NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.7<br/>Serial no.: THERMO123' };
+    let link = {
+      subtitle: 'Connection: Wired and wireless<br/>Model: Amber-2.5<br/>Serial no.: HEATLINK123<br/>Software version: 2.1.2-1',
+    };
+    let item = { itemRef: { associatedId: { value: 'thermostat' } }, subitems: [info, { name: 'Heat Link' }, link] };
+    if (invalid === 'wired only') {
+      link.subtitle = 'Connection: Wired<br/>Model: <br/>Serial no.: <br/>Software version: ';
+    }
+    if (invalid === 'missing serial') {
+      link.subtitle = link.subtitle.replace('HEATLINK123', '');
+    }
+    if (invalid === 'same serial') {
+      link.subtitle = link.subtitle.replace('HEATLINK123', 'THERMO123');
+    }
+    if (invalid === 'other model') {
+      info.subtitle = info.subtitle.replace('WITH_HEAT_LINK', 'US');
+    }
+    if (invalid === 'foreign page') {
+      item.itemRef.associatedId.value = 'foreign-device';
+    }
+    if (invalid === 'foreign technical item') {
+      info.itemRef.associatedId = { value: 'foreign-device' };
+    }
+    if (invalid === 'referenced sibling') {
+      link.itemRef = { id: 1360 };
+    }
+    if (invalid === 'foreign sibling') {
+      link.itemRef = { associatedId: { value: 'foreign-device' } };
+    }
+    if (invalid === 'unrelated subtitle') {
+      item.subitems.splice(2, 0, { subtitle: 'Serial no.: UNRELATED123' });
+    }
+    if (invalid === 'oversized subtitle') {
+      link.subtitle += 'x'.repeat(65536);
+    }
+    if (invalid === 'nested block') {
+      item.subitems[2] = { subitems: [link] };
+    }
+    if (invalid === 'separate section') {
+      item.subitems = [{ subitems: [info] }, { subitems: [link] }];
+    }
+    if (invalid === 'missing thermostat serial') {
+      info.subtitle = info.subtitle.replace('THERMO123', '');
+    }
+    let flow = sensorPreferences(context, async () => ({ status: 0, data: [{ item }] }));
+    // The same text on a non-thermostat settings page is not a paired identity.
+    let target = invalid === 'other device' ? 'sensor' : 'thermostat';
+    if (target === 'thermostat') {
+      flow.graph.homes[0].devices[0].hardware = { model: 'Nest Learning Thermostat (3rd gen)' };
+      delete flow.graph.homes[0].devices[1].hardware;
+    } else {
+      item.itemRef.associatedId.value = 'sensor';
+    }
+    await flow.client.connect();
+    assert.equal(flow.client.resources.get(target).value.heatLinkInformation, undefined);
+  });
+}
 
 test('Protect discovery reads page 25 serial and technical model without exposing settings', async (context) => {
   let reads = [];
@@ -2454,14 +2879,17 @@ test('Protect discovery reads page 25 serial and technical model without exposin
   flow.traits.push({ uuid: { value: 'protect' }, category: [] });
   await flow.client.connect();
   await flushPush();
-  assert.deepEqual(reads, [{ structureId: 'home', pageCode: [25], uuid: { value: 'protect' }, field5Proto: '' }]);
+  assert.deepEqual(reads, [
+    { structureId: 'home', pageCode: [25], uuid: { value: 'protect' }, field5Proto: '' },
+    { structureId: 'home', pageCode: [198], uuid: { value: 'protect' }, field5Proto: '' },
+  ]);
   assert.deepEqual(flow.client.resources.get('protect').value.technicalInformation, {
     serialNumber: '06PROTECTTEST',
     model: 'NEST_PROTECT_2_LINE.9',
   });
   await flow.client.refresh();
   await flushPush();
-  assert.equal(reads.length, 1);
+  assert.equal(reads.length, 2);
   assert.equal(JSON.stringify(flow.client.resources.get('protect').value).includes('private-address'), false);
 });
 
@@ -2580,16 +3008,9 @@ test('camera event GET uses one camera-scoped timeline RPC and returns the proto
   }
   camera[0].types.push('caller-mutation');
   assert.deepEqual((await flow.client.get('camera', 'camera_events'))[0].types, ['motion', 'doorbell']);
-  assert.equal(flow.eventCalls().length, 2);
+  assert.equal(flow.eventCalls().length, 3, 'completed reads must not be reused');
   await assert.rejects(flow.client.get('foreign-camera', 'camera_events'), /discovered device/);
-  assert.equal(flow.eventCalls().length, 2);
-  flow.now += 2000;
-  assert.equal((await flow.client.get('camera', 'camera_events')).length, 1);
   assert.equal(flow.eventCalls().length, 3);
-  flow.now += 2000;
-  flow.timelines.camera.periods[0].recorded.session.tracks[0].endTime = flow.time(0);
-  assert.equal((await flow.client.get('camera', 'camera_events'))[0].end_time, flow.now);
-  assert.equal(flow.eventCalls().length, 4);
 });
 
 test('timeline preserves separate doorbell presses with a reused track ID and merges revisions of the same press', async (context) => {
@@ -2631,6 +3052,44 @@ test('same-camera timeline reads coalesce while an RPC is pending', async (conte
   pending.resolve({ status: 0, data: [flow.timelines.camera] });
   assert.deepEqual(await first, await second);
 });
+
+test('completed HomeGraph history reads are fetched again without advancing the polling clock', async (context) => {
+  let flow = await cameraEventSetup(context);
+  let first = await flow.client.get('camera', 'camera_events');
+  flow.timelines.camera.periods[0].recorded.session.tracks[0].endTime = flow.time(0);
+  let second = await flow.client.get('camera', 'camera_events');
+  assert.equal(flow.eventCalls().length, 2);
+  assert.equal(first[0].end_time, flow.now - 1000);
+  assert.equal(second[0].end_time, flow.now);
+});
+
+for (let completion of ['success', 'failure']) {
+  test('an old HomeGraph history ' + completion + ' cannot clear its pending replacement', async (context) => {
+    let flow = await cameraEventSetup(context);
+    let old = Promise.withResolvers();
+    let replacement = Promise.withResolvers();
+    let calls = 0;
+    let transport = flow.transports[0];
+    transport.command = context.mock.fn(() => (++calls === 1 ? old.promise : replacement.promise));
+    let previous = flow.client.get('camera', 'camera_events');
+    flow.client.resources.get('camera').value.googleHome.id.thirdPartyId.id = 'replacement';
+    let current = flow.client.get('camera', 'camera_events');
+    if (completion === 'success') {
+      old.resolve({ status: 0, data: [flow.timelines.camera] });
+    } else {
+      old.reject(new Error('Retired session failure'));
+    }
+    assert.deepEqual(await previous, []);
+    let overlapping = flow.client.get('camera', 'camera_events');
+    assert.equal(transport.command.mock.callCount(), 2);
+    replacement.resolve({ status: 0, data: [flow.timelines.camera] });
+    let [left, right] = await Promise.all([current, overlapping]);
+    assert.equal(left.length, 1);
+    assert.deepEqual(left, right);
+    left[0].types.push('caller-mutation');
+    assert.deepEqual(right[0].types, ['motion', 'doorbell']);
+  });
+}
 
 test('timeline normalization handles all period variants and excludes invalid, expired and duplicate tracks', async (context) => {
   let flow = await cameraEventSetup(context);
@@ -2736,7 +3195,7 @@ for (let retirement of ['disconnect', 'token', 'move', 'identity', 'remove']) {
   });
 }
 
-test('timeline caches expire results and cannot serve removed, unassigned or non-camera resources', async (context) => {
+test('timeline reads filter expired events and reject removed, unassigned or non-camera resources', async (context) => {
   let flow = await cameraEventSetup(context);
   await flow.client.get('camera', 'camera_events');
   flow.now += 20000;
@@ -2775,7 +3234,7 @@ test('a replacement camera cannot accept an old in-flight timeline reply', async
   assert.deepEqual(await pending, []);
   assert.equal(newer[0].end_time, flow.now);
   assert.deepEqual(await flow.client.get('camera', 'camera_events'), newer);
-  assert.equal(transport.command.mock.callCount(), 2);
+  assert.equal(transport.command.mock.callCount(), 3);
 });
 
 function floodlightSetup(context, options = {}) {
@@ -3130,6 +3589,23 @@ for (let type of ['CAMERA', 'DOORBELL']) {
   }
 }
 
+test('HomeGraph filters linked devices before identity checks, limits and trait reads', async (context) => {
+  let flow = setup(context);
+  let linked = Array.from({ length: 1100 }, (_, index) => ({
+    ...device('linked-' + index, 'THERMOSTAT'),
+    id: { googleUuid: 'linked-' + index, thirdPartyId: { idType: 'home-assistant', id: 'linked-' + index } },
+  }));
+  flow.graph.homes[0].devices.unshift(...linked);
+  flow.graph.homes[0].rooms = [{ uuid: 'room', devices: linked }];
+  flow.graph.unassignedDevices = [{ type: 'action.devices.types.TV', id: { thirdPartyId: { idType: 'cast', id: 'cast-id' } } }];
+  await flow.client.connect();
+  assert.deepEqual([...flow.client.resources.keys()], ['thermostat', 'sensor', 'lock']);
+  let reads = flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetTraits');
+  assert.equal(reads.length, 1);
+  assert.deepEqual(reads[0].arguments[3].deviceIds, [{ uuid: 'thermostat' }, { uuid: 'sensor' }, { uuid: 'lock' }]);
+  await assert.rejects(flow.client.set('linked-0', { hvac_mode: 'heat' }));
+});
+
 for (let invalid of ['value', 'type', 'provider', 'missing-trait', 'transport', 'replacement']) {
   test('HomeGraph camera power rejects ' + invalid, async (context) => {
     let flow = setup(context);
@@ -3138,10 +3614,12 @@ for (let invalid of ['value', 'type', 'provider', 'missing-trait', 'transport', 
       camera.id.thirdPartyId.idType = 'other-provider';
     }
     flow.graph.homes[0].devices.push(camera);
-    flow.traits.push({
-      uuid: { value: 'camera' },
-      category: invalid === 'missing-trait' ? [] : [category('onOff', { onOff: { boolean: true } })],
-    });
+    if (invalid !== 'provider') {
+      flow.traits.push({
+        uuid: { value: 'camera' },
+        category: invalid === 'missing-trait' ? [] : [category('onOff', { onOff: { boolean: true } })],
+      });
+    }
     await flow.client.connect();
     let command = flow.transports[0].command;
     command.mock.mockImplementation(async (_prefix, _service, method) => {
@@ -3154,7 +3632,10 @@ for (let invalid of ['value', 'type', 'provider', 'missing-trait', 'transport', 
       return invalid === 'transport' ? { status: 7, data: [] } : { status: 0, data: [{}] };
     });
     let count = command.mock.callCount();
-    await assert.rejects(flow.client.set('camera', { streaming_enabled: invalid === 'value' ? 'false' : false }), AggregateError);
+    await assert.rejects(
+      flow.client.set('camera', { streaming_enabled: invalid === 'value' ? 'false' : false }),
+      invalid === 'provider' ? /available authorised device account/ : AggregateError,
+    );
     assert.equal(command.mock.callCount() - count, ['transport', 'replacement'].includes(invalid) === true ? 1 : 0);
   });
 }
@@ -3250,10 +3731,11 @@ for (let variant of ['display name only', 'different device type', 'different pr
     }
     if (variant === 'different provider') {
       device.id.thirdPartyId.idType = 'third-party';
+      flow.traits = flow.traits.filter((state) => state.uuid.value !== 'sensor');
     }
     await flow.client.connect();
     await flushPush();
-    assert.notEqual(flow.client.resources.get('sensor').metadata.type, 'Heatlink');
+    assert.notEqual(flow.client.resources.get('sensor')?.metadata.type, 'Heatlink');
     assert.equal(reads.length, 0, 'a display name or unrelated device must not trigger Heat Link identity reads');
   });
 }
@@ -3358,16 +3840,529 @@ test('HomeGraph retains hardware revisions in discovery metadata and publishes r
     hardwareVersion: 'REV2',
     softwareVersion: '1.2.3',
   });
-  assert.equal(
-    batches[0].changes.find((change) => change.resourceId === 'thermostat').value.googleHome.hardware.hardwareVersion,
-    'REV2',
-  );
+  assert.equal(batches[0].changes.find((change) => change.resourceId === 'thermostat').value.googleHome.hardware.hardwareVersion, 'REV2');
   assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 0);
   flow.graph.homes[0].devices[0].hardware.hardwareVersion = 'REV3';
   await flow.client.refresh();
-  assert.equal(
-    batches[1].changes.find((change) => change.resourceId === 'thermostat').value.googleHome.hardware.hardwareVersion,
-    'REV3',
-  );
+  assert.equal(batches[1].changes.find((change) => change.resourceId === 'thermostat').value.googleHome.hardware.hardwareVersion, 'REV3');
   assert.equal(flow.client.resources.get('thermostat').value.googleHome.hardware.softwareVersion, '1.2.3');
 });
+
+// Fabricated thermostat preferences exercise the initial humidity baseline, not equipment activity.
+for (let [type, enabled, target] of [
+  ['humidifier', true, 35],
+  ['dehumidifier', false, 65],
+  ['none', undefined, undefined],
+]) {
+  test('thermostat discovery retains validated humidity settings: ' + type, async (context) => {
+    let reads = [];
+    let flow = sensorPreferences(context, async (...args) => {
+      reads.push(args[3].pageCode[0]);
+      return {
+        status: 0,
+        data: [
+          {
+            item: {
+              itemRef: { associatedId: { value: 'thermostat' } },
+              subitems: [
+                { itemRef: { id: 238 }, subtitle: 'Serial no.: HUMIDITYFIXTURE' },
+                {
+                  itemRef: { id: 441 },
+                  appLink:
+                    'googlehome://settings/humidity?' +
+                    new URLSearchParams({ type, enabled: String(enabled), humidity_level: String(target), private: 'fixture-secret' }),
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+    flow.graph.homes[0].devices[0].hardware = { model: 'Nest Thermostat E' };
+    delete flow.graph.homes[0].devices[1].hardware;
+    await flow.client.connect();
+    let resource = flow.client.resources.get('thermostat');
+    assert.deepEqual(resource.value.humiditySettings, type === 'none' ? { type } : { type, enabled, target });
+    assert.equal(JSON.stringify(resource.value).includes('fixture-secret'), false);
+    assert.equal(Object.hasOwn(resource.value.humiditySettings, 'active'), false);
+    await flow.client.refresh();
+    assert.deepEqual(reads, [18], 'ordinary refresh must not add a humidity preference polling loop');
+    assert.deepEqual(flow.client.resources.get('thermostat').value.humiditySettings, resource.value.humiditySettings);
+  });
+}
+for (let invalid of ['malformed', 'foreign page', 'foreign item', 'duplicate', 'invalid target', 'failure', 'stale token']) {
+  test('humidity discovery retains the thermostat when preferences are ' + invalid, async (context) => {
+    let flow = sensorPreferences(context, async () => {
+      let entry = { itemRef: { id: 441 }, appLink: 'googlehome://humidity?type=humidifier&enabled=true&humidity_level=35' };
+      let item = { subitems: [{ itemRef: { id: 238 }, subtitle: 'Serial no.: HUMIDITYFIXTURE' }, entry] };
+      if (invalid === 'malformed') {
+        entry.appLink = 'fixture-secret';
+      }
+      if (invalid === 'foreign page') {
+        item.itemRef = { associatedId: { value: 'foreign' } };
+      }
+      if (invalid === 'foreign item') {
+        entry.itemRef.associatedId = { value: 'foreign' };
+      }
+      if (invalid === 'duplicate') {
+        item.subitems.push(structuredClone(entry));
+      }
+      if (invalid === 'invalid target') {
+        entry.appLink += '0';
+      }
+      if (invalid === 'failure') {
+        return { status: 14, data: [], message: 'fixture-secret' };
+      }
+      if (invalid === 'stale token') {
+        flow.session.account.cameraAuth.oauth2 = 'replacement';
+      }
+      return { status: 0, data: [{ item }] };
+    });
+    flow.graph.homes[0].devices[0].hardware = { model: 'Nest Thermostat E' };
+    delete flow.graph.homes[0].devices[1].hardware;
+    await flow.client.connect();
+    if (invalid === 'stale token') {
+      assert.equal(flow.client.resources.size, 0, 'superseded discovery must not commit');
+    } else {
+      let technical = flow.client.resources.get('thermostat').value.technicalInformation;
+      assert.equal(technical?.serialNumber, ['foreign page', 'failure'].includes(invalid) === true ? undefined : 'HUMIDITYFIXTURE');
+      assert.equal(flow.client.resources.get('thermostat').value.humiditySettings, undefined);
+    }
+  });
+}
+
+// Preference captures establish Nightly Promise states 1=On and 2=Off, independently of brightness.
+test('Protect preferences collect once per connection without polling or exposing page text', async (context) => {
+  let now = 1000000;
+  context.mock.method(Date, 'now', () => now);
+  let flow = setup(context);
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+  flow.preferences = {
+    item: {
+      itemRef: { associatedId: { value: 'protect' } },
+      subitems: [
+        {
+          itemRef: { id: 2101 },
+          selected: { state: 1 },
+          subtitle: 'PRIVATE_PAGE_TEXT',
+          appLink: 'https://example.test/?token=FABRICATED_TOKEN',
+        },
+        { itemRef: { id: 2099 }, selected: { state: 2 } },
+      ],
+    },
+  };
+  assert.equal(await flow.client.connect(), true);
+  let readCalls = () => flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences');
+  assert.equal(readCalls().length, 1);
+  assert.deepEqual(readCalls()[0].arguments[3], { structureId: 'home', uuid: { value: 'protect' }, pageCode: [198], field5Proto: '' });
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+  assert.equal(JSON.stringify(flow.client.resources.get('protect').value).includes('PRIVATE_PAGE_TEXT'), false);
+  assert.equal(JSON.stringify(flow.client.resources.get('protect').value).includes('FABRICATED_TOKEN'), false);
+  flow.preferences.item.subitems[0].selected.state = 2;
+  now += 29999;
+  await flow.client.refresh();
+  assert.equal(readCalls().length, 1);
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+  for (let state of [2, 1, 99]) {
+    now += 30000;
+    flow.preferences.item.subitems[0].selected.state = state;
+    await flow.client.refresh();
+    assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+  }
+  assert.equal(readCalls().length, 1);
+});
+
+for (let kind of ['foreign-root', 'foreign-item', 'duplicate', 'oversized']) {
+  test('Protect preference collection rejects invalid or ambiguous data: ' + kind, async (context) => {
+    let flow = setup(context);
+    flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+    flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+    let item = { itemRef: { id: 2101 }, selected: { state: 2 } };
+    flow.preferences = { item: { subitems: [item] } };
+    if (kind === 'foreign-root') {
+      flow.preferences.item.itemRef = { associatedId: { value: 'other-account-device' } };
+    }
+    if (kind === 'foreign-item') {
+      item.itemRef.associatedId = { value: 'other-account-device' };
+    }
+    if (kind === 'duplicate') {
+      flow.preferences.item.subitems.push(structuredClone(item));
+    }
+    if (kind === 'oversized') {
+      flow.preferences.item.subitems = Array.from({ length: 4096 }, () => ({ itemRef: { id: 2100 } }));
+    }
+    await flow.client.connect();
+    assert.equal(flow.client.resources.get('protect').value.protectSettings?.nightlyPromise, undefined);
+    let transport = flow.transports[0];
+    let calls = transport.command.mock.callCount();
+    await assert.rejects(flow.client.set('protect', { ntp_green_led_enable: false }));
+    assert.equal(transport.command.mock.callCount(), calls);
+    await flow.client.refresh();
+    assert.equal(transport.command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 1);
+  });
+}
+
+test('superseded OAuth cannot apply a late Protect preference response', async (context) => {
+  let now = 1000000;
+  context.mock.method(Date, 'now', () => now);
+  let flow = setup(context);
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+  flow.preferences = { item: { itemRef: { id: 2101 }, selected: { state: 1 } } };
+  await flow.client.connect();
+  let resolve = undefined;
+  let transport = flow.transports[0];
+  let command = transport.command;
+  transport.command = context.mock.fn((...args) =>
+    args[2] === 'SetUserPreferences'
+      ? new Promise((done) => {
+          resolve = done;
+        })
+      : command(...args),
+  );
+  now += 30000;
+  let pending = flow.client.set('protect', { ntp_green_led_enable: false });
+  let rejected = assert.rejects(pending);
+  await setImmediate();
+  assert.equal(typeof resolve, 'function');
+  flow.session.account.cameraAuth.oauth2 = 'replacement-oauth-fixture';
+  resolve({ status: 0, data: [{ item: { itemRef: { id: 2101 }, selected: { state: 2 } } }] });
+  await rejected;
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+});
+
+test('Nightly Promise uses the normal SET handler without rereads or cached-state changes', async (context) => {
+  let batches = [];
+  let flow = setup(context, { onData: (batch) => batches.push(batch) });
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+  flow.preferences = { item: { itemRef: { id: 2101 }, selected: { state: 1 }, subtitle: 'PRIVATE_PAGE_TEXT' } };
+  await flow.client.connect();
+  let transport = flow.transports[0];
+  let calls = transport.command.mock.callCount();
+  let before = structuredClone(flow.client.resources.get('protect').value);
+  let notifications = batches.length;
+  for (let value of [false, true]) {
+    await flow.client.set('protect', { ntp_green_led_enable: value });
+    let write = transport.command.mock.calls.at(-1).arguments;
+    assert.equal(write[1], 'UsersService');
+    assert.equal(write[2], 'SetUserPreferences');
+    assert.deepEqual(write[3], {
+      structureId: 'home',
+      pageCode: 198,
+      deviceId: { uuid: 'protect' },
+      updates: [{ itemRef: { id: 2101 }, selected: { state: value === true ? 1 : 2 } }],
+    });
+    assert.deepEqual(flow.client.resources.get('protect').value, before);
+  }
+  assert.equal(transport.command.mock.callCount(), calls + 2);
+  assert.equal(batches.length, notifications);
+  assert.equal(JSON.stringify(batches).includes('PRIVATE_PAGE_TEXT'), false);
+  let command = transport.command;
+  transport.command = context.mock.fn((...args) =>
+    args[2] === 'SetUserPreferences' ? Promise.resolve({ status: 7, data: [] }) : command(...args),
+  );
+  await assert.rejects(flow.client.set('protect', { ntp_green_led_enable: false }));
+  assert.deepEqual(flow.client.resources.get('protect').value, before);
+});
+
+test('Nightly Promise rejects invalid values and non-Protect targets before network writes', async (context) => {
+  let flow = setup(context);
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+  await flow.client.connect();
+  let calls = flow.transports[0].command.mock.callCount();
+  for (let value of [0, 1, 'true', null]) {
+    await assert.rejects(flow.client.set('protect', { ntp_green_led_enable: value }));
+  }
+  await assert.rejects(flow.client.set('thermostat', { ntp_green_led_enable: true }));
+  assert.equal(flow.transports[0].command.mock.callCount(), calls);
+});
+
+test('Protect modes bursts coalesce one owned preference read and publish the resulting selection', async (context) => {
+  let batches = [];
+  let flow = setup(context, { registerPush: pushRegistration, onData: (batch) => batches.push(batch) });
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'), device('protect2', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] }, { uuid: { value: 'protect2' }, category: [] });
+  flow.preferences = { item: { itemRef: { id: 2101 }, selected: { state: 1 } } };
+  await flow.client.connect();
+  let push = flow.pushes.at(-1);
+  let transport = flow.transports[0];
+  let preferences = () => transport.command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences');
+  assert.equal(preferences().length, 2);
+  let mode = (id) => pushed(id, 'modes', { currentModeSetting: { text: 'Medium' } });
+  flow.preferences.item.selected.state = 2;
+  await push.options.onData(mode('protect'), () => true);
+  context.mock.timers.tick(100);
+  await push.options.onData(mode('protect'), () => true);
+  context.mock.timers.tick(100);
+  await push.options.onData(mode('protect'), () => true);
+  context.mock.timers.tick(249);
+  await flushPush();
+  assert.equal(preferences().length, 2);
+  context.mock.timers.tick(1);
+  await flushPush();
+  assert.equal(preferences().length, 3);
+  assert.equal(preferences().at(-1).arguments[3].uuid.value, 'protect');
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 2 });
+  assert.deepEqual(flow.client.resources.get('protect2').value.protectSettings, { nightlyPromise: 1 });
+  assert.equal(
+    batches.some((batch) =>
+      batch.changes.some(
+        (change) =>
+          change.resourceId === 'protect' &&
+          change.fields?.has('protectSettings') === true &&
+          change.value.protectSettings?.nightlyPromise === 2,
+      ),
+    ),
+    true,
+  );
+  await flow.client.refresh();
+  context.mock.timers.tick(1000);
+  await flushPush();
+  assert.equal(preferences().length, 3, 'ordinary reconciliation does not poll preferences');
+  await push.options.onData(pushed('protect', 'deviceStatus', { online: { boolean: true } }), () => true);
+  await push.options.onData(mode('thermostat'), () => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(preferences().length, 3);
+});
+
+test('Protect pushes during an in-flight preference read request one follow-up without losing the latest state', async (context) => {
+  let flow = setup(context, { registerPush: pushRegistration });
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+  flow.preferences = { item: { itemRef: { id: 2101 }, selected: { state: 1 } } };
+  await flow.client.connect();
+  let transport = flow.transports[0];
+  let command = transport.command;
+  let resolve = undefined;
+  let reads = 0;
+  transport.command = context.mock.fn((...args) => {
+    if (args[2] === 'GetUserPreferences' && reads++ === 0) {
+      return new Promise((done) => {
+        resolve = done;
+      });
+    }
+    return command(...args);
+  });
+  let push = flow.pushes.at(-1);
+  let mode = pushed('protect', 'modes', { currentModeSetting: { text: 'Medium' } });
+  await push.options.onData(mode, () => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(typeof resolve, 'function');
+  await push.options.onData(mode, () => true);
+  await push.options.onData(mode, () => true);
+  context.mock.timers.tick(500);
+  assert.equal(reads, 1);
+  resolve({ status: 0, data: [{ item: { itemRef: { id: 2101 }, selected: { state: 2 } } }] });
+  await flushPush();
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 2 });
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(reads, 2);
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+});
+
+for (let stage of ['queued', 'in-flight']) {
+  test('disconnect retires ' + stage + ' Protect preference work', async (context) => {
+    let flow = setup(context, { registerPush: pushRegistration });
+    flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+    flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+    flow.preferences = { item: { itemRef: { id: 2101 }, selected: { state: 1 } } };
+    await flow.client.connect();
+    let transport = flow.transports[0];
+    let command = transport.command;
+    let resolve = undefined;
+    let reads = 0;
+    transport.command = context.mock.fn((...args) =>
+      args[2] === 'GetUserPreferences'
+        ? new Promise((done) => {
+            reads++;
+            resolve = done;
+          })
+        : command(...args),
+    );
+    await flow.pushes.at(-1).options.onData(pushed('protect', 'modes', {}), () => true);
+    if (stage === 'in-flight') {
+      context.mock.timers.tick(250);
+      await flushPush();
+    }
+    flow.client.disconnect();
+    if (resolve !== undefined) {
+      resolve({ status: 0, data: [{ item: { itemRef: { id: 2101 }, selected: { state: 2 } } }] });
+    }
+    context.mock.timers.tick(1000);
+    await flushPush();
+    assert.equal(reads, stage === 'queued' ? 0 : 1);
+    assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+  });
+}
+
+test('Protect preference updates accepted during reconciliation survive the older full snapshot', async (context) => {
+  let flow = setup(context, { registerPush: pushRegistration });
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+  flow.preferences = { item: { itemRef: { id: 2101 }, selected: { state: 1 } } };
+  await flow.client.connect();
+  flow.graph.homes[0].devices[1].hardware = { model: 'Nest Temperature Sensor' };
+  let transport = flow.transports[0];
+  let command = transport.command;
+  let resolve = undefined;
+  transport.command = context.mock.fn((...args) =>
+    args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 25
+      ? new Promise((done) => {
+          resolve = done;
+        })
+      : command(...args),
+  );
+  let refresh = flow.client.refresh();
+  await flushPush();
+  assert.equal(typeof resolve, 'function');
+  flow.preferences.item.selected.state = 2;
+  await flow.pushes.at(-1).options.onData(pushed('protect', 'modes', {}), () => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 2 });
+  resolve({ status: 0, data: [{ item: { itemRef: { id: 238, associatedId: { value: 'sensor' } }, subtitle: 'Serial no.: SENSORTEST' } }] });
+  await refresh;
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 2 });
+});
+
+test('failed Protect preference reads retain state and wait for another modes notification', async (context) => {
+  let flow = setup(context, { registerPush: pushRegistration });
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+  flow.preferences = { item: { itemRef: { id: 2101 }, selected: { state: 1 } } };
+  await flow.client.connect();
+  let transport = flow.transports[0];
+  let command = transport.command;
+  let failed = true;
+  let reads = 0;
+  transport.command = context.mock.fn((...args) => {
+    if (args[2] === 'GetUserPreferences') {
+      reads++;
+      if (failed === true) {
+        return Promise.resolve({ status: 7, data: [] });
+      }
+    }
+    return command(...args);
+  });
+  let modes = pushed('protect', 'modes', {});
+  await flow.pushes.at(-1).options.onData(modes, () => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+  context.mock.timers.tick(60000);
+  await flushPush();
+  assert.equal(reads, 1);
+  failed = false;
+  flow.preferences.item.selected.state = 2;
+  await flow.pushes.at(-1).options.onData(modes, () => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(reads, 2);
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 2 });
+});
+
+test('generic push invalidation bursts trigger one delayed full refresh', async (context) => {
+  let flow = setup(context, { registerPush: pushRegistration });
+  await flow.client.connect();
+  let push = flow.pushes.at(-1);
+  let reads = () => flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetHomeGraph').length;
+  for (let index = 0; index < 3; index++) {
+    push.options.onRefresh(() => true);
+    context.mock.timers.tick(50);
+  }
+  context.mock.timers.tick(199);
+  await flushPush();
+  assert.equal(reads(), 1);
+  context.mock.timers.tick(1);
+  await flushPush();
+  assert.equal(reads(), 2);
+  context.mock.timers.tick(10000);
+  await flushPush();
+  assert.equal(reads(), 2);
+});
+
+test('generic push refreshes retain one follow-up when invalidated during a read', async (context) => {
+  let flow = setup(context, { registerPush: pushRegistration });
+  await flow.client.connect();
+  let transport = flow.transports[0];
+  let command = transport.command;
+  let resolve = undefined;
+  let reads = 0;
+  transport.command = context.mock.fn((...args) => {
+    if (args[2] === 'GetHomeGraph' && reads++ === 0) {
+      return new Promise((done) => {
+        resolve = done;
+      });
+    }
+    return command(...args);
+  });
+  let push = flow.pushes.at(-1);
+  push.options.onRefresh(() => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(reads, 1);
+  for (let index = 0; index < 3; index++) {
+    push.options.onRefresh(() => true);
+  }
+  resolve({ status: 0, data: [structuredClone(flow.graph)] });
+  await flushPush();
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(reads, 2);
+});
+
+test('a generic invalidation during existing discovery reads again after that older snapshot', async (context) => {
+  let flow = setup(context, { registerPush: pushRegistration });
+  await flow.client.connect();
+  let transport = flow.transports[0];
+  let command = transport.command;
+  let resolve = undefined;
+  let reads = 0;
+  transport.command = context.mock.fn((...args) => {
+    if (args[2] === 'GetHomeGraph' && reads++ === 0) {
+      return new Promise((done) => {
+        resolve = done;
+      });
+    }
+    return command(...args);
+  });
+  let pending = flow.client.refresh();
+  await flushPush();
+  flow.pushes.at(-1).options.onRefresh(() => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(reads, 1);
+  resolve({ status: 0, data: [structuredClone(flow.graph)] });
+  await pending;
+  await flushPush();
+  assert.equal(reads, 2);
+});
+
+for (let retired of ['disconnect', 'token', 'receiver']) {
+  test('queued generic push refresh is discarded after ' + retired, async (context) => {
+    let flow = setup(context, { registerPush: pushRegistration });
+    await flow.client.connect();
+    let push = flow.pushes.at(-1);
+    let live = true;
+    push.options.onRefresh(() => live);
+    if (retired === 'disconnect') {
+      flow.client.disconnect();
+    }
+    if (retired === 'token') {
+      flow.session.account.cameraAuth.oauth2 = 'replacement-token';
+    }
+    if (retired === 'receiver') {
+      live = false;
+    }
+    let calls = flow.transports[0].command.mock.callCount();
+    context.mock.timers.tick(250);
+    await flushPush();
+    assert.equal(flow.transports[0].command.mock.callCount(), calls);
+  });
+}

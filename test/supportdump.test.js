@@ -98,6 +98,38 @@ test('full HomeGraph and Protobuf dumps redact private values and retain state a
   assert.deepEqual(output.warnings, []);
 });
 
+test('HomeGraph names, third-party IDs and compound room IDs stay private in full and delta dumps', () => {
+  let output = capture();
+  let raw = {
+    DEVICE_FIXTURE: {
+      connection: 'account',
+      source: DATA_SOURCE.HOMEGRAPH,
+      value: {
+        googleHome: {
+          id: { googleUuid: 'google-device', thirdPartyId: { idType: 'nest-home-assistant-prod', id: 'z.2.2.private-device' } },
+          names: { name: 'Private name', defaultNames: ['Private default'], nicknames: ['Private nickname'] },
+        },
+        roomId: 'structure-prefix.private-room-suffix',
+        'googleHome.id.thirdPartyId.id': 'z.2.2.private-device',
+        currentTemperature: 21,
+      },
+    },
+  };
+  let before = structuredClone(raw);
+  for (let delta of [undefined, new Map([['DEVICE_FIXTURE', { fields: new Set(Object.keys(raw.DEVICE_FIXTURE.value)) }]])]) {
+    output.lines.length = 0;
+    output.dump(raw, 'account', delta);
+    let text = output.lines.join('\n');
+    for (let privateValue of ['google-device', 'z.2.2.private-device', 'private-room-suffix', 'Private name', 'Private default', 'Private nickname']) {
+      assert.equal(text.includes(privateValue), false, privateValue);
+    }
+    assert.match(text, /nest-home-assistant-prod/);
+    assert.match(text, /"currentTemperature": 21/);
+    assert.deepEqual(output.warnings, []);
+  }
+  assert.deepEqual(raw, before);
+});
+
 test('Weave node identifiers are removed from full and delta dumps for both sources', () => {
   for (let source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
     for (let value of ['1234567890123456789', 123456789012345, 1234567890123456789n, { value: '1234567890123456789' }]) {

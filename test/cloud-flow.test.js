@@ -21,9 +21,20 @@ let googleSource = (await readFile(googleLocation, 'utf8')).replace(
   'from ' + JSON.stringify(transportModule),
 );
 let { default: GoogleProtobufAPI } = await importSource(googleLocation, googleSource);
+let pushModule = 'data:text/javascript,' + encodeURIComponent(
+  'export const runtime = {}; export default class { constructor(options) { runtime.options = options; } ' +
+  'async connect() { runtime.options.onStatus(true); } disconnect() {} }',
+);
+let { runtime: pushRuntime } = await import(pushModule);
+let homegraphLocation = new URL('../src/api/homegraph.js', import.meta.url);
+let homegraphSource = (await readFile(homegraphLocation, 'utf8'))
+  .replace('from \'../grpctransport.js\'', 'from ' + JSON.stringify(transportModule))
+  .replace('from \'./homegraphpush.js\'', 'from ' + JSON.stringify(pushModule));
+let { default: HomeGraphAPI } = await importSource(homegraphLocation, homegraphSource);
 
 let { default: Platform } = await importSource(new URL('../src/system.js', import.meta.url));
 let { default: Accounts } = await importSource(new URL('../src/accounts.js', import.meta.url));
+let { default: HeatLink } = await importSource(new URL('../src/plugins/heatlink.js', import.meta.url));
 let { default: Thermostat } = await importSource(new URL('../src/plugins/thermostat.js', import.meta.url));
 HomeKitDevice.PLUGIN_NAME = 'cloud-flow-test';
 HomeKitDevice.PLATFORM_NAME = 'CloudFlow';
@@ -32,7 +43,8 @@ let success = () => ({ status: 0, data: [{ traitOperations: [{ progress: 'COMPLE
 function trait(resourceId, traitLabel, values, state = 'ACCEPTED') {
   return { traitId: { resourceId, traitLabel }, stateTypes: [state], patch: { values: structuredClone(values) } };
 }
-async function setup(context, options = {}) {
+async function setup(context, options = {}, homegraph = false, withHeatLink = false) {
+  let serialNumber = (homegraph === true ? 'FLOWHG' : 'FLOW-') + nextSerial++;
   // Keep unexpected HTTP requests isolated; device state arrives through Observe.
   if (globalThis.fetch.mock === undefined) {
     context.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ objects: [] })));
@@ -44,6 +56,7 @@ async function setup(context, options = {}) {
   let consume = undefined;
   let auth = undefined;
   let device = undefined;
+  let heatLinkDevice = undefined;
   let pending = Promise.withResolvers();
   let connection = {
     name: 'Test',
@@ -51,15 +64,125 @@ async function setup(context, options = {}) {
     restAPIHost: 'rest.invalid',
     token: 'fixture-token',
     userID: 'fixture-user',
-    type: ACCOUNT_TYPE.GOOGLE,
+    type: homegraph === true ? ACCOUNT_TYPE.GOOGLE_HOME : ACCOUNT_TYPE.GOOGLE,
+    useHomeGraph: homegraph === true,
+    oauth2: homegraph === true ? 'fixture-oauth' : undefined,
     authorised: true,
     grpcTransport: {
+      release() {},
       observe: (...args) => {
         consume = args.at(-1);
         return pending.promise;
       },
       command: async (...args) => {
         commands.push(args);
+        if (homegraph === true) {
+          let method = args[2];
+          if (method === 'GetHomeGraph') {
+            return {
+              status: 0,
+              data: [
+                {
+                  homes: [
+                    {
+                      uuid: 'home',
+                      name: 'Home',
+                      devices: [
+                        {
+                          id: { googleUuid: 'thermostat', thirdPartyId: { idType: 'nest-home-assistant-prod' } },
+                          type: 'action.devices.types.THERMOSTAT',
+                          displayName: 'Kitchen',
+                          hardware: {
+                            model: withHeatLink === true ? 'Nest Learning Thermostat (3rd gen)' : 'Nest Thermostat E',
+                            softwareVersion: '6.5-14',
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            };
+          }
+          if (method === 'GetTraits') {
+            return {
+              status: 0,
+              data: [
+                {
+                  device: [
+                    {
+                      uuid: { value: 'thermostat' },
+                      category: [
+                        { name: 'deviceStatus', traits: [{ name: 'online', value: { boolean: true } }] },
+                        {
+                          name: 'temperatureSetting',
+                          traits: [{ name: 'mode', value: { text: 'heat' } }],
+                          attributes: {
+                            properties: [
+                              {
+                                name: 'availableThermostatModes',
+                                value: { array: { values: ['heat', 'cool', 'heatcool', 'off', 'eco'].map((text) => ({ text })) } },
+                              },
+                              { name: 'temperatureUnit', value: { text: 'C' } },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            };
+          }
+          if (method === 'GetUserPreferences') {
+            return {
+              status: 0,
+              data: [
+                {
+                  item: {
+                    subitems: [
+                      {
+                        itemRef: { id: 238 },
+                        subtitle:
+                          'Serial no.: ' + serialNumber +
+                          (withHeatLink === true ? '<br/>Model: NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.7' : ''),
+                      },
+                      ...(withHeatLink === true
+                        ? [
+                            {
+                              subtitle:
+                                'Connection: Wired and wireless<br/>Model: Amber-2.5<br/>' +
+                                'Serial no.: HEATLINKFIXTURE<br/>Software version: 2.1.2-1',
+                            },
+                          ]
+                        : []),
+                    ],
+                  },
+                },
+              ],
+            };
+          }
+          if (method === 'GetThermostatStatus') {
+            return {
+              status: 0,
+              data: [
+                {
+                  thermostatStatus: {
+                    deviceId: 'thermostat',
+                    mode: 1,
+                    availableModes: [1, 2, 3, 4, 5],
+                    temperatureScale: 1,
+                    ambientTemperatureC: { value: 21 },
+                    ambientHumidityPercent: { value: 45 },
+                    heatSetpointC: { value: 20 },
+                    ...(withHeatLink === true ? { hotWater: { hotWaterState: 3, boostTimerEnd: {} } } : {}),
+                  },
+                },
+              ],
+            };
+          }
+          return { status: 0, data: [{}] };
+        }
         return success();
       },
     },
@@ -69,6 +192,7 @@ async function setup(context, options = {}) {
   accounts.start = () => {};
   accounts.shutdown = () => {
     connection.googleProtobufAPI?.disconnect();
+    connection.homegraphAPI?.disconnect();
     connection.authorised = false;
     pending.resolve({ status: 0 });
   };
@@ -95,9 +219,17 @@ async function setup(context, options = {}) {
       };
       grpcRuntime.transport = account.grpcTransport;
       account.googleProtobufAPI = new GoogleProtobufAPI(options);
-      account.sources = new Map([[DATA_SOURCE.PROTOBUF, { api: account.googleProtobufAPI, priority: 0 }]]);
+      account.homegraphAPI = homegraph === true ? new HomeGraphAPI(options) : undefined;
+      account.sources = homegraph === true
+        ? new Map([[DATA_SOURCE.HOMEGRAPH, { api: account.homegraphAPI, priority: 1 }]])
+        : new Map([[DATA_SOURCE.PROTOBUF, { api: account.googleProtobufAPI, priority: 0 }]]);
       await supplied.onAuthorised(uuid, account);
-      await account.googleProtobufAPI.connect();
+      if (homegraph === true) {
+        await account.homegraphAPI.connect();
+        consume = (state) => pushRuntime.options.onData(state, () => true);
+      } else {
+        await account.googleProtobufAPI.connect();
+      }
     };
     return accounts;
   });
@@ -106,6 +238,13 @@ async function setup(context, options = {}) {
     device = this;
     return original.call(this, data);
   });
+  if (withHeatLink === true) {
+    let originalLinkUpdate = HeatLink.prototype.onUpdate;
+    context.mock.method(HeatLink.prototype, 'onUpdate', function (data) {
+      heatLinkDevice = this;
+      return originalLinkUpdate.call(this, data);
+    });
+  }
   let api = {
     version: 2.7,
     hap,
@@ -126,6 +265,9 @@ async function setup(context, options = {}) {
     if (device !== undefined) {
       await device.remove();
     }
+    if (heatLinkDevice !== undefined) {
+      await heatLinkDevice.remove();
+    }
     for (let callback of callbacks.get('shutdown') ?? []) {
       await callback();
     }
@@ -135,7 +277,6 @@ async function setup(context, options = {}) {
   }
   await auth('account', connection);
   assert.equal(typeof consume, 'function', JSON.stringify(diagnostics));
-  let serialNumber = 'FLOW-' + nextSerial++;
   let values = {
     device_identity: { serialNumber, softwareVersion: '1.0.0' },
     device_info: { typeName: 'nest.resource.NestLearningThermostat3Resource', pairerId: { resourceId: 'STRUCTURE_HOME' } },
@@ -153,7 +294,9 @@ async function setup(context, options = {}) {
     battery_voltage: { batteryValue: { batteryVoltage: { value: 3.9 } } },
     current_humidity: { humidityValue: { humidity: { value: 45 } } },
   };
-  await consume({ traitStates: [trait('STRUCTURE_HOME', 'structure_info', { name: 'Home' })] });
+  if (homegraph !== true) {
+    await consume({ traitStates: [trait('STRUCTURE_HOME', 'structure_info', { name: 'Home' })] });
+  }
   return {
     platform,
     values,
@@ -162,16 +305,249 @@ async function setup(context, options = {}) {
     removed,
     commands,
     send: async (traits) => {
-      await consume({ traitStates: traits });
+      await consume(homegraph === true ? traits : { traitStates: traits });
       await setImmediate();
     },
     consume,
     get device() {
       return device;
     },
+    get heatLink() {
+      return heatLinkDevice;
+    },
   };
 }
 
+// Redacted before/boost/cancel status shape supplied by no1knows in issue #363.
+test('HomeGraph wireless Heat Link follows status snapshots and routes boost writes to its thermostat', async (context) => {
+  let flow = await setup(context, {}, true, true);
+  await setImmediate();
+  let link = flow.heatLink;
+  assert.notEqual(link, undefined);
+  let C = hap.Characteristic;
+  let service = link.switchService;
+  assert.notEqual(service, undefined);
+  assert.equal(link.thermostatService, undefined, 'boost status does not imply water-temperature control');
+  assert.equal(link.deviceData.serialNumber, 'HEATLINKFIXTURE');
+  assert.equal(link.deviceData.softwareVersion, '2.1.2');
+  assert.equal(link.deviceData.has_hot_water_control, true);
+  assert.equal(link.deviceData.has_hot_water_temperature, false);
+  assert.equal(link.deviceData.hot_water_active, false, 'initial Idle state reports no hot-water heating');
+  let identity = [link.accessory.UUID, service.UUID, service.subtype];
+  let control = service.getCharacteristic(C.On);
+  assert.equal(await control.handleGetRequest(), false);
+  for (let [hotWater, active] of [
+    [{ hotWaterState: 6, boostTimerEnd: { seconds: '1796631557', nanos: 594784000 } }, true],
+    [{ hotWaterState: 3, boostTimerEnd: {} }, false],
+  ]) {
+    await flow.send({ thermostatStatus: { deviceId: 'thermostat', mode: 4, availableModes: [1, 4, 5], temperatureScale: 1, hotWater } });
+    assert.equal(control.value, active);
+    assert.equal(await control.handleGetRequest(), active);
+    assert.equal(link.switchService, service);
+    assert.deepEqual([link.accessory.UUID, service.UUID, service.subtype], identity);
+  }
+  let offset = flow.commands.length;
+  await control.handleSetRequest(true);
+  assert.equal(await control.handleGetRequest(), true);
+  await control.handleSetRequest(false);
+  assert.equal(await control.handleGetRequest(), false);
+  let writes = flow.commands.slice(offset);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(
+    writes.map((args) => args.slice(1, 4)),
+    [
+      ['EnergyService', 'UpdateHotWaterBoost', { deviceId: 'thermostat', duration: { seconds: 1800 } }],
+      ['EnergyService', 'UpdateHotWaterBoost', { deviceId: 'thermostat', duration: { seconds: 0 } }],
+    ],
+  );
+  flow.connection.grpcTransport.command = async () => ({ status: 7, data: [] });
+  await assert.rejects(control.handleSetRequest(true));
+  assert.equal(await control.handleGetRequest(), false, 'rejected writes retain the last accepted state');
+});
+test('HomeGraph typed snapshots follow API cache, System and real HAP while preserving thermostat identity', async (context) => {
+  let flow = await setup(context, {}, true);
+  await setImmediate();
+  let C = hap.Characteristic;
+  let device = flow.device;
+  assert.notEqual(device, undefined);
+  let service = device.thermostatService;
+  let identity = [device.accessory.UUID, service.UUID, service.subtype];
+  assert.equal(service.getCharacteristic(C.TargetTemperature).value, 20);
+  for (let temperature of [25, 25.5, 25]) {
+    await flow.send({ thermostatStatus: {
+      deviceId: 'thermostat', mode: 2, availableModes: [1, 2, 3, 4, 5], temperatureScale: 1,
+      ambientTemperatureC: { value: 23.84 }, ambientHumidityPercent: { value: 55.1 }, coolSetpointC: { value: temperature },
+    } });
+    assert.equal(service.getCharacteristic(C.TargetHeatingCoolingState).value, C.TargetHeatingCoolingState.COOL);
+    assert.equal(await service.getCharacteristic(C.TargetTemperature).handleGetRequest(), temperature);
+    assert.equal(service.getCharacteristic(C.CurrentRelativeHumidity).value, 55);
+    assert.equal(service.getCharacteristic(C.CurrentHeatingCoolingState).value, C.CurrentHeatingCoolingState.OFF);
+  }
+  await service.getCharacteristic(C.TargetTemperature).handleSetRequest(26);
+  assert.equal(flow.commands.at(-1)[2], 'UpdateTraits');
+  assert.deepEqual(flow.commands.at(-1)[3].request[0].categories[0].traits,
+    [{ name: 'thermostatTemperatureSetpoint', value: { number: 26 } }]);
+  await flow.send({ thermostatStatus: { deviceId: 'thermostat', mode: 4, temperatureScale: 1,
+    ambientTemperatureC: { value: 23.84 }, ambientHumidityPercent: { value: 55.1 } } });
+  assert.equal(service.getCharacteristic(C.TargetHeatingCoolingState).value, C.TargetHeatingCoolingState.OFF);
+  assert.equal(Number.isFinite(await service.getCharacteristic(C.TargetTemperature).handleGetRequest()), true);
+  assert.deepEqual([device.accessory.UUID, service.UUID, service.subtype], identity);
+  assert.equal(flow.registered.length, 1);
+  assert.equal(flow.removed.length, 0);
+});
+
+test('thermostat event logs distinguish HomeKit requests and cloud reports without repeating matching command echoes', async (context) => {
+  const flow = await setup(context, { devices: [{ serialNumber: 'LOGGING-ECHO-TEST', logThermostatEvents: true }] });
+  flow.values.device_identity.serialNumber = 'LOGGING-ECHO-TEST';
+  await flow.send(Object.entries(flow.values).map(([label, value]) => trait('DEVICE_THERMOSTAT', label, value)));
+  const entries = [];
+  flow.device.log = { info: (...args) => entries.push(args), debug() {}, warn() {} };
+  const C = hap.Characteristic;
+  const service = flow.device.thermostatService;
+  const settings = structuredClone(flow.values.target_temperature_settings);
+  await service.getCharacteristic(C.TargetHeatingCoolingState).handleSetRequest(C.TargetHeatingCoolingState.COOL);
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0], ['HomeKit requested "%s" mode on "%s"', 'Cool', flow.device.deviceData.description]);
+  settings.targetTemperature.setpointType = 'SET_POINT_TYPE_COOL';
+  await flow.send([trait('DEVICE_THERMOSTAT', 'target_temperature_settings', settings)]);
+  assert.equal(entries.length, 1, 'matching mode echo is silent');
+  await service.getCharacteristic(C.TargetTemperature).handleSetRequest(25);
+  assert.equal(entries.length, 2);
+  assert.match(entries[1][0], /^HomeKit requested /);
+  settings.targetTemperature.coolingTarget.value = 25;
+  await flow.send([trait('DEVICE_THERMOSTAT', 'target_temperature_settings', settings)]);
+  assert.equal(entries.length, 2, 'matching target echo is silent');
+  await service.getCharacteristic(C.TargetTemperature).handleSetRequest(25);
+  assert.equal(entries.length, 2, 'accepting an unchanged target is silent');
+  settings.targetTemperature.setpointType = 'SET_POINT_TYPE_HEAT';
+  settings.targetTemperature.heatingTarget.value = 21;
+  await flow.send([trait('DEVICE_THERMOSTAT', 'target_temperature_settings', settings)]);
+  assert.equal(entries.length, 4);
+  assert.equal(entries.slice(2).every((entry) => (entry[0].includes(' was set on ') || entry[0].includes(' was changed to '))), true);
+  await flow.send([trait('DEVICE_THERMOSTAT', 'target_temperature_settings', settings)]);
+  assert.equal(entries.length, 4, 'unchanged backend snapshots are silent');
+  flow.connection.grpcTransport.command = async () => ({ status: 13, data: [] });
+  await assert.rejects(service.getCharacteristic(C.TargetTemperature).handleSetRequest(22));
+  assert.equal(entries.length, 4, 'rejected commands are not logged as changes');
+});
+
+for (let control of ['humidifier', 'dehumidifier']) {
+  test('generic ' + control + ' targets follow Observe and HomeKit writes without fabricating equipment activity', async (context) => {
+    let flow = await setup(context);
+    Object.assign(flow.values, {
+      hvac_equipment_capabilities: {
+        [control === 'humidifier' ? 'hasHumidifier' : 'hasDehumidifier']: true,
+        hasStage1Heat: true,
+        hasStage1Cool: true,
+      },
+      humidity_control_settings: {
+        targetHumidity: { value: 50, enabled: true },
+        [control + 'TargetHumidity']: {},
+        quietEndSecondsInDay: 18000,
+      },
+      hvac_control: { hvacState: {} },
+    });
+    await flow.send(Object.entries(flow.values).map(([label, values]) => trait('DEVICE_THERMOSTAT', label, values)));
+    let C = hap.Characteristic;
+    let service = flow.device.humidifierDehumidifierService;
+    let identity = [flow.device.accessory.UUID, service.UUID, service.subtype];
+    let target = service.getCharacteristic(
+      C[control === 'humidifier' ? 'RelativeHumidityHumidifierThreshold' : 'RelativeHumidityDehumidifierThreshold'],
+    );
+    let active = service.getCharacteristic(C.Active);
+    let activity = service.getCharacteristic(C.CurrentHumidifierDehumidifierState);
+    assert.equal(await target.handleGetRequest(), 50);
+    assert.equal(await active.handleGetRequest(), C.Active.ACTIVE);
+    assert.equal(await activity.handleGetRequest(), C.CurrentHumidifierDehumidifierState.IDLE);
+    for (let value of [55, 50]) {
+      await flow.send([
+        trait('DEVICE_THERMOSTAT', 'humidity_control_settings', {
+          ...flow.values.humidity_control_settings,
+          targetHumidity: { value, enabled: true },
+        }),
+      ]);
+      assert.equal(target.value, value);
+      assert.equal(await target.handleGetRequest(), value);
+    }
+    for (let running of [true, false]) {
+      await flow.send([trait('DEVICE_THERMOSTAT', 'hvac_control', { hvacState: { [control + 'Active']: running } })]);
+      assert.equal(await active.handleGetRequest(), C.Active.ACTIVE);
+      assert.equal(
+        await activity.handleGetRequest(),
+        running === true
+          ? C.CurrentHumidifierDehumidifierState[control === 'humidifier' ? 'HUMIDIFYING' : 'DEHUMIDIFYING']
+          : C.CurrentHumidifierDehumidifierState.IDLE,
+      );
+    }
+    await target.handleSetRequest(55);
+    let update = flow.commands.at(-1)[3].batchUpdateStateRequest[0];
+    assert.deepEqual(update.stateMask.paths, ['target_humidity.value']);
+    assert.deepEqual(update.state.value.targetHumidity, { enabled: true, value: 55 });
+    assert.equal(update.state.value.quietEndSecondsInDay, 18000);
+    let count = flow.commands.length;
+    await active.handleSetRequest(C.Active.INACTIVE);
+    assert.equal(flow.commands.length, count + 1, 'enable change must not resend the target');
+    update = flow.commands.at(-1)[3].batchUpdateStateRequest[0];
+    assert.deepEqual(update.stateMask.paths, ['target_humidity.enabled']);
+    assert.equal(update.state.value.targetHumidity.enabled, false);
+    assert.equal(flow.device.deviceData[control + '_enabled'], false);
+    assert.equal(flow.device.deviceData[control + '_state'], false);
+    assert.equal(await active.handleGetRequest(), C.Active.INACTIVE);
+    await active.handleSetRequest(C.Active.ACTIVE);
+    assert.equal(flow.device.deviceData[control + '_enabled'], true);
+    assert.equal(flow.device.deviceData[control + '_state'], false, 'accepted enable must not fabricate running equipment');
+    assert.equal(await activity.handleGetRequest(), C.CurrentHumidifierDehumidifierState.IDLE);
+    assert.deepEqual([flow.device.accessory.UUID, service.UUID, service.subtype], identity);
+    assert.equal(flow.device.humidifierDehumidifierService, service);
+    flow.connection.grpcTransport.command = async () => ({ status: 7 });
+    await assert.rejects(active.handleSetRequest(C.Active.INACTIVE));
+    assert.equal(await active.handleGetRequest(), C.Active.ACTIVE);
+  });
+}
+test('dual humidity settings keep enabled modes separate from equipment activity', async (context) => {
+  let flow = await setup(context);
+  Object.assign(flow.values, {
+    hvac_equipment_capabilities: { hasHumidifier: true, hasDehumidifier: true, hasStage1Heat: true, hasStage1Cool: true },
+    humidity_control_settings: {
+      humidifierTargetHumidity: { value: 40, enabled: false },
+      dehumidifierTargetHumidity: { value: 60, enabled: true },
+    },
+    hvac_control: { hvacState: {} },
+  });
+  await flow.send(Object.entries(flow.values).map(([label, values]) => trait('DEVICE_THERMOSTAT', label, values)));
+  let C = hap.Characteristic;
+  let service = flow.device.humidifierDehumidifierService;
+  let mode = service.getCharacteristic(C.TargetHumidifierDehumidifierState);
+  let activity = service.getCharacteristic(C.CurrentHumidifierDehumidifierState);
+  assert.equal(await mode.handleGetRequest(), C.TargetHumidifierDehumidifierState.DEHUMIDIFIER);
+  assert.equal(await activity.handleGetRequest(), C.CurrentHumidifierDehumidifierState.IDLE);
+  for (let [humidifier, dehumidifier, expected] of [
+    [true, false, C.TargetHumidifierDehumidifierState.HUMIDIFIER],
+    [true, true, C.TargetHumidifierDehumidifierState.HUMIDIFIER_OR_DEHUMIDIFIER],
+  ]) {
+    await flow.send([
+      trait('DEVICE_THERMOSTAT', 'humidity_control_settings', {
+        humidifierTargetHumidity: { value: 40, enabled: humidifier },
+        dehumidifierTargetHumidity: { value: 60, enabled: dehumidifier },
+      }),
+    ]);
+    assert.equal(mode.value, expected);
+    assert.equal(await mode.handleGetRequest(), expected);
+    assert.equal(await activity.handleGetRequest(), C.CurrentHumidifierDehumidifierState.IDLE);
+  }
+  await mode.handleSetRequest(C.TargetHumidifierDehumidifierState.DEHUMIDIFIER);
+  assert.equal(flow.device.deviceData.humidifier_enabled, false);
+  assert.equal(flow.device.deviceData.dehumidifier_enabled, true);
+  assert.equal(flow.device.deviceData.humidifier_state, false);
+  assert.equal(flow.device.deviceData.dehumidifier_state, false);
+  assert.deepEqual(
+    flow.commands.map((entry) => entry[3].batchUpdateStateRequest[0].stateMask.paths),
+    [
+      ['humidifier_target_humidity.enabled'],
+      ['dehumidifier_target_humidity.enabled'],
+    ],
+  );
+});
 test('HomeKit temperature source writes target the parent and Observe updates both accessories', async (context) => {
   let flow = await setup(context);
   let settings = {
@@ -366,7 +742,8 @@ test('Eco translation waits for its Observe trait and normalises reported states
 });
 
 test('Eco characteristic writes use the existing command path and publish accepted state', async (context) => {
-  let flow = await setup(context);
+  let flow = await setup(context, { devices: [{ serialNumber: 'ECO-LOGGING-WRITES', logThermostatEvents: true }] });
+  flow.values.device_identity.serialNumber = 'ECO-LOGGING-WRITES';
   await flow.send(Object.entries(flow.values).map(([label, values]) => trait('DEVICE_THERMOSTAT', label, values)));
   let control = flow.device.thermostatService.getCharacteristic(hap.Characteristic.EcoMode);
   let info = context.mock.method(flow.device.log, 'info');
@@ -403,12 +780,15 @@ test('Eco characteristic writes use the existing command path and publish accept
   assert.equal(flow.device.deviceData.target_temperature_high, 24);
   assert.deepEqual(
     info.mock.calls.map((call) => call.arguments),
-    ['On', 'Off', 'Off', 'On'].map((state) => ['Set Eco Mode on thermostat "%s" to "%s"', flow.device.deviceData.description, state]),
+    ['On', 'Off', 'Off', 'On'].map((state) => [
+      'HomeKit requested Eco mode "%s" on "%s"', state, flow.device.deviceData.description,
+    ]),
   );
 });
 
 test('Eco characteristic waits for command acceptance and reports failures without changing state', async (context) => {
-  let flow = await setup(context);
+  let flow = await setup(context, { devices: [{ serialNumber: 'ECO-LOGGING-ACCEPTANCE', logThermostatEvents: true }] });
+  flow.values.device_identity.serialNumber = 'ECO-LOGGING-ACCEPTANCE';
   await flow.send(Object.entries(flow.values).map(([label, values]) => trait('DEVICE_THERMOSTAT', label, values)));
   let control = flow.device.thermostatService.getCharacteristic(hap.Characteristic.EcoMode);
   let info = context.mock.method(flow.device.log, 'info');

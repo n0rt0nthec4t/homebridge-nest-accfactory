@@ -45,7 +45,7 @@ body { margin: 0; }
 .nest-ui details[open] > summary::before { transform: rotate(90deg); }
 .nest-ui h3 { font-size: 17px; margin: 0 0 12px; }
 .nest-ui h4 { font-size: 16px; margin: 20px 0 10px; }
-.section-description, .nest-ui .text-muted, .nest-ui .form-text, .device-meta { color: var(--muted) !important; }
+.section-description, .nest-ui .text-muted, .nest-ui .form-text, .device-meta, .device-model { color: var(--muted) !important; }
 .section-description { margin: 0 0 16px; font-size: 14px; }
 .nest-ui .account-row { display: flex; align-items: center; flex-wrap: wrap; }
 /* Keep actions below account details regardless of which controls the account supports. */
@@ -55,6 +55,7 @@ body { margin: 0; }
 /* The native checkbox keeps keyboard handling; switch styling makes account state visible. */
 .nest-ui .account-enabled, .nest-ui .editor-enabled { display: inline-flex; align-items: center; gap: 8px; margin: 0; color: var(--text); cursor: pointer; font-size: 13px; }
 
+.device-model { font-size: 15px; margin: 6px 0 0; overflow-wrap: anywhere; }
 .device-meta { font-size: 13px; margin: 4px 0 0; overflow-wrap: anywhere; }
 .nest-ui .account-status { min-height: 1.5em; color: var(--muted); font-size: 13px; margin: 4px 0 0; }
 /* Muting only account information keeps management controls readable and usable. */
@@ -119,24 +120,18 @@ body { margin: 0; }
   background: transparent; color: var(--text); line-height: 1.3; text-decoration: none; white-space: normal;
   font: inherit; font-size: 14px; font-weight: 500; padding: 10px 16px; border-radius: 12px; text-transform: none; }
 .nest-ui .btn:hover { border-color: var(--button-border); color: var(--text); }
-/* Both labels occupy the same grid cell, reserving the larger width in either state. */
-#discover-devices { display: inline-grid; align-items: center; }
-#discover-devices > span { grid-area: 1 / 1; }
-.discovery-idle, #open-connection { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.nest-ui #open-connection, .nest-ui #add-home, .nest-ui #add-device { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
 .nest-ui .toolbar-icon { display: block; width: 22px; height: 22px; flex-shrink: 0; object-fit: contain; }
-.discovery-busy { display: inline-flex; align-items: center; justify-content: center; gap: 8px; visibility: hidden; }
-#discover-devices[aria-busy=true] .discovery-idle { visibility: hidden; }
-#discover-devices[aria-busy=true] .discovery-busy { visibility: visible; }
-/* Discovery and account checks share one progress indicator, including reduced motion. */
-.button-spinner, .nest-ui button[data-connection-state=pending]::before {
+/* Account and FFmpeg checks share one progress indicator, including reduced motion. */
+.nest-ui button[data-connection-state=pending]::before {
   content: ''; display: inline-block; flex-shrink: 0; width: 1em; height: 1em; box-sizing: border-box;
   color: var(--muted); border: 2px solid currentColor; border-right-color: transparent;
   border-radius: 50%; animation: button-working .8s linear infinite;
 }
-#discover-devices[aria-busy=true]:disabled { opacity: 1; cursor: progress; }
+.discovery-refresh[aria-busy=true]:disabled { opacity: 1; cursor: progress; }
 @keyframes button-working { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
-  .button-spinner, .nest-ui button[data-connection-state=pending]::before { animation: none; }
+  .nest-ui button[data-connection-state=pending]::before { animation: none; }
 }
 
 .nest-ui button:disabled { cursor: wait; opacity: .55; }
@@ -175,8 +170,9 @@ body { margin: 0; }
 }
 html, body { color: var(--text); }
 /* One compact segmented tab bar; retain native button focus and tab semantics. */
-.settings-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
+.settings-tabs { display: grid; grid-template-columns: minmax(0, 1fr) 44px; gap: 8px;
   margin-bottom: 22px; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--tab-surface); }
+.settings-tab-list { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; min-width: 0; }
 .settings-tabs button { display: flex; align-items: center; justify-content: center; gap: 8px;
   min-width: 0; min-height: 44px; padding: 8px; border: 0; border-radius: 8px;
   background: transparent; color: var(--muted); font: inherit; font-size: 14px; line-height: 1.3; cursor: pointer; }
@@ -184,6 +180,16 @@ html, body { color: var(--text); }
 .settings-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .settings-tabs button[aria-selected=true] { background: var(--selected); color: var(--text); }
 .settings-tabs button[aria-selected=true] img { filter: brightness(0) invert(1); }
+/* The divider separates global refresh from tab selection without another toolbar. */
+.settings-tabs .discovery-refresh { position: relative; align-self: center; width: 44px; height: 44px;
+  min-height: 44px; padding: 0; background: transparent; font-size: 20px; }
+.discovery-refresh::before { content: ''; position: absolute; inset-inline-start: -4px; top: 8px; bottom: 8px;
+  border-inline-start: 1px solid var(--border); }
+.settings-tabs .discovery-refresh:hover { color: var(--text); }
+.discovery-refresh[aria-busy=true] .refresh-icon { animation: button-working .8s linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .discovery-refresh[aria-busy=true] .refresh-icon { animation: none; }
+}
 .settings-tabs img { width: 20px; height: 20px; object-fit: contain; flex-shrink: 0; }
 .nest-ui .settings-panel, .nest-ui #accounts-settings { border: 0; background: transparent; margin: 0; border-radius: 0; }
 .nest-ui .settings-panel > .card-content, #accounts-settings .card-content { padding: 0; }
@@ -199,7 +205,6 @@ html, body { color: var(--text); }
 .nest-ui .btn:hover { background: var(--elevated); }
 .nest-ui .btn-primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
 .nest-ui .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--on-primary); }
-.nest-ui #add-home, .nest-ui #add-device { color: var(--accent); border-color: transparent; padding-left: 0; }
 .nest-ui input:not([type=checkbox]), .nest-ui select, .nest-ui .form-control {
   min-height: 38px; border: 1px solid var(--border); border-radius: 8px; background: transparent; padding: 7px 10px;
 }
@@ -222,7 +227,6 @@ html, body { color: var(--text); }
 .nest-ui .setting-description { min-width: 0; }
 .nest-ui .setting-row input[type=number] { width: 96px; }
 .nest-ui .setting-row select { width: auto; max-width: 240px; }
-.nest-ui .inherited-setting .setting-label { color: var(--muted); }
 .nest-ui .setting-row-wide { grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .ffmpeg-check-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .ffmpeg-check-controls input { flex: 1 1 220px; min-width: 0; }
@@ -237,13 +241,24 @@ html, body { color: var(--text); }
   top: 2px; left: 2px; border-radius: 50%; background: #ffffff; }
 .nest-ui input[role=switch]:checked { background: var(--accent); border-color: var(--accent); }
 .nest-ui input[role=switch]:checked::before { transform: translateX(18px); }
+/* A faint control edge marks saved overrides without changing labels or On/Off colours.
+   Keyboard focus retains its separate, stronger outline. */
+.nest-ui .overridden-setting input:not([type=checkbox]), .nest-ui .overridden-setting select {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+}
+.nest-ui .overridden-setting input[role=switch] {
+  box-shadow: 0 0 0 1px var(--selected), 0 0 0 2px color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+
 @media (max-width: 420px) {
   .nest-ui .setting-row:not(.setting-row-wide) { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .nest-ui .setting-row > input[role=switch], .nest-ui .setting-row > input[type=number], .nest-ui .setting-row > select { justify-self: end; max-width: 100%; }
   .options-card { padding-inline: 12px; }
 }
 .global-defaults { margin: 20px 0; padding: 18px 22px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
-.nest-ui .global-defaults h3 { margin: 0 0 8px; font-size: 18px; }
+.global-settings-group { margin-top: 8px; padding-top: 18px; border-top: 1px solid var(--border); }
+.nest-ui .global-settings-group h4 { margin: 0 0 4px; font-size: 15px; }
+
 .device-home { margin-bottom: 24px; }
 .nest-ui .device-home-name { background: var(--surface); border-radius: 12px; font-size: 18px; }
 .device-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
@@ -267,6 +282,9 @@ html, body { color: var(--text); }
   .project-header { grid-template-columns: 64px minmax(0, 1fr); gap: 10px; }
   .project-logo { width: 64px; height: 64px; }
   .project-header p { font-size: 14px; }
+}
+@media (max-width: 600px) {
+  .settings-tab-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 420px) {
   .nest-ui { padding: 14px; }
@@ -406,6 +424,5 @@ html, body { height: auto !important; min-height: 0 !important; }
 /* Home and device inclusion uses the same positive switch language as Accounts. */
 .nest-ui .editor-enabled { font-size: 16px; white-space: nowrap; }
 .editor-inclusion { flex-shrink: 0; }
-.editor-inclusion.inherited-setting .editor-enabled { color: var(--muted); }
 .editor-heading .editor-title { min-width: 0; }
 .nest-ui .editor-heading h3 { margin: 0; font-size: 24px; }

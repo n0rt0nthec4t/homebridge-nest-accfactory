@@ -9,6 +9,9 @@ body:
       value: |
         Thanks for reporting an issue.
 
+        Development and bug fixes are now focused on the beta releases. Version 0.4.4 is no longer receiving fixes.
+        Please reproduce the issue on the latest beta before submitting a bug report.
+
         ⚠️ **Before submitting**
         - Issues without enough detail cannot be investigated
         - If follow-up information is requested and not provided, the issue may be closed
@@ -19,7 +22,7 @@ body:
       label: Pre-flight checklist
       description: Please confirm the following
       options:
-        - label: I am running the latest version of the plugin
+        - label: I have reproduced this issue on the latest beta
           required: true
         - label: I have searched existing issues (open and closed)
           required: true
@@ -64,7 +67,8 @@ body:
     id: plugin_version
     attributes:
       label: Plugin version
-      placeholder: e.g. v0.4.0
+      description: Include the exact beta version tested
+      placeholder: Copy the full version shown in Homebridge
     validations:
       required: true
 
@@ -88,7 +92,7 @@ body:
     id: homebridge_version
     attributes:
       label: Homebridge version (if applicable)
-      placeholder: e.g. 1.8.x
+      placeholder: e.g. 2.5.1
 
   - type: dropdown
     id: followup

@@ -1,5 +1,6 @@
 // Test account lifecycle through public APIs with isolated HTTP responses and mocked timers.
 import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
 import { importSource } from './helpers/import-source.js';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
@@ -763,17 +764,20 @@ let googleTestAccount = { type: 'google', issueToken: 'https://accounts.google.c
 let googleTestReplies = [{ access_token: 'fake-oauth', token_type: 'Bearer', expires_in: 3600 }, { jwt: 'fake-jwt' }, session];
 let nestTestReplies = [{ items: [{ session_token: 'fake-camera-cookie' }] }, session];
 
-for (let credentials of [
-  { ...googleTestAccount, issueToken: 'https://untrusted.invalid/token' },
-  { ...googleTestAccount, cookie: 'fixture\r\nprivate' },
-  { type: ACCOUNT_TYPE.NEST, access_token: 'fixture\r\nprivate' },
-  { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture private' },
-  { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'x'.repeat(8193) },
-  { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture', deviceId: '------------------------------------' },
-  { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture', deviceId: null },
+for (let [label, credentials] of [
+  ['Google cookie destination', { ...googleTestAccount, issueToken: 'https://untrusted.invalid/token' }],
+  ['Google cookie newline', { ...googleTestAccount, cookie: 'fixture\r\nprivate' }],
+  ['Nest token newline', { type: ACCOUNT_TYPE.NEST, access_token: 'fixture\r\nprivate' }],
+  ['Google Home token whitespace', { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture private' }],
+  ['Google Home token size', { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'x'.repeat(8193) }],
+  [
+    'Google Home malformed device ID',
+    { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture', deviceId: '------------------------------------' },
+  ],
+  ['Google Home null device ID', { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture', deviceId: null }],
 ]) {
   test(
-    'setup, connection check and runtime share invalid credential rules: ' + credentials.type + '/' + Object.keys(credentials),
+    'setup, connection check and runtime share invalid credential rules: ' + label,
     async (context) => {
       let requests = context.mock.method(network, 'request', () => assert.fail('Invalid credentials reached HTTP'));
       assert.throws(() => stageAccount([], { name: 'Fixture', type: credentials.type, credentials }));
@@ -1023,7 +1027,7 @@ for (let [type, expected, credentials] of [
   });
 }
 
-test('Google Home remains an inactive account login type', (context) => {
+test('Google Home rejects website credentials without an SSO refresh token', (context) => {
   let { manager } = setup(context, [
     {
       name: 'Future',
@@ -1405,7 +1409,8 @@ for (let expiresIn of [undefined, 'invalid', 0, 60]) {
 }
 
 for (let failure of [{}, { jwt: 1 }, { jwt: ' ' }, { jwt: 'fake\r\nheader' }, new Error('fixture-secret-error')]) {
-  test('SSO Nest JWT failures remain private and do not fall back to HomeGraph: ' + JSON.stringify(failure), async (context) => {
+  test('SSO Nest JWT failures remain private and do not fall back to HomeGraph: ' +
+      (failure instanceof Error ? failure.name : inspect(failure)), async (context) => {
     let logs = [];
     let { connection } = setup(context, [{ ...homeAccount, useHomeGraph: false }], {
       log: { debug: (...args) => logs.push(args), error() {} },

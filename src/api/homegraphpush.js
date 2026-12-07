@@ -1,24 +1,19 @@
-// GoogleHomePush
+// Google Home push receiver
 // Part of homebridge-nest-accfactory
 //
-// Handles Google Home push delivery for one account. MCS (Mobile Connection
-// Server) delivers push updates over a persistent TLS connection; the account
-// owner's Foyer gRPC transport selects devices and renews their subscription.
+// Registers an account's Android/Firebase receiver, connects to Google's MCS
+// (Mobile Connection Server), and maintains its Foyer device subscription.
+// Delivers device state and refresh notifications to the owning API client.
 //
-// connect(deviceIds) enrolls this receiver, logs into MCS and subscribes through
-// the borrowed Foyer transport. This client owns all retry/renewal timers, its TLS
-// socket, bounded delivery queue and in-memory receiver registration. disconnect() retires
-// that work without releasing the shared transport or logging the account out.
+// Owns receiver credentials, the TLS socket, queued delivery and recovery timers.
+// AccountSession owns OAuth; HomeGraphAPI owns the gRPC transport and device cache.
 //
-// onData(state, isCurrent) delivers partial traits; false/rejection triggers recovery.
-// onRefresh(isCurrent) requests reconciliation; onStatus(ready) controls fallback polling.
-// OAuth refresh belongs to AccountSession. Receiver secrets never enter device data.
-//
-// Code version 2026.11.30
+// Code version 2026.12.07
 // Mark Hulskamp
 
 // Define node.js modules
 import { setTimeout, clearTimeout } from 'node:timers';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Buffer } from 'node:buffer';
 import tls from 'node:tls';
 import path from 'node:path';
@@ -32,28 +27,65 @@ import { fetchWrapper } from '../fetchWrapper.js';
 import { getProtoRoot } from '../protobuf.js';
 
 // Define constants
-import { __dirname, GOOGLE_HOME_FOYER_PREFIX, GOOGLE_HOME_USER_AGENT } from '../consts.js';
+import { __dirname, GOOGLE_HOME_FOYER_PREFIX } from '../consts.js';
 
 // Upstream MCS schema: https://github.com/chromium/chromium/blob/main/google_apis/gcm/protocol/mcs.proto
 const mcs = getProtoRoot(path.join(__dirname, 'protobuf/googlehome/mcs.proto'));
 const foyer = getProtoRoot(path.join(__dirname, 'protobuf/googlehome/foyer.proto'));
-// Google Home client configuration recovered from the distributed Android app.
-// Identifies Google's app/project; these are not user authentication credentials.
-// Used by this unofficial integration; registration behaviour may change.
+
+// Google Home application identity shared by Firebase, GCM and MCS.
+// These public client identifiers are separate from private receiver credentials.
 const APP = 'com.google.android.apps.chromecast.app';
 const APP_ID = '1:498579633514:android:c533a2ef520ccec9';
 const SENDER = APP_ID.split(':')[1];
 const CERT = '24BB24C05E47E0AEFA68A58A766179D9B613A600';
 const INSTALL = 'https://firebaseinstallations.googleapis.com/v1/projects/google.com:api-project-' + SENDER + '/installations';
+// One Android client profile across check-in, Firebase, GCM and notification binding.
+// App/SDK versions come from Google Home 4.33.27.5; the Pixel build is verified
+// against Google's tokay OTA metadata. These describe our receiver, not the host.
+const CLIENT = {
+  model: 'Pixel 9',
+  device: 'tokay',
+  manufacturer: 'Google',
+  androidVersion: '16',
+  sdk: 36,
+  build: 'BP2A.250705.008',
+  fingerprint: 'google/tokay/tokay:16/BP2A.250705.008/13578956:user/release-keys',
+  appVersion: '4.33.27.5',
+  appVersionCode: '30585756',
+  targetSdk: 36,
+  cronet: '155.0.8059.16',
+  installations: '19.1.1_1p',
+  messaging: '25.1.2_1p',
+  gmsVersion: '260931035',
+  notificationsBuild: '990531132',
+};
+const USER_AGENT =
+  APP +
+  '/' +
+  CLIENT.appVersionCode +
+  ' (Linux; U; Android ' +
+  CLIENT.androidVersion +
+  '; en_US; ' +
+  CLIENT.model +
+  '; Build/' +
+  CLIENT.build +
+  '; Cronet/' +
+  CLIENT.cronet +
+  ')';
 const HEADERS = {
   'x-goog-api-key': 'AIzaSyD4Ok1UA0HHmyKCm5s_cQhWD7ZHZwnhorc',
   'X-Android-Package': APP,
   'X-Android-Cert': CERT,
-  'User-Agent': GOOGLE_HOME_USER_AGENT,
+  'User-Agent': USER_AGENT,
 };
+// Registration messages are separate from the Foyer device-state payloads.
 const schema = getProtoRoot(path.join(__dirname, 'protobuf/googlehome/push.proto'));
 const CHECKIN = schema.lookupType('homebridge.nest.push.CheckinRequest');
 const TARGET = schema.lookupType('homebridge.nest.push.StoreTargetRequest');
+
+// Enrollment replies are small; apply one bounded HTTP policy to every stage.
+const REGISTRATION_OPTIONS = { timeout: 15000, retry: 1, redirect: 'error', maxResponseBytes: 1024 * 1024 };
 
 const PUSH_RETRY_INITIAL = 5000;
 const PUSH_RETRY_MAX = 60000;
@@ -67,14 +99,21 @@ export default class GoogleHomePush {
   #options = {}; // Account identity, registration, shared transport and change consumers.
   #connection = undefined; // Current MCS socket, subscription timers and pending state delivery.
 
-  #state; // Private receiver enrollment reused by MCS reconnects.
+  #enrollment = undefined; // Private enrollment retained across receiver replacements for this account.
 
   constructor(options = {}) {
+    // An enrollment cache can be shared only by replacements for the same account.
     this.#options = options;
+    if (options.enrollmentState !== undefined && options.enrollmentState.uuid !== options.uuid) {
+      throw new Error('Push enrollment belongs to a different account');
+    }
+    this.#enrollment = options.enrollmentState?.state;
   }
 
   // Replace the requested device subscription and wait for MCS login and Foyer acceptance.
   async connect(deviceIds) {
+    // A replacement subscription gets a new connection identity; callbacks from
+    // the previous socket can no longer deliver state or schedule recovery.
     this.disconnect();
 
     // Check account ownership and bound the subscription before registration or network work.
@@ -96,6 +135,7 @@ export default class GoogleHomePush {
       retryDelay: PUSH_RETRY_INITIAL,
       queue: [],
       delivering: false,
+      refreshQueued: false,
     };
     this.#connection = connection;
 
@@ -117,6 +157,8 @@ export default class GoogleHomePush {
 
   // Retire callbacks before destroying the socket; the account keeps its Foyer transport.
   disconnect() {
+    // Retire ownership before closing: socket destruction can synchronously emit
+    // close/error events, which must not schedule another connection.
     let connection = this.#connection;
     this.#connection = undefined;
 
@@ -139,11 +181,14 @@ export default class GoogleHomePush {
     connection.reject = undefined;
     connection.socket?.destroy();
     connection.queue.length = 0;
+    connection.refreshQueued = false;
   }
 
   // Allocate a new connection for each retry so old socket events and registration
   // replies cannot stop its replacement or deliver stale state.
   #failed(connection) {
+    // Socket events, subscription failures and consumer rejection converge here.
+    // Only the active connection may replace itself or own the next retry.
     if (this.#connection !== connection) {
       return;
     }
@@ -158,11 +203,14 @@ export default class GoogleHomePush {
       retryDelay: Math.min(connection.retryDelay * 2, PUSH_RETRY_MAX),
       queue: [],
       delivering: false,
+      refreshQueued: false,
     };
     this.#connection = next;
     this.#close(connection);
 
-    this.#options.log?.debug?.('Google Home push disconnected; reconnecting');
+    this.#options.log?.debug?.(
+      connection.ready === true ? 'Google Home push disconnected; reconnecting' : 'Google Home push startup failed; retrying',
+    );
     next.retry = setTimeout(() => {
       this.#open(next).catch(() => this.#failed(next));
     }, connection.retryDelay);
@@ -170,6 +218,7 @@ export default class GoogleHomePush {
 
   // Bind this receiver to the current account before opening its MCS connection.
   async #open(connection) {
+    // The same guard covers enrollment, TLS login and subscription acceptance.
     let isCurrent = () => this.#connection === connection;
 
     // Registration and socket startup share the same cancellation signal.
@@ -183,7 +232,7 @@ export default class GoogleHomePush {
 
     // These decimal strings are uint64 credentials. Converting through Number
     // would corrupt values beyond Number.MAX_SAFE_INTEGER.
-    if (credentials?.uuid !== this.#options.uuid || this.#validCheckin(credentials) !== true) {
+    if (credentials?.uuid !== this.#options.uuid || this.#validReceiverCredentials(credentials) !== true) {
       throw new Error('Push registration does not belong to this account');
     }
 
@@ -254,6 +303,8 @@ export default class GoogleHomePush {
 
   // Reuse the account-authenticated Foyer transport; no separate gRPC client is needed.
   async #subscribe(connection) {
+    // Subscribe only the IDs discovered for this account. This existing Foyer
+    // transport supplies OAuth; the MCS socket uses separate receiver credentials.
     let response = await this.#options.transport.command(
       GOOGLE_HOME_FOYER_PREFIX,
       'UsersService',
@@ -282,7 +333,10 @@ export default class GoogleHomePush {
         this.#deliver(connection, state);
       }
     }
+    // Foyer acceptance, rather than TLS login alone, restores normal backoff
+    // and tells the API that it can reduce fallback polling.
     connection.retryDelay = PUSH_RETRY_INITIAL;
+    connection.ready = true;
     this.#options.onStatus?.(true);
 
     // Renew only after the previous RPC finishes; the 120-second TTL bounds a
@@ -293,6 +347,7 @@ export default class GoogleHomePush {
   }
 
   #send(connection, tag, name, value, version = false) {
+    // Late acknowledgements and heartbeats must not write to a replacement socket.
     if (this.#connection !== connection) {
       return;
     }
@@ -316,6 +371,7 @@ export default class GoogleHomePush {
   // MCS starts with a version byte, followed by tag/varint-length/payload frames.
   // Retain incomplete frames until more bytes arrive, within the receive-buffer limit.
   #receive(connection, chunk, resolve) {
+    // Bound retained bytes before combining fragments from consecutive TCP reads.
     if (connection.buffer.length + chunk.length > 2 * PUSH_MAX_FRAME_BYTES) {
       throw new Error('Push buffer limit exceeded');
     }
@@ -323,6 +379,7 @@ export default class GoogleHomePush {
     // Only incomplete frames need copying into a combined buffer.
     let buffer = connection.buffer.length === 0 ? chunk : Buffer.concat([connection.buffer, chunk]);
     let offset = 0;
+    // The server sends the version once per socket, before its first frame tag.
     if (connection.version === false && buffer.length > 0) {
       if (buffer[0] < 38 || buffer[0] > 41) {
         throw new Error('Unsupported MCS version');
@@ -362,6 +419,7 @@ export default class GoogleHomePush {
 
       // MCS tags: login=3, heartbeat ping/ack=0/1, data=8, close/error=4/10.
       if (tag === 3) {
+        // Login acknowledgement ends the startup deadline and starts liveness checks.
         let response = mcs.lookupType('mcs_proto.LoginResponse').decode(body);
         if (response.error !== null || connection.reject === undefined) {
           throw new Error('Push login rejected');
@@ -372,31 +430,15 @@ export default class GoogleHomePush {
         this.#heartbeat(connection);
         resolve();
       } else if (tag === 0) {
+        // Answer server pings immediately; replies to our own pings clear their deadline.
         this.#send(connection, 1, 'HeartbeatAck', { lastStreamIdReceived: connection.stream });
       } else if (tag === 1) {
         clearTimeout(connection.deadline);
       } else if (tag === 8 && connection.reject === undefined) {
         let message = mcs.lookupType('mcs_proto.DataMessageStanza').decode(body);
 
-        // Accept Google Home payloads from its sender; device ownership is checked on delivery.
-        if (message.category === APP && message.from === '498579633514') {
-          let encoded = message.appData.find((entry) => entry.key === 'gcm_realtime_message_proto')?.value;
-          if (typeof encoded === 'string') {
-            let event = foyer.lookupType('google.internal.home.foyer.v1.RealtimeMessage').decode(Buffer.from(encoded, 'base64')).event;
-            let state = event?.deviceState ?? event?.deviceStateUpdatedEvent ?? undefined;
-            if (state !== undefined) {
-              this.#deliver(connection, state);
-            } else if (
-              event !== null &&
-              event !== undefined &&
-              (Object.hasOwn(event, 'refreshDeviceState') === true || Object.hasOwn(event, 'refreshHomeGraph') === true)
-            ) {
-              // Explicit invalidations request reconciliation. Other event types
-              // (including camera activity) remain outside device-state ingestion.
-              this.#deliver(connection);
-            }
-          }
-        }
+        // Keep binary framing/acknowledgement separate from Foyer payload routing.
+        this.#handleNotification(connection, message);
 
         // Stream acknowledgement confirms receipt; consumer acceptance is handled separately.
         this.#send(connection, 7, 'IqStanza', {
@@ -416,8 +458,90 @@ export default class GoogleHomePush {
     connection.buffer = buffer.subarray(offset);
   }
 
+  // Decode only this app's notifications. Optional diagnostics and unknown
+  // event kinds must not alter normal delivery or MCS acknowledgements.
+  #handleNotification(connection, message) {
+    // Sender filtering precedes diagnostics as well as accessory-state ingestion.
+    if (message.category !== APP || message.from !== SENDER) {
+      return;
+    }
+    // Only the realtime payload feeds device state. Other payload kinds can be
+    // identified by diagnostics, but their contents have no production mapping.
+    let encoded = message.appData.find((entry) => entry.key === 'gcm_realtime_message_proto')?.value;
+    let payload = typeof encoded === 'string' ? Buffer.from(encoded, 'base64') : undefined;
+
+    // Inspection is opt-in and reports structure only. Never forward notification
+    // bodies, unknown key names or device/account identifiers to this callback.
+    if (typeof this.#options.onNotification === 'function') {
+      try {
+        let kinds = ['gcm_realtime_message_proto', 'gcm_notification_proto', 'casp', 'rawData', 'chm'];
+        let summary = {
+          payloadKinds: kinds.filter((kind) => message.appData.some((entry) => entry.key === kind)),
+          unknownPayloadKeys: message.appData.filter((entry) => kinds.includes(entry.key) !== true).length,
+          eventFields: [],
+        };
+        if (payload !== undefined) {
+          let reader = protobuf.Reader.create(payload);
+          let budget = 128;
+          // Field 1 wraps the event. Inspect its field numbers without decoding
+          // values; one shared budget bounds both outer and nested scans.
+          while (reader.pos < reader.len && --budget >= 0) {
+            let tag = reader.uint32();
+            if (tag === 10) {
+              let eventReader = protobuf.Reader.create(reader.bytes());
+              while (eventReader.pos < eventReader.len && --budget >= 0) {
+                let eventTag = eventReader.uint32();
+                summary.eventFields.push(eventTag >>> 3);
+                eventReader.skipType(eventTag & 7);
+              }
+            } else {
+              reader.skipType(tag & 7);
+            }
+          }
+        }
+        // Do not await diagnostics on the receive path. Both synchronous throws
+        // and rejected promises stay outside normal delivery/recovery handling.
+        Promise.resolve(this.#options.onNotification(summary)).catch(() => {
+          this.#options.log?.debug?.('Google Home push diagnostic consumer failed');
+        });
+      } catch {
+        // Diagnostics must not affect acknowledgements or normal state delivery.
+        this.#options.log?.debug?.('Google Home push diagnostic summary unavailable');
+      }
+    }
+    if (payload === undefined) {
+      return;
+    }
+
+    // Invalid protobuf propagates to the socket recovery boundary. An envelope
+    // without a known event is harmless and still gets its MCS acknowledgement.
+    let event = foyer.lookupType('google.internal.home.foyer.v1.RealtimeMessage').decode(payload).event;
+    if (event === null || event === undefined) {
+      return;
+    }
+
+    // Thermostat snapshots use a different schema from partial device traits.
+    // Both enter the same ordered queue and subscription ownership check.
+    let state =
+      event.thermostatState !== null && event.thermostatState !== undefined
+        ? { thermostatStatus: event.thermostatState.toJSON() }
+        : (event.deviceState ?? event.deviceStateUpdatedEvent ?? undefined);
+    if (state !== undefined) {
+      this.#deliver(connection, state);
+      return;
+    }
+
+    // Empty invalidation bodies are meaningful: test field presence, not content.
+    // Unknown event kinds do not imply a device change or trigger broad refreshes.
+    if (Object.hasOwn(event, 'refreshDeviceState') === true || Object.hasOwn(event, 'refreshHomeGraph') === true) {
+      this.#deliver(connection);
+    }
+  }
+
   // An unanswered heartbeat retires a connection even when the TLS socket remains open.
   #heartbeat(connection) {
+    // Schedule the next ping only for a live connection. Its acknowledgement
+    // clears the deadline in #receive; silence enters the normal retry path.
     connection.heartbeat = setTimeout(() => {
       this.#send(connection, 0, 'HeartbeatPing', { lastStreamIdReceived: connection.stream });
 
@@ -432,21 +556,33 @@ export default class GoogleHomePush {
   // Bound delivery when an async consumer is slower than MCS. A failed consumer
   // reconnects and requests reconciliation rather than silently losing cache state.
   #deliver(connection, state = undefined) {
+    // An accepted state reaches onData(state, isCurrent). An invalidation reaches
+    // onRefresh(isCurrent); neither callback may commit after this guard expires.
     // Subscription IDs come from this account's discovery, never from incoming push data.
-    if (state !== undefined && connection.ids.has(state.uuid?.value) !== true) {
+    if (state !== undefined && connection.ids.has(state.thermostatStatus?.deviceId ?? state.uuid?.value) !== true) {
       return;
     }
 
+    // Invalidations carry no state: one queued marker covers any repeated burst.
+    // Keep each real state payload so transient alarms and mode changes survive.
+    if (state === undefined && connection.refreshQueued === true) {
+      return;
+    }
     if (connection.queue.length >= 64) {
       throw new Error('Push consumer queue limit exceeded');
     }
 
     // One consumer drains the queue in order; undefined represents a reconciliation request.
     connection.queue.push(state);
+    if (state === undefined) {
+      connection.refreshQueued = true;
+    }
     if (connection.delivering === true) {
       return;
     }
 
+    // Exactly one async consumer drains the queue. MCS acknowledgement remains
+    // independent so a slow API consumer cannot block socket framing.
     connection.delivering = true;
     let isCurrent = () => this.#connection === connection;
 
@@ -454,6 +590,8 @@ export default class GoogleHomePush {
       while (isCurrent() === true && connection.queue.length > 0) {
         let value = connection.queue.shift();
         if (value === undefined) {
+          // New invalidations may queue one follow-up while this callback waits.
+          connection.refreshQueued = false;
           await this.#options.onRefresh?.(isCurrent);
         } else {
           // Refusal or rejection requires recovery so cloud state can be reconciled.
@@ -469,6 +607,7 @@ export default class GoogleHomePush {
 
   // Enroll once, reuse private receiver credentials, and rebind with the current OAuth token.
   async register(signal) {
+    // Commit each enrollment stage only while its account token is still current.
     let account = this.#options.account;
     let token = account.oauth2;
     let current = () => {
@@ -478,58 +617,38 @@ export default class GoogleHomePush {
       }
     };
     try {
+      // Reuse completed enrollment stages across socket retries and OAuth renewal.
+      // The UUID-bound holder lets the API retain this state without writing secrets to disk.
       current();
-      if (this.#state === undefined) {
-        // Keep enrollment private to this receiver; a new instance registers afresh.
+      if (this.#enrollment === undefined) {
+        // Initialize private enrollment once; the account owner can retain it
+        // across receiver replacements without persisting credentials.
         let bytes = crypto.randomBytes(17);
         bytes[0] = 0x70 | (bytes[0] & 0x0f);
-        this.#state = { fid: bytes.toString('base64url').slice(0, 22) };
-      }
-      current();
-      let state = this.#state;
-      if (state.fis === undefined || state.fisExpires <= Date.now() + 60000) {
-        let renew = state.fis !== undefined;
-        let response = JSON.parse(
-          (
-            await this.#post(
-              renew === true ? INSTALL + '/' + state.fid + '/authTokens:generate' : INSTALL,
-              JSON.stringify(
-                renew === true
-                  ? { installation: { appId: APP_ID, sdkVersion: 'a:16.3.1' } }
-                  : { fid: state.fid, appId: APP_ID, authVersion: 'FIS_v2', sdkVersion: 'a:17.0.2_1p' },
-              ),
-              {
-                ...HEADERS,
-                'Content-Type': 'application/json',
-                ...(renew === true ? { Authorization: 'FIS_v2 ' + state.fis.refreshToken } : {}),
-              },
-              signal,
-            )
-          ).toString('utf8'),
-        );
-        current();
-        let auth = renew === true ? response : response.authToken;
-        if (
-          typeof auth?.token !== 'string' ||
-          auth.token === '' ||
-          /^[1-9][0-9]*s$/.test(auth.expiresIn ?? '') !== true ||
-          (renew === false && (typeof response.refreshToken !== 'string' || response.refreshToken === ''))
-        ) {
-          throw new Error('Invalid Firebase registration');
+        this.#enrollment = { fid: bytes.toString('base64url').slice(0, 22) };
+        if (this.#options.enrollmentState !== undefined) {
+          this.#options.enrollmentState.state = this.#enrollment;
         }
-        state.fis = renew === true ? { ...state.fis, authToken: auth } : response;
-        state.fisExpires = Date.now() + Math.min(Number(auth.expiresIn.slice(0, -1)), 604800) * 1000;
       }
-      if (state.checkin === undefined) {
+      let enrollment = this.#enrollment;
+      // Establish the Android receiver before app installation setup. Firebase
+      // provisioning supplies useful work between fresh check-in and register3.
+      if (enrollment.checkin === undefined) {
+        // Check-in version 3 requires the first fragment to be present as zero.
+        // The schema preserves these explicit zeros instead of omitting defaults.
         let body = CHECKIN.encode({
           androidId: 0,
           checkin: {
             build: {
-              fingerprint: 'google/razor/flo:5.0.1/LRX22C/1602158:user/release-keys',
-              hardware: 'flo',
+              fingerprint: CLIENT.fingerprint,
+              hardware: CLIENT.device,
               brand: 'google',
-              radio: 'FLO-04.04',
               clientId: 'android-google',
+              device: CLIENT.device,
+              sdkVersion: CLIENT.sdk,
+              model: CLIENT.model,
+              manufacturer: CLIENT.manufacturer,
+              product: CLIENT.device,
             },
             lastCheckinMs: 0,
           },
@@ -537,16 +656,17 @@ export default class GoogleHomePush {
           loggingId: 1234567890,
           timeZone: 'GMT',
           version: 3,
-          otaCert: ['71Q6Rn2DDZl1zPDVaaeEHItd+Yg='],
           macAddressType: ['wifi'],
           fragment: 0,
           userSerialNumber: 0,
         }).finish();
-        let bytes = await this.#post(
-          'https://android.clients.google.com/checkin',
-          Buffer.from(body),
-          { 'Content-Type': 'application/x-protobuf' },
-          signal,
+        let bytes = Buffer.from(
+          await fetchWrapper(
+            fetchWrapper.POST,
+            'https://android.clients.google.com/checkin',
+            { ...REGISTRATION_OPTIONS, signal, headers: { 'Content-Type': 'application/x-protobuf' } },
+            Buffer.from(body),
+          ).then((response) => response.arrayBuffer()),
         );
         current();
         // Shared protobuf decoding uses Number for int64. Read these fixed64
@@ -563,138 +683,174 @@ export default class GoogleHomePush {
             reader.skipType(tag & 7);
           }
         }
-        if (this.#validCheckin(checkin) !== true) {
+        if (this.#validReceiverCredentials(checkin) !== true) {
           throw new Error('Invalid checkin');
         }
-        state.checkin = checkin;
+        enrollment.checkin = checkin;
       }
-      if (state.gcmToken === undefined) {
+      if (enrollment.fis === undefined || enrollment.fisExpires <= Date.now() + 60000) {
+        let renew = enrollment.fis !== undefined;
+        // Firebase tokens expire independently of the Android receiver credentials.
+        let url = renew === true ? INSTALL + '/' + enrollment.fid + '/authTokens:generate' : INSTALL;
+        let body = JSON.stringify(
+          renew === true
+            ? { installation: { appId: APP_ID, sdkVersion: 'a:' + CLIENT.installations } }
+            : { fid: enrollment.fid, appId: APP_ID, authVersion: 'FIS_v2', sdkVersion: 'a:' + CLIENT.installations },
+        );
+        let headers = {
+          ...HEADERS,
+          'Content-Type': 'application/json',
+          ...(renew === true ? { Authorization: 'FIS_v2 ' + enrollment.fis.refreshToken } : {}),
+        };
+        let response = await fetchWrapper(fetchWrapper.POST, url, { ...REGISTRATION_OPTIONS, signal, headers }, body).then((response) =>
+          response.json(),
+        );
+        current();
+        let auth = renew === true ? response : response.authToken;
+        if (
+          typeof auth?.token !== 'string' ||
+          auth.token === '' ||
+          /^[1-9][0-9]*s$/.test(auth.expiresIn ?? '') !== true ||
+          (renew === false && (typeof response.refreshToken !== 'string' || response.refreshToken === ''))
+        ) {
+          throw new Error('Invalid Firebase registration');
+        }
+        enrollment.fis = renew === true ? { ...enrollment.fis, authToken: auth } : response;
+        enrollment.fisExpires = Date.now() + Math.min(Number(auth.expiresIn.slice(0, -1)), 604800) * 1000;
+      }
+      if (enrollment.gcmToken === undefined) {
+        // Bind the installation and Android receiver to a GCM routing token.
+        // A Firebase auth-token renewal alone does not replace this cached route.
         let form = new URLSearchParams({
           'X-subtype': SENDER,
           sender: SENDER,
-          'X-app_ver': '741',
-          'X-osv': '25',
-          'X-cliv': 'fiid-20.2.0',
-          'X-gmsv': '201216023',
-          'X-appid': state.fid,
+          'X-app_ver': CLIENT.appVersionCode,
+          'X-osv': String(CLIENT.sdk),
+          'X-cliv': 'fcm-' + CLIENT.messaging,
+          'X-gmsv': CLIENT.gmsVersion,
+          'X-appid': enrollment.fid,
           'X-scope': '*',
-          'X-Goog-Firebase-Installations-Auth': state.fis.authToken.token,
+          'X-Goog-Firebase-Installations-Auth': enrollment.fis.authToken.token,
           'X-gmp_app_id': APP_ID,
           'X-firebase-app-name-hash': 'R1dAH9Ui7M-ynoznwBdw01tLxhI',
-          'X-Firebase-Client-Log-Type': '1',
-          'X-Firebase-Client':
-            'fire-abt/17.1.1+fire-installations/16.3.1+fire-android/+fire-analytics/17.4.2+' +
-            'fire-iid/20.2.0+fire-rc/17.0.0+fire-fcm/20.2.0+fire-cls/17.0.0+fire-cls-ndk/17.0.0+fire-core/19.3.0',
-          'X-app_ver_name': 'v2.2.2_741',
+          // Android heartbeat telemetry is optional; this receiver does not collect it.
+          'X-app_ver_name': CLIENT.appVersion,
           app: APP,
-          device: state.checkin.androidId,
-          app_ver: '741',
-          info: 'g3EMJXXElLwaQEb1aBJ6XhxiHjPTUxc',
-          gcm_ver: '201216023',
+          device: enrollment.checkin.androidId,
+          app_ver: CLIENT.appVersionCode,
+          gcm_ver: CLIENT.gmsVersion,
           plat: '0',
           cert: CERT,
-          target_ver: '28',
+          target_ver: String(CLIENT.targetSdk),
         });
-        let response = (
-          await this.#post(
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let response = await fetchWrapper(
+            fetchWrapper.POST,
             'https://android.clients.google.com/c2dm/register3',
-            form.toString(),
             {
-              Authorization: 'AidLogin ' + state.checkin.androidId + ':' + state.checkin.securityToken,
-              app: APP,
-              gcm_ver: '201216023',
-              'User-Agent': 'Android-GCM/1.5 (OnePlus5 NMF26X)',
-              'Content-Type': 'application/x-www-form-urlencoded',
+              ...REGISTRATION_OPTIONS,
+              signal,
+              headers: {
+                Authorization: 'AidLogin ' + enrollment.checkin.androidId + ':' + enrollment.checkin.securityToken,
+                app: APP,
+                gcm_ver: CLIENT.gmsVersion,
+                'User-Agent': 'Android-GCM/1.5 (' + CLIENT.model + ' ' + CLIENT.build + ')',
+                'Content-Type': 'application/x-www-form-urlencoded',
+              },
             },
-            signal,
-          )
-        ).toString('utf8');
-        current();
-        if (/^token=\S+$/.test(response) !== true) {
-          throw new Error('Invalid GCM registration');
+            form.toString(),
+          ).then((response) => response.text());
+          current();
+          // Fresh check-ins can return this HTTP-success error before accepting
+          // the same registration on retry. Keep one cancellable retry here,
+          // before any MCS socket exists; other failures use receiver backoff.
+          if (response === 'Error=PHONE_REGISTRATION_ERROR' && attempt === 0) {
+            this.#options.log?.debug?.('Google Home push registration not ready; retrying');
+            await delay(PUSH_RETRY_INITIAL, undefined, { signal });
+            current();
+            continue;
+          }
+          if (/^token=\S+$/.test(response) !== true) {
+            throw new Error('Invalid GCM registration');
+          }
+          enrollment.gcmToken = response.slice(6);
+          break;
         }
-        state.gcmToken = response.slice(6);
       }
       current();
-      // Construct uint64 from exact bits; fromObject would coerce the ID to Number.
-      let id = BigInt(state.checkin.androidId);
+      // Bind the existing route to the current Google account on every registration.
+      // Construct uint64 from exact bits; fromObject would round the Android ID.
+      let id = BigInt(enrollment.checkin.androidId);
       let body = TARGET.encode({
         feedId: 'home_pulsar',
         appInfo: {
           field1: 3,
           appAndTokenData: {
             subdata: {
-              notificationToken: state.gcmToken,
+              notificationToken: enrollment.gcmToken,
               appId: APP,
               deviceId: { low: Number(id & 0xffffffffn), high: Number(id >> 32n), unsigned: true },
               field4: 0,
             },
           },
         },
+        // Fixed client-profile metadata describes the registration protocol,
+        // not hardware detected on the machine running Homebridge.
         deviceInfo: {
           languageCode: 'en-US',
           deviceAndChannelData: {
             field2: 1070596096,
-            appVersion: '3.25.1.4',
-            field4: '11',
-            field5: 'RQ1A.210105.003',
-            deviceName: 'A10',
-            field7: 30,
-            deviceVendor: 'Samsung',
+            appVersion: CLIENT.appVersion,
+            field4: CLIENT.androidVersion,
+            field5: CLIENT.build,
+            deviceName: CLIENT.model,
+            field7: CLIENT.sdk,
+            deviceVendor: CLIENT.manufacturer,
             field9: 3,
-            field10: '629835953',
-            fullDeviceName: 'Galaxy A10',
+            field10: CLIENT.notificationsBuild,
+            fullDeviceName: CLIENT.model,
             field14: 1,
-            countryCode: 'us',
             field16: {},
             field17: { field1: { field2: 1 } },
             field18: 0,
+            appVersionCode: CLIENT.appVersionCode,
           },
-          timeZone: 'America/Los_Angeles',
+          timeZone: 'GMT',
         },
-        miniAppInfo: { data: { senderId: Number(SENDER), notificationToken: state.gcmToken } },
+        miniAppInfo: { data: { senderId: Number(SENDER), notificationToken: enrollment.gcmToken } },
         field10: 7,
         field12: { value: 0 },
       }).finish();
-      await this.#post(
+      await fetchWrapper(
+        fetchWrapper.POST,
         'https://notifications-pa.googleapis.com/v1/storetarget',
-        Buffer.from(body),
         {
-          Authorization: 'Bearer ' + token,
-          'Content-Type': 'application/x-protobuf',
-          'x-server-token': '',
-          'User-Agent':
-            'com.google.android.apps.chromecast.app/30443859 ' +
-            '(Linux; U; Android 11; en_US; A10; Build/RQ1A.210105.003; Cronet/125.0.6383.0)',
+          ...REGISTRATION_OPTIONS,
+          signal,
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/x-protobuf',
+            'x-server-token': '',
+            'User-Agent': USER_AGENT,
+          },
         },
-        signal,
-      );
+        Buffer.from(body),
+      ).then((response) => response.arrayBuffer());
       current();
-      return { uuid: this.#options.uuid, ...state.checkin };
+      return { uuid: this.#options.uuid, ...enrollment.checkin };
     } catch {
+      // Backend bodies can contain credentials; expose only this fixed public failure.
       throw new Error('Google Home push registration failed');
     }
   }
 
-  async #post(url, body, headers, signal) {
-    signal.throwIfAborted();
-    let response = await fetchWrapper(fetchWrapper.POST, url, { signal, timeout: 15000, retry: 1, redirect: 'error', headers }, body);
-    let chunks = [];
-    let size = 0;
-    for await (let chunk of response.body ?? []) {
-      size += chunk.length;
-      if (size > 1024 * 1024) {
-        throw new Error('Oversized push registration');
-      }
-      chunks.push(chunk);
-    }
-    return Buffer.concat(chunks, size);
-  }
-
-  #validCheckin(value) {
+  #validReceiverCredentials(credentials) {
+    // Receiver credentials are exact uint64 decimal strings, never rounded JS numbers.
     return ['androidId', 'securityToken'].every(
       (key) =>
-        typeof value?.[key] === 'string' && /^[1-9][0-9]{0,19}$/.test(value[key]) === true && BigInt(value[key]) <= 0xffffffffffffffffn,
+        typeof credentials?.[key] === 'string' &&
+        /^[1-9][0-9]{0,19}$/.test(credentials[key]) === true &&
+        BigInt(credentials[key]) <= 0xffffffffffffffffn,
     );
   }
 }

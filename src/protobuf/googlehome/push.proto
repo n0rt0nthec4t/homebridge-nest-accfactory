@@ -12,11 +12,16 @@ message CheckinRequest {
       string brand = 3;
       string radio = 4;
       string clientId = 6;
+      string device = 9;
+      int32 sdkVersion = 10;
+      string model = 11;
+      string manufacturer = 12;
+      string product = 13;
     }
     Build build = 1;
-    int64 lastCheckinMs = 2;
+    optional int64 lastCheckinMs = 2;
   }
-  int64 androidId = 2;
+  optional int64 androidId = 2;
   Checkin checkin = 4;
   string locale = 6;
   int64 loggingId = 7;
@@ -24,8 +29,9 @@ message CheckinRequest {
   int32 version = 14;
   repeated string otaCert = 15;
   repeated string macAddressType = 19;
-  int32 fragment = 20;
-  int64 userSerialNumber = 22;
+  // Version 3 sends the first fragment explicitly, including its zero value.
+  optional int32 fragment = 20;
+  optional int64 userSerialNumber = 22;
 }
 
 message StoreTargetRequest {
@@ -64,6 +70,7 @@ message StoreTargetRequest {
       Empty field16 = 16;
       Field17 field17 = 17;
       uint32 field18 = 18;
+      string appVersionCode = 24;
     }
     string languageCode = 1;
     Data deviceAndChannelData = 3;

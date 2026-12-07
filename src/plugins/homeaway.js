@@ -21,7 +21,7 @@ import { DATA_SOURCE, DEVICE_TYPE, NESTLABS_MAC_PREFIX } from '../consts.js';
 
 export default class NestHomeAway extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HOMEAWAY;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.06'; // Code version
 
   occupancyService = undefined;
 
@@ -49,8 +49,12 @@ export default class NestHomeAway extends HomeKitDevice {
         : this.hap.Characteristic.OccupancyDetected.OCCUPANCY_NOT_DETECTED,
     );
 
-    // Log away/home state changes
-    if (typeof deviceData?.occupancy === 'boolean' && deviceData.occupancy !== this.deviceData.occupancy) {
+    // Logging defaults to enabled; disabling it never suppresses HomeKit occupancy updates.
+    if (
+      this.deviceData.logHomeAwayEvents !== false &&
+      typeof deviceData?.occupancy === 'boolean' &&
+      deviceData.occupancy !== this.deviceData.occupancy
+    ) {
       this?.log?.info?.('Home/Away on "%s" changed to "%s"', deviceData.description, deviceData.occupancy === true ? 'Home' : 'Away');
     }
   }
@@ -104,6 +108,9 @@ const HOMEAWAY_FIELD_MAP = {
   },
 
   // Naming / descriptive fields
+  model: { google: {}, googlehome: {}, defaultValue: 'Home/Away' },
+  // Virtual accessories use the plugin version rather than physical device firmware.
+  softwareVersion: { google: {}, googlehome: {}, defaultValue: NestHomeAway.VERSION },
   description: {
     required: true,
     merge: ({ values }) => {
@@ -206,9 +213,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       if (mappedResult?.hasRequired === true) {
         let tempDevice = {
           type: DEVICE_TYPE.HOMEAWAY,
-          model: 'Home/Away',
           manufacturer: 'Nest',
-          softwareVersion: NestHomeAway.VERSION, // Use class version for consistency
           ...mappedResult.data,
         };
 
@@ -226,6 +231,9 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         // Apply Eve history setting (device overrides global)
         tempDevice.eveHistory =
           deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
+
+        // Home/Away logging belongs to the matched home, independently of device or global options.
+        tempDevice.logHomeAwayEvents = homeOptions?.logHomeAwayEvents !== false;
 
         // Process additional exclusion details
         tempDevice.excluded =

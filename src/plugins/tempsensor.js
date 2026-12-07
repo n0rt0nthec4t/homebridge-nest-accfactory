@@ -13,7 +13,7 @@
 
 // Define our modules
 import HomeKitDevice from '../HomeKitDevice.js';
-import { getResourceKey, adjustTemperature, scaleValue, buildDeviceDescription } from '../utils.js';
+import { getResourceKey, adjustTemperature, scaleValue, buildDeviceDescription, processSoftwareVersion } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
 import { buildDeviceIdentity } from '../devices.js';
 
@@ -22,7 +22,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.02'; // Code version
+  static VERSION = '2026.12.06'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -167,6 +167,24 @@ const TEMPSENSOR_FIELD_MAP = {
   },
 
   // Naming / descriptive fields
+  softwareVersion: {
+    google: {
+      fields: ['device_identity'],
+      translate: ({ raw }) =>
+        typeof raw?.value?.device_identity?.softwareVersion === 'string' && raw.value.device_identity.softwareVersion.trim() !== ''
+          ? processSoftwareVersion(raw.value.device_identity.softwareVersion)
+          : undefined,
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['googleHome'],
+      translate: ({ raw }) =>
+        typeof raw.value.googleHome?.hardware?.softwareVersion === 'string' && raw.value.googleHome.hardware.softwareVersion.trim() !== ''
+          ? processSoftwareVersion(raw.value.googleHome.hardware.softwareVersion)
+          : undefined,
+    },
+  },
+
   model: {
     required: true,
     google: {
@@ -451,7 +469,13 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     if (mapped.hasRequired !== true) {
       continue;
     }
-    let candidate = { type: DEVICE_TYPE.TEMPSENSOR, softwareVersion: NestTemperatureSensor.VERSION, manufacturer: 'Nest', ...mapped.data };
+    let candidate = {
+      type: DEVICE_TYPE.TEMPSENSOR,
+      manufacturer: 'Nest',
+      ...mapped.data,
+      // Keep the existing accessory version; discovery exposes reported firmware separately.
+      softwareVersion: NestTemperatureSensor.VERSION,
+    };
     if (deviceType !== undefined && (typeof deviceType !== 'string' || deviceType === '' || candidate.type !== deviceType)) {
       continue;
     }

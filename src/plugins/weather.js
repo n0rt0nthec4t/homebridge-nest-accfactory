@@ -23,7 +23,7 @@ import { DATA_SOURCE, DEVICE_TYPE, MAX_ELEVATION, MIN_ELEVATION, NESTLABS_MAC_PR
 
 export default class NestWeather extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.WEATHER;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.06'; // Code version
 
   batteryService = undefined;
   airPressureService = undefined;
@@ -259,6 +259,9 @@ const WEATHER_FIELD_MAP = {
   },
 
   // Naming / descriptive fields
+  model: { google: {}, googlehome: {}, defaultValue: 'Weather' },
+  // Virtual accessories use the plugin version rather than physical device firmware.
+  softwareVersion: { google: {}, googlehome: {}, defaultValue: NestWeather.VERSION },
   description: {
     required: true,
     merge: ({ values }) =>
@@ -452,9 +455,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       if (mappedResult?.hasRequired === true) {
         let tempDevice = {
           type: DEVICE_TYPE.WEATHER,
-          model: 'Weather',
           manufacturer: 'Nest',
-          softwareVersion: NestWeather.VERSION, // Use class version for consistency
           ...mappedResult.data,
         };
 

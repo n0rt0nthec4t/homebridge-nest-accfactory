@@ -153,6 +153,9 @@ message GetUserPreferencesRequest {
 
 // Preference pages provide identity details and settings links through a recursive item tree.
 message GetUserPreferencesResponse {
+  message PrefsItemSelected {
+    int32 state = 1;
+  }
   message ItemRef {
     uint32 id = 2;
     google.protobuf.StringValue associatedId = 3;
@@ -160,6 +163,7 @@ message GetUserPreferencesResponse {
 
   message PrefsItem {
     GetUserPreferencesResponse.ItemRef itemRef = 1;
+    GetUserPreferencesResponse.PrefsItemSelected selected = 2;
     string name = 3;
     string subtitle = 4;
     repeated GetUserPreferencesResponse.PrefsItem subitems = 6;
@@ -188,8 +192,27 @@ message AppSubscriptionUpdateResponse {
   repeated GetTraitsResponse.DeviceState initialDeviceStatesArray = 1;
 }
 
+message SetUserPreferencesRequest {
+  message PreferenceUpdate {
+    GetUserPreferencesResponse.ItemRef itemRef = 1;
+    GetUserPreferencesResponse.PrefsItemSelected selected = 2;
+  }
+  message DeviceReference {
+    string uuid = 1;
+  }
+  string structureId = 1;
+  repeated SetUserPreferencesRequest.PreferenceUpdate updates = 2;
+  int32 pageCode = 4;
+  SetUserPreferencesRequest.DeviceReference deviceId = 5;
+}
+
+message SetUserPreferencesResponse {
+  GetUserPreferencesResponse.PrefsItem item = 1;
+}
+
 service UsersService {
   rpc GetUserPreferences(GetUserPreferencesRequest) returns (GetUserPreferencesResponse);
+  rpc SetUserPreferences(SetUserPreferencesRequest) returns (SetUserPreferencesResponse);
   rpc AppSubscriptionUpdate(AppSubscriptionUpdateRequest) returns (AppSubscriptionUpdateResponse);
 }
 
@@ -330,9 +353,6 @@ message UpdateHotWaterBoostRequest {
 
 message UpdateHotWaterBoostResponse {}
 
-// Google Home's thermostat humidity screen uses EnergyService.SetHumidity.
-// Field numbers and enum values were checked against the Android APK and the
-// Starling 2025.9.8 protocol descriptor; no firmware implementation is included.
 message SetHumidityRequest {
   enum HumidityType {
     HUMIDITY_TYPE_UNSPECIFIED = 0;
@@ -348,7 +368,102 @@ message SetHumidityRequest {
 
 message SetHumidityResponse {}
 
+// Status reads and realtime event 7 share the same thermostat snapshot.
+// Numeric enum codes preserve unknown values.
+message GetThermostatStatusRequest {
+  string deviceId = 1;
+}
+
+message GetThermostatStatusResponse {
+  bytes field2Proto = 2;
+  ThermostatFanStatus fan = 4;
+  bool supportsAtomBasedSchedules = 5;
+  bool supportsHoldMode = 6;
+  ThermostatStatus thermostatStatus = 7;
+}
+
+message ThermostatStatus {
+  google.protobuf.FloatValue ambientTemperatureC = 1;
+  google.protobuf.FloatValue heatSetpointC = 2;
+  google.protobuf.FloatValue coolSetpointC = 3;
+  int32 mode = 4;
+  repeated int32 availableModes = 5;
+  bool heating = 6;
+  bool cooling = 7;
+  int32 temperatureScale = 8;
+  int32 modeIcon = 9;
+  ThermostatDisplayInfo displayInfo = 10;
+  google.protobuf.FloatValue ambientHumidityPercent = 11;
+  string deviceId = 12;
+  bytes holdStateProto = 13;
+  bytes currentAtomProto = 14;
+  ThermostatTemperatureRange leafThreshold = 15;
+  ThermostatFanStatus fan = 16;
+  bool supportsAtomBasedSchedules = 17;
+  bool supportsHoldMode = 18;
+  bool supportsEnergyHistory = 19;
+  ThermostatTemperatureRange ecoSetpoints = 21;
+  google.protobuf.Duration maxHoldDuration = 28;
+  bool supportsSetPointSchedule = 29;
+  google.protobuf.FloatValue safetyTemperatureHeatC = 30;
+  google.protobuf.FloatValue safetyTemperatureCoolC = 31;
+  HotWater hotWater = 32;
+  int32 targetTemperatureSetPointType = 33;
+  bool isApolloEnrolled = 34;
+  HeatLinkReference associatedHeatLink = 35;
+}
+
+message ThermostatTemperatureRange {
+  google.protobuf.FloatValue heatSetpointC = 1;
+  google.protobuf.FloatValue coolSetpointC = 2;
+}
+
+message ThermostatDisplayInfo {
+  string headerMessage = 3;
+  string footerMessage = 4;
+  string errorMessage = 5;
+  string errorLearnMoreLinkUrl = 6;
+  int32 deviceStatus = 7;
+  repeated bytes energyCaptionsProto = 9;
+  repeated bytes energyCaptionSpeedBumpsProto = 10;
+}
+
+message ThermostatFanStatus {
+  int32 mode = 1;
+  int32 maxSpeed = 2;
+  int32 currentSpeed = 3;
+  google.protobuf.Duration selectedTimerDuration = 4;
+  int32 timerSpeed = 5;
+  google.protobuf.Timestamp timerEnd = 6;
+  int32 supportedMethod = 7;
+  int32 selectedMethod = 8;
+  google.protobuf.Duration maxTimerDuration = 9;
+  bool supportsTimerInOffMode = 10;
+}
+
+enum HotWaterState {
+  HOT_WATER_STATE_UNSPECIFIED = 0;
+  HOT_WATER_STATE_OFFLINE = 1;
+  HOT_WATER_STATE_OFF = 2;
+  HOT_WATER_STATE_IDLE = 3;
+  HOT_WATER_STATE_ECO = 4;
+  HOT_WATER_STATE_HEATING = 5;
+  HOT_WATER_STATE_BOOSTING = 6;
+}
+
+message HotWater {
+  // Numeric status codes correspond to HotWaterState; preserve unknown values.
+  int32 hotWaterState = 1;
+  google.protobuf.Timestamp nextTransitionTime = 2;
+  google.protobuf.Timestamp boostTimerEnd = 3;
+}
+
+message HeatLinkReference {
+  string deviceId = 1;
+}
+
 service EnergyService {
+  rpc GetThermostatStatus(GetThermostatStatusRequest) returns (GetThermostatStatusResponse);
   rpc UpdateThermostatMode(UpdateThermostatModeRequest) returns (UpdateThermostatModeResponse);
   rpc UpdateTargetTemperature(UpdateTargetTemperatureRequest) returns (UpdateTargetTemperatureResponse);
   rpc UpdateTargetTemperatureRange(UpdateTargetTemperatureRangeRequest) returns (UpdateTargetTemperatureRangeResponse);
@@ -571,7 +686,7 @@ service ClientOliveTokenService {
   rpc GetOliveToken(GetOliveTokenRequest) returns (GetOliveTokenResponse);
 }
 
-// Generic trait updates and explicit invalidations are the events currently consumed.
+// Trait updates, typed thermostat snapshots and explicit invalidations.
 message RealtimeMessage {
   message Event {
     GetTraitsResponse.DeviceState deviceStateUpdatedEvent = 1;
@@ -580,6 +695,7 @@ message RealtimeMessage {
     optional bytes refreshDeviceState = 3;
     // Presence distinguishes an empty invalidation from an absent event.
     optional bytes refreshHomeGraph = 6;
+    ThermostatStatus thermostatState = 7;
   }
 
   RealtimeMessage.Event event = 1;
