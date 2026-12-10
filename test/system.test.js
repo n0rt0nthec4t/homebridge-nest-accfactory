@@ -1280,3 +1280,85 @@ test('removal retires a pending failed setup and permits rediscovery', async (co
   assert.equal(attempts, 2);
   assert.equal(runtime.devices.length, 2);
 });
+
+test('failed camera setup reads refreshed credentials on retry without queueing updates into ADD', async (context) => {
+  let attempts = 0;
+  let flow = await platformHarness(context, {
+    type: DEVICE_TYPE.CAMERA,
+    onAdd: () => {
+      if (++attempts === 1) {
+        throw new Error('fabricated setup failure');
+      }
+    },
+  });
+  let instance = flow.device;
+  runtime.messages.length = 0;
+  flow.connection.cameraAuth = { token: 'refreshed-during-failed-setup' };
+  await flow.authorise('account', flow.connection, { wasAuthorised: true });
+  assert.equal(runtime.messages.length, 0);
+  await flow.send('DEVICE_TEST', { fixture: { retry: true } });
+  assert.equal(flow.device, instance);
+  assert.equal(attempts, 2);
+  assert.equal(instance.deviceData.apiAccess.token, 'refreshed-during-failed-setup');
+  assert.equal(flow.registered.length, 1);
+});
+
+for (let owner of ['account', 'other']) {
+  test('failed setup follows a newly selected source through one record: owner=' + owner, async (context) => {
+    let selected = 'DEVICE_TEST';
+    let attempts = 0;
+    let reading = undefined;
+    let flow = await platformHarness(context, {
+      type: DEVICE_TYPE.CAMERA,
+      map: (raw) =>
+        raw[selected] === undefined
+          ? {}
+          : {
+              FIXTURE: {
+                full: true,
+                data: {
+                  serialNumber: 'FIXTURE',
+                  manufacturer: 'Nest',
+                  model: 'Fixture',
+                  softwareVersion: '1',
+                  description: 'Fixture',
+                  excluded: false,
+                  nest_google_device_uuid: selected,
+                },
+              },
+            },
+      onAdd: async (device) => {
+        if (++attempts === 1) {
+          throw new Error('fabricated setup failure');
+        }
+        reading = await device.get({ uuid: device.deviceData.nest_google_device_uuid, sample: true });
+      },
+    });
+    let instance = flow.device;
+    let originalId = instance.deviceData.nest_google_device_uuid;
+    if (owner === 'other') {
+      flow.accounts.set(owner, { name: 'Other', authorised: true, cameraAuth: { token: 'other-fixture' } });
+    }
+    let api = { get: context.mock.fn(async () => 'new-source'), set: context.mock.fn(async () => {}) };
+    flow.accounts.get(owner).sources.set('FixtureSource', { api, priority: 2 });
+    selected = getResourceKey(owner, 'FixtureSource', 'native', 'DEVICE');
+    await flow.sendBatch(
+      {
+        source: 'FixtureSource',
+        isCurrent: () => true,
+        changes: [{ resourceId: 'native', kind: 'DEVICE', value: {}, fields: new Set(['fixture']) }],
+      },
+      owner,
+    );
+    assert.equal(attempts, 2);
+    assert.equal(flow.device, instance);
+    assert.equal(reading.sample, 'new-source');
+    assert.deepEqual(api.get.mock.calls[0].arguments, ['native', 'sample', undefined]);
+    await instance.set({ uuid: selected, sample: false });
+    assert.equal(api.set.mock.callCount(), 1);
+    assert.equal(await instance.get({ uuid: originalId, sample: true }), undefined);
+    await assert.rejects(instance.set({ uuid: originalId, sample: true }), /available authorised device account/);
+    assert.equal(flow.registered.length, 1);
+    assert.equal(flow.removed.length, 0);
+  });
+}

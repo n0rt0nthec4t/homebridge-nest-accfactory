@@ -11,7 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Stopped Protobuf writes and acknowledgements from crossing retired sessions or device identities.
-- Retried failed accessory setup on the existing instance, preserving cached identities and camera controllers.
+- Unified accessory setup and active tracking so retries, routing and removal share one record while preserving HomeKit identities.
 - Preserved Protobuf camera microphone and talkback capabilities when the microphone is muted.
 - Made camera identity reads available during accessory setup so buffering can start before registration completes.
 - Rejected conflicting camera identities and limited repeated discovery for missing cameras.

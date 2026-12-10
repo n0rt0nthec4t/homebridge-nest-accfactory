@@ -37,8 +37,7 @@ export default class NestAccfactory {
   // Internal data only for this class
   #accounts = undefined; // Accounts manager
   #rawData = {}; // Account/source-scoped records and their mapping identities.
-  #trackedDevices = new Map(); // Devices we've created, keyed by serial number
-  #pendingDevices = new Map(); // Retry the same partially configured instance until ADD succeeds.
+  #trackedDevices = new Map(); // One instance, routing and readiness record per accessory serial number.
   #pendingData = new Map(); // Coalesced fields/removals per account, not queued payloads
   #processingData = false; // One accessory reconciliation worker across account sources
   #deviceModules = undefined; // No loaded device support modules to start
@@ -112,7 +111,6 @@ export default class NestAccfactory {
 
       // Cleanup internal data
       this.#trackedDevices.clear();
-      this.#pendingDevices.clear();
       this.#pendingData.clear();
       this.#rawData = {};
       this.#supportDumpWriter = undefined;
@@ -156,7 +154,7 @@ export default class NestAccfactory {
       onAuthorised: async (uuid, account) => {
         // Notify any camera related devices (camera/doorbell/floodlight) of updated auth details.
         for (let [, trackedDevice] of this.#trackedDevices) {
-          if (typeof trackedDevice !== 'object' || trackedDevice === null) {
+          if (typeof trackedDevice !== 'object' || trackedDevice === null || trackedDevice.ready !== true) {
             continue;
           }
 
@@ -313,15 +311,6 @@ export default class NestAccfactory {
 
   // Retire accessories still selecting a removed resource after fallback reconciliation.
   async #removeDevice(resourceId) {
-    // Failed setup still owns a registered runtime and timers. A removed source
-    // must retire that provisional instance just like an active accessory.
-    for (let [serialNumber, pending] of this.#pendingDevices) {
-      if (pending.tracked.nest_google_device_uuid === resourceId) {
-        await pending.device.remove();
-        this.#pendingDevices.delete(serialNumber);
-      }
-    }
-
     // One thermostat resource can own both thermostat and Heat Link accessories.
     // Match selected resources rather than serials so an unused fallback source
     // disappearing cannot remove an accessory currently served by the other API.
@@ -478,22 +467,40 @@ export default class NestAccfactory {
       for (let [serialNumber, result] of Object.entries(devices)) {
         let deviceData = result.data;
         let trackedDevice = this.#trackedDevices.get(serialNumber);
+        let creating = trackedDevice === undefined;
 
         // An incomplete fallback must not inherit the removed source's state or routing.
         if (removed.has(trackedDevice?.nest_google_device_uuid) === true && result.full !== true) {
           continue;
         }
 
-        if (trackedDevice === undefined) {
+        let resourceId = deviceData.nest_google_device_uuid;
+        let resourceData = this.#rawData[resourceId];
+        let newSource = resourceData?.source;
+        if (this.#accounts?.get(resourceData?.connection)?.sources?.has(newSource) !== true) {
+          continue;
+        }
+        // Construction and setup retries both need current account credentials.
+        if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(deviceModule.class.TYPE) === true) {
+          deviceData.apiAccess = {
+            ...this.#accounts.get(resourceData.connection)?.cameraAuth,
+            accountUUID: resourceData.connection,
+            resourceId: resourceData.resourceId,
+          };
+        }
+
+        if (creating === true) {
           // Only complete mappings with an explicit exclusion decision can establish identity.
           if (result.full !== true || typeof deviceData.excluded !== 'boolean') {
             continue;
           }
 
-          // Prepare shared tracking state without publishing an active device until
-          // ADD completes and its selected resource has been checked again.
+          // Keep setup and active devices in the same record. Only a successful
+          // ADD makes the record ready to accept HomeKit writes.
           trackedDevice = {
             uuid: undefined,
+            instance: undefined,
+            ready: false,
             nest_google_device_uuid: deviceData.nest_google_device_uuid,
             routes: result.routes,
             type: deviceModule.class.TYPE,
@@ -526,78 +533,23 @@ export default class NestAccfactory {
             continue;
           }
 
-          let accessoryName =
-            (deviceData.manufacturer?.trim() || 'Nest') +
-            ' ' +
-            deviceModule.class.TYPE.replace(/([a-z])([A-Z])/g, '$1 $2')
-              .replace(/[^a-zA-Z0-9 ]+/g, ' ')
-              .toLowerCase()
-              .replace(/\b\w/g, (character) => character.toUpperCase());
-
-          // Cameras need credentials during construction; read them again after ADD
-          // because authentication can refresh while HomeKit registration is pending.
-          if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(trackedDevice.type) === true) {
-            let resource = this.#rawData[deviceData.nest_google_device_uuid];
-            deviceData.apiAccess = {
-              ...this.#accounts.get(resource.connection)?.cameraAuth,
-              accountUUID: resource.connection,
-              resourceId: resource.resourceId,
-            };
-          }
-
-          let pending = this.#pendingDevices.get(serialNumber);
-          if (pending === undefined) {
-            pending = { device: new deviceModule.class(this.cachedAccessories, this.api, deviceData), tracked: trackedDevice };
-            this.#pendingDevices.set(serialNumber, pending);
-            // Writes require an active tracked owner. Installing the handler now
-            // rejects writes during failed setup instead of acknowledging a local no-op.
-            HomeKitDevice.message(pending.device.uuid, HomeKitDevice.SET, async (values) => {
-              await this.#set(this.#trackedDevices.get(serialNumber), values);
-            });
-            // ADD's initial UPDATE may start camera buffering before publication.
-            // Retries use fresh provisional routes; registered devices use their current owner.
-            HomeKitDevice.message(pending.device.uuid, HomeKitDevice.GET, async (values) => {
-              return await this.#get(this.#trackedDevices.get(serialNumber) ?? pending.tracked, values);
-            });
-          } else {
-            // Preserve the instance, services and camera controller created before
-            // a transient failure, while refreshing credentials and source selection.
-            pending.tracked = trackedDevice;
-            await pending.device.update(deviceData);
-          }
-          let tempDevice = pending.device;
-          if (
-            (await tempDevice.add({
-              hapAccessoryName: accessoryName,
-              hapCategory: getDeviceHKCategory(deviceModule.class.TYPE),
-              enableHistory: deviceData.eveHistory === true,
-            })) !== true
-          ) {
-            continue;
-          }
-          this.#pendingDevices.delete(serialNumber);
-
-          // Resource commits continue while ADD awaits HomeKit. Retire an accessory
-          // whose source vanished during publication, before installing its routes.
-          if (this.#rawData[deviceData.nest_google_device_uuid] === undefined || this.#accounts === undefined) {
-            await tempDevice.remove();
-            continue;
-          }
-
-          trackedDevice.uuid = tempDevice.uuid;
+          trackedDevice.instance = new deviceModule.class(this.cachedAccessories, this.api, deviceData);
+          trackedDevice.uuid = trackedDevice.instance.uuid;
           this.#trackedDevices.set(serialNumber, trackedDevice);
+          // Setup reads use this record's provisional routes. Writes require its
+          // readiness flag; both handlers resolve the current owner for every call.
+          HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.SET, async (values) => {
+            await this.#set(this.#trackedDevices.get(serialNumber), values);
+          });
+          HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.GET, async (values) => {
+            return await this.#get(this.#trackedDevices.get(serialNumber), values);
+          });
         }
 
         if (trackedDevice.exclude === true) {
           continue;
         }
 
-        let resourceId = deviceData.nest_google_device_uuid;
-        let resourceData = this.#rawData[resourceId];
-        let newSource = resourceData?.source;
-        if (this.#accounts.get(resourceData?.connection)?.sources?.has(newSource) !== true) {
-          continue;
-        }
         if (trackedDevice.source !== newSource || trackedDevice.nest_google_device_uuid !== resourceId) {
           this.log?.debug?.(
             'Using %s API as data source for "%s" from account "%s"',
@@ -613,12 +565,45 @@ export default class NestAccfactory {
         // UPDATE hooks may issue requests, so install the selected routes before
         // delivering state and refresh camera credentials from the current session.
         trackedDevice.routes = result.routes;
-        if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(trackedDevice.type) === true) {
-          deviceData.apiAccess = {
-            ...this.#accounts.get(resourceData.connection)?.cameraAuth,
-            accountUUID: resourceData.connection,
-            resourceId: resourceData.resourceId,
-          };
+        if (trackedDevice.ready !== true) {
+          // Reuse partially configured services/controllers, updating the same
+          // instance when discovery supplies fresh state or selects another source.
+          if (creating !== true) {
+            await trackedDevice.instance.update(deviceData);
+          }
+          let accessoryName =
+            (trackedDevice.instance.deviceData.manufacturer?.trim() || 'Nest') +
+            ' ' +
+            trackedDevice.type
+              .replace(/([a-z])([A-Z])/g, '$1 $2')
+              .replace(/[^a-zA-Z0-9 ]+/g, ' ')
+              .toLowerCase()
+              .replace(/\b\w/g, (character) => character.toUpperCase());
+          if (
+            (await trackedDevice.instance.add({
+              hapAccessoryName: accessoryName,
+              hapCategory: getDeviceHKCategory(trackedDevice.type),
+              enableHistory: trackedDevice.instance.deviceData.eveHistory === true,
+            })) !== true
+          ) {
+            continue;
+          }
+          // Ingestion and shutdown can retire the source while ADD is awaiting
+          // HomeKit. Use the same removal path for unfinished and ready records.
+          if (this.#rawData[resourceId] === undefined || this.#accounts === undefined) {
+            await this.#removeDevice(resourceId);
+            continue;
+          }
+          trackedDevice.ready = true;
+          // Authentication can refresh during ADD. Apply its current credentials
+          // before the first active UPDATE, without queueing refreshes into setup.
+          if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(trackedDevice.type) === true) {
+            deviceData.apiAccess = {
+              ...this.#accounts.get(resourceData.connection)?.cameraAuth,
+              accountUUID: resourceData.connection,
+              resourceId: resourceData.resourceId,
+            };
+          }
         }
         await HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.UPDATE, deviceData);
       }
@@ -642,6 +627,7 @@ export default class NestAccfactory {
     let resource = this.#rawData[device?.routes?.get(values?.uuid)];
 
     if (
+      device?.ready !== true ||
       typeof values !== 'object' ||
       values === null ||
       resource === undefined ||
