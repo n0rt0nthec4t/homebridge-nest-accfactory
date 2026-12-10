@@ -52,6 +52,7 @@ const RECONCILE_INTERVAL = 30000;
 const RETRY_INITIAL = 5000;
 const RETRY_MAX = 60000;
 const MAX_DEVICES = 500;
+const HOMEGRAPH_TIMEOUT = 30000; // Large homes include third-party inventory in the same graph response.
 const SNAPSHOT_TIMEOUT = 7000;
 const SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024;
 const CAMERA_HISTORY_LIMIT = 100;
@@ -304,16 +305,23 @@ export default class HomeGraphAPI {
       let succeeded = false;
       try {
         // Foyer omits these Nest types unless requested explicitly, even for an authorised home.
-        let graph = await this.#request(connection, 'StructuresService', 'GetHomeGraph', {
-          requestId: crypto.randomUUID(),
-          deviceTypesToUnhideArray: [
-            'DEVICE_TYPE_TOPAZ',
-            'DEVICE_TYPE_KRYPTONITE',
-            'DEVICE_TYPE_ANTIGUA',
-            'DEVICE_TYPE_NEST_TAG',
-            'DEVICE_TYPE_NEST_HEATLINK',
-          ],
-        });
+        let graph = await this.#request(
+          connection,
+          'StructuresService',
+          'GetHomeGraph',
+          {
+            requestId: crypto.randomUUID(),
+            deviceTypesToUnhideArray: [
+              'DEVICE_TYPE_TOPAZ',
+              'DEVICE_TYPE_KRYPTONITE',
+              'DEVICE_TYPE_ANTIGUA',
+              'DEVICE_TYPE_NEST_TAG',
+              'DEVICE_TYPE_NEST_HEATLINK',
+            ],
+          },
+          undefined,
+          { timeout: HOMEGRAPH_TIMEOUT },
+        );
         if (graph === undefined) {
           return;
         }
@@ -1565,7 +1573,13 @@ export default class HomeGraphAPI {
     // Every camera awaiting this account shares the same in-flight download.
     // The account owns the request, so stopping one camera does not cancel the others.
     read.pending ??= read.transport
-      .command(GOOGLE_HOME_FOYER_PREFIX, 'StructuresService', 'GetHomeGraph', { requestId: crypto.randomUUID() }, { retry: 2 })
+      .command(
+        GOOGLE_HOME_FOYER_PREFIX,
+        'StructuresService',
+        'GetHomeGraph',
+        { requestId: crypto.randomUUID() },
+        { retry: 2, timeout: HOMEGRAPH_TIMEOUT },
+      )
       .then((response) => {
         if (response?.status !== 0 || response.data?.[0] === undefined) {
           throw new Error('Camera identity discovery failed');
@@ -2187,132 +2201,158 @@ export default class HomeGraphAPI {
   async #refreshDeviceInformation(connection, resources, refreshStatus) {
     let token = this.#token();
     let isCurrent = () => this.#connection === connection && this.#token() === token;
-    for (let resource of resources.values()) {
-      if (isCurrent() !== true) {
-        return false;
-      }
-      let model = resource.device.hardware?.model;
-      if (
-        ((resource.metadata.type === DEVICE_TYPE.TEMPSENSOR && model === 'Nest Temperature Sensor') ||
-          (resource.metadata.type === DEVICE_TYPE.THERMOSTAT && typeof model === 'string') ||
-          (resource.metadata.type === DEVICE_TYPE.PROTECT && model === 'Nest Protect') ||
-          (resource.metadata.type === DEVICE_TYPE.LOCK && typeof model === 'string') ||
-          [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.HEATLINK].includes(resource.metadata.type) === true) !== true ||
-        resource.value.technicalInformation !== undefined ||
-        typeof resource.structureId !== 'string' ||
-        (connection.technicalRetry?.get(resource.id) ?? 0) > Date.now()
-      ) {
-        continue;
-      }
-      try {
-        let response = await this.#request(
-          connection,
-          'UsersService',
-          'GetUserPreferences',
-          {
-            structureId: resource.structureId,
-            pageCode: [
-              resource.metadata.type === DEVICE_TYPE.THERMOSTAT
-                ? GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_SETTINGS
-                : resource.metadata.type === DEVICE_TYPE.LOCK
-                  ? GOOGLE_HOME_PREFERENCE_PAGE.LOCK_DEVICE_INFORMATION
-                  : GOOGLE_HOME_PREFERENCE_PAGE.DEVICE_INFORMATION,
-            ],
-            uuid: { value: resource.id },
-            field5Proto: '',
-          },
-          isCurrent,
-        );
-        if (response === undefined || isCurrent() !== true) {
-          continue;
+    // Share one iterator per phase: each async loop takes the next device only
+    // after its previous read finishes. Four reads share the account connection;
+    // retired sessions stop taking work and all in-flight reads settle before returning.
+    let readDevices = async (read) => {
+      let pending = resources.values();
+      let results = await Promise.all(
+        Array.from({ length: Math.min(4, resources.size) }, async () => {
+          for (let resource of pending) {
+            if (isCurrent() !== true || (await read(resource)) === false) {
+              return false;
+            }
+          }
+          return true;
+        }),
+      );
+      return results.every((result) => result === true) && isCurrent();
+    };
+    if (
+      (await readDevices(async (resource) => {
+        let model = resource.device.hardware?.model;
+        if (
+          ((resource.metadata.type === DEVICE_TYPE.TEMPSENSOR && model === 'Nest Temperature Sensor') ||
+            (resource.metadata.type === DEVICE_TYPE.THERMOSTAT && typeof model === 'string') ||
+            (resource.metadata.type === DEVICE_TYPE.PROTECT && model === 'Nest Protect') ||
+            (resource.metadata.type === DEVICE_TYPE.LOCK && typeof model === 'string') ||
+            [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.HEATLINK].includes(resource.metadata.type) === true) !== true ||
+          resource.value.technicalInformation !== undefined ||
+          typeof resource.structureId !== 'string' ||
+          (connection.technicalRetry?.get(resource.id) ?? 0) > Date.now()
+        ) {
+          return;
         }
-        let returnedId = response.item?.itemRef?.associatedId?.value;
-        if (returnedId !== undefined && returnedId !== resource.id) {
-          throw new Error('Unexpected technical-information device');
+        try {
+          let response = await this.#request(
+            connection,
+            'UsersService',
+            'GetUserPreferences',
+            {
+              structureId: resource.structureId,
+              pageCode: [
+                resource.metadata.type === DEVICE_TYPE.THERMOSTAT
+                  ? GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_SETTINGS
+                  : resource.metadata.type === DEVICE_TYPE.LOCK
+                    ? GOOGLE_HOME_PREFERENCE_PAGE.LOCK_DEVICE_INFORMATION
+                    : GOOGLE_HOME_PREFERENCE_PAGE.DEVICE_INFORMATION,
+              ],
+              uuid: { value: resource.id },
+              field5Proto: '',
+            },
+            isCurrent,
+          );
+          if (response === undefined || isCurrent() !== true) {
+            return;
+          }
+          let returnedId = response.item?.itemRef?.associatedId?.value;
+          if (returnedId !== undefined && returnedId !== resource.id) {
+            throw new Error('Unexpected technical-information device');
+          }
+          let details = this.#readDeviceInformation(response, resource.metadata.type === DEVICE_TYPE.THERMOSTAT ? resource.id : undefined);
+          if (resource.metadata.type !== DEVICE_TYPE.CAMERA) {
+            delete details.floodlightId;
+          }
+          if (details.technicalInformation !== undefined) {
+            resource.value = { ...resource.value, ...details };
+            connection.technicalRetry?.delete(resource.id);
+            return;
+          }
+        } catch {
+          if (isCurrent() === true) {
+            this.#options.log?.debug?.('HomeGraph device technical information unavailable; retrying later');
+          }
         }
-        let details = this.#readDeviceInformation(response, resource.metadata.type === DEVICE_TYPE.THERMOSTAT ? resource.id : undefined);
-        if (resource.metadata.type !== DEVICE_TYPE.CAMERA) {
-          delete details.floodlightId;
-        }
-        if (details.technicalInformation !== undefined) {
-          resource.value = { ...resource.value, ...details };
-          connection.technicalRetry?.delete(resource.id);
-          continue;
-        }
-      } catch {
         if (isCurrent() === true) {
-          this.#options.log?.debug?.('HomeGraph device technical information unavailable; retrying later');
+          (connection.technicalRetry ??= new Map()).set(resource.id, Date.now() + PREFERENCE_RETRY_INTERVAL);
         }
-      }
-      if (isCurrent() === true) {
-        (connection.technicalRetry ??= new Map()).set(resource.id, Date.now() + PREFERENCE_RETRY_INTERVAL);
-      }
+      })) !== true
+    ) {
+      return false;
     }
     // Read Nightly Promise initially; failed reads retry with backoff. After a
     // successful read, modes pushes own refreshes instead of ordinary polling.
-    for (let resource of resources.values()) {
-      let previousRead = connection.protectSettingsReads?.get(resource.id);
-      if (
-        this.#options.discoveryOnly === true ||
-        resource.metadata.type !== DEVICE_TYPE.PROTECT ||
-        typeof resource.structureId !== 'string' ||
-        (previousRead?.home === resource.structureId &&
-          isDeepStrictEqual(previousRead.identity, resource.device.id) === true &&
-          (previousRead.retryAfter === undefined || previousRead.retryAfter > Date.now()))
-      ) {
-        continue;
-      }
-      let settingsRead = { home: resource.structureId, identity: structuredClone(resource.device.id) };
-      (connection.protectSettingsReads ??= new Map()).set(resource.id, settingsRead);
-      try {
-        let response = await this.#request(connection, 'UsersService', 'GetUserPreferences', {
-          structureId: resource.structureId,
-          uuid: { value: resource.id },
-          pageCode: [GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS],
-          field5Proto: '',
-        });
-        if (response === undefined || isCurrent() !== true) {
-          return false;
+    if (
+      (await readDevices(async (resource) => {
+        let previousRead = connection.protectSettingsReads?.get(resource.id);
+        if (
+          this.#options.discoveryOnly === true ||
+          resource.metadata.type !== DEVICE_TYPE.PROTECT ||
+          typeof resource.structureId !== 'string' ||
+          (previousRead?.home === resource.structureId &&
+            isDeepStrictEqual(previousRead.identity, resource.device.id) === true &&
+            (previousRead.retryAfter === undefined || previousRead.retryAfter > Date.now()))
+        ) {
+          return;
         }
-        let settings = this.#readDeviceInformation(response, resource.id).protectSettings;
-        // Preserve only the verified selection. Missing/unknown values remain
-        // unknown; they must not manufacture an Off value or retain an old On.
-        resource.value.protectSettings = settings ?? {};
-      } catch {
-        // Keep the failed attempt scoped to this device identity. A later full
-        // reconciliation retries it; a successful marker has no retry deadline.
-        if (isCurrent() === true && connection.protectSettingsReads.get(resource.id) === settingsRead) {
-          settingsRead.retryAfter = Date.now() + PREFERENCE_RETRY_INTERVAL;
+        let settingsRead = { home: resource.structureId, identity: structuredClone(resource.device.id) };
+        (connection.protectSettingsReads ??= new Map()).set(resource.id, settingsRead);
+        try {
+          let response = await this.#request(connection, 'UsersService', 'GetUserPreferences', {
+            structureId: resource.structureId,
+            uuid: { value: resource.id },
+            pageCode: [GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS],
+            field5Proto: '',
+          });
+          if (response === undefined || isCurrent() !== true) {
+            return false;
+          }
+          let settings = this.#readDeviceInformation(response, resource.id).protectSettings;
+          // Preserve only the verified selection. Missing/unknown values remain
+          // unknown; they must not manufacture an Off value or retain an old On.
+          resource.value.protectSettings = settings ?? {};
+        } catch {
+          // Keep the failed attempt scoped to this device identity. A later full
+          // reconciliation retries it; a successful marker has no retry deadline.
+          if (isCurrent() === true && connection.protectSettingsReads.get(resource.id) === settingsRead) {
+            settingsRead.retryAfter = Date.now() + PREFERENCE_RETRY_INTERVAL;
+          }
+          this.#options.log?.debug?.('HomeGraph Protect settings unavailable; existing state retained');
         }
-        this.#options.log?.debug?.('HomeGraph Protect settings unavailable; existing state retained');
-      }
+      })) !== true
+    ) {
+      return false;
     }
     // One baseline per identified thermostat and a fresh read after push
     // reconnects. Ordinary polling/discovery-only reads add no status loop.
-    for (let resource of resources.values()) {
-      if (
-        this.#options.discoveryOnly === true ||
-        resource.metadata.type !== DEVICE_TYPE.THERMOSTAT ||
-        resource.value.technicalInformation === undefined ||
-        (refreshStatus !== true &&
-          this.#isDeviceCurrent(resource.id, resource) === true &&
-          this.resources.get(resource.id).value.technicalInformation !== undefined)
-      ) {
-        continue;
-      }
-      try {
-        let response = await this.#request(connection, 'EnergyService', 'GetThermostatStatus', { deviceId: resource.id });
-        if (response === undefined) {
-          return false;
+    if (
+      (await readDevices(async (resource) => {
+        if (
+          this.#options.discoveryOnly === true ||
+          resource.metadata.type !== DEVICE_TYPE.THERMOSTAT ||
+          resource.value.technicalInformation === undefined ||
+          (refreshStatus !== true &&
+            this.#isDeviceCurrent(resource.id, resource) === true &&
+            this.resources.get(resource.id).value.technicalInformation !== undefined)
+        ) {
+          return;
         }
-        let status = readThermostatStatus(response.thermostatStatus, resource.id);
-        if (status === undefined) {
-          throw new Error('Unexpected thermostat status');
+        try {
+          let response = await this.#request(connection, 'EnergyService', 'GetThermostatStatus', { deviceId: resource.id });
+          if (response === undefined) {
+            return false;
+          }
+          let status = readThermostatStatus(response.thermostatStatus, resource.id);
+          if (status === undefined) {
+            throw new Error('Unexpected thermostat status');
+          }
+          resource.value.thermostatStatus = status;
+        } catch {
+          this.#options.log?.debug?.('HomeGraph thermostat status unavailable; existing state retained');
         }
-        resource.value.thermostatStatus = status;
-      } catch {
-        this.#options.log?.debug?.('HomeGraph thermostat status unavailable; existing state retained');
-      }
+      })) !== true
+    ) {
+      return false;
     }
     return isCurrent();
   }

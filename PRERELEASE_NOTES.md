@@ -15,6 +15,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- Read HomeGraph device metadata with up to four concurrent requests, allow 30 seconds for large graph responses, and extend UI discovery to 45 seconds. Thanks to [@no1knows](https://github.com/no1knows) for reporting this in [#375](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/375).
 - Shared camera HomeGraph lookups and Foyer connections per account, indexing accepted camera IDs once and passing them through Streamer. Thanks to [@no1knows](https://github.com/no1knows) for reporting this in [#375](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/375).
 
 ## [1.0.0-beta.15] - 2026-12-10

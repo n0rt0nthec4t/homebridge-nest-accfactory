@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.12.09
+// Code version 2026.12.10
 // Mark Hulskamp
 'use strict';
 
@@ -119,7 +119,8 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
             while (next < payload.accounts.length) {
               const index = next++;
               const [result = { status: 'failed', devices: [], homes: [] }] = await this.#readInventory(
-                [payload.accounts[index]], payload.deviceOverrides,
+                [payload.accounts[index]],
+                payload.deviceOverrides,
               );
               results[index] = { ...result, index, priority: result.priority ?? 0 };
             }
@@ -265,8 +266,10 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
                     // open until its deadline. Maps compare independent of arrival order.
                     const next = {
                       devices: new Map(
-                        discoverDevices(raw, modules, manager, undefined, { devices: deviceOverrides })
-                          .map((device) => [device.serialNumber, device]),
+                        discoverDevices(raw, modules, manager, undefined, { devices: deviceOverrides }).map((device) => [
+                          device.serialNumber,
+                          device,
+                        ]),
                       ),
                       homes: new Map(
                         Object.values(raw)
@@ -296,7 +299,8 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
                   return true;
                 },
               });
-              deadline = setTimeout(() => finish('timeout'), 20000);
+              // Allow the 30-second graph request plus bounded device identity reads.
+              deadline = setTimeout(() => finish('timeout'), 45000);
               account.sources
                 .get(account.primarySource)
                 .api.connect()

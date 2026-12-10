@@ -179,6 +179,8 @@ import { Worker } from 'node:worker_threads';
     await new Promise((resolve) => setImmediate(resolve));
     await assert.rejects(discover({ accounts: [] }), /already in progress/);
     context.mock.timers.tick(20000);
+    assert.equal(fixture.closed, 0, 'discovery remains active beyond the old deadline');
+    context.mock.timers.tick(25000);
     assert.deepEqual(await pending, { status: 'timeout', devices: [], homes: [] });
     assert.equal(fixture.closed, 1);
     fake.runtime.manager.size = 0;
@@ -252,7 +254,7 @@ import { Worker } from 'node:worker_threads';
       };
       const pending = check({ discover: true, name: 'Startup', type: 'nest', access_token: 'private-token' });
       await new Promise((resolve) => setImmediate(resolve));
-      context.mock.timers.tick(outcome === 'timeout' ? 20000 : outcome === 'partial' ? 3000 : 0);
+      context.mock.timers.tick(outcome === 'timeout' ? 45000 : outcome === 'partial' ? 3000 : 0);
       const reply = await pending;
       assert.equal(reply.status, outcome === 'timeout' ? 'timeout' : outcome === 'auth-failure' ? 'failed' : 'success');
       assert.equal(
@@ -394,7 +396,7 @@ import { Worker } from 'node:worker_threads';
       (await replacement).devices.map((device) => device.serialNumber),
       ['REPLACEMENT'],
     );
-    context.mock.timers.tick(20000);
+    context.mock.timers.tick(45000);
     await Promise.all([slow, silent]);
     for (const run of runs.values()) {
       assert.equal(run.closed, 1);
@@ -442,7 +444,7 @@ import { Worker } from 'node:worker_threads';
       assert.equal(result.status, 'partial');
       assert.deepEqual(result.devices, [{ serialNumber: 'SERIAL', name: 'Camera', type: 'Camera' }]);
       assert.deepEqual(result.homes, [{ name: 'Lawson' }]);
-      assert.equal(fixture.closed, 1, 'finishes after three seconds rather than waiting for the 20-second deadline');
+      assert.equal(fixture.closed, 1, 'finishes after three seconds rather than waiting for the 45-second deadline');
       assert.doesNotMatch(JSON.stringify(result), /private-|activity|temperature|secret/);
     });
   }

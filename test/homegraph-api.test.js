@@ -6,7 +6,13 @@ import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { importSource } from './helpers/import-source.js';
-import { ACCOUNT_TYPE, DATA_SOURCE, GOOGLE_HOME_FOYER_ENDPOINTS } from '../src/consts.js';
+import {
+  ACCOUNT_TYPE,
+  DATA_SOURCE,
+  GOOGLE_HOME_FOYER_ENDPOINTS,
+  GOOGLE_HOME_PREFERENCE_PAGE,
+  GOOGLE_HOME_PREFERENCE_ITEM,
+} from '../src/consts.js';
 
 let boundary =
   'data:text/javascript,' +
@@ -153,6 +159,7 @@ for (let fieldTest of [false, true]) {
     assert.equal(await flow.client.connect(), true);
     assert.equal(await flow.client.connect(), true);
     let transport = flow.transports[0];
+    assert.equal(transport.options.requestTimeout, 15000);
     assert.equal(flow.transports.length, 1);
     assert.equal(
       transport.options.endpointHost,
@@ -3745,14 +3752,14 @@ test('ordinary HomeGraph reads and writes retain the transport single-attempt de
   await flow.client.connect();
   let transport = flow.transports[0];
   for (let call of transport.command.mock.calls) {
-    assert.deepEqual(call.arguments[4], {});
+    assert.deepEqual(call.arguments[4], call.arguments[2] === 'GetHomeGraph' ? { timeout: 30000 } : {});
   }
   await flow.client.set('lock', { bolt_lock: true });
   assert.deepEqual(transport.command.mock.calls.at(-1).arguments[4], {});
   transport.command = context.mock.fn(async () => ({ status: 14 }));
   await assert.rejects(flow.client.refresh(), /GetHomeGraph request failed/);
   assert.equal(transport.command.mock.callCount(), 1);
-  assert.deepEqual(transport.command.mock.calls[0].arguments[4], {});
+  assert.deepEqual(transport.command.mock.calls[0].arguments[4], { timeout: 30000 });
 });
 
 for (let ready of [false, true]) {
@@ -4474,7 +4481,7 @@ test('camera lookups share one Protobuf-account graph request and retain IDs wit
     ['GetHomeGraph'],
   );
   assert.equal(flow.transports[0].options.uuid, 'account');
-  assert.deepEqual(flow.transports[0].command.mock.calls[0].arguments[4], { retry: 2 });
+  assert.deepEqual(flow.transports[0].command.mock.calls[0].arguments[4], { retry: 2, timeout: 30000 });
   assert.equal(flow.pushes.length, 0);
   assert.equal(flow.session.connect.mock.callCount(), 0);
   assert.equal(flow.client.resources.size, 0);
@@ -4994,3 +5001,106 @@ test('camera IDs retain a validated snapshot and reject an ambiguous alias after
   flow.client.disconnect();
   assert.deepEqual(await flow.client.getCameraIds('first'), {});
 });
+
+for (let phase of ['identity', 'protect', 'status']) {
+  for (let retire of ['none', 'disconnect', 'token']) {
+    test('metadata reads stay bounded and scoped: ' + phase + ', ' + retire, async (context) => {
+      let batches = [];
+      let flow = setup(context, { onData: (batch) => batches.push(batch) });
+      flow.graph.homes[0].devices = Array.from({ length: 7 }, (_, index) => ({
+        ...device('device-' + index, phase === 'protect' ? 'SMOKE_DETECTOR' : 'THERMOSTAT'),
+        hardware: { model: phase === 'protect' ? 'Nest Protect' : 'Nest Thermostat E' },
+      }));
+      flow.traits = flow.graph.homes[0].devices.map((device) => ({ uuid: { value: device.id.googleUuid }, category: [] }));
+      let waiting = [];
+      let started = [];
+      let active = 0;
+      let maximum = 0;
+      let create = runtime.create;
+      runtime.create = (options) => {
+        let transport = create(options);
+        let command = transport.command;
+        transport.command = context.mock.fn((...args) => {
+          let [, , method, values] = args;
+          let kind =
+            method === 'GetThermostatStatus'
+              ? 'status'
+              : method === 'GetUserPreferences'
+                ? values.pageCode[0] === GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS
+                  ? 'protect'
+                  : 'identity'
+                : undefined;
+          if (kind === undefined) {
+            return command(...args);
+          }
+          let id = values.deviceId ?? values.uuid.value;
+          let response = {
+            status: 0,
+            data: [
+              kind === 'status'
+                ? { thermostatStatus: { deviceId: id, mode: 1 } }
+                : {
+                    item: {
+                      itemRef: {
+                        id:
+                          kind === 'protect'
+                            ? GOOGLE_HOME_PREFERENCE_ITEM.PROTECT_NIGHTLY_PROMISE
+                            : GOOGLE_HOME_PREFERENCE_ITEM.TECHNICAL_INFORMATION,
+                      },
+                      subtitle: 'Serial no.: SERIAL' + id.replaceAll('-', ''),
+                      selected: { state: 1 },
+                    },
+                  },
+            ],
+          };
+          if (kind !== phase) {
+            return response;
+          }
+          let pending = Promise.withResolvers();
+          waiting.push({ ...pending, response: id === 'device-2' ? { status: 13 } : response });
+          started.push(id);
+          active++;
+          maximum = Math.max(maximum, active);
+          return pending.promise.finally(() => {
+            active--;
+          });
+        });
+        return transport;
+      };
+      let connecting = flow.client.connect();
+      await flushPush();
+      assert.equal(started.length, 4, 'four reads start before any reply');
+      assert.equal(batches.length, 0, 'partial discovery is not published');
+      if (retire === 'disconnect') {
+        flow.client.disconnect();
+      } else if (retire === 'token') {
+        flow.session.account.cameraAuth.oauth2 = 'replacement-fixture';
+      }
+      // Complete out of order; each completed read may admit only one more device.
+      while (waiting.length > 0) {
+        let pending = waiting.pop();
+        pending.resolve(pending.response);
+        await flushPush();
+        assert.ok(active <= 4);
+      }
+      let connected = await connecting;
+      if (retire !== 'token') {
+        assert.equal(connected, retire === 'none');
+      }
+      assert.equal(maximum, 4);
+      assert.equal(started.length, retire === 'none' ? 7 : 4);
+      assert.equal(new Set(started).size, started.length);
+      assert.equal(batches.length, retire === 'none' ? 1 : 0);
+      assert.equal(flow.client.resources.size, retire === 'none' ? 7 : 0);
+      if (retire === 'none' && phase === 'protect') {
+        assert.equal(flow.client.resources.get('device-2').value.protectSettings, undefined);
+        assert.equal(flow.client.resources.get('device-6').value.protectSettings.nightlyPromise, 1);
+      }
+      if (retire === 'none' && phase !== 'protect') {
+        let field = phase === 'identity' ? 'technicalInformation' : 'thermostatStatus';
+        assert.equal(flow.client.resources.get('device-2').value[field], undefined);
+        assert.ok(flow.client.resources.get('device-6').value[field] !== undefined);
+      }
+    });
+  }
+}
