@@ -1561,7 +1561,8 @@ const CAMERA_FIELD_MAP = {
     required: true,
     google: {
       fields: ['microphone_settings'],
-      translate: ({ raw }) => raw?.value?.microphone_settings?.enableMicrophone === true,
+      // The trait establishes microphone support; its enable flag is only mute state.
+      translate: ({ raw }) => raw?.value?.microphone_settings?.constructor === Object,
     },
     prefer: 'googlehome',
     googlehome: {

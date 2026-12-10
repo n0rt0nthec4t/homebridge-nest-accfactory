@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.05
+// Code version 2026.12.10
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -1150,4 +1150,41 @@ test('camera routes commands only to its current streamer after transport replac
   assert.equal(secondTransport.open.mock.callCount(), 1);
   await camera.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_BUFFER);
   assert.equal(camera.streamer.isBuffering(), false);
+});
+
+test('muting a Protobuf microphone preserves advertised talkback capability', (context) => {
+  context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('fabricated probe') }));
+  context.mock.method(FFmpeg.prototype, 'supportsEncoder', () => true);
+  let log = { warn() {}, info() {}, debug() {} };
+  let results = [];
+  for (let enabled of [false, true]) {
+    let value = {
+      device_identity: { serialNumber: 'REVIEWCAM', softwareVersion: '1.0.0' },
+      device_info: { typeName: 'google.resource.SpencerResource', pairerId: { resourceId: 'STRUCTURE_HOME' } },
+      configuration_done: { deviceReady: true },
+      streaming_protocol: { supportedProtocols: ['PROTOCOL_WEBRTC'] },
+      label: { label: 'Camera' },
+      microphone_settings: { enableMicrophone: enabled },
+      speaker_volume: { volume: 50 },
+      observation_trigger_capabilities: {},
+      liveness: {},
+      recording_toggle: {},
+    };
+    let raw = { DEVICE_CAMERA: { source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
+    let changed = new Map([['DEVICE_CAMERA', { fields: new Set(Object.keys(value)) }]]);
+    let config = processConfig({}, log, {});
+    let result = processRawData(log, raw, config, undefined, changed).REVIEWCAM;
+    assert.equal(result.full, true);
+    result.data.ffmpeg = { valid: true, binary: '/fabricated/ffmpeg' };
+    let camera = new Camera(undefined, { hap }, result.data);
+    results.push({
+      enabled,
+      hasMicrophone: result.data.has_microphone,
+      twoWayAudio: camera.generateControllerOptions().streamingOptions.audio.twoWayAudio,
+    });
+  }
+  assert.deepEqual(results, [
+    { enabled: false, hasMicrophone: true, twoWayAudio: true },
+    { enabled: true, hasMicrophone: true, twoWayAudio: true },
+  ]);
 });
