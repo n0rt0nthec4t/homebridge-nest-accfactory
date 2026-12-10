@@ -418,7 +418,7 @@
             },
             {
               "key": "homes[].logHomeAwayEvents",
-              "title": "Home/Away changes"
+              "title": "Log Home/Away changes"
             }
           ]
         }
@@ -445,17 +445,17 @@
           "items": [
             {
               "key": "options.logMotionEvents",
-              "title": "Motion events",
+              "title": "Log motion events",
               "description": "Write detected motion events to the Homebridge log"
             },
             {
               "key": "options.logHotWaterEvents",
-              "title": "Hot water changes",
+              "title": "Log hot water changes",
               "description": "Write hot-water boost, heating activity and target-temperature changes to the Homebridge log"
             },
             {
               "key": "options.logThermostatEvents",
-              "title": "Thermostat changes",
+              "title": "Log thermostat changes",
               "description": "Write mode and target-temperature changes, including their source, to the Homebridge log"
             }
           ]

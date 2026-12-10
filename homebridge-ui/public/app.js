@@ -1364,7 +1364,7 @@ export async function startSettings(homebridge, document) {
       field(
         grid,
         'logHomeAwayEvents',
-        'Home/Away changes',
+        'Log Home/Away changes',
         { ...schema.schema.properties.homes.items.properties.logHomeAwayEvents, inherited: home.logHomeAwayEvents === undefined },
         home.logHomeAwayEvents,
         (value) => updateHome('logHomeAwayEvents', value),
@@ -1783,6 +1783,9 @@ export async function startSettings(homebridge, document) {
           doorbellCooldown: 'Doorbell cooldown',
           humiditySensor: 'Humidity sensor',
           fanDuration: 'Fan duration',
+          logMotionEvents: 'Log motion events',
+          logThermostatEvents: 'Log thermostat changes',
+          logHotWaterEvents: 'Log hot water changes',
           hotwaterBoostTime: 'Hot water boost duration',
           hotwaterMinTemp: 'Minimum hot water temperature',
           hotwaterMaxTemp: 'Maximum hot water temperature',
@@ -1833,7 +1836,7 @@ export async function startSettings(homebridge, document) {
         field(
           grid,
           key,
-          eventLogging === true ? 'Log events' : (sharedOption?.title ?? labels[key]),
+          sharedOption?.title ?? labels[key],
           {
             ...definition,
             description: eventLogging === true ? definition.description : (sharedOption?.description ?? definition.description),

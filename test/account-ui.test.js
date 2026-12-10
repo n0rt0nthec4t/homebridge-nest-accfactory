@@ -1828,7 +1828,7 @@ test('Home/Away logging is configured once per home, defaults on and never creat
   assert.deepEqual(flow.config, before, 'opening home settings does not save default logging');
   const editor = flow.get('homes-list').querySelector('.selected-home');
   const row = editor.querySelectorAll('.setting-row').find((field) => field['data-option'] === 'logHomeAwayEvents');
-  assert.equal(row.querySelector('label').textContent, 'Home/Away changes');
+  assert.equal(row.querySelector('label').textContent, 'Log Home/Away changes');
   assert.equal(row.querySelector('.form-text').textContent, 'Write changes between Home and Away to the Homebridge log');
   const input = row.querySelector('input');
   assert.equal(input.checked, true);
@@ -2278,7 +2278,7 @@ test('device settings explain cooldown timing and thermostat controls without wr
   assert.match(doorbell.querySelector('.form-text').textContent, /reporting another doorbell press/);
   assert.deepEqual(flow.config.devices, [{ serialNumber: 'DOORBELL' }, { serialNumber: 'THERMOSTAT' }]);
   const logging = rows.find((row) => row['data-option'] === 'logThermostatEvents');
-  assert.equal(logging.querySelector('label').textContent, 'Log events');
+  assert.equal(logging.querySelector('label').textContent, 'Log thermostat changes');
   assert.equal(
     logging.querySelector('.form-text').textContent,
     'Write mode and target-temperature changes, including their source, to the Homebridge log',
@@ -2359,7 +2359,7 @@ test('device video options share global labels and help without changing scope o
   const deviceRows = flow.get('devices-list').querySelectorAll('.setting-row');
   for (const [key, title] of Object.entries({
     maxStreams: 'Maximum simultaneous viewers',
-    logMotionEvents: 'Motion events',
+    logMotionEvents: 'Log motion events',
     ffmpegDebug: 'Video processing logging',
     ffmpegHWAccel: 'Video hardware acceleration',
     ffmpegTranscode: 'Live video transcoding',
@@ -2368,10 +2368,7 @@ test('device video options share global labels and help without changing scope o
     const device = deviceRows.find((row) => row['data-option'] === key);
     for (const row of [global, device]) {
       const label = row.querySelector('label');
-      assert.equal(
-        label.textContent || label.children.at(-1)?.textContent,
-        row === device && key === 'logMotionEvents' ? 'Log events' : title,
-      );
+      assert.equal(label.textContent || label.children.at(-1)?.textContent, title);
       assert.equal(row.querySelector('input')['aria-describedby'], row.querySelector('.form-text').id);
     }
     assert.equal(
@@ -2449,9 +2446,9 @@ test('Heat Link event logging card edits are per-device and remain independent o
 
 test('global event logging updates inherited device controls while preserving explicit overrides', async () => {
   const kinds = [
-    ['Camera', 'logMotionEvents', true, 'Motion events'],
-    ['Thermostat', 'logThermostatEvents', false, 'Thermostat changes'],
-    ['Heatlink', 'logHotWaterEvents', false, 'Hot water changes'],
+    ['Camera', 'logMotionEvents', true, 'Log motion events'],
+    ['Thermostat', 'logThermostatEvents', false, 'Log thermostat changes'],
+    ['Heatlink', 'logHotWaterEvents', false, 'Log hot water changes'],
   ];
   const devices = kinds.flatMap(([type]) => [
     { serialNumber: type + '-DEFAULT', name: type + ' default', type },
@@ -2481,6 +2478,8 @@ test('global event logging updates inherited device controls while preserving ex
       const cards = flow.get('devices-list').children;
       const inherited = cards[index * 2].querySelectorAll('.setting-row').find((field) => field['data-option'] === key);
       const custom = cards[index * 2 + 1].querySelectorAll('.setting-row').find((field) => field['data-option'] === key);
+      assert.equal(inherited.querySelector('label').textContent, title);
+      assert.equal(custom.querySelector('label').textContent, title);
       assert.equal(inherited.querySelector('input').checked, global, type);
       assert.equal(inherited.classList.contains('inherited-setting'), true);
       assert.equal(custom.querySelector('input').checked, value !== true);
