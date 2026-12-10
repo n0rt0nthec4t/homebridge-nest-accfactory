@@ -679,8 +679,8 @@ test('settings host checks both account types and edits Nest credentials using t
   assert.equal(get('open-connection').disabled, false, 'Nest setup remains available with no configured accounts');
 });
 
-for (const changedField of ['refreshToken', 'deviceId']) {
-  test('Google Home check cannot move to another account with a different ' + changedField, async () => {
+for (const changedField of ['refreshToken', 'deviceId', undefined]) {
+  test('removed account checks cannot attach to a replacement: ' + (changedField ?? 'same credentials'), async () => {
     const { readFile } = await import('node:fs/promises');
     const { startSettings } = await import('../homebridge-ui/public/app.js');
     const schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
@@ -702,7 +702,8 @@ for (const changedField of ['refreshToken', 'deviceId']) {
     };
     get('manual-account-editor').hidden = true;
     const first = { name: 'A', type: 'googlehome', refreshToken: 'fabricated-refresh', deviceId: 'fixture-device', exclude: true };
-    let draft = [{ platform: 'NestAccfactory', accounts: [first, { ...first, name: 'B', [changedField]: 'fabricated-replacement' }] }];
+    const second = { ...first, name: 'B', ...(changedField !== undefined ? { [changedField]: 'fabricated-replacement' } : {}) };
+    let draft = [{ platform: 'NestAccfactory', accounts: [first, second] }];
     let finishCheck = undefined;
     let requests = 0;
     await startSettings(
@@ -5122,4 +5123,77 @@ test('FFmpeg UI reports IPC failures without exposing backend errors', async () 
   assert.equal(fields.message.textContent, 'Unable to check FFmpeg — try again');
   assert.equal(fields.hardware.disabled, false);
   assert.equal(fields.check.disabled, false);
+});
+
+for (const result of ['success', 'failed', 'timeout']) {
+  test('closing settings retires an explicit account check without late UI changes: ' + result, async () => {
+    const pending = Promise.withResolvers();
+    const flow = await deviceSettings(
+      async () => ({ status: 'success', devices: [] }),
+      [],
+      () => pending.promise,
+      { accounts: [{ name: 'Disabled', type: 'nest', access_token: 'fabricated-nest', exclude: true }] },
+    );
+    await accountTile(flow.get, 0).emit();
+    const editor = flow.get('manual-account-editor');
+    const checking = editor.querySelector('.account-check').emit();
+    const feedback = editor.querySelector('.connection-feedback');
+    const before = structuredClone(flow.config);
+    await flow.get('native-close').emit();
+    const badge = accountTile(flow.get, 0).querySelector('img').src;
+    const message = feedback.textContent;
+    pending.resolve({
+      status: result,
+      discoveryStatus: 'success',
+      devices: [{ serialNumber: 'LATE', name: 'Late camera', type: 'Camera' }],
+      homes: [{ name: 'Late home' }],
+    });
+    await checking;
+    assert.equal(accountTile(flow.get, 0).querySelector('img').src, badge);
+    assert.equal(feedback.textContent, message);
+    assert.equal(flow.get('device-gallery').children.length, 0);
+    assert.equal(flow.get('home-gallery').children.length, 0);
+    assert.deepEqual(flow.config, before);
+  });
+}
+
+test('wizard verification becomes an account badge only after staging succeeds and survives a retry', async () => {
+  let rejectStage = true;
+  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    accounts: [],
+    stage: async () => {
+      if (rejectStage === true) {
+        throw new Error('fabricated staging failure');
+      }
+    },
+  });
+  flow.get('google-home-refresh').value = 'fabricated-first-account-refresh';
+  await flow.get('connect').emit();
+  await flow.get('use-account').emit();
+  assert.deepEqual(flow.config.accounts, []);
+  assert.equal(flow.get('account-gallery').children.length, 0);
+  assert.equal(flow.get('connection-panel').hidden, false);
+  assert.match(flow.get('connection-status').textContent, /Unable to update/);
+  assert.equal(flow.requests.length, 1);
+  rejectStage = false;
+  await flow.get('use-account').emit();
+  assert.equal(flow.config.accounts.length, 1);
+  assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-verified.png');
+  assert.equal(flow.requests.length, 1, 'staging retry reuses the verified form without another request');
+  assert.equal(flow.persisted, undefined, 'Homebridge still owns the final Save');
+});
+
+test('adding a checked account preserves existing verification and requires no repeated check', async () => {
+  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), []);
+  assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-verified.png');
+  await flow.get('open-connection').emit();
+  flow.get('google-home-refresh').value = 'fabricated-added-account-refresh';
+  await flow.get('connect').emit();
+  const requests = flow.requests.length;
+  await flow.get('use-account').emit();
+  assert.equal(flow.config.accounts.length, 3);
+  for (const index of [0, 2]) {
+    assert.equal(accountTile(flow.get, index).querySelector('img').src, 'icons/account-verified.png');
+  }
+  assert.equal(flow.requests.length, requests);
 });
