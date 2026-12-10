@@ -892,3 +892,88 @@ test('protobuf home notifications use source-named routing while retaining the r
   assert.deepEqual(change.home, { name: 'Fixture', values: { protobuf_home_uuid: 'STRUCTURE_HOME' } });
   assert.equal(change.value.structure_info.rtsStructureId, 'rest-home');
 });
+
+for (let field of ['temperature_scale', 'bolt_lock']) {
+  for (let retire of ['disconnect', 'refresh', 'token', 'identity', 'removed', 'account', 'home', 'type', 'unauthorised']) {
+    test('SET rejects retired acknowledgements: ' + field + ', ' + retire, async (context) => {
+      let flow = setup(context);
+      let reply = Promise.withResolvers();
+      let calls = 0;
+      flow.connection.grpcTransport.command = () => {
+        calls++;
+        return reply.promise;
+      };
+      await flow.api.connect();
+      flow.api.resources.set('DEVICE_TEST', {
+        source: DATA_SOURCE.PROTOBUF,
+        value: {
+          device_identity: { serialNumber: 'OWNED' },
+          device_info: { typeName: 'fixture', pairerId: { resourceId: 'STRUCTURE_HOME' } },
+          display_settings: {},
+          bolt_lock_settings: {},
+        },
+      });
+      let writing = flow.api.set('DEVICE_TEST', { [field]: field === 'temperature_scale' ? 'F' : true });
+      if (retire === 'disconnect' || retire === 'refresh') {
+        flow.api.disconnect();
+        if (retire === 'refresh') {
+          await flow.api.connect();
+        }
+      } else if (retire === 'token') {
+        flow.connection.token = 'replacement-fixture';
+      } else if (retire === 'identity') {
+        flow.api.resources.get('DEVICE_TEST').value.device_identity = { serialNumber: 'REPLACED' };
+      } else if (retire === 'removed') {
+        flow.api.resources.delete('DEVICE_TEST');
+      } else if (retire === 'home') {
+        flow.api.resources.get('DEVICE_TEST').value.device_info.pairerId.resourceId = 'STRUCTURE_REPLACED';
+      } else if (retire === 'type') {
+        flow.api.resources.get('DEVICE_TEST').value.device_info.typeName = 'replacement';
+      } else if (retire === 'unauthorised') {
+        flow.connection.authorised = false;
+      } else {
+        flow.options.session.account = { ...flow.connection };
+      }
+      reply.resolve({ status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE', status: { code: 0 } }] }] });
+      await assert.rejects(writing, AggregateError);
+      assert.equal(calls, 1);
+    });
+  }
+}
+
+for (let replacement of [true, false]) {
+  test(
+    'multi-setting SET remains bound to its observation while accepting ordinary telemetry: replacement=' + replacement,
+    async (context) => {
+      let flow = setup(context);
+      let reply = Promise.withResolvers();
+      let calls = 0;
+      let success = { status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE', status: { code: 0 } }] }] };
+      flow.connection.grpcTransport.command = () => (++calls === 1 ? reply.promise : success);
+      await flow.api.connect();
+      flow.api.resources.set('DEVICE_TEST', {
+        source: DATA_SOURCE.PROTOBUF,
+        value: {
+          device_identity: { serialNumber: 'SAME' },
+          display_settings: {},
+          temperature_lock_settings: {},
+        },
+      });
+      let writing = flow.api.set('DEVICE_TEST', { temperature_scale: 'F', temperature_lock: true });
+      if (replacement === true) {
+        flow.api.disconnect();
+        await flow.api.connect();
+      } else {
+        flow.api.resources.set('DEVICE_TEST', structuredClone(flow.api.resources.get('DEVICE_TEST')));
+      }
+      reply.resolve(success);
+      if (replacement === true) {
+        await assert.rejects(writing, AggregateError);
+        assert.equal(calls, 1, 'remaining fields must not reach the replacement observation');
+      } else {
+        await writing;
+        assert.equal(calls, 2);
+      }
+    },
+  );
+}

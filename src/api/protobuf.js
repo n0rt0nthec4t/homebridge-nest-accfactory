@@ -440,6 +440,28 @@ export default class GoogleProtobufAPI {
       throw new Error('Google command transport is unavailable');
     }
 
+    // Bind every field and acknowledgement to the run that accepted this SET.
+    // Ordinary Observe updates may replace trait records; compare device identity,
+    // not object references, so telemetry does not cancel a valid command.
+    let observation = this.#observation;
+    let token = account.token;
+    let identity = resource.value.device_identity?.serialNumber;
+    let type = resource.value.device_info?.typeName;
+    let home = resource.value.device_info?.pairerId?.resourceId;
+    let isCurrent = () => {
+      let current = this.resources.get(resourceId);
+      return (
+        this.#observation === observation &&
+        this.#options.session.account === account &&
+        account.authorised === true &&
+        account.token === token &&
+        current?.source === DATA_SOURCE.PROTOBUF &&
+        current.value.device_identity?.serialNumber === identity &&
+        current.value.device_info?.typeName === type &&
+        current.value.device_info?.pairerId?.resourceId === home
+      );
+    };
+
     // Cloud writes are independent and cannot be rolled back as a group. Attempt
     // later settings after a failure, then report any partial success to the caller.
     let failures = [];
@@ -454,6 +476,9 @@ export default class GoogleProtobufAPI {
     let appliedTraits = new Map(); // Successful writes in this SET; Observe remains the authoritative cache writer.
     for (let [key, value] of Object.entries(settings)) {
       try {
+        if (isCurrent() !== true) {
+          throw new Error('Device setting belongs to a retired session or device');
+        }
         if (
           modeChangeFailed === true &&
           ['hvac_mode', 'target_temperature', 'target_temperature_low', 'target_temperature_high'].includes(key) === true
@@ -480,13 +505,18 @@ export default class GoogleProtobufAPI {
 
           // Submit the trait update for this setting and verify Google accepted it.
           if (update !== undefined) {
-            let grpcResult = await this.#observation?.transport.command('nestlabs.gateway.v1.', 'TraitBatchApi', 'BatchUpdateState', {
+            let grpcResult = await observation.transport.command('nestlabs.gateway.v1.', 'TraitBatchApi', 'BatchUpdateState', {
               batchUpdateStateRequest: [update],
             });
             let commandResponse = Array.isArray(grpcResult?.data) === true ? grpcResult.data[0] : undefined;
             let operation = commandResponse?.traitOperations?.[0];
 
-            if (grpcResult?.status !== 0 || operation?.progress !== 'COMPLETE' || (operation?.status?.code ?? 0) !== 0) {
+            if (
+              isCurrent() !== true ||
+              grpcResult?.status !== 0 ||
+              operation?.progress !== 'COMPLETE' ||
+              (operation?.status?.code ?? 0) !== 0
+            ) {
               throw new Error('Google API rejected setting "' + key + '"');
             }
 
@@ -497,11 +527,16 @@ export default class GoogleProtobufAPI {
 
           // Submit resource commands separately and verify each operation completed.
           if (command !== undefined) {
-            let grpcResult = await this.#observation?.transport.command('nestlabs.gateway.v1.', 'ResourceApi', 'SendCommand', command);
+            let grpcResult = await observation.transport.command('nestlabs.gateway.v1.', 'ResourceApi', 'SendCommand', command);
             let commandResponse = Array.isArray(grpcResult?.data) === true ? grpcResult.data[0] : undefined;
             let operation = commandResponse?.traitOperations?.[0];
 
-            if (grpcResult?.status !== 0 || operation?.progress !== 'COMPLETE' || (operation?.status?.code ?? 0) !== 0) {
+            if (
+              isCurrent() !== true ||
+              grpcResult?.status !== 0 ||
+              operation?.progress !== 'COMPLETE' ||
+              (operation?.status?.code ?? 0) !== 0
+            ) {
               throw new Error('Google API rejected setting "' + key + '"');
             }
           }
@@ -525,6 +560,10 @@ export default class GoogleProtobufAPI {
           resourceId,
           typeof error?.message === 'string' ? error.message : String(error),
         );
+        // A retired SET must not resume its remaining fields on a replacement run.
+        if (isCurrent() !== true) {
+          break;
+        }
       }
     }
 
@@ -1026,8 +1065,12 @@ export default class GoogleProtobufAPI {
         let serial = resource.value.device_identity?.serialNumber;
         let ids = await this.#options.cameraIds?.(resourceId);
         let current = this.resources.get(resourceId)?.value;
-        return observation === this.#observation && account.authorised === true &&
-          current?.device_info?.typeName === type && current?.device_identity?.serialNumber === serial ? ids : undefined;
+        return observation === this.#observation &&
+          account.authorised === true &&
+          current?.device_info?.typeName === type &&
+          current?.device_identity?.serialNumber === serial
+          ? ids
+          : undefined;
       }
     }
 

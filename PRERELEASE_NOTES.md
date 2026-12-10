@@ -10,6 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Stopped Protobuf writes and acknowledgements from crossing retired sessions or device identities.
 - Made camera identity reads available during accessory setup so buffering can start before registration completes.
 - Rejected conflicting camera identities and limited repeated discovery for missing cameras.
 - Retried failed initial Protect settings reads.
