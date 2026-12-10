@@ -20,16 +20,16 @@ function structure(mode) {
   return {
     source: DATA_SOURCE.PROTOBUF,
     value: {
-      structure_info: { rtsStructureId: 'structure.home', name: 'Home' },
+      structure_info: { rtsStructureId: 'structure.home', hgId: { value: 'foyer-home' }, name: 'Home' },
       structure_mode: { structureMode: mode },
     },
   };
 }
 
-test('Home/Away ignores REST structures regardless of arrival order and preserves existing identity', () => {
+test('Home/Away ignores REST structures regardless of arrival order and uses Google Home identity', () => {
   let rest = ['structure.home', { source: 'Nest', value: { name: 'Home', away: false } }];
   let google = ['STRUCTURE_HOME', structure('STRUCTURE_MODE_AWAY')];
-  let serial = NESTLABS_MAC_PREFIX + crc24(DEVICE_TYPE.HOMEAWAY.toUpperCase() + ':STRUCTURE.HOME').toUpperCase();
+  let serial = NESTLABS_MAC_PREFIX + crc24(DEVICE_TYPE.HOMEAWAY.toUpperCase() + ':FOYER-HOME').toUpperCase();
   assert.deepEqual(processRawData(undefined, Object.fromEntries([rest]), { options: {} }, undefined, changed), {});
   for (let entries of [
     [rest, google],

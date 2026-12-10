@@ -59,6 +59,140 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
     });
   }
 
+  for (let [key, value, expected] of [
+    ['heatLinkSerialNumber', ' abc123 ', 'ABC123'],
+    ['heatLinkSerialNumber', 'A', 'A'],
+    ['heatLinkSerialNumber', 'a'.repeat(128), 'A'.repeat(128)],
+    ['heatLinkSerialNumber', '', undefined],
+    ['heatLinkSerialNumber', '   ', undefined],
+    ['heatLinkSoftwareVersion', ' 2.1.2-1 ', '2.1.2'],
+    ['heatLinkSoftwareVersion', '2.1.2', '2.1.2'],
+    ['heatLinkSoftwareVersion', '2.1', '2.1.0'],
+    ['heatLinkSoftwareVersion', '1', '1'],
+    ['heatLinkSoftwareVersion', '0001.0002.0003', '1.2.3'],
+    ['heatLinkSoftwareVersion', Array(8).fill('9999').join('.'), '9999.9999.9999'],
+    ['heatLinkSoftwareVersion', '', undefined],
+    ['heatLinkSoftwareVersion', '   ', undefined],
+  ]) {
+    test('Heat Link config normalises ' + key + ': ' + JSON.stringify(value), (context) => {
+      context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+      let warnings = [];
+      let result = processConfig(
+        { devices: [{ serialNumber: 'PARENT', name: 'Preserved', [key]: value }] },
+        { warn: (...args) => warnings.push(args), info() {} },
+      );
+      assert.equal(result.devices[0][key], expected);
+      assert.equal(Object.hasOwn(result.devices[0], key), expected !== undefined);
+      assert.equal(result.devices[0].name, 'Preserved');
+      assert.equal(
+        warnings.some((entry) => entry.some((part) => String(part).includes('heatLink'))),
+        false,
+      );
+      let schema = JSON.parse(fs.readFileSync(new URL('../config.schema.json', import.meta.url), 'utf8'));
+      let definition = schema.schema.properties.devices.items.properties[key];
+      assert.equal(definition.type, 'string');
+      assert.equal(new RegExp(definition.pattern).test(value), true);
+    });
+  }
+
+  for (let key of ['heatLinkSerialNumber', 'heatLinkSoftwareVersion']) {
+    for (let value of [
+      null,
+      true,
+      123,
+      [],
+      {},
+      'fixture-private-token',
+      'abc\ndef',
+      ...(key === 'heatLinkSerialNumber'
+        ? ['a'.repeat(129), 'ABC 123', 'ABC_123', 'ABC-123', 'é123']
+        : ['v2.1.2', '2..1', '2.1.', '2.12345.1', '2.1.2+build', Array(9).fill('1').join('.')]),
+    ]) {
+      test('Heat Link config rejects ' + key + ': ' + JSON.stringify(value), (context) => {
+        context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+        let warnings = [];
+        let result = processConfig(
+          { devices: [{ serialNumber: 'PARENT', [key]: value, exclude: true }] },
+          { warn: (...args) => warnings.push(args), info() {} },
+        );
+        assert.deepEqual(result.devices, [{ serialNumber: 'PARENT', exclude: true }]);
+        assert.equal(
+          warnings.some((entry) => entry[0] === 'Invalid %s in device override %s; ignoring this field' && entry[1] === key),
+          true,
+        );
+        assert.equal(JSON.stringify(warnings).includes('fixture-private-token'), false);
+        let schema = JSON.parse(fs.readFileSync(new URL('../config.schema.json', import.meta.url), 'utf8'));
+        let definition = schema.schema.properties.devices.items.properties[key];
+        assert.equal(typeof value === 'string' && new RegExp(definition.pattern).test(value), false);
+      });
+    }
+  }
+
+  test('Heat Link serial cannot equal its parent thermostat serial, without discarding firmware', (context) => {
+    context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+    let warnings = [];
+    let result = processConfig(
+      { devices: [{ serialNumber: ' parent123 ', heatLinkSerialNumber: 'Parent123', heatLinkSoftwareVersion: '2.1.2-1' }] },
+      { warn: (...args) => warnings.push(args), info() {} },
+    );
+    assert.equal(Object.hasOwn(result.devices[0], 'heatLinkSerialNumber'), false);
+    assert.equal(result.devices[0].heatLinkSoftwareVersion, '2.1.2');
+    assert.equal(
+      warnings.some((entry) => entry[0].includes('matches %s') && entry[1] === 'heatLinkSerialNumber' && entry[2] === 'serialNumber'),
+      true,
+    );
+    assert.equal(JSON.stringify(warnings).includes('Parent123'), false);
+  });
+
+  for (let reverse of [false, true]) {
+    test('conflicting Heat Link serial assignments reject all parents regardless of order: ' + reverse, (context) => {
+      context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+      let devices = [
+        { serialNumber: 'PARENT1', heatLinkSerialNumber: ' link123 ', heatLinkSoftwareVersion: '2.1.2-1' },
+        { serialNumber: 'PARENT2', heatLinkSerialNumber: 'LINK123', exclude: true },
+        { serialNumber: 'parent1', heatLinkSerialNumber: 'LINK123' },
+      ];
+      let warnings = [];
+      let result = processConfig(
+        { devices: reverse === true ? devices.reverse() : devices },
+        { warn: (...args) => warnings.push(args), info() {} },
+      );
+      assert.equal(
+        result.devices.every((device) => Object.hasOwn(device, 'heatLinkSerialNumber') === false),
+        true,
+      );
+      assert.equal(warnings.filter((entry) => entry[0].includes('conflicting %s owners')).length, devices.length);
+      assert.equal(JSON.stringify(warnings).includes('LINK123'), false);
+      assert.equal(result.devices.find((device) => device.serialNumber === 'PARENT1').heatLinkSoftwareVersion, '2.1.2');
+    });
+  }
+
+  test('Heat Link metadata stays per-device and permits repeated references to the same physical parent', (context) => {
+    context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+    let warnings = [];
+    let result = processConfig(
+      {
+        options: { heatLinkSerialNumber: 'GLOBAL' },
+        homes: [{ name: 'Home', heatLinkSoftwareVersion: '2.1.2-1' }],
+        devices: [
+          { serialNumber: 'PARENT', heatLinkSerialNumber: 'LINK123' },
+          { serialNumber: ' parent ', heatLinkSerialNumber: 'link123' },
+          { serialNumber: 'OTHER', heatLinkSoftwareVersion: '2.1.2-1' },
+          { serialNumber: 'LINK123', hotwaterBoostTime: '30m' },
+        ],
+      },
+      { warn: (...args) => warnings.push(args), info() {} },
+    );
+    assert.equal(result.devices[0].heatLinkSerialNumber, 'LINK123');
+    assert.equal(result.devices[1].heatLinkSerialNumber, 'LINK123');
+    assert.equal(Object.hasOwn(result.devices[2], 'heatLinkSerialNumber'), false);
+    assert.equal(result.devices[2].heatLinkSoftwareVersion, '2.1.2');
+    assert.deepEqual(result.devices[3], { serialNumber: 'LINK123', hotwaterBoostTime: '30m' });
+    assert.equal(
+      warnings.some((entry) => entry.some((part) => String(part).includes('heatLink'))),
+      false,
+    );
+  });
   test('current arrays retain credentials and overrides while discarding placeholder rows', (context) => {
     context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
     let accounts = [

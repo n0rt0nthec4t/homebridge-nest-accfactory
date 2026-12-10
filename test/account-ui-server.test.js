@@ -146,12 +146,14 @@ import { Worker } from 'node:worker_threads';
         fixture.send(uuid, [identityChange('FOREIGN')], complete, () => true, 'OtherSource');
         fixture.send(uuid, [identityChange('STALE')], complete, () => false);
       };
-      const result = discover({ accounts: [{ name: 'First' }, { name: 'Second' }] });
+      const deviceOverrides = [{ serialNumber: 'PARENT123', heatLinkSerialNumber: 'LINK123', heatLinkSoftwareVersion: '2.1.2' }];
+      const result = discover({ accounts: [{ name: 'First' }, { name: 'Second' }], deviceOverrides });
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(fake.runtime.options.discoveryOnly, true);
       context.mock.timers.tick(complete === true ? 0 : 3000);
       const reply = await result;
       assert.equal(reply.status, complete === true ? 'success' : 'partial');
+      assert.deepEqual(fake.runtime.identityConfig.devices, deviceOverrides);
       assert.deepEqual(reply.devices, [
         {
           serialNumber: 'SERIAL',

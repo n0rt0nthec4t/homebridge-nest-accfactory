@@ -160,7 +160,7 @@ for (let fieldTest of [false, true]) {
     );
     assert.equal(transport.options.getAuthHeader(), 'Bearer oauth-fixture');
     assert.equal(transport.options.origin, 'https://home.google.com');
-    assert.equal(Buffer.from(transport.options.foyerEnvironment, 'base64').toString('hex'), '0801120b1209342e33332e32372e35');
+    assert.equal(Buffer.from(transport.options.foyerEnvironment, 'base64').toString('hex'), '0801120b1209342e34312e32382e31');
     assert.equal(transport.command.mock.callCount(), 2);
     assert.equal(flow.client.resources.size, 3);
     assert.equal(flow.client.homes.size, 1);
@@ -4364,5 +4364,81 @@ for (let retired of ['disconnect', 'token', 'receiver']) {
     context.mock.timers.tick(250);
     await flushPush();
     assert.equal(flow.transports[0].command.mock.callCount(), calls);
+  });
+}
+
+// Device-scoped temperature-unit requests reconstructed from the verified APK options.
+for (let [unit, selected, cleared] of [
+  ['C', 275, 276],
+  ['f', 276, 275],
+]) {
+  test('temperature units send one device preference command: ' + unit, async (context) => {
+    let flow = setup(context);
+    await flow.client.connect();
+    let before = structuredClone(flow.client.resources.get('thermostat'));
+    let offset = flow.transports[0].command.mock.callCount();
+    await flow.client.set('thermostat', { temperature_scale: unit });
+    let calls = flow.transports[0].command.mock.calls.slice(offset).map((call) => call.arguments);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].slice(1, 4), [
+      'UsersService',
+      'SetUserPreferences',
+      {
+        clientContext: { platform: 1, android: { appVersion: '4.41.28.1' }, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+        structureId: 'home',
+        pageCode: 18,
+        deviceId: { uuid: 'thermostat' },
+        updates: [
+          { itemRef: { id: selected }, selected: { state: 1 } },
+          { itemRef: { id: cleared }, selected: { state: 2 } },
+        ],
+      },
+    ]);
+    assert.deepEqual(flow.client.resources.get('thermostat'), before);
+  });
+}
+
+test('temperature units reject invalid values and non-thermostat targets without network requests', async (context) => {
+  let flow = setup(context);
+  await flow.client.connect();
+  let count = flow.transports[0].command.mock.callCount();
+  for (let value of [undefined, null, true, 1, '', 'K']) {
+    await assert.rejects(flow.client.set('thermostat', { temperature_scale: value }), AggregateError);
+  }
+  await assert.rejects(flow.client.set('sensor', { temperature_scale: 'F' }), AggregateError);
+  assert.equal(flow.transports[0].command.mock.callCount(), count);
+});
+
+for (let result of ['rejected', 'retired']) {
+  test('temperature units reject ' + result + ' replies', async (context) => {
+    let flow = setup(context);
+    await flow.client.connect();
+    flow.transports[0].command = context.mock.fn(async () => {
+      if (result === 'retired') {
+        flow.session.account.cameraAuth.oauth2 = 'replacement';
+      }
+      return { status: result === 'rejected' ? 3 : 0, data: [{}], message: 'FABRICATED_SECRET' };
+    });
+    await assert.rejects(flow.client.set('thermostat', { temperature_scale: 'F' }), (error) => {
+      assert.equal(error.message.includes('FABRICATED_SECRET'), false);
+      return error instanceof AggregateError;
+    });
+    assert.equal(flow.transports[0].command.mock.callCount(), 1);
+  });
+}
+
+for (let unit of ['C', 'F']) {
+  test('combined unit/setpoint writes change units last: ' + unit, async (context) => {
+    let flow = setup(context);
+    flow.traits[0].category[0].attributes.properties.push({ name: 'temperatureUnit', value: { text: unit } });
+    await flow.client.connect();
+    let offset = flow.transports[0].command.mock.callCount();
+    await flow.client.set('thermostat', { temperature_scale: unit === 'C' ? 'F' : 'C', target_temperature: 25 });
+    let calls = flow.transports[0].command.mock.calls.slice(offset).map((call) => call.arguments);
+    assert.deepEqual(
+      calls.map((call) => call[2]),
+      ['UpdateTraits', 'SetUserPreferences'],
+    );
+    assert.deepEqual(calls[0][3], temperatureRequest({ thermostatTemperatureSetpoint: { number: unit === 'F' ? 77 : 25 } }));
   });
 }

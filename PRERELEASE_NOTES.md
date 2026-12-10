@@ -1,53 +1,85 @@
-# Pre-release Changelog
+# Prerelease Changelog
 
-Notable recorded pre-release changes to `homebridge-nest-accfactory` are documented in this file.
+Notable recorded prerelease changes to `homebridge-nest-accfactory` are documented in this file.
 Entries describe each alpha or beta release individually and are not cumulative. Stable releases are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.0.0-beta.15] - 2026-12-10
+
+Thanks to [@no1knows](https://github.com/no1knows) for reporting the camera audio and obsolete controls, thermostat temperature-unit writes, Protect LED writes, and Home/Away and Weather identity issues addressed from [#375](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/375), and for the captures supporting the hot water boost switch fix in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363#issuecomment-7495951548).
+
+### Removed
+
+- Removed unsupported camera status LED and night vision controls, including cached characteristics.
+
+### Added
+
+- Added optional hot water event logging, globally or per Heat Link.
+- Added per-thermostat `heatLinkSerialNumber` and `heatLinkSoftwareVersion` fallbacks for missing Heat Link metadata.
+
+### Changed
+
+- Unified Home/Away and Weather identity across APIs while retaining existing cached identities. Run Protobuf discovery once before switching legacy accessories to HomeGraph. Homes without a Google Home ID are no longer exposed.
+- Aligned Google Home app version metadata across preferences, camera requests and push enrollment.
+- Opened account setup automatically when no accounts are configured.
+- Centralised thermostat, Protect and camera model names across APIs.
+
+### Fixed
+
+- Separated HKSV Record Audio from the camera microphone; disabling it stops active recordings.
+- Fixed protobuf Protect Nightly Promise LED writes while preserving brightness.
+- Enabled HomeGraph temperature-unit changes for thermostats and Heat Links.
+- Rejected camera WebRTC sessions when Foyer reports a join failure.
+- Fixed protobuf camera history decoding to preserve event windows and detection times.
+- Standardised Heat Link model names across APIs and discovery.
+- Fixed HomeGraph hot water boost switches briefly reversing during start or cancel.
+
 ## [1.0.0-beta.14] - 2026-12-07
 
 ### Added
 
-- Added HomeGraph discovery and hot-water boost controls for wireless-paired Heat Links, using their reported physical identity and explicit hot-water heating and boost states. Wireless integration still needs live validation; wired units without Heat Link identity remain undiscovered. Thanks to [@no1knows](https://github.com/no1knows) for the captures and live command verification in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363#issuecomment-7475505387).
+- Added HomeGraph discovery and hot water boost controls for wireless paired Heat Links, using their reported physical identity and explicit hot water heating and boost states. Wireless integration still needs live validation; wired units without Heat Link identity remain undiscovered. Thanks to [@no1knows](https://github.com/no1knows) for the captures and live command verification in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363#issuecomment-7475505387).
 - Added HomeGraph thermostat status updates through push, with a fresh baseline after reconnecting and the existing trait fallback when push is unavailable. Humidity controls now initialise from the thermostat's reported settings; physical humidifier/dehumidifier activity remains unverified.
-- Added HomeGraph Protect Nightly Promise reads and writes, reflecting the selected setting in Eve's existing status-LED display and refreshing it after relevant push notifications.
+- Added HomeGraph Protect Nightly Promise reads and writes, reflecting the selected setting in Eve's existing status LED display and refreshing it after relevant push notifications.
 - Added optional thermostat event logging that distinguishes HomeKit requests from reported cloud state, without attributing cloud reports to a particular app or user. Home/Away event logging is enabled by default and configurable per home through `homes[].logHomeAwayEvents`.
 
 ### Fixed
 
 - Corrected Google Home push registration and recovery across startup, credential refreshes and subscription changes. Registration now uses consistent client metadata, preserves required zero values and retries transient enrollment failures. Enrollment remains in memory and is cleared on logout or shutdown.
-- Bounded push enrollment responses, including HTTP error bodies, to 1 MiB and expanded support-dump redaction to cover third-party device identifiers, names and compound room identifiers.
-- Fixed HomeGraph discovery in homes with large third-party inventories or Cast entries without Google UUIDs. Thanks to [@no1knows](https://github.com/no1knows) for the diagnostics in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363#issuecomment-7466291942).
+- Bounded push enrollment responses, including HTTP error bodies, to 1 MiB and expanded support dump redaction to cover third party device identifiers, names and compound room identifiers.
+- Fixed HomeGraph discovery in homes with large third party inventories or Cast entries without Google UUIDs. Thanks to [@no1knows](https://github.com/no1knows) for the diagnostics in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363#issuecomment-7466291942).
 - Fixed protobuf thermostat humidity readings and controls, including shared targets, enabled/running states and unavailable readings. Thanks to [@CMJM86](https://github.com/CMJM86) for the diagnostics in [#359](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/359#issuecomment-7434174228).
-- Preserved device source selections and prevented stale camera-history replies or overlapping gRPC keepalive probes from affecting current work. Concurrent camera-history reads share pending requests within each API.
-- Coalesced push-triggered refreshes while retaining changes received during an active read.
+- Preserved device source selections and prevented stale camera history replies or overlapping gRPC keepalive probes from affecting current work. Concurrent camera history reads share pending requests within each API.
+- Coalesced push triggered refreshes while retaining changes received during an active read.
 
 ### Changed
 
-- Simplified HomeGraph discovery, device-baseline reads and push handling, and shared thermostat status validation between reads and pushes.
-- Reused the shared HTTP byte limit for protobuf and HomeGraph camera snapshots, retaining early size-header rejection and device/credential checks while removing duplicated chunk buffering.
-- Simplified discovery and device settings: one menu-bar refresh action now serves startup and manual discovery, results appear as accounts finish, and device cards include model and serial details. Global defaults, device selection, manual add actions and explicit overrides are clearer.
-- Grouped motion and thermostat logging under **Devices → Global defaults**, with per-device **Log events** controls. Thermostat event logging also governs mode and target messages when debug logging is enabled. Unsupported Home/Away history and battery Protect motion controls are hidden.
+- Simplified HomeGraph discovery, device baseline reads and push handling, and shared thermostat status validation between reads and pushes.
+- Reused the shared HTTP byte limit for protobuf and HomeGraph camera snapshots, retaining early size header rejection and device/credential checks while removing duplicated chunk buffering.
+- Simplified discovery and device settings: one menu bar refresh action now serves startup and manual discovery, results appear as accounts finish, and device cards include model and serial details. Global defaults, device selection, manual add actions and explicit overrides are clearer.
+- Grouped motion and thermostat logging under **Devices → Global defaults**, with per device **Log events** controls. Thermostat event logging also governs mode and target messages when debug logging is enabled. Unsupported Home/Away history and battery Protect motion controls are hidden.
 - Aligned HomeGraph thermostat model names with protobuf, using reported technical model codes and retaining hardware names for unrecognised models. Regional thermostat and Heat Link labels consistently use EU/UK.
 
 ### Removed
 
-- Removed retired first- and second-generation Learning Thermostat resources from discovery and model naming.
+- Removed retired first and second generation Learning Thermostat resources from discovery and model naming.
 
 ## [1.0.0-beta.13] - 2026-12-05
 
 ### Added
 
 - Added HomeGraph thermostat humidity controls through Foyer `SetHumidity`, preserving existing target and enabled settings during partial updates. Humidity discovery and live device validation remain pending.
-- Added an FFmpeg check in Options using the same version, feature and hardware encoder checks as plugin startup. Hardware acceleration confirmed unavailable is disabled at runtime, preserving saved global and per-camera preferences.
+- Added an FFmpeg check in Options using the same version, feature and hardware encoder checks as plugin startup. Hardware acceleration confirmed unavailable is disabled at runtime, preserving saved global and per camera preferences.
 
 ### Fixed
 
 - Added missing logs for camera on/off changes received from Nest or Google, including HomeGraph, without repeating unchanged state.
 - Fixed WebRTC live views stalling when a camera is off or offline by supplying silent Opus audio alongside local fallback video.
-- Restored camera-off snapshots and live-view status images when a camera is disabled in Google or Nest, preserving Apple Home's selected privacy mode. Camera sources and HKSV recordings stop while unavailable. Accessories cached as Off may need Stream reselected once in Apple Home.
+- Restored camera off snapshots and live view status images when a camera is disabled in Google or Nest, preserving Apple Home's selected privacy mode. Camera sources and HKSV recordings stop while unavailable. Accessories cached as Off may need Stream reselected once in Apple Home.
 - Removed cached Eve history services when history is disabled, preventing empty services from invalidating the HomeKit configuration after a restart. Thanks to [@MorelloCherry](https://github.com/MorelloCherry) for reporting this in [#359](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/359#issuecomment-7420429154).
 - Kept home settings hidden while discovery is loading.
 - Prevented spurious validation warnings in untouched manual home and device editors after discovery completes.
@@ -60,50 +92,50 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- Added shared source-session frame-gap, video-drop and keyframe-request counters to FFmpeg debug summaries, helping distinguish source delivery pauses from individual live-view or recording output pauses.
-- Camera, doorbell and floodlight snapshots now use recent buffered live/HKSV video when available, falling back to the existing account API. Overlapping requests share acquisition and conversion, with freshness and lifecycle checks; camera-state images are preserved. Thanks to [@ZacBytes](https://github.com/ZacBytes) for proposing outstanding request sharing in [#367](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/367).
+- Added shared source session frame gap, video drop and keyframe request counters to FFmpeg debug summaries, helping distinguish source delivery pauses from individual live view or recording output pauses.
+- Camera, doorbell and floodlight snapshots now use recent buffered live/HKSV video when available, falling back to the existing account API. Overlapping requests share acquisition and conversion, with freshness and lifecycle checks; camera state images are preserved. Thanks to [@ZacBytes](https://github.com/ZacBytes) for proposing outstanding request sharing in [#367](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/367).
 
 ### Changed
 
-- Replaced raw motion-event timing diagnostics with concise debug messages for continued motion; initial detections retain the existing motion-event log.
+- Replaced raw motion event timing diagnostics with concise debug messages for continued motion; initial detections retain the existing motion event log.
 - Updated Werift to `0.29.3`
-- Simplified portrait live-view resolution calculation while preserving existing live-view tiers, camera source sizes, Apple Watch compatibility and HKSV recording sizes.
+- Simplified portrait live view resolution calculation while preserving existing live view tiers, camera source sizes, Apple Watch compatibility and HKSV recording sizes.
 
 ### Fixed
 
 - Redacted Weave node identifiers from support dumps, including decimal strings reported in `device_info.weaveNodeId`. Thanks to [@no1knows](https://github.com/no1knows) for reporting the gap in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363).
-- Request a rate-limited WebRTC keyframe when a live viewer joins a ready camera stream, reducing the wait for decodable video. Thanks to [@ZacBytes](https://github.com/ZacBytes) for the change in [#368](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/368).
+- Request a rate limited WebRTC keyframe when a live viewer joins a ready camera stream, reducing the wait for decodable video. Thanks to [@ZacBytes](https://github.com/ZacBytes) for the change in [#368](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/368).
 - Deliver distinct doorbell presses once when cooldown is disabled, including overlapping HomeGraph history with reused event identifiers. Thanks to [@ZacBytes](https://github.com/ZacBytes) for the change in [#366](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/366).
 
 ## [1.0.0-beta.11] - 2026-12-02
 
 ### Changed
 
-- Refined the configuration UI with consistent branding, compact navigation, consistent setting rows and accessible switches across Options and account, home and device editors with shared option names and useful descriptions throughout, more compact device tiles with clearer light-mode artwork, and clearer connection feedback, respecting Homebridge's light/dark appearance and native settings window, Close and Save controls.
-- Moved home and device inclusion controls into their editor headers, using Enabled/Disabled consistently with Accounts while preserving inherited defaults. User-facing descriptions now refer to Apple Home.
+- Refined the configuration UI with consistent branding, compact navigation, consistent setting rows and accessible switches across Options and account, home and device editors with shared option names and useful descriptions throughout, more compact device tiles with clearer light mode artwork, and clearer connection feedback, respecting Homebridge's light/dark appearance and native settings window, Close and Save controls.
+- Moved home and device inclusion controls into their editor headers, using Enabled/Disabled consistently with Accounts while preserving inherited defaults. User facing descriptions now refer to Apple Home.
 - Made account editing consistent with home and device settings: changes remain in the draft when switching or closing editors and are persisted through Homebridge's Save button.
 - Simplified shared field rendering and stylesheet overrides, and limited draft staging to one active write and the latest waiting edit, skipping unchanged drafts.
 
 ### Fixed
 
 - Kept Save disabled until the draft is valid and fully staged, with retry support for failed staging.
-- Retained invalid numeric input across editor redraws and navigation instead of silently restoring the previous value and re-enabling Save, with an explicit discard action that preserves other valid edits.
-- Locked account setup fields while adding an account so staging cannot discard newer sign-in edits; failed staging leaves the checked form available to retry.
+- Retained invalid numeric input across editor redraws and navigation instead of silently restoring the previous value and reenabling Save, with an explicit discard action that preserves other valid edits.
+- Locked account setup fields while adding an account so staging cannot discard newer sign in edits; failed staging leaves the checked form available to retry.
 - Preserved discovered homes and devices after incomplete refreshes or account failures, and prevented account checks from conflicting with discovery.
 
 ## [1.0.0-beta.10] - 2026-12-02
 
 ### Changed
 
-- **Breaking change:** Raised the minimum required FFmpeg version from **7.1** to **8.0** for cameras and doorbells. Users with older binaries must upgrade; live streaming, HKSV recording and two-way audio are unavailable until a compatible binary is installed. Existing codec requirements are unchanged.
+- **Breaking change:** Raised the minimum required FFmpeg version from **7.1** to **8.0** for cameras and doorbells. Users with older binaries must upgrade; live streaming, HKSV recording and two way audio are unavailable until a compatible binary is installed. Existing codec requirements are unchanged.
 - Updated development dependencies to Homebridge `2.5.1` and globals `17.15.0`, refreshed compatible transitive dependencies and removed the obsolete minimatch override. The minimum supported Homebridge version remains `2.4.0`.
-- Replaced the new-account type dropdown with compact Google Home, Google (Nest) and Nest tiles using unmodified app icons and wordmark artwork downloaded from official Google sources. Made account, home and device tiles more compact, with four columns in wider windows and settings labels aligned at the bottom of each tile.
+- Replaced the new account type dropdown with compact Google Home, Google (Nest) and Nest tiles using unmodified app icons and wordmark artwork downloaded from official Google sources. Made account, home and device tiles more compact, with four columns in wider windows and settings labels aligned at the bottom of each tile.
 
 ### Fixed
 
-- Reduced live-view startup delay for H.264 passthrough with Opus source audio by limiting FFmpeg input analysis to 200 ms. Thanks to [@ZacBytes](https://github.com/ZacBytes) for [analysing, testing and proposing the fix](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/365).
+- Reduced live view startup delay for H.264 passthrough with Opus source audio by limiting FFmpeg input analysis to 200 ms. Thanks to [@ZacBytes](https://github.com/ZacBytes) for [analysing, testing and proposing the fix](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/365).
 - Fixed doorbells appearing as cameras and losing HomeKit ring events. Thanks to [@no1knows](https://github.com/no1knows) for [reporting and diagnosing the regression](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/359#issuecomment-7305113174).
-- Cleared cancelled account-check indicators after account changes and refreshed verification badges during manual discovery.
+- Cleared cancelled account check indicators after account changes and refreshed verification badges during manual discovery.
 - Applying a newly enabled account now checks its connection and discovers devices so its icon reports the verification result.
 - Grouped protobuf temperature sensors under their home by resolving their thermostat or structure relationship during discovery.
 
@@ -115,7 +147,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- Redesigned settings with Accounts, Homes, Devices and Options tabs, square tiles, compact icon action buttons, website artwork and inline home/device editors that close on tab changes. Added parallel startup discovery, inventory merging after enabled-account checks, manual refresh, global defaults and collapsible unmatched overrides. Preserved account priority, inherited settings and discovered tiles when enabling accounts, while improving discovery completion, focus, dialog sizing and controls.
+- Redesigned settings with Accounts, Homes, Devices and Options tabs, square tiles, compact icon action buttons, website artwork and inline home/device editors that close on tab changes. Added parallel startup discovery, inventory merging after enabled account checks, manual refresh, global defaults and collapsible unmatched overrides. Preserved account priority, inherited settings and discovered tiles when enabling accounts, while improving discovery completion, focus, dialog sizing and controls.
 
 ### Fixed
 
@@ -125,12 +157,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- Added a per-camera live-view limit (`maxStreams`, 1–4), inherited from the global limit when unset or invalid. HKSV recording remains separate.
+- Added a per camera live view limit (`maxStreams`, 1–4), inherited from the global limit when unset or invalid. HKSV recording remains separate.
 - Added lightweight home and device discovery for protobuf and HomeGraph without constructing accessories or starting streams, including Weather and Home/Away identities.
 
 ### Changed
 
-- Updated the settings UI with inline account editing and connection checks, shared home/device discovery and type-specific override controls. Combined credential updates into Edit, added the experimental HomeGraph option for Google Home accounts, clarified inherited exclusions and standardised controls and feedback. Credential fields use ordinary text inputs; manual additions remain available before discovery or if it fails.
+- Updated the settings UI with inline account editing and connection checks, shared home/device discovery and type specific override controls. Combined credential updates into Edit, added the experimental HomeGraph option for Google Home accounts, clarified inherited exclusions and standardised controls and feedback. Credential fields use ordinary text inputs; manual additions remain available before discovery or if it fails.
 - Reused device plugin identification rules for runtime mapping and discovery, preserving partial identities and camera source fallbacks.
 
 ### Fixed
@@ -142,12 +174,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Removed
 
-- **Removed automatic migration of old configuration formats.** Accounts must use `accounts[]` and device overrides must use `devices[]`. Top-level `nest`/`google` blocks and serial-keyed device objects now produce startup warnings; the plugin no longer rewrites `config.json` or creates migration backups. Nest and Google authentication remain supported with the current configuration format.
+- **Removed automatic migration of old configuration formats.** Accounts must use `accounts[]` and device overrides must use `devices[]`. Top level `nest`/`google` blocks and serial keyed device objects now produce startup warnings; the plugin no longer rewrites `config.json` or creates migration backups. Nest and Google authentication remain supported with the current configuration format.
 
 ### Changed
 
 - Consolidated credential validation across account setup, connection checks and runtime authentication.
-- Kept HomeGraph push registration in memory, eliminating account-specific registration files. Registration is recreated after restart.
+- Kept HomeGraph push registration in memory, eliminating account specific registration files. Registration is recreated after restart.
 - Simplified account startup and device reconciliation while preserving accessory identity and lifecycle ordering.
 
 ### Fixed
@@ -156,18 +188,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Scoped home configuration bindings and accessory requests to the correct account, data source and permitted related devices.
 - Restricted Google cookie requests to validated destinations, rejected authentication redirects and cancelled authentication requests on timeout or shutdown. Removed signed image URLs and backend authentication details from debug errors.
 - Preserved known HomeGraph device traits when a read returns only an error, while retaining the error diagnostic.
-- Prevented equivalent HomeGraph online-state reports from causing unnecessary updates and empty support-dump blocks.
+- Prevented equivalent HomeGraph online state reports from causing unnecessary updates and empty support dump blocks.
 - Included HomeGraph serial and model information in initial discovery.
-- Stabilised the batched-audio timing regression test against host scheduling delays.
+- Stabilised the batched audio timing regression test against host scheduling delays.
 
 ## [1.0.0-beta.6] - 2026-11-29 
 
 ### Changed
 
-- Reduced the default camera motion cooldown from 60 to 30 seconds. Explicit per-device settings are preserved.
+- Reduced the default camera motion cooldown from 60 to 30 seconds. Explicit per device settings are preserved.
 - Updated Werift to `0.29.1`.
-- Made protobuf the default connection for Google Home accounts, using Nest-scoped OAuth and Nest JWT authentication. HomeGraph remains available as an account-level opt-in.
-- Updated the macOS sign-in helper to a universal command-line tool for Apple Silicon and Intel Macs, using system-browser sign-in to obtain a refresh token and device ID. See the separately versioned [helper changelog](tools/macos-sign-in/CHANGELOG.md).
+- Made protobuf the default connection for Google Home accounts, using Nest scoped OAuth and Nest JWT authentication. HomeGraph remains available as an account level opt in.
+- Updated the macOS sign in helper to a universal command line tool for Apple Silicon and Intel Macs, using system browser sign in to obtain a refresh token and device ID. See the separately versioned [helper changelog](tools/macos-sign-in/CHANGELOG.md).
 - Separated macOS helper builds, signing, notarization and GitHub Releases from npm plugin publishing.
 
 ### Fixed
@@ -180,19 +212,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Testing
 
-- Test the separately released macOS sign-in helper on Apple Silicon and Intel Macs, including password and passkey sign-in. Copy the credentials into a Google Home account in the plugin UI, check the connection and confirm HomeGraph device discovery after saving and restarting Homebridge.
+- Test the separately released macOS sign in helper on Apple Silicon and Intel Macs, including password and passkey sign in. Copy the credentials into a Google Home account in the plugin UI, check the connection and confirm HomeGraph device discovery after saving and restarting Homebridge.
 - Leave Google Home accounts connected overnight to test token renewal, continued state updates and commands, and recovery after a network interruption. Confirm cameras still stream after renewal and repeated viewing sessions.
-- With Werift 0.29.0, test camera and doorbell snapshots, live video, HKSV recordings and two-way audio, including repeated start/stop cycles. Check the updated Homebridge UI utilities through account setup, connection checks and reconnecting existing accounts.
-- Heat Link development needs device data from supported installations. Please provide the Heat Link model and firmware, associated thermostat model, and redacted `supportDump` output covering discovery, heating and hot-water state changes, and boost start/stop where supported. Include what changed in the Nest or Google Home app so the reported fields can be matched to actual behaviour. Review logs before sharing and disable `supportDump` afterwards. Heat Link identity, associations and capabilities still require device validation.
+- With Werift 0.29.0, test camera and doorbell snapshots, live video, HKSV recordings and two way audio, including repeated start/stop cycles. Check the updated Homebridge UI utilities through account setup, connection checks and reconnecting existing accounts.
+- Heat Link development needs device data from supported installations. Please provide the Heat Link model and firmware, associated thermostat model, and redacted `supportDump` output covering discovery, heating and hot water state changes, and boost start/stop where supported. Include what changed in the Nest or Google Home app so the reported fields can be matched to actual behaviour. Review logs before sharing and disable `supportDump` afterwards. Heat Link identity, associations and capabilities still require device validation.
 
 ### Added
 
-- Standalone macOS sign-in helper for obtaining Google Home credentials to copy into the plugin settings. The helper is released separately; see its [changelog](tools/macos-sign-in/CHANGELOG.md).
+- Standalone macOS sign in helper for obtaining Google Home credentials to copy into the plugin settings. The helper is released separately; see its [changelog](tools/macos-sign-in/CHANGELOG.md).
 
 ### Changed
 
 - Updated Werift to 0.29.0, Homebridge UI utilities to 2.3.1 and ESLint to 10.16.0.
-- Simplified account setup with section-specific sign-in fields, connection checks and review before saving. Existing accounts reconnect from their account cards, and each account type links to its sign-in guide.
+- Simplified account setup with section specific sign in fields, connection checks and review before saving. Existing accounts reconnect from their account cards, and each account type links to its sign in guide.
 - Prevent stale companion writes using protobuf field masks and HomeGraph property updates. Preserve thermostat units and retain fan speed when zero is requested. Thanks to [@kats1123](https://github.com/kats1123) for [#360](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/360).
 
 ### Fixed
@@ -208,13 +240,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Testing
 
-Google Home integration is experimental and requires manually configured SSO credentials. Please test discovery, state changes, controls and recovery after restart or source changes. For cameras and doorbells, also test snapshots, live video, HKSV, two-way audio and repeated event notifications. Heat Link capabilities and HomeGraph lock actor, tamper and auto-relock details still require device validation.
+Google Home integration is experimental and requires manually configured SSO credentials. Please test discovery, state changes, controls and recovery after restart or source changes. For cameras and doorbells, also test snapshots, live video, HKSV, two way audio and repeated event notifications. Heat Link capabilities and HomeGraph lock actor, tamper and auto relock details still require device validation.
 
 ### Added
 
 - Google Home support for thermostats, temperature sensors, Protects, locks, cameras, doorbells, floodlights and Home/Away accessories, plus weather with current outdoor temperature and conditions.
 - Google Home push updates with automatic registration, reconnect and polling fallback.
-- Initial Heat Link identity and thermostat-association mappings, and hot-water boost control through the associated thermostat. Heat Link accessory creation remains gated on verified identity and capabilities.
+- Initial Heat Link identity and thermostat association mappings, and hot water boost control through the associated thermostat. Heat Link accessory creation remains gated on verified identity and capabilities.
 
 ### Changed
 
@@ -227,17 +259,17 @@ Google Home integration is experimental and requires manually configured SSO cre
 - Firebase installation requests use the shared Google Home user agent.
 - Limit the packaged Foyer schema to APIs and message fields currently used by the plugin.
 - Google Home accounts support SSO token renewal and UI connection checks, with a generated session device ID when none is configured.
-- Camera motion sensors remain available, with detection driven by received events rather than a motion-enabled preference.
+- Camera motion sensors remain available, with detection driven by received events rather than a motion enabled preference.
 
 ### Fixed
 
 - Prevent a completed connection check from being shown on a different Google Home account after removal.
-- Preserve Google Home discovery backoff across push-status changes and remove blanket automatic Foyer request retries.
-- Fix Windows publish validation by making the push-registration persistence-failure test consistent across platforms.
-- Correct HomeGraph device naming, firmware reporting and technical-information parsing, including full-width punctuation, and improve thermostat and Protect state updates.
-- Request fresh Google Home camera snapshots and use the supplied placeholder when no live-image reference is available.
+- Preserve Google Home discovery backoff across push status changes and remove blanket automatic Foyer request retries.
+- Fix Windows publish validation by making the push registration persistence failure test consistent across platforms.
+- Correct HomeGraph device naming, firmware reporting and technical information parsing, including full width punctuation, and improve thermostat and Protect state updates.
+- Request fresh Google Home camera snapshots and use the supplied placeholder when no live image reference is available.
 - Prevent retained motion and doorbell history from retriggering alerts after cooldown or Quiet Time, and prevent retired camera transports from restarting after migration.
-- Apply field-map source preferences consistently and preserve accessory identity and routing when a complete API fallback is available.
+- Apply field map source preferences consistently and preserve accessory identity and routing when a complete API fallback is available.
 - Recover stalled gRPC and push connections while preserving commands across ordinary telemetry and unchanged polling reads.
 - Deliver accepted trait changes after initial discovery, limit support dumps to changed fields and show native device UUIDs in query errors.
 
@@ -249,16 +281,16 @@ Google Home integration is experimental and requires manually configured SSO cre
 
 ### Added
 
-- Add an OAuth-ready HomeGraph client for discovery, state polling and supported device commands. Normal device integration remains on protobuf while HomeGraph mappings are developed.
+- Add an OAuth ready HomeGraph client for discovery, state polling and supported device commands. Normal device integration remains on protobuf while HomeGraph mappings are developed.
 
 ### Changed
 
-- Simplify account settings with an Enabled switch on each card, stable connection-status spacing and Save available only when settings change.
-- Route device requests through their owning account and data-source client, with updated Foyer definitions for Google Home integration.
+- Simplify account settings with an Enabled switch on each card, stable connection status spacing and Save available only when settings change.
+- Route device requests through their owning account and data source client, with updated Foyer definitions for Google Home integration.
 
 ### Fixed
 
-- Align CI with Node.js 24/26 and Homebridge 2.x, and fix release-note validation on Windows.
+- Align CI with Node.js 24/26 and Homebridge 2.x, and fix release note validation on Windows.
 
 ## [1.0.0-beta.2] - 2026-11-23
 
@@ -278,7 +310,7 @@ These changes are intended to simplify the plugin's architecture, remove its dep
 
 Please test the following areas in this beta and report any issues, including the affected device model, account login method and relevant logs.
 
-- **Legacy cameras and doorbells:** Verify device discovery, snapshots, live video, HomeKit Secure Video (HKSV) recording and two-way audio. Test stopping and restarting streams, reconnecting after network interruptions, and operation following a Homebridge restart. Testing is particularly important for Quartz/NexusTalk devices that have not been migrated to Google Home.
+- **Legacy cameras and doorbells:** Verify device discovery, snapshots, live video, HomeKit Secure Video (HKSV) recording and two way audio. Test stopping and restarting streams, reconnecting after network interruptions, and operation following a Homebridge restart. Testing is particularly important for Quartz/NexusTalk devices that have not been migrated to Google Home.
 
 - **New custom Homebridge UI:** Verify Google and Nest account setup, reconnection and connection checks, including failed connection attempts and manually checking excluded accounts. Test saving and reopening account, home and device settings, along with account/device exclusions, Eve History options and general plugin settings. Confirm that existing configuration values are preserved when upgrading and making changes through the new UI.
 
@@ -291,15 +323,15 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 ### Changed
 
 - **Dependency updates:** Update Werift to `0.28.0`, ESLint Stylistic to `6.0.1` and the TypeScript parser to `8.73.0`. Review Werift's changes to ICE nomination, SDP validation and asynchronous DTLS teardown, with additional loopback tests covering negotiation, media, DataChannels and connection cleanup.
-- **Test cleanup:** Remove obsolete Nest REST test branches and unused fixtures while retaining REST-input rejection tests and coverage for supported authentication, weather, snapshots and legacy cameras.
+- **Test cleanup:** Remove obsolete Nest REST test branches and unused fixtures while retaining REST input rejection tests and coverage for supported authentication, weather, snapshots and legacy cameras.
 - **Settings UI layout:** Compact the header and link its tagline to the project website in a new tab. Expand Accounts and Options by default, while keeping Home Settings and Device Settings collapsed.
-- **Camera integration:** Share Foyer client initialisation and HomeGraph camera ID resolution between WebRTC and NexusTalk, using common endpoints and transport-managed prefetch, lazy retries and cleanup. NexusTalk retains only the resolved ID, pending lookup promise and Foyer client as lookup state, preserving its existing connection lifecycle.
+- **Camera integration:** Share Foyer client initialisation and HomeGraph camera ID resolution between WebRTC and NexusTalk, using common endpoints and transport managed prefetch, lazy retries and cleanup. NexusTalk retains only the resolved ID, pending lookup promise and Foyer client as lookup state, preserving its existing connection lifecycle.
 - **Device communication:** Use protobuf Observe for device state updates and commands with both Google and Nest account login methods. HTTP remains in use for authentication, image downloads and weather forecasts.
 
 ### Fixed
 
-- **Legacy camera streaming:** Resolve protobuf camera IDs to their original Quartz IDs through an account-authenticated HomeGraph lookup before establishing NexusTalk connections. Preserve legacy device IDs, resource routing and existing camera authentication.
-- **Legacy camera discovery:** Discover supported Quartz cameras and doorbells through protobuf when `deviceReady` is absent and a NexusTalk host is available. Preserve explicitly unready states, WebRTC readiness checks and existing required-field validation.
+- **Legacy camera streaming:** Resolve protobuf camera IDs to their original Quartz IDs through an account authenticated HomeGraph lookup before establishing NexusTalk connections. Preserve legacy device IDs, resource routing and existing camera authentication.
+- **Legacy camera discovery:** Discover supported Quartz cameras and doorbells through protobuf when `deviceReady` is absent and a NexusTalk host is available. Preserve explicitly unready states, WebRTC readiness checks and existing required field validation.
 - **Custom settings UI loading:** Enable the custom UI in the Homebridge plugin schema so the packaged interface opens instead of the default configuration form.
 - **Excluded account connection checks:** Display results from manually initiated connection checks for excluded accounts without enabling those accounts for normal plugin operation.
 - **Accessory credential ownership:** Update credential ownership when an accessory's protobuf resource ID changes, while preserving its HomeKit accessory UUID and service identities.
@@ -315,12 +347,12 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 ### Added
 
 - Add a shared read/write Active Temperature Sensor characteristic to thermostats and Nest Temperature Sensors for source selection in compatible HomeKit apps and automations
-- Normalise camera aspect-ratio metadata from Nest REST capabilities and Google protobuf traits
+- Normalise camera aspect ratio metadata from Nest REST capabilities and Google protobuf traits
 
 ### Changed
 
-- Replace thermostat and temperature-sensor StatusActive selection reporting with Active Temperature Sensor, using StatusActive for online availability and StatusFault for faults. Existing automations using StatusActive for selection must be updated
-- Dynamically generate live-view and HKSV recording resolution choices to match the camera's aspect ratio, capped at 2K for live viewing and 1080p for recording. Retain the Apple Watch compatibility option and use 16:9 when aspect ratio metadata is unavailable or unusable
+- Replace thermostat and temperature sensor StatusActive selection reporting with Active Temperature Sensor, using StatusActive for online availability and StatusFault for faults. Existing automations using StatusActive for selection must be updated
+- Dynamically generate live view and HKSV recording resolution choices to match the camera's aspect ratio, capped at 2K for live viewing and 1080p for recording. Retain the Apple Watch compatibility option and use 16:9 when aspect ratio metadata is unavailable or unusable
 
 ### Fixed
 
@@ -336,7 +368,7 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 
 ### Fixed
 
-- Filter WebRTC padding and compact delivered sequence numbers with Werift 0.27 to prevent false video-fragment gaps
+- Filter WebRTC padding and compact delivered sequence numbers with Werift 0.27 to prevent false video fragment gaps
 - Reserve image download time within the Google snapshot deadline and avoid reporting a missing URL when a download fails
 - Reconnect WebRTC streams when usable video stops despite continued audio or rejected video packets, allowing the initial keyframe startup window
 
@@ -345,7 +377,7 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 ### Added
 
 - Add a quiet, bounded account authentication test for future setup interfaces, without starting discovery or background retries
-- Debug logging of WebRTC sender-report timestamps and calculated A/V clock corrections to investigate live audio and HKSV timing failures
+- Debug logging of WebRTC sender report timestamps and calculated A/V clock corrections to investigate live audio and HKSV timing failures
 
 ### Changed
 
@@ -360,13 +392,13 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 ### Fixed
 
 - Prevent replayed or delayed camera history from extending the cooldown or retriggering motion; only newer reported motion restarts or extends it
-- Reject WebRTC sender-report corrections exceeding ten seconds, preserving the existing RTP timeline and allowing later reports to synchronise instead of permanently separating audio and video
+- Reject WebRTC sender report corrections exceeding ten seconds, preserving the existing RTP timeline and allowing later reports to synchronise instead of permanently separating audio and video
 
 ## [0.4.5-beta.4] - 2026-11-14
 
 **Historical validation notes:**
 
-- Add repeated sound/flash alignment checks for Opus-to-AAC HKSV recordings, including Streamer pre-roll, paced delivery and recording cancellation
+- Add repeated sound/flash alignment checks for Opus to AAC HKSV recordings, including Streamer pre roll, paced delivery and recording cancellation
 - Continue checking longer Apple Home recordings for accumulating audio lead; the metadata correction is not yet a confirmed fix for every reported case
 
 ### Added
@@ -376,13 +408,13 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 ### Changed
 
 - Add trademark attribution to the README disclaimer and clarify the project's independence from Apple and Google
-- Declare an explicit zero-offset AAC edit and default roll group in the HKSV initialisation header to prevent implicit priming-related audio shortening in local Apple fragment-export tests; encoded media and timestamps remain unchanged
-- Reduce repeated header-buffer copies and temporary allocations when preparing HKSV recordings
+- Declare an explicit zero offset AAC edit and default roll group in the HKSV initialisation header to prevent implicit priming related audio shortening in local Apple fragment export tests; encoded media and timestamps remain unchanged
+- Reduce repeated header buffer copies and temporary allocations when preparing HKSV recordings
 - Align npm keywords with the project topics and specific Nest device names
 
 ### Fixed
 
-- Reject unsafe HKSV initialisation rewrites when fragmented metadata is missing or chunk-offset tables already reference media
+- Reject unsafe HKSV initialisation rewrites when fragmented metadata is missing or chunk offset tables already reference media
 
 ## [0.4.5-beta.3] - 2026-11-13
 
@@ -398,7 +430,7 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 ### Changed
 
 - Preserve variable frame rates in HKSV recordings and request keyframes by elapsed time
-- Start HKSV pre-roll from the retained keyframe at or before the requested start, preserving extra lead-in; use the next keyframe if no earlier one remains
+- Start HKSV pre roll from the retained keyframe at or before the requested start, preserving extra lead in; use the next keyframe if no earlier one remains
 - Remove `delay_moov` from HKSV output so FFmpeg can avoid startup MP4 edit lists, as part of testing recording audio/video sync in Apple Home
 - Rename the transcoding option to "Enable Live Video Transcoding"; HKSV recordings are always transcoded
 - Update werift to `0.27.0`, the TypeScript ESLint parser to `8.72.2`, and Prettier to `3.10.1`
@@ -406,12 +438,12 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 ### Fixed
 
 - Prevent timestamp rounding from delaying an HKSV keyframe by a full frame at a fragment boundary
-- Exclude late-arriving audio that precedes the recording's selected video start
+- Exclude late arriving audio that precedes the recording's selected video start
 - Prevent a delayed Nest polling authentication failure for an old token from disconnecting an already refreshed account
 
 ### Security
 
-- Override development-tooling minimatch to `11.0.1` to address CVE-2026-118764
+- Override development tooling minimatch to `11.0.1` to address CVE-2026-118764
 
 ## [0.4.5-beta.2] - 2026-11-09
 
@@ -425,10 +457,10 @@ When reporting issues, please include your Homebridge and Node.js versions, rele
 
 ### Fixed
 
-- Display weather sunrise and sunset in the home's reported timezone, including daylight-saving changes; retain the host timezone when unavailable or invalid
-- Anchor the first NexusTalk audio packet to its declared channel start, matching Nest playback when its opening delta is non-zero; retain subsequent packet intervals and gaps
+- Display weather sunrise and sunset in the home's reported timezone, including daylight saving changes; retain the host timezone when unavailable or invalid
+- Anchor the first NexusTalk audio packet to its declared channel start, matching Nest playback when its opening delta is non zero; retain subsequent packet intervals and gaps
 - Correct NexusTalk startup video timing for streams beginning with leading B-pictures, which could leave video behind audio by a constant offset
-- Correct NexusTalk UDP SSRC and RTP start-time protobuf field definitions
+- Correct NexusTalk UDP SSRC and RTP start time protobuf field definitions
 
 Recording audio/video sync still needs verification on physical cameras and in Apple Home recordings.
 
@@ -443,13 +475,13 @@ Recording audio/video sync still needs verification on physical cameras and in A
 - Promote the `0.4.5` prerelease from alpha to beta
 - Rework the README around setup and everyday use, with simpler language, consistent Apple Home naming and expandable advanced configuration and troubleshooting instructions
 - Clarify HomePod chimes, motion detection requirements for HKSV and camera debug logging; distinguish virtual Home/Away and weather accessories from physical devices
-- Update the README header with the new Nest Accfactory device-family icon and Apple Home tagline; include camera, doorbell and thermostat imagery
+- Update the README header with the new Nest Accfactory device family icon and Apple Home tagline; include camera, doorbell and thermostat imagery
 
 ## [0.4.5-alpha.14] - 2026-11-07
 
 **Historical validation notes:**
 
-- Add real FFmpeg recording checks for one-second AAC/Opus audio gaps, repeated short AAC gaps and timed audio markers through shared prebuffer playback with and without H264 B-frames
+- Add real FFmpeg recording checks for one second AAC/Opus audio gaps, repeated short AAC gaps and timed audio markers through shared prebuffer playback with and without H264 B-frames
 - These synthetic checks preserve the timed marker but do not reproduce or resolve the reported recording audio lead; physical camera and HomeKit recording verification remain required
 
 ### Changed
@@ -469,7 +501,7 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 ### Changed
 
-- Run real FFmpeg media regression tests in pull-request and release validation using a pinned Homebridge FFmpeg build
+- Run real FFmpeg media regression tests in pull request and release validation using a pinned Homebridge FFmpeg build
 - Require Homebridge 2.5.0 or later within Homebridge 2.x, retaining Homebridge 1.11.4 support
 - Require Node.js 22.12.0 or later within Node 22, matching Homebridge 2.5.0; retain Node 24 and 26 support
 
@@ -492,7 +524,7 @@ Recording audio/video sync still needs verification on physical cameras and in A
 - Report local thermostat temperature/mode conflicts as disallowed requests rather than communication failures
 - Show HomeKit Off when Eco is active with both heating and cooling limits disabled, while preserving Eco state and the normal mode for both Nest and Google sources
 - Preserve normal target temperatures for disabled Eco heating/cooling limits instead of publishing inactive stored Eco values
-- Accept both boolean and numeric camera status-LED controls across supported Homebridge versions
+- Accept both boolean and numeric camera status LED controls across supported Homebridge versions
 
 ## [0.4.5-alpha.11] - 2026-10-30
 
@@ -500,9 +532,9 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 - Update HomeKitDevice from `v2026.10.26` to `v2026.10.29`
 - Update development dependencies: `@types/node` to `26.6.6` and `@typescript-eslint/parser` to `8.72.1`
-- Simplify Nest and Google setting dispatch while preserving validation, compound writes and source-specific targets
-- Inline thermostat display-unit and child-lock handlers; remove unused PIN and camera black-image detection scaffolding
-- Replace extracted-method and rewritten-source tests with file-backed platform and HAP flows, preserving regression coverage and coverage floors
+- Simplify Nest and Google setting dispatch while preserving validation, compound writes and source specific targets
+- Inline thermostat display unit and child lock handlers; remove unused PIN and camera black image detection scaffolding
+- Replace extracted method and rewritten source tests with file backed platform and HAP flows, preserving regression coverage and coverage floors
 
 ### Fixed
 
@@ -510,7 +542,7 @@ Recording audio/video sync still needs verification on physical cameras and in A
 - Centralise HAP and Matter callback error handling in HomeKitDevice, preserving explicit protocol errors and internal GET/SET behaviour
 - Correct Google snapshot freshness checks for decoded timestamps and reused URLs; clear Nest snapshot deadline timers when queries finish
 - Quietly skip queries during account reauthorisation and resume after recovery, retaining diagnostics for unexpected failures
-- Keep night-vision state boolean after accepted writes so consecutive HomeKit toggles reach the camera without waiting for cloud updates
+- Keep night vision state boolean after accepted writes so consecutive HomeKit toggles reach the camera without waiting for cloud updates
 
 ## [0.4.5-alpha.10] - 2026-10-29
 
@@ -522,9 +554,9 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 ### Changed
 
-- Complete self-contained Nest and Google API clients with shared session authentication, API-owned source resources and connection state, and optional change notifications; keep HomeKit routing in System
-- Remove obsolete PCM camera-source code and update source tests to cover encoded audio
-- Align Eco Observe flow tests with dependency-based mapping and verify unrelated temperature updates preserve the reported Eco state
+- Complete self contained Nest and Google API clients with shared session authentication, API owned source resources and connection state, and optional change notifications; keep HomeKit routing in System
+- Remove obsolete PCM camera source code and update source tests to cover encoded audio
+- Align Eco Observe flow tests with dependency based mapping and verify unrelated temperature updates preserve the reported Eco state
 - Separate System's accessory delivery worker from API batch commits and clarify lifecycle, reconciliation and request routing responsibilities
 
 ### Fixed
@@ -532,7 +564,7 @@ Recording audio/video sync still needs verification on physical cameras and in A
 - Log successful thermostat Eco Mode On/Off commands in the normal Homebridge log [#354](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/354) [@jakemike1](https://github.com/jakemike1)
 - Ignore stale recording STOP requests so an earlier session cannot stop its replacement
 - Preserve camera output deadlines across shared scheduler work and avoid extra 1 ms wakeups for frames already delivered
-- Use Google Protect replacement indicators and Nest battery health independently of percentage; clean up cached battery percentages when readings are unavailable while retaining backup-battery warnings on wired Protects
+- Use Google Protect replacement indicators and Nest battery health independently of percentage; clean up cached battery percentages when readings are unavailable while retaining backup battery warnings on wired Protects
 - Split large support dumps into bounded JSON blocks so startup Google data is retained; an unsafe resource no longer discards diagnostics for other devices
 - Support Eco Mode reads and On/Off commands for Nest REST thermostats, with Off returning to scheduled operation
 
@@ -543,12 +575,12 @@ Recording audio/video sync still needs verification on physical cameras and in A
 - Check startup and device discovery with Google accounts and, where available, legacy Nest accounts; existing accessories should retain their identity without duplicates
 - Leave Homebridge running through an account token refresh and check that device updates, controls and camera snapshots continue working; with multiple accounts, check devices from each account
 - Change a device setting in HomeKit and confirm it reaches the device, then change it in the Nest/Google app and confirm HomeKit updates; include thermostat mode/setpoints and supported camera, Protect, lock or floodlight controls
-- For REST-only thermostats, sensors and Heat Links, check discovery, online status, room names, remote sensor selection, setpoints and supported fan, humidity and hot water controls; devices also available through protobuf should keep using Google data without duplicate accessories
+- For REST only thermostats, sensors and Heat Links, check discovery, online status, room names, remote sensor selection, setpoints and supported fan, humidity and hot water controls; devices also available through protobuf should keep using Google data without duplicate accessories
 - Where supported, change related settings together, such as humidifier enable/target humidity or fan state/duration/speed, and check that one change does not undo another
 - Check that weather accessories receive readings after startup and continue refreshing for homes discovered through either API
 - Request camera snapshots repeatedly, including while live view or HKSV recording is active; check that images update and an unavailable camera does not leave snapshot requests hanging
-- Test repeated live-view start/stop, longer viewing sessions, two-way audio and playable HKSV recordings on WebRTC and NexusTalk cameras; listen for audio gaps and check recording audio/video sync and WebRTC startup or freezes
-- When reporting an issue, include the plugin version, account login type, affected device model, Node.js/FFmpeg versions and host hardware; for streaming issues, enable `ffmpegDebug` and include the per-stream summary and timing lines logged when the session closes
+- Test repeated live view start/stop, longer viewing sessions, two way audio and playable HKSV recordings on WebRTC and NexusTalk cameras; listen for audio gaps and check recording audio/video sync and WebRTC startup or freezes
+- When reporting an issue, include the plugin version, account login type, affected device model, Node.js/FFmpeg versions and host hardware; for streaming issues, enable `ffmpegDebug` and include the per stream summary and timing lines logged when the session closes
 
 ### Added
 
@@ -556,21 +588,21 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 ### Changed
 
-- Create self-contained Nest REST and Google protobuf API modules with consistent connect/disconnect/get/set interfaces, shared account authentication, and API-owned subscriptions, queries, commands and snapshot handling
-- Simplify shared device translation, removing repeated resolver logic, dependency-array copying and the separate completeness scan while retaining source fallback and partial-update behavior
+- Create self contained Nest REST and Google protobuf API modules with consistent connect/disconnect/get/set interfaces, shared account authentication, and API owned subscriptions, queries, commands and snapshot handling
+- Simplify shared device translation, removing repeated resolver logic, dependency array copying and the separate completeness scan while retaining source fallback and partial update behavior
 - Simplify Streamer by inlining five small private helpers for buffering, timeline setup, drop counters and scheduler registration, preserving lifecycle ownership and media timing
 
 ### Removed
 
-- Remove recurring source audio-gap debug messages during background buffering and streaming; per-stream timing and delivery summaries remain available with `ffmpegDebug`
+- Remove recurring source audio gap debug messages during background buffering and streaming; per stream timing and delivery summaries remain available with `ffmpegDebug`
 
 ### Fixed
 
 - Restore Nest REST fallback for thermostats, temperature sensors and Heat Links not available through protobuf, while preferring complete Google data when both sources represent the device
-- Correct WebRTC FIR packet length and media-source SSRC so keyframe recovery feedback and its following REMB packet have valid wire boundaries
+- Correct WebRTC FIR packet length and media source SSRC so keyframe recovery feedback and its following REMB packet have valid wire boundaries
 - Preserve earlier accepted Google trait changes when one request updates multiple settings on the same trait
 - Remove all accessories using a deleted resource, including linked Heat Links, while preserving accessories using the other API; handle swarm updates that evict Nest identity before bucket removal
-- Retire timed-out Google snapshot waiters, discard late refresh replies and abort image fetches at the overall request deadline
+- Retire timed out Google snapshot waiters, discard late refresh replies and abort image fetches at the overall request deadline
 
 ## [0.4.5-alpha.8] - 2026-10-26
 
@@ -579,12 +611,12 @@ Recording audio/video sync still needs verification on physical cameras and in A
 - Listen for crackling or regular audio pauses during longer live views on both WebRTC and NexusTalk cameras
 - Check WebRTC startup time and any video freezes after playback begins
 - Check HKSV audio/video sync, especially on NexusTalk cameras, using visible actions with clear sounds; report whether audio leads or trails and whether the offset grows
-- WebRTC startup/video pauses and NexusTalk recording sync remain under investigation. Initial short live-view tests show continuous audio timing, but do not establish that all audio issues are resolved
-- When reporting an issue, include the camera model, plugin version and host hardware. Enable `ffmpegDebug`, reproduce the issue, then include the per-stream summary, timing and delivery lines logged when the live view or recording closes; `supportDump` is not required
+- WebRTC startup/video pauses and NexusTalk recording sync remain under investigation. Initial short live view tests show continuous audio timing, but do not establish that all audio issues are resolved
+- When reporting an issue, include the camera model, plugin version and host hardware. Enable `ffmpegDebug`, reproduce the issue, then include the per stream summary, timing and delivery lines logged when the live view or recording closes; `supportDump` is not required
 
 ### Changed
 
-- Move media diagnostics from `supportDump` to FFmpeg debugging, with concise per-stream close summaries including audio clock/sample timing and process outcomes instead of the long streaming dump and routine FFmpeg stderr output
+- Move media diagnostics from `supportDump` to FFmpeg debugging, with concise per stream close summaries including audio clock/sample timing and process outcomes instead of the long streaming dump and routine FFmpeg stderr output
 
 - Update HomeKitDevice to `2026.10.26`, adding custom service definitions, identity checks, and primary/hidden setup options; nest history configuration under `history` and migrate device plugins to the new service options
 
@@ -599,11 +631,11 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 ### Added
 
-- Add a read-only, locally formatted Replace By Date characteristic to Nest Protect's primary smoke service, refreshed with device updates and showing `Unavailable` when the date is missing or invalid
+- Add a read only, locally formatted Replace By Date characteristic to Nest Protect's primary smoke service, refreshed with device updates and showing `Unavailable` when the date is missing or invalid
 
 ### Changed
 
-- Generate plugin-owned custom HomeKit UUIDs with UUID v5 using a permanent project namespace and stable type identifiers
+- Generate plugin owned custom HomeKit UUIDs with UUID v5 using a permanent project namespace and stable type identifiers
 - Update HomeKitDevice to `2026.10.25`, supporting custom characteristic definitions through its existing API while preserving existing UUIDs and cached instances
 
 ## [0.4.5-alpha.6] - 2026-10-25
@@ -616,23 +648,23 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 ### Fixed
 
-- Fix Node.js 26 release validation for shared talkback streams and stabilize time-sensitive Eve configuration tests
-- Set live-view AAC-ELD audio to HomeKit's required 480-sample blocks instead of the encoder's 512-sample default
-- Replay recording prebuffer audio and video in source-time order, excluding audio before the recording's first video keyframe
+- Fix Node.js 26 release validation for shared talkback streams and stabilize time sensitive Eve configuration tests
+- Set live view AAC-ELD audio to HomeKit's required 480 sample blocks instead of the encoder's 512 sample default
+- Replay recording prebuffer audio and video in source time order, excluding audio before the recording's first video keyframe
 
 ## [0.4.5-alpha.5] - 2026-10-24
 
 ### Changed
 
-- Rework the camera pipeline around bounded audio/video retention and independently owned live-view and recording outputs, keeping WebRTC and NexusTalk as separate source transports
-- Retain H264 NAL data and decoder configuration once across viewers, removing repeated access-unit construction and parsing
-- Normalise compressed audio once before sharing it with live views and recordings, retaining source timing and receiver-specific packet limits
+- Rework the camera pipeline around bounded audio/video retention and independently owned live view and recording outputs, keeping WebRTC and NexusTalk as separate source transports
+- Retain H264 NAL data and decoder configuration once across viewers, removing repeated access unit construction and parsing
+- Normalise compressed audio once before sharing it with live views and recordings, retaining source timing and receiver specific packet limits
 - Move FFmpeg command construction and bounded MP4 fragment reading out of Camera, preserving HomeKit recording and A/V timing requirements
 
 ### Fixed
 
-- Preserve exact NexusTalk sample-clock intervals by accumulating integer source ticks, avoiding periodic one-sample RTP timestamp errors
-- Sample startup video timing before reporting inferred FPS, avoiding misleading low WebRTC frame-rate logs
+- Preserve exact NexusTalk sample clock intervals by accumulating integer source ticks, avoiding periodic one sample RTP timestamp errors
+- Sample startup video timing before reporting inferred FPS, avoiding misleading low WebRTC frame rate logs
 - Display startup OS, CPU, memory and Node.js diagnostics when configuration debug logging is enabled
 - Prevent a blocked viewer from pinning the shared retention window and starving other live views or recordings
 - Give each output its own delivery budget and isolate receiver failures from other active outputs
@@ -648,19 +680,19 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 ### Changed
 
-- Consolidate live-view talkback routing into the RTP output lifecycle and share UDP port allocation across camera sessions and FFmpeg
+- Consolidate live view talkback routing into the RTP output lifecycle and share UDP port allocation across camera sessions and FFmpeg
 
 - Improve release validation and recovery after interrupted publishing
 - Update dependencies to their latest compatible versions
 - Remove unused decoded PCM input support from the camera RTP output
 - Simplify WebRTC audio reordering to one bounded queue, preserving packet ordering and release deadlines
-- Simplify output statistics updates while preserving support-dump measurements and log throttling
+- Simplify output statistics updates while preserving support dump measurements and log throttling
 
 ### Fixed
 
-- Fix Windows validation failures in coverage reporting, device module paths and platform-specific tests
+- Fix Windows validation failures in coverage reporting, device module paths and platform specific tests
 
-- Reset audio-gap diagnostics between camera sessions so idle time is not reported as a playback stall
+- Reset audio gap diagnostics between camera sessions so idle time is not reported as a playback stall
 - Preserve NexusTalk's reported audio/video start offsets instead of limiting them to 250 ms
 - Preserve source presentation times through streaming instead of repairing each track with estimated frame durations
 - Synchronise WebRTC audio/video using paired RTCP sender reports when available, retaining fractional RTP timing
@@ -670,10 +702,10 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 ### Changed
 
-- Limit live-view FFmpeg input analysis to 500 ms of media to reduce probing delay after usable camera media arrives
-- Simplify Streamer to fixed 300 ms A/V playout buffering and bounded HKSV prebuffer delivery, removing adaptive catch-up and separate audio/video burst policies
-- Remove audio timestamp compensation inherited from raw-pipe inputs in live views and HKSV recordings, retaining RTP timing and the required audio format conversion
-- Simplify WebRTC video reassembly around complete timestamp groups, retaining fragment validation, decoder recovery and existing incomplete-frame timeouts
+- Limit live view FFmpeg input analysis to 500 ms of media to reduce probing delay after usable camera media arrives
+- Simplify Streamer to fixed 300 ms A/V playout buffering and bounded HKSV prebuffer delivery, removing adaptive catch up and separate audio/video burst policies
+- Remove audio timestamp compensation inherited from raw pipe inputs in live views and HKSV recordings, retaining RTP timing and the required audio format conversion
+- Simplify WebRTC video reassembly around complete timestamp groups, retaining fragment validation, decoder recovery and existing incomplete frame timeouts
 
 ### Fixed
 
@@ -689,24 +721,24 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 **Historical validation notes:**
 
-- Automated coverage includes RTP timing, slow keyframes, snapshots, concurrent outputs and real FFmpeg live-copy/HKSV output
+- Automated coverage includes RTP timing, slow keyframes, snapshots, concurrent outputs and real FFmpeg live copy/HKSV output
 - Further local testing is needed for long live views, reconnects and HKSV recording A/V sync; recording sync remains under investigation
-- Automatic Eco requests are covered by command-routing tests but have not been verified on a physical thermostat
+- Automatic Eco requests are covered by command routing tests but have not been verified on a physical thermostat
 
 ### Added
 
-- Thermostat Eco state and per-device commands using `off`, `manual` and `auto`, with `unknown` for unavailable state [#350](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/350) [@jakemike1](https://github.com/jakemike1)
+- Thermostat Eco state and per device commands using `off`, `manual` and `auto`, with `unknown` for unavailable state [#350](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/350) [@jakemike1](https://github.com/jakemike1)
 
 ### Changed
 
-- Use fixed live/recording delivery pacing while preserving RTP timestamps, prebuffer catch-up and backpressure handling
-- Reduce camera packet copying, jitter-queue rebuilding and repeated frame bookkeeping; report shared TCP queue usage in support dumps
+- Use fixed live/recording delivery pacing while preserving RTP timestamps, prebuffer catch up and backpressure handling
+- Reduce camera packet copying, jitter queue rebuilding and repeated frame bookkeeping; report shared TCP queue usage in support dumps
 - Reuse FFmpeg capability discovery across cameras using the same unchanged binary, avoiding repeated startup probes
 
 ### Fixed
 
-- Prevent live-view startup failures when the first audio/video frames arrive out of timestamp order or playback starts during a scheduler tick
-- Accept complete, valid WebRTC keyframes after slow delivery while retaining incomplete-frame expiry and decoder safety checks
+- Prevent live view startup failures when the first audio/video frames arrive out of timestamp order or playback starts during a scheduler tick
+- Accept complete, valid WebRTC keyframes after slow delivery while retaining incomplete frame expiry and decoder safety checks
 - Wait for newer Google snapshot updates before falling back to the last available image, and remove repetitive fallback logging
 - Reject invalid or unsupported device settings instead of reporting successful writes for values never sent to the device
 
@@ -714,22 +746,22 @@ Recording audio/video sync still needs verification on physical cameras and in A
 
 **Historical validation notes:**
 
-- Initial local live-view testing is positive for both WebRTC and NexusTalk; automated FFmpeg tests cover source timing and playable fragmented MP4 output
-- Further device testing is needed for HKSV prebuffer contents, longer recordings, concurrent viewing, reconnects and hardware encoders; a fix for VFR-related HKSV TIMEOUT cancellations is not yet established
+- Initial local live view testing is positive for both WebRTC and NexusTalk; automated FFmpeg tests cover source timing and playable fragmented MP4 output
+- Further device testing is needed for HKSV prebuffer contents, longer recordings, concurrent viewing, reconnects and hardware encoders; a fix for VFR related HKSV TIMEOUT cancellations is not yet established
 
 ### Changed
 
 - Replace separate raw video/audio inputs to FFmpeg with timestamped RTP over a local RTSP connection for WebRTC and NexusTalk live streams and HomeKit Secure Video recordings
-- Preserve source audio/video timing through the FFmpeg input, including variable frame-rate changes and playback of buffered footage
+- Preserve source audio/video timing through the FFmpeg input, including variable frame rate changes and playback of buffered footage
 - Pass WebRTC audio to FFmpeg as native Opus instead of decoding it to PCM in the plugin
 - Remove the `@evan/opus` dependency; FFmpeg now handles the required Opus decoding
 - Read NexusTalk AAC settings from the incoming audio headers and carry the audio alongside video through the same RTP connection
-- Remove the raw-pipe output backend; Streamer now manages an independent RTP output for each viewer or recording, sharing source buffering while retaining prebuffer playback, pacing, decoder startup and session cleanup
+- Remove the raw pipe output backend; Streamer now manages an independent RTP output for each viewer or recording, sharing source buffering while retaining prebuffer playback, pacing, decoder startup and session cleanup
 - Normalise incoming media once in StreamTransport before Streamer retains and schedules it, removing duplicate codec, timestamp and sequence fallback handling
 - Track preparing and active stream outputs in one registry, sharing setup promises and retaining exact ownership through cancellation, replacement and shutdown
-- Consolidate pending and running HKSV recording ownership into one registry, preserving cancellation and exact-process generator ownership
-- Define shared encoder tuning in FFmpeg while retaining separate live-stream and recording output settings
-- Simplify Streamer playback policy access and state commits while retaining per-output pacing and local playback state until each processing tick completes
+- Consolidate pending and running HKSV recording ownership into one registry, preserving cancellation and exact process generator ownership
+- Define shared encoder tuning in FFmpeg while retaining separate live stream and recording output settings
+- Simplify Streamer playback policy access and state commits while retaining per output pacing and local playback state until each processing tick completes
 
 Live video still follows the configured copy/transcoding setting. HKSV continues to encode H264 and AAC-LC using HomeKit's recording settings.
 
@@ -741,7 +773,7 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 
 ### Changed
 
-- Move HomeKit return-audio RTP/RTCP socket routing into the camera Talkback module, preserving packet forwarding and FFmpeg process ownership
+- Move HomeKit return audio RTP/RTCP socket routing into the camera Talkback module, preserving packet forwarding and FFmpeg process ownership
 
 - Group camera streaming, transport, codec and FFmpeg modules under `plugins/camera/`, retaining the camera plugin entry point and existing media behaviour
 - Replace `rimraf` and `copyfiles` with native Node.js clean and build scripts
@@ -751,8 +783,8 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 
 ### Fixed
 
-- Fix a regression introduced by a protobuf library update that caused NexusTalk to reconnect when talking stopped, restoring explicit end-of-talk payload and SPEEX codec fields
-- Ignore delayed WebRTC stream-extension failures from retired sessions so they cannot close replacement streams
+- Fix a regression introduced by a protobuf library update that caused NexusTalk to reconnect when talking stopped, restoring explicit end of talk payload and SPEEX codec fields
+- Ignore delayed WebRTC stream extension failures from retired sessions so they cannot close replacement streams
 - Keep retired HKSV generators tied to their original FFmpeg process when session keys are reused
 - Release failed recording input setups automatically and prevent delayed process completion from stopping replacement recordings
 - Avoid repeated forced FFmpeg termination signals and bound binary capability probes with timeouts
@@ -764,7 +796,7 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 ### Changed
 
 - Updated HomeKitDevice to `2026.10.18`, HomeKitHistory to `2026.10.18`, fetchWrapper to `2026.10.17`, `eslint` to `10.13.0`, and `werift` to `0.25.1`
-- Expand device, cloud-to-HomeKit and streaming regression tests; measure every source module and enforce per-module coverage floors during checks and publishing
+- Expand device, cloud to HomeKit and streaming regression tests; measure every source module and enforce per module coverage floors during checks and publishing
 
 ### Fixed
 
@@ -786,16 +818,16 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 - Honour full Nest data refreshes after topology changes instead of overwriting them with incremental subscriptions
 - Reauthorise Google accounts when Observe reports expired credentials, and prevent retired Observe transports from publishing stale data, removing accessories, restarting loops or invalidating refreshed credentials
 
-- Treat the default NexusTalk playback-end reason as a normal stop instead of reconnecting as though playback failed
+- Treat the default NexusTalk playback end reason as a normal stop instead of reconnecting as though playback failed
 
 - Allow WebRTC sources to reopen after a requested close while live or recording outputs remain attached
-- Restore `.js` fallback when a thermostat external-control module is configured without a file extension
+- Restore `.js` fallback when a thermostat external control module is configured without a file extension
 - Respect live and recording output backpressure across scheduler ticks so blocked pipes do not keep accumulating media
 - Reflect thermostat Off changes from the Nest app in HomeKit while retaining heating and cooling capabilities
 - Prevent failed Nest REST and Google commands from committing requested device values; reject SET requests when the connection or Google command transport is unavailable
 - Return asynchronous thermostat setter results to HomeKit so command failures reach its error handling
 - Refresh camera, doorbell and floodlight credentials only from the account owning their selected Nest/Google resource
-- Discover Home/Away, thermostats, Heat Links, Protects, locks and camera-family accessories from cached fields when required data or parent resources arrive separately
+- Discover Home/Away, thermostats, Heat Links, Protects, locks and camera family accessories from cached fields when required data or parent resources arrive separately
 - Initialise thermostat and Heat Link characteristic values within their device ranges without changing shared HAP defaults for other accessories
 
 ## [0.4.4-beta.8] - 2026-10-16
@@ -806,9 +838,9 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 - Removed Nest REST API support for thermostats, temperature sensors and Heat Links; these devices now require the Google API
 - Log Home/Away state changes as Home or Away
 - Weather accessories now use protobuf structure discovery only, preserving existing serial identities and retaining Nest REST forecast polling
-- Home/Away accessories now use protobuf structure data only; REST-only connections no longer provide Home/Away updates
+- Home/Away accessories now use protobuf structure data only; REST only connections no longer provide Home/Away updates
 - Preserve Home/Away occupancy until a recognised protobuf structure mode is available
-- Moved Nest/Google API support-dump formatting and redaction into `supportdump.js`
+- Moved Nest/Google API support dump formatting and redaction into `supportdump.js`
 - Exclude shared submodules from `npm run format`, while retaining their lint and test coverage
 - Flatten project tests into `test/` and update test and coverage discovery
 - Use the `globals` development dependency for ESLint's Node.js ES module globals
@@ -816,9 +848,9 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 ### Fixed
 
 - Refresh temperature sensor active status when its associated thermostat changes sensor selection
-- Initialise weather accessories when protobuf identity, location and forecast data arrive separately, and retain identity on weather-only updates
-- Retain Home/Away identity on protobuf mode-only updates so HomeKit receives occupancy changes
-- Keep known protobuf structure-mode, reason and actor-method enums readable in support dumps while retaining identifier redaction
+- Initialise weather accessories when protobuf identity, location and forecast data arrive separately, and retain identity on weather only updates
+- Retain Home/Away identity on protobuf mode only updates so HomeKit receives occupancy changes
+- Keep known protobuf structure mode, reason and actor method enums readable in support dumps while retaining identifier redaction
 
 ### Security
 
@@ -829,9 +861,9 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 ### Changed
 
 - Updated `protobufjs` to 8.8.1, `werift` to 0.25.0, `@types/node` to 26.6.5, `@typescript-eslint/parser` to 8.71.2, and `prettier` to 3.9.10
-- Moved five-minute weather polling into the backend so network requests run outside the accessory lifecycle queue; weather readings continue to arrive through UPDATE messages
+- Moved five minute weather polling into the backend so network requests run outside the accessory lifecycle queue; weather readings continue to arrive through UPDATE messages
 
-- Added the per-device `ignoreIndoorChime` option (default `false`) to allow HomeKit doorbell notifications when the physical indoor chime is disabled
+- Added the per device `ignoreIndoorChime` option (default `false`) to allow HomeKit doorbell notifications when the physical indoor chime is disabled
 - HomeKit rings continue to respect the indoor chime setting by default; Quiet Time suppresses rings regardless of `ignoreIndoorChime`
 - Removed the optional `chimeSwitch` and its cached HomeKit service; configure the physical chime and Quiet Time in Nest/Google Home and remove `chimeSwitch` from the device configuration
 - Centralised validated FFmpeg encoder settings in one configuration and separated hardware discovery from validation and caching; retained the existing capability getters and feature flags
@@ -839,16 +871,16 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 
 ### Fixed
 
-- Restored camera-event and weather polling after the HomeKitDevice queue update, allowing timer hooks to read and publish device state
+- Restored camera event and weather polling after the HomeKitDevice queue update, allowing timer hooks to read and publish device state
 - Aligned Quiet Time handling in the Nest API with the Google API
 - Require a bounded H264 encoding check before selecting hardware acceleration, reuse validation across cameras, and retain software encoding when hardware validation fails
-- Apply encoder-specific device setup, pixel formats and presets consistently to live streaming and HKSV recording
+- Apply encoder specific device setup, pixel formats and presets consistently to live streaming and HKSV recording
 - Preserve the automatic humidifier/dehumidifier mode when both capabilities are available, including subsequent capability updates
 - Keep external Daikin destinations, logging and command state independent for each thermostat
 - Preserve Daikin accepted settings after failed commands and allow fan or dehumidifier operation to be switched off
 - Apply default options when the configuration options container is null or an invalid type
 - Preserve configuration file permissions during legacy migration and restrict backup access to the owner before writing credentials
-- Prevent rejected Nest updates from overwriting Google-selected accessory state and command routing, while retaining camera source fallback
+- Prevent rejected Nest updates from overwriting Google selected accessory state and command routing, while retaining camera source fallback
 - Default to two simultaneous live viewers per camera; honour integer `maxStreams` counts from one to four consistently with the Homebridge UI, independently of HKSV recording
 - Exclude history tests and lint configuration from the packaged runtime, keep test discovery independent of generated files, and report measured and omitted production modules alongside coverage percentages
 
@@ -858,11 +890,11 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 
 - Updated the `HomeKitDevice` submodule from code version `2026.09.17` to `2026.10.05`,
 - Updated dependencies: `chalk` to `6.0.1`, `@types/node` to `26.6.4`, `@typescript-eslint/parser` to `8.71.0`, and `eslint` to `10.12.0`
-- Updated transitive `brace-expansion` dependencies to resolve reported denial-of-service vulnerabilities in development tools
+- Updated transitive `brace-expansion` dependencies to resolve reported denial of service vulnerabilities in development tools
 - Reused the parsed FFmpeg encoder list for hardware detection, removing one synchronous probe per FFmpeg instance
-- Added explicit FFmpeg session states and `STARTED`, `STATE_CHANGED`, and `COMPLETE` events, bounded diagnostics, and capability queries; shutdown can now be awaited and escalates graceful termination to `SIGKILL` after a two-second grace period by default
+- Added explicit FFmpeg session states and `STARTED`, `STATE_CHANGED`, and `COMPLETE` events, bounded diagnostics, and capability queries; shutdown can now be awaited and escalates graceful termination to `SIGKILL` after a two second grace period by default
 - Kept stopping and replaced FFmpeg processes tracked until closure so camera teardown can await every process
-- Reduced Nest camera activity polling to one request attempt because the next two-second poll already provides a retry
+- Reduced Nest camera activity polling to one request attempt because the next two second poll already provides a retry
 - Normalised Google camera event types to the lowercase, hyphenated names used by the Nest REST API, including vehicle and package events
 
 ### Fixed
@@ -875,13 +907,13 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 - Released retained WebRTC gRPC connections during full camera teardown while preserving reuse across normal stream stops and reconnects
 - Ensured failed gRPC requests release their HTTP/2 stream and timeout without closing the shared connection
 - Prevented overlapping Google camera snapshot requests from replacing or removing each other's update waiters
-- Prevented a pending camera live-stream START from launching FFmpeg after its session was stopped or replaced during source startup
+- Prevented a pending camera live stream START from launching FFmpeg after its session was stopped or replaced during source startup
 - Fixed gRPC responses being rejected when an incoming chunk required more than one buffer doubling, despite remaining within the configured size limit
 - Added an RTCP watchdog for camera and doorbell live streams so sessions are stopped and cleaned up when HomeKit stops sending feedback, even if no STOP request arrives
-- Reused existing `HomeKitDevice` timers, allowing 30 seconds for initial feedback and then twice the requested RTCP interval (with a 10-second minimum) between reports
-- Silenced expected Nest camera activity timeout messages while retaining debug logging for authentication, HTTP, and malformed-response failures
+- Reused existing `HomeKitDevice` timers, allowing 30 seconds for initial feedback and then twice the requested RTCP interval (with a 10 second minimum) between reports
+- Silenced expected Nest camera activity timeout messages while retaining debug logging for authentication, HTTP, and malformed response failures
 - Awaited device updates and removals so asynchronous camera lifecycle work completes before processing continues
-- Corrected Google protobuf timestamps for fan and hot-water timer deadlines and derived their seconds and nanoseconds from one millisecond value
+- Corrected Google protobuf timestamps for fan and hot water timer deadlines and derived their seconds and nanoseconds from one millisecond value
 
 ## [0.4.4-beta.5] - 2026-09-24
 
@@ -906,8 +938,8 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 
 ### Fixed
 
-- Restored camera off/on control through the Home app recording-mode setting when a camera had been switched off in the Nest app, by representing the remotely reversible Nest state with `HomeKitCameraActive` instead of `ManuallyDisabled` [#345](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/345) [@go-faustino](https://github.com/go-faustino)
-- Prevented intermittent Raspberry Pi 4 HKSV recording timeouts by increasing the V4L2 encoder capture-buffer count for hardware-accelerated recordings [#344](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/344) [@pace8](https://github.com/pace8)
+- Restored camera off/on control through the Home app recording mode setting when a camera had been switched off in the Nest app, by representing the remotely reversible Nest state with `HomeKitCameraActive` instead of `ManuallyDisabled` [#345](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/345) [@go-faustino](https://github.com/go-faustino)
+- Prevented intermittent Raspberry Pi 4 HKSV recording timeouts by increasing the V4L2 encoder capture buffer count for hardware accelerated recordings [#344](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/344) [@pace8](https://github.com/pace8)
 
 ## [0.4.4-beta.3] - 2026-09-08
 
@@ -946,21 +978,21 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 - Updated `@typescript-eslint/parser` development dependency version from `8.66.0` to `8.67.0`
 
 - `webrtc.js`
-  - Reduced connection latency by overlapping the camera view-intent request with local WebRTC offer and ICE candidate gathering
+  - Reduced connection latency by overlapping the camera view intent request with local WebRTC offer and ICE candidate gathering
   - Sent the completed local SDP, including gathered ICE candidates, when joining the Google camera stream
   - Requested a keyframe immediately after learning the incoming video SSRC instead of waiting for jitter release or the retry timer
-  - Added FIR and 4 Mbps REMB feedback to the bounded keyframe request path to improve decoder-ready stream startup
+  - Added FIR and 4 Mbps REMB feedback to the bounded keyframe request path to improve decoder ready stream startup
   - Preserved later RTP timestamp groups after an incomplete keyframe so one damaged IDR does not unnecessarily create a prolonged video gap
-  - Simplified fragmented H264 recovery and removed redundant per-packet playback-state validation while retaining recovery diagnostics
+  - Simplified fragmented H264 recovery and removed redundant per packet playback state validation while retaining recovery diagnostics
 
 - `streamer.js`, `streamtransport.js`
-  - Reduced output scheduling work by caching unconsumed media candidates between drain-loop iterations
+  - Reduced output scheduling work by caching unconsumed media candidates between drain loop iterations
   - Normalised output policy defaults once at output creation instead of repeatedly validating them during media draining
   - Allocated and updated detailed output diagnostics only when support dumps are enabled
-  - Added an in-order fast path for timestamp-grouped RTP packets while retaining sorting and gap recovery for reordered packets
+  - Added an in order fast path for timestamp grouped RTP packets while retaining sorting and gap recovery for reordered packets
 
 - Added native Node.js regression tests for H264, media timelines, ring buffers, stream transport jitter ordering, translation, and utility helpers
-- Added test, coverage, and combined validation scripts and a continuous-integration workflow for supported Node.js versions
+- Added test, coverage, and combined validation scripts and a continuous integration workflow for supported Node.js versions
 
 ## [0.4.3-beta.4] - 2026-08-10
 
@@ -969,7 +1001,7 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 - `HomeKitHistory`
   - Added compatibility with the minimal file storage included in HAP-NodeJS 2.2.0 and Homebridge 2.3.0
   - Replaced removed `setItem()` calls with the supported synchronous `setItemSync()` API
-  - Kept existing history filenames and the on-disk data format unchanged, so saved Eve history remains compatible
+  - Kept existing history filenames and the on disk data format unchanged, so saved Eve history remains compatible
 
 - Updated the supported Homebridge v2 range from `^2.2.1` to `^2.3.0`
 - Updated `protobufjs` dependency version from `8.7.1` to `8.7.2`
@@ -981,18 +1013,18 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 
 - `webrtc.js`
   - Replaced the fixed 140KB keyframe limit with a bounded 2MiB–4MiB allowance that adapts to the source resolution and bitrate
-  - Increased the bounded video RTP reorder capacity to support fragmented high-resolution keyframes
-  - Added Werift transport diagnostics for ICE/DTLS state, candidate pair details, round-trip time, consent status, packet loss, jitter, NACKs, PLIs, and transferred bytes
+  - Increased the bounded video RTP reorder capacity to support fragmented high resolution keyframes
+  - Added Werift transport diagnostics for ICE/DTLS state, candidate pair details, round trip time, consent status, packet loss, jitter, NACKs, PLIs, and transferred bytes
   - Preserved the final Werift statistics snapshot before peer connection teardown for reconnect and support diagnostics
 
 - `streamtransport.js`
-  - Improved timestamp-grouped video jitter performance with indexed timestamp and RTP sequence lookups
-  - Replaced repeated per-packet queue scans and packet recounting with incremental bounded jitter bookkeeping
+  - Improved timestamp grouped video jitter performance with indexed timestamp and RTP sequence lookups
+  - Replaced repeated per packet queue scans and packet recounting with incremental bounded jitter bookkeeping
   - Deferred grouped jitter sorting and queue rebuilding until frame release instead of performing it for every RTP fragment
 
 - `streamer.js`, `nexustalk.js`, `webrtc.js`
   - Passed H264 SPS/PPS presence and cached codec configuration from transport assembly into Streamer
-  - Removed unused retained IDR copies and avoided repeated keyframe scans when preparing decoder-safe output
+  - Removed unused retained IDR copies and avoided repeated keyframe scans when preparing decoder safe output
   - Included Werift statistics in camera support dumps
 
 - Updated `chalk` dependency version from `5.6.2` to `6.0.0`
@@ -1014,7 +1046,7 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 
 - `webrtc.js`
   - Updated WebRTC video and audio timestamp mapping to use previous accepted RTP timestamps instead of fixed RTP base timestamps
-  - Improved handling of RTP timestamp wrap and long-running WebRTC sessions to reduce timing drift and frame rejection
+  - Improved handling of RTP timestamp wrap and long running WebRTC sessions to reduce timing drift and frame rejection
   - Minor cleanup to internal WebRTC timing logic and comments
 
 - Updated `protobufjs` dependency version from `8.2.0` to `8.4.0`
@@ -1022,7 +1054,7 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 ### Fixed
 
 - `webrtc.js`
-  - Fixed WebRTC streams becoming unstable or stalling after RTP timestamp changes or long-running sessions
+  - Fixed WebRTC streams becoming unstable or stalling after RTP timestamp changes or long running sessions
   - Fixed stale RTP timing state causing valid WebRTC media frames to be incorrectly dropped after reconnects or RTP timestamp wrap
 
 ## [0.4.3-alpha.6] - 2026-05-19
@@ -1030,35 +1062,35 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 ### Changed
 
 - `streamtransport.js`
-  - Added shared RTP jitter-buffer helpers for sequence-ordered packets and timestamp-grouped access units
+  - Added shared RTP jitter buffer helpers for sequence ordered packets and timestamp grouped access units
   - Added shared media recovery helpers for tracking unstable and recovering packetised media streams
   - Centralised transport media metadata, delivery statistics, bitrate estimation, and duplicate close protection in the base transport layer
   - Centralised H264 SPS metadata learning in `emitMedia()` so WebRTC and NexusTalk no longer duplicate resolution parsing
-  - Centralised H264 Annex-B access-unit assembly and cached SPS/PPS keyframe prepending for shared transport use
+  - Centralised H264 Annex-B access unit assembly and cached SPS/PPS keyframe prepending for shared transport use
 
 - `h264.js`
   - Moved H264 NAL parsing, Annex-B wrapping, and SPS metadata parsing into a shared utility module
   - Improved SPS parsing robustness to better handle truncated or malformed bitstreams
 
 - `rtph264.js`
-  - Added shared RTP H264 packet helpers for payload inspection, timestamp-group completion, and FU-A fragmented NAL reconstruction
+  - Added shared RTP H264 packet helpers for payload inspection, timestamp group completion, and FU-A fragmented NAL reconstruction
   - Centralised FU-A sequence continuity and timestamp validation for WebRTC H264 media handling
-  - Added shared fragmented access-unit recovery helpers to improve handling of incomplete or interrupted RTP video payloads
+  - Added shared fragmented access unit recovery helpers to improve handling of incomplete or interrupted RTP video payloads
 
 - `webrtc.js`
-  - Moved RTP reordering onto shared `StreamTransport` jitter helpers for WebRTC audio and timestamp-grouped H264 video
+  - Moved RTP reordering onto shared `StreamTransport` jitter helpers for WebRTC audio and timestamp grouped H264 video
   - Moved H264 RTP payload inspection and fragmented FU-A reconstruction onto shared `RtpH264` helpers
   - Tightened H264/RTX handling so fragmented FU-A access units now require valid start/end markers and RTP sequence continuity before emission
   - Bounded WebRTC video jitter draining per tick to avoid large keyframes monopolising the event loop
   - Simplified WebRTC stream state by removing retained IDR payload buffers, unused RTP/SPS audit fields, and unused PLI reason tracking
-  - Improved WebRTC audio timestamp handling by keeping source timing aligned to the RTP clock and replacing hard timestamp resync with bounded low-queue catch-up
+  - Improved WebRTC audio timestamp handling by keeping source timing aligned to the RTP clock and replacing hard timestamp resync with bounded low queue catch up
   - Removed synthetic WebRTC audio gap filling so diagnostics now expose real upstream or output pauses instead of masking them with silent PCM
   - Added targeted diagnostics for keyframe emission, shallow audio queues, and slow output writes to assist streaming troubleshooting
 
 - `streamer.js`
   - Fixed shutdown ownership so camera shutdown stops owned streamers only once, avoiding duplicate transport close logs and duplicate live/recording teardown during Homebridge shutdown
   - Explicitly removes stopped streamers from the shared output scheduler during full teardown
-  - Added output policy controls for audio-before-keyframe handling and improved backpressure diagnostics
+  - Added output policy controls for audio before keyframe handling and improved backpressure diagnostics
   - Reduced audio gap debug logging noise while retaining gap counters in support diagnostics
 
 - `nexustalk.js`
@@ -1077,7 +1109,7 @@ Live video still follows the configured copy/transcoding setting. HKSV continues
 - `system.js`
   - Added backoff to the Nest API subscribe loop after upstream failures or timeouts to avoid rapid retry/log loops during Nest service outages
   - Added matching backoff to the Google API observe restart loop so gRPC observe failures do not retry aggressively during upstream outages
-  - Restored the normal low-latency subscribe/observe cadence automatically after the next successful upstream response
+  - Restored the normal low latency subscribe/observe cadence automatically after the next successful upstream response
 
 - `streamtransport.js`, `nexustalk.js`, `webrtc.js`
   - Centralised transport lifecycle debug logging in `StreamTransport` and folded host/session details into the shared state log line
@@ -1095,9 +1127,9 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
 ### Changed
 
 - `webrtc.js`
-  - Further relaxed WebRTC audio hard-resync tolerance for delayed callbacks after long-running stream testing
-  - Added WebRTC audio micro-gap tolerance so small timestamp holes are absorbed by queued real audio instead of immediately inserting blank PCM
-  - Reduced WebRTC audio gap debug noise by suppressing isolated single-frame fills when the queued audio depth remains healthy
+  - Further relaxed WebRTC audio hard resync tolerance for delayed callbacks after long running stream testing
+  - Added WebRTC audio micro gap tolerance so small timestamp holes are absorbed by queued real audio instead of immediately inserting blank PCM
+  - Reduced WebRTC audio gap debug noise by suppressing isolated single frame fills when the queued audio depth remains healthy
   - Deferred automatic WebRTC reconnect startup until teardown has fully cleared to avoid a reconnect attempt getting stuck at `transport-connecting`
 
 ## [0.4.3-alpha.3] - 2026-05-13
@@ -1106,26 +1138,26 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
 
 - `webrtc.js`
   - Increased WebRTC audio playout delay to improve tolerance of transport jitter before PCM is handed to `Streamer`
-  - Relaxed WebRTC audio hard-resync thresholds so delayed callbacks do not create avoidable short silence-fill gaps
-  - Changed audio silence fill so empty queue ticks are not treated as gaps unless RTP-derived timing shows audio is actually due
-  - Added sustained audio-starvation recovery that reconnects only when audio fill persists while video remains active
+  - Relaxed WebRTC audio hard resync thresholds so delayed callbacks do not create avoidable short silence fill gaps
+  - Changed audio silence fill so empty queue ticks are not treated as gaps unless RTP derived timing shows audio is actually due
+  - Added sustained audio starvation recovery that reconnects only when audio fill persists while video remains active
   - Added a small video RTP reorder window before H264 FU-A assembly so delayed fragments and RTX recovery can arrive before incomplete frames are abandoned
-  - Added an extra young FU-A timestamp-switch guard at the drop point to avoid abandoning very recent non-keyframe fragments
+  - Added an extra young FU-A timestamp switch guard at the drop point to avoid abandoning very recent non keyframe fragments
   - Normalised recovered RTX packets into the original RTP sequence path before H264 packet parsing
   - Preserved original RTP receive time through the video reorder buffer so emitted source media timestamps are not biased by packet hold time
-  - Added a keyframe request in-flight guard so repeated PLI requests cannot stack during recovery
+  - Added a keyframe request in flight guard so repeated PLI requests cannot stack during recovery
 
 - `streamer.js`
   - Slightly increased live stream playout delay to smooth small transport jitter without changing recording playout behaviour
   - Added adaptive live playout delay so `Streamer` can absorb temporary source jitter and relax back toward lower latency after stable output
-  - Added transport media-quality counters to support dumps for audio fill, video reorder recovery, keyframe requests, video drops, and reconnect reasons
+  - Added transport media quality counters to support dumps for audio fill, video reorder recovery, keyframe requests, video drops, and reconnect reasons
 
 - `streamtransport.js`
-  - Added shared transport diagnostics counters for media-quality and reconnect-reason tracking
-  - Tightened emitted media-frame metadata normalisation before frames are passed to `Streamer`
+  - Added shared transport diagnostics counters for media quality and reconnect reason tracking
+  - Tightened emitted media frame metadata normalisation before frames are passed to `Streamer`
 
 - `nexustalk.js`
-  - Added transport video-drop accounting when an oversized pending NexusTalk frame is reset
+  - Added transport video drop accounting when an oversized pending NexusTalk frame is reset
 
 - `plugins/camera.js`
   - Tightened the camera/streamer boundary so camera setup now centralises Streamer and transport construction
@@ -1140,8 +1172,8 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
   - Added independent video/audio cursors per output session to improve live stream pacing and prevent audio starvation behind bursty video delivery
   - Improved live camera stream pacing to reduce bursty delivery into ffmpeg
   - Ensured media timestamps strictly advance when an upstream source repeats or regresses timestamps
-  - Added catch-up handling for lagging outputs to recover smoothly without excessive burst playback
-  - Added decoder-safe startup handling with optional keyframe gating for recording outputs
+  - Added catch up handling for lagging outputs to recover smoothly without excessive burst playback
+  - Added decoder safe startup handling with optional keyframe gating for recording outputs
   - Added automatic SPS/PPS bootstrap injection for H264 outputs before first keyframe when required
   - Avoided writing an extra H264 start code for video already normalised to Annex-B before output
   - Adjusted live audio/video drain limits to reduce small audio pauses when video frames arrive in bursts
@@ -1149,46 +1181,46 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
   - Added support dump diagnostics for:
     - source media arrival gaps
     - output write gaps
-    - output catch-up behaviour
+    - output catch up behaviour
     - audio blocked behind capped video output
-  - Added transport abstraction layer support via `StreamTransport` for protocol-specific stream backends
+  - Added transport abstraction layer support via `StreamTransport` for protocol specific stream backends
 
 - `mediatimeline.js`
   - Added shared ordered media timeline implementation for retained camera media
-  - Added media-specific indexes for video, audio, and keyframes to improve lookup performance
-  - Added efficient decoder-safe keyframe discovery for new live and recording sessions
+  - Added media specific indexes for video, audio, and keyframes to improve lookup performance
+  - Added efficient decoder safe keyframe discovery for new live and recording sessions
   - Improved retention trimming using protected output cursors
 
 - `streamtransport.js`
   - Added new shared transport base class for camera streaming backends
   - Standardised transport lifecycle handling (`connecting`, `ready`, `reconnecting`, `closed`)
   - Added shared codec metadata reporting and media statistics collection
-  - Added shared stream-health helpers for bad-event windows, recovery scoring, and delta suppression state
-  - Added unified transport-to-streamer media interface for complete audio/video frame delivery
+  - Added shared stream health helpers for bad event windows, recovery scoring, and delta suppression state
+  - Added unified transport to streamer media interface for complete audio/video frame delivery
 
 - `webrtc.js`
   - Refactored WebRTC streaming to use the new `StreamTransport` architecture
   - Requested a startup keyframe after the incoming video SSRC is known so WebRTC live streams do not wait for the natural keyframe cadence
-  - Allowed slower startup keyframe assembly and delayed decoder-ready output until SPS/PPS parameter sets are available
+  - Allowed slower startup keyframe assembly and delayed decoder ready output until SPS/PPS parameter sets are available
   - Added a small paced audio playout queue with bounded silence fill so short WebRTC RTP callback gaps do not starve ffmpeg audio input
-  - Removed temporary WebRTC hot-path and raw audio timing probes after moving RTP reordering onto the shared transport jitter helper
-  - Moved generic WebRTC stream-health bookkeeping onto shared `StreamTransport` helpers while keeping WebRTC-specific PLI/recovery decisions local
+  - Removed temporary WebRTC hot path and raw audio timing probes after moving RTP reordering onto the shared transport jitter helper
+  - Moved generic WebRTC stream health bookkeeping onto shared `StreamTransport` helpers while keeping WebRTC specific PLI/recovery decisions local
   - Added runtime transport update support for refreshed OAuth2 credentials and Google Home device UUID changes
   - Improved internal stream recovery and transport lifecycle handling
 
 - `nexustalk.js`
   - Refactored NexusTalk streaming to use the new `StreamTransport` architecture
   - Added runtime transport update support for refreshed access tokens, Nest/Google device UUID changes, NexusTalk host updates, and Google authentication mode changes
-  - Improved NexusTalk host-change handling so active sessions reconnect cleanly when the backend redirects or changes host
+  - Improved NexusTalk host change handling so active sessions reconnect cleanly when the backend redirects or changes host
   - Always request AAC audio from NexusTalk to keep the upstream media profile aligned with the ffmpeg input pipeline
   - Improved offline/unreachable camera handling so `ERROR_LEAF_NODE_CANNOT_REACH_CAMERA` no longer causes rapid reconnect loops
-  - Improved separation between transport responsibilities and HomeKit-facing stream output
+  - Improved separation between transport responsibilities and HomeKit facing stream output
 
 - `plugins/camera.js`
   - Refactored camera stream setup to inject protocol transports (`WebRTC` / `NexusTalk`) into the shared `Streamer` pipeline
   - Added dynamic transport updates for API access changes without recreating streamer instances
   - Added support for passing shared API access configuration into transport backends
-  - Reserved prepared live-stream UDP ports until session cleanup to prevent local port reuse between simultaneous viewers and talkback paths
+  - Reserved prepared live stream UDP ports until session cleanup to prevent local port reuse between simultaneous viewers and talkback paths
   - Improved migration handling when switching between Nest and Google Home streaming backends
 
 ## [0.4.2-beta.4] - 2026-05-11
@@ -1201,7 +1233,7 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
 ### Changed
 
 - `plugins/protect.js`
-  - Split smoke and carbon monoxide fault reporting so each service uses its own component self-test result while still faulting when the Protect is offline or expired
+  - Split smoke and carbon monoxide fault reporting so each service uses its own component self test result while still faulting when the Protect is offline or expired
   - Improved Google API Protect heat/temperature mapping using the temperature fault trait instead of PIR motion data
 
 - `config.schema.json` / `config.js`
@@ -1212,7 +1244,7 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
 
 - `plugins/protect.js`
   - Fixed Nest Protect `wired_or_battery` translation so `0` is treated as wired and `1` as battery
-  - Fixed Google API Protect safety summary failure parsing for smoke, CO, and temperature self-test status
+  - Fixed Google API Protect safety summary failure parsing for smoke, CO, and temperature self test status
 
 - `config.schema.json` / `config.js`
   - Fixed Homebridge UI-X config validation warnings caused by optional blank Home/Device placeholder rows
@@ -1221,10 +1253,10 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
 
 ### Changed
 
-- Follow-up beta after `v0.4.2-beta.2` was unpublished.
+- Follow up beta after `v0.4.2-beta.2` was unpublished.
 
 - `plugins/camera.js`
-  - Forwarded updated camera auth/host details to already-created streamer instances
+  - Forwarded updated camera auth/host details to already created streamer instances
 
 - `system.js`
   - Injected camera API auth details before initial camera/doorbell/floodlight accessory setup so streaming backends receive credentials during first construction
@@ -1233,7 +1265,7 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
 
 - `HomeKitDevice`
   - Fixed partial `.UPDATE` payload handling so updates such as refreshed camera API credentials are merged with existing device data before validation
-  - Prevents auth-only updates from being dropped when they do not include required full device metadata fields
+  - Prevents auth only updates from being dropped when they do not include required full device metadata fields
 
 - `plugins/camera.js`
   - Fixes active NexusTalk/WebRTC streams continuing to use stale credentials after token refresh
@@ -1256,8 +1288,8 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
 
 - `system.js`
   - Wired platform startup to the new `Connections` manager after Homebridge has finished loading
-  - Tightened subscribe/observe loop rescheduling so stale in-flight requests cannot restart loops after shutdown
-  - Quietened duplicate Google camera activity-history timeout logging by treating gRPC request timeouts as no recent events
+  - Tightened subscribe/observe loop rescheduling so stale in flight requests cannot restart loops after shutdown
+  - Quietened duplicate Google camera activity history timeout logging by treating gRPC request timeouts as no recent events
 
 ### Removed
 
@@ -1271,7 +1303,7 @@ Release date: May 2026; the exact day was not recorded in the original notes (`2
 
 ## [0.4.2-beta.1] - 2026-05-09
 
-This beta focuses on thermostat and Heat Link control-path fixes. Please test thermostat setpoint changes and any systems with optional fan, humidifier, dehumidifier, or hot water controls.
+This beta focuses on thermostat and Heat Link control path fixes. Please test thermostat setpoint changes and any systems with optional fan, humidifier, dehumidifier, or hot water controls.
 
 **Historical validation notes:**
 
@@ -1296,13 +1328,13 @@ This beta focuses on thermostat and Heat Link control-path fixes. Please test th
   - Aligned device plugins description/name generation with shared device naming handling
 
 - `plugins/thermostat.js`
-  - Improved dynamic fan setup so newly-added fan services use the incoming device state during update processing
-  - Improved dynamic humidifier/dehumidifier setup so newly-added services and threshold characteristics use the incoming device state
+  - Improved dynamic fan setup so newly added fan services use the incoming device state during update processing
+  - Improved dynamic humidifier/dehumidifier setup so newly added services and threshold characteristics use the incoming device state
   - Updated humidity control valid values when humidifier/dehumidifier capabilities change
 
 - `plugins/heatlink.js`
   - Hot water temperature control now appears only when usable temperature data is available
-  - Newly-added hot water services now initialise from the incoming device state during update processing
+  - Newly added hot water services now initialise from the incoming device state during update processing
 
 ### Fixed
 
@@ -1315,7 +1347,7 @@ This beta focuses on thermostat and Heat Link control-path fixes. Please test th
 
 - `plugins/*`
   - Added support for `whereLabel.literal` in Google protobuf data as primary location source
-  - Added case-insensitive de-duplication between description and location to prevent duplicate names (e.g. "Front Door - Front Door")
+  - Added case insensitive deduplication between description and location to prevent duplicate names (e.g. "Front Door - Front Door")
 
 - `grpctransport.js`
   - Introduced structured gRPC result handling with `status`, `message`, `code`, and `error` fields
@@ -1323,11 +1355,11 @@ This beta focuses on thermostat and Heat Link control-path fixes. Please test th
 
 ### Changed
 
-- Standardised device description and location handling across all device types for improved HomeKit naming consistency, resulting in cleaner and more user-friendly accessory names
+- Standardised device description and location handling across all device types for improved HomeKit naming consistency, resulting in cleaner and more user friendly accessory names
 
 - `plugins/*`
   - Improved fallback handling to use `whereAnnotationRid` when literal labels are not present
-  - Refined device-specific location handling:
+  - Refined device specific location handling:
     - Thermostat, Protect, Heat Link, Temperature Sensors: use room (`where`) only
     - Camera/Doorbell: prefer room (`where`) with optional fixture fallback
     - Locks: prefer fixture (door) naming with room as secondary context where applicable
@@ -1385,7 +1417,7 @@ Perhaps 13 is an unlucky number? I broke some things :-( Thanks to [@marving11](
   - Fixed WebRTC connection gating issues causing premature connect aborts
 
 - `plugins/camera.js`
-  - Fixed streaming protocol detection for non-migrated devices
+  - Fixed streaming protocol detection for non migrated devices
 
 ## [0.4.0-beta.13] - 2026-04-21
 
@@ -1413,7 +1445,7 @@ Perhaps 13 is an unlucky number? I broke some things :-( Thanks to [@marving11](
 ### Fixed
 
 - `nexustalk.js`
-  - Fixed re-authorisation handling (use reconnect flow instead of inline reauth)
+  - Fixed reauthorisation handling (use reconnect flow instead of inline reauth)
   - Fixed reconnect race condition with `streamer.js`
 
 - `streamer.js`
@@ -1427,7 +1459,7 @@ Perhaps 13 is an unlucky number? I broke some things :-( Thanks to [@marving11](
 
 ### Fixed
 
-- Fixed re-authorisation issues in `nexustalk.js`
+- Fixed reauthorisation issues in `nexustalk.js`
 
 - Fixed notification for authorisation token changes to camera devices
 
@@ -1467,7 +1499,7 @@ Perhaps 13 is an unlucky number? I broke some things :-( Thanks to [@marving11](
 
 ### Removed
 
-- Removed cross-device raw data mutation between thermostat and temperature sensor modules
+- Removed cross device raw data mutation between thermostat and temperature sensor modules
 
 ## [0.4.0-alpha.22] - 2026-04-13
 
@@ -1477,9 +1509,9 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Added reusable `RingBuffer` implementation for media queueing
 
-- Added shared Google gRPC transport for protobuf-based API communication
+- Added shared Google gRPC transport for protobuf based API communication
   - Centralised HTTP/2 session pooling and lifecycle management
-  - System-level Google API communication now uses HTTP/2 (gRPC)
+  - System level Google API communication now uses HTTP/2 (gRPC)
   - Improved request/response parsing and validation
   - Improved error handling and terminal state tracking
 
@@ -1487,9 +1519,9 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Reworked stream processing in `streamer.js` using a shared `RingBuffer` to eliminate O(n) buffer shifts and reduce latency
 
-- Improved live stream startup, catch-up, and playback responsiveness
+- Improved live stream startup, catch up, and playback responsiveness
 
-- Simplified and stabilised output loop timing for more consistent real-time playback
+- Simplified and stabilised output loop timing for more consistent real time playback
 
 - Improved fallback frame handling for missing or delayed video
 
@@ -1528,7 +1560,7 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 ### Added
 
-- Added `ffmpegTranscode` option (global and per-device, disabled by default) to enable optional video/audio transcoding for live streams
+- Added `ffmpegTranscode` option (global and per device, disabled by default) to enable optional video/audio transcoding for live streams
 
 ### Changed
 
@@ -1546,13 +1578,13 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 ### Removed
 
-- Removed per-camera snapshot caching from `camera.js` to simplify the pipeline and avoid duplicate logic
+- Removed per camera snapshot caching from `camera.js` to simplify the pipeline and avoid duplicate logic
 
 ## [0.4.0-beta.11] - 2026-04-02
 
 ### Changed
 
-- Refactored streaming pipeline to use frame-based video/audio handling across WebRTC and NexusTalk
+- Refactored streaming pipeline to use frame based video/audio handling across WebRTC and NexusTalk
 
 - Updated Streamer to operate as a unified media output layer
 
@@ -1580,13 +1612,13 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 ### Fixed
 
-- Fixed memory leak introduced in `0.4.0-beta.8` affecting long-running camera streams
+- Fixed memory leak introduced in `0.4.0-beta.8` affecting long running camera streams
 
 ## [0.4.0-beta.8] - 2026-03-31
 
 ### Changed
 
-- Refactored NexusTalk and Streamer to use frame-based output instead of packet-based handling
+- Refactored NexusTalk and Streamer to use frame based output instead of packet based handling
 
 - Improved streaming performance and stability, especially under load (multiple active cameras)
 
@@ -1620,7 +1652,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.14...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.15...HEAD
+[1.0.0-beta.15]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.14...v1.0.0-beta.15
 [1.0.0-beta.14]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.13...v1.0.0-beta.14
 [1.0.0-beta.13]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.12...v1.0.0-beta.13
 [1.0.0-beta.12]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.11...v1.0.0-beta.12

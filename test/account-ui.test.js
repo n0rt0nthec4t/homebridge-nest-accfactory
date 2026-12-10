@@ -1295,6 +1295,54 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
   };
 }
 
+test('settings with no accounts open account setup without staging changes and allow cancellation', async () => {
+  let stages = 0;
+  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    accounts: [],
+    stage: async () => {
+      stages += 1;
+    },
+  });
+  assert.equal(flow.get('connection-panel').hidden, false);
+  assert.equal(flow.get('settings-form').hidden, true);
+  assert.equal(flow.get('account-type').value, 'googlehome');
+  assert.equal(flow.get('account-type-tiles').children.length, 3);
+  assert.equal(flow.get('use-account').textContent, 'Add account');
+  assert.deepEqual(flow.config.accounts, []);
+  assert.equal(stages, 0);
+  assert.equal(flow.requests.length, 0, 'opening setup does not authenticate or discover');
+  assert.equal(flow.persisted, undefined);
+
+  await flow.get('cancel-connection').emit();
+  assert.equal(flow.get('connection-panel').hidden, true);
+  assert.equal(flow.get('settings-form').hidden, false);
+  assert.equal(flow.get('open-connection').disabled, false);
+  assert.equal(stages, 0);
+
+  await flow.get('open-connection').emit();
+  assert.equal(flow.get('connection-panel').hidden, false, 'cancelled setup can be reopened normally');
+  flow.get('google-home-refresh').value = 'fabricated-first-account-refresh';
+  await flow.get('connect').emit();
+  await flow.get('use-account').emit();
+  assert.equal(flow.get('connection-panel').hidden, true);
+  assert.equal(flow.get('settings-form').hidden, false);
+  assert.equal(flow.config.accounts.length, 1);
+  assert.equal(flow.config.accounts[0].type, 'googlehome');
+  assert.equal(flow.persisted, undefined, 'adding the account still requires the native Save action');
+  await flow.get('native-save').emit();
+  assert.deepEqual(flow.persisted.accounts, flow.config.accounts);
+});
+
+test('settings with an existing disabled account keep the normal settings view', async () => {
+  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    accounts: [{ name: 'Disabled', type: 'nest', access_token: 'fabricated-disabled-token', exclude: true }],
+  });
+  assert.equal(flow.get('settings-form').hidden, false);
+  assert.notEqual(flow.get('connection-panel').hidden, false);
+  assert.equal(flow.requests.length, 0);
+  assert.equal(flow.config.accounts.length, 1);
+});
+
 test('device picker preserves serial identity and descriptive names and exposes fields for the discovered type', async () => {
   const flow = await deviceSettings(async () => ({
     status: 'partial',
@@ -2360,7 +2408,7 @@ test('grouped Options switches retain defaults, accessible descriptions and stag
       assert.equal(input.role ?? input['role'], 'switch');
     }
   }
-  for (const key of ['logMotionEvents', 'logHomeAwayEvents', 'logThermostatEvents']) {
+  for (const key of ['logMotionEvents', 'logHomeAwayEvents', 'logThermostatEvents', 'logHotWaterEvents']) {
     assert.equal(rows.some((row) => row['data-option'] === key), false, 'event defaults have one location under Devices');
   }
   const debug = rows.find((row) => row['data-option'] === 'debug').querySelector('input');
@@ -2375,10 +2423,34 @@ test('grouped Options switches retain defaults, accessible descriptions and stag
   assert.equal(flow.persisted.options.debug, true);
 });
 
+test('Heat Link event logging card edits are per-device and remain independent of thermostat settings', async () => {
+  const flow = await deviceSettings(async () => ({ status: 'success', devices: [
+    { serialNumber: 'LINK', name: 'Hot water', type: 'Heatlink' },
+    { serialNumber: 'PARENT', name: 'Thermostat', type: 'Thermostat' },
+  ] }), [{ serialNumber: 'LINK' }, { serialNumber: 'PARENT' }]);
+  await flow.get('discover-devices').emit();
+  const cards = flow.get('devices-list').children;
+  const row = cards[0].querySelectorAll('.setting-row').find((field) => field['data-option'] === 'logHotWaterEvents');
+  assert.notEqual(row, undefined);
+  assert.equal(row.querySelector('input').checked, false);
+  assert.equal(Object.hasOwn(flow.config.devices[0], 'logHotWaterEvents'), false);
+  assert.equal(cards[1].querySelectorAll('.setting-row').some((field) => field['data-option'] === 'logHotWaterEvents'), false);
+  for (const enabled of [true, false]) {
+    const input = flow.get('devices-list').children[0].querySelectorAll('.setting-row')
+      .find((field) => field['data-option'] === 'logHotWaterEvents').querySelector('input');
+    input.checked = enabled;
+    await input.emit('change');
+    assert.equal(flow.config.devices[0].logHotWaterEvents, enabled);
+    assert.equal(Object.hasOwn(flow.config.devices[1], 'logHotWaterEvents'), false);
+    assert.equal(flow.config.options.logHotWaterEvents, undefined);
+  }
+});
+
 test('global event logging updates inherited device controls while preserving explicit overrides', async () => {
   const kinds = [
     ['Camera', 'logMotionEvents', true, 'Motion events'],
     ['Thermostat', 'logThermostatEvents', false, 'Thermostat changes'],
+    ['Heatlink', 'logHotWaterEvents', false, 'Hot water changes'],
   ];
   const devices = kinds.flatMap(([type]) => [
     { serialNumber: type + '-DEFAULT', name: type + ' default', type },
@@ -2395,7 +2467,7 @@ test('global event logging updates inherited device controls while preserving ex
   assert.equal(section.querySelector('h4').textContent, 'Event logging');
   assert.equal(section['aria-labelledby'], section.querySelector('h4').id);
   const globalRows = section.querySelectorAll('.setting-row');
-  assert.equal(globalRows.length, 2);
+  assert.equal(globalRows.length, kinds.length);
   for (const [index, [type, key, value, title]] of kinds.entries()) {
     const row = globalRows.find((field) => field['data-option'] === key);
     const toggle = row.querySelector('input');
@@ -3274,6 +3346,7 @@ test('startup automatically populates home and device tiles from verified enable
   );
   const payload = flow.requests[0].payload;
   assert.equal(payload.discover, true);
+  assert.deepEqual(payload.deviceOverrides, [{ serialNumber: 'MANUAL', custom: 'preserved' }]);
   assert.equal(payload.name, 'Home');
   assert.equal(payload.refreshToken, 'fabricated-refresh');
   assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'Lawson');

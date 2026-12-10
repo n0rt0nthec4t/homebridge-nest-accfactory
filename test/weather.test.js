@@ -14,14 +14,14 @@ let source = (await readFile(location, 'utf8')).replace(/from '([^']+)'/g, (matc
 });
 let { default: NestWeather, processRawData } = await importSource(location, source);
 let config = { options: {}, homes: [{ protobuf_home_uuid: 'STRUCTURE_HOME', weather: true, elevation: 50 }] };
-let serial = NESTLABS_MAC_PREFIX + crc24(DEVICE_TYPE.WEATHER.toUpperCase() + ':STRUCTURE.HOME').toUpperCase();
+let serial = NESTLABS_MAC_PREFIX + crc24(DEVICE_TYPE.WEATHER.toUpperCase() + ':FOYER-HOME').toUpperCase();
 let traits = {
-  structure_info: { rtsStructureId: 'structure.home', name: 'Home' },
+  structure_info: { rtsStructureId: 'structure.home', hgId: { value: 'foyer-home' }, name: 'Home' },
   structure_location: { city: { value: 'Sydney' }, state: { value: 'NSW' } },
   weather: { current_temperature: 20, current_humidity: 60, condition: 'Clear', postal_code: '2000', country_code: 'AU' },
 };
 
-test('weather ignores REST structures and preserves legacy identity regardless of source arrival order', () => {
+test('weather ignores REST structures and uses Google Home identity regardless of source arrival order', () => {
   let rest = ['structure.home', { source: 'Nest', value: { name: 'Home', weather: traits.weather } }];
   let google = ['STRUCTURE_HOME', { source: DATA_SOURCE.PROTOBUF, value: traits }];
   assert.deepEqual(processRawData(undefined, Object.fromEntries([rest]), config), {});
@@ -72,7 +72,7 @@ test('weather resolves timezone-only changes from its own home and clears unusab
       source: DATA_SOURCE.PROTOBUF,
       value: {
         ...structuredClone(traits),
-        structure_info: { rtsStructureId: 'structure.other' },
+        structure_info: { rtsStructureId: 'structure.other', hgId: { value: 'other-home' } },
         time_zone: { timezoneName: 'Europe/London' },
       },
     },

@@ -97,7 +97,7 @@ export let fixtures = [
     id: 'STRUCTURE_HOME',
     parents: {},
     value: {
-      structure_info: { rtsStructureId: 'structure.home', name: 'Home' },
+      structure_info: { rtsStructureId: 'structure.home', hgId: { value: 'foyer-home' }, name: 'Home' },
       structure_mode: { structureMode: 'STRUCTURE_MODE_HOME' },
     },
   },

@@ -12,7 +12,7 @@
 // buildDeviceIdentity() selects and validates identity fields from their maps.
 // getDeviceHKCategory() maps supported device types to HomeKit categories.
 //
-// Code version 2026.12.06
+// Code version 2026.12.09
 // Mark Hulskamp
 'use strict';
 
@@ -119,7 +119,7 @@ function buildDeviceIdentity(fieldMap, context, deviceType) {
 // Read an accumulated normalized resource cache, using the registered plugins.
 // Returns [{ serialNumber, name, type, homeName?, model?, softwareVersion? }]. Accounts optionally supplies the existing
 // source priorities; credentials, raw traits and routing IDs never enter the result.
-function discoverDevices(rawData, deviceModules, accounts = undefined, log = undefined) {
+function discoverDevices(rawData, deviceModules, accounts = undefined, log = undefined, config = undefined) {
   if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData) === true || deviceModules instanceof Map !== true) {
     return [];
   }
@@ -150,7 +150,7 @@ function discoverDevices(rawData, deviceModules, accounts = undefined, log = und
       }
       for (let key of Object.keys(view.raw)) {
         try {
-          let identity = module.identifyDevice(view.raw, key, type);
+          let identity = module.identifyDevice(view.raw, key, type, config);
           if (
             typeof identity?.serialNumber !== 'string' ||
             identity.serialNumber.trim() === '' ||

@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.05
+// Code version 2026.12.09
 // Mark Hulskamp
 'use strict';
 
@@ -283,15 +283,22 @@ export default class WebRTC extends StreamTransport {
       return;
     }
 
+    // Foyer can report an action rejection inside a successful gRPC answer.
     if (
       homeFoyerResponse?.status !== 0 ||
+      (homeFoyerResponse?.data?.[0]?.joinStreamStatus ?? 0) !== 0 ||
       homeFoyerResponse?.data?.[0]?.responseType !== 'answer' ||
       homeFoyerResponse?.data?.[0]?.streamId === undefined ||
       homeFoyerResponse?.data?.[0]?.sdp === undefined
     ) {
       peerConnection?.close?.();
       this.#peerConnection = undefined;
-      this?.log?.debug?.('WebRTC offer was not agreed with remote for uuid "%s". Response: %j', this.uuid, homeFoyerResponse);
+      this?.log?.debug?.(
+        'WebRTC offer was not agreed with remote for uuid "%s". gRPC status: %s, join status: %s',
+        this.uuid,
+        homeFoyerResponse?.status,
+        homeFoyerResponse?.data?.[0]?.joinStreamStatus ?? 0,
+      );
 
       this.setState(StreamTransport.STATE.CLOSED, { reason: 'offer-rejected' });
       return;

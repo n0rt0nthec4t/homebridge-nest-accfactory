@@ -1182,6 +1182,204 @@ import hap from './helpers/homebridge-hap.js';
     return cloud;
   }
 
+  for (let source of ['protobuf', 'homegraph']) {
+    test('Heat Link identity overrides agree in discovery and runtime: ' + source, async () => {
+      let { discoverDevices } = await importSource(new URL('../src/devices.js', import.meta.url));
+      let module = await importSource(new URL('../src/plugins/heatlink.js', import.meta.url));
+      let cloud = thermostatPairedHeatlink();
+      let raw = source === 'protobuf' ? rawData() : cloud.raw;
+      let key = source === 'protobuf' ? 'DEVICE_THERMOSTAT' : cloud.parent;
+      let value = raw[key].value;
+      if (source === 'protobuf') {
+        value.device_identity = { serialNumber: 'PARENT123' };
+        delete value.heat_link;
+        delete value.heat_link_settings;
+      } else {
+        value.technicalInformation.serialNumber = 'PARENT123';
+        delete value.heatLinkInformation;
+        value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: 3, boostTimerEnd: {} } };
+      }
+      let config = { options: {}, devices: [
+        { serialNumber: 'PARENT123', heatLinkSerialNumber: 'LINK123', heatLinkSoftwareVersion: '2.1.2-1' },
+        { serialNumber: 'LINK123', hotwaterBoostTime: '60m' },
+      ] };
+      let before = structuredClone(raw);
+      let inventory = discoverDevices(raw, new Map([[DEVICE_TYPE.HEATLINK, module]]), undefined, undefined, config);
+      assert.equal(inventory.length, 1);
+      assert.equal(inventory[0].serialNumber, 'LINK123');
+      assert.equal(inventory[0].softwareVersion, '2.1.2');
+      assert.equal(inventory[0].model, 'Heat Link for Learning Thermostat (3rd gen, EU/UK)');
+      let mapped = heatlink(undefined, raw, config).LINK123;
+      assert.equal(mapped.full, true);
+      assert.equal(mapped.data.serialNumber, inventory[0].serialNumber);
+      assert.equal(mapped.data.softwareVersion, inventory[0].softwareVersion);
+      assert.equal(mapped.data.model, inventory[0].model);
+      assert.equal(mapped.data.hotwaterBoostTime, 3600, 'control options still belong to the child override');
+      assert.equal(mapped.data.associated_thermostat, key);
+      assert.deepEqual(raw, before, 'fallback metadata never modifies source data');
+      if (source === 'protobuf') {
+        value.heat_link = { heatLinkSerialNumber: { value: 'LINK123' }, heatLinkSwVersion: { value: '3.4.5' } };
+      } else {
+        value.heatLinkInformation = { serialNumber: 'LINK123', softwareVersion: '3.4.5' };
+      }
+      let reported = heatlink(undefined, raw, config).LINK123.data;
+      assert.equal(reported.softwareVersion, '3.4.5', 'reported firmware takes precedence');
+      assert.equal(
+        HomeKitDevice.generateUUID('NestAccfactory', { hap }, reported.serialNumber),
+        HomeKitDevice.generateUUID('NestAccfactory', { hap }, mapped.data.serialNumber),
+      );
+      if (source === 'protobuf') {
+        value.heat_link.heatLinkSerialNumber.value = 'REPORTED123';
+      } else {
+        value.heatLinkInformation.serialNumber = 'REPORTED123';
+      }
+      assert.deepEqual(Object.keys(heatlink(undefined, raw, config)), ['REPORTED123'], 'reported serial takes precedence');
+    });
+  }
+
+  for (let source of ['protobuf', 'homegraph']) {
+    for (let family of ['thermostat E', 'unknown']) {
+      test('Heat Link source translation supplies model family fallback: ' + source + '/' + family, () => {
+        let cloud = thermostatPairedHeatlink();
+        let raw = source === 'protobuf' ? rawData() : cloud.raw;
+        if (source === 'protobuf') {
+          raw.DEVICE_THERMOSTAT.value.device_identity = { serialNumber: 'PARENT123' };
+          raw.DEVICE_THERMOSTAT.value.device_info.typeName = family === 'thermostat E'
+            ? 'nest.resource.NestAgateDisplayResource' : 'google.resource.GoogleZirconium1Resource';
+          delete raw.DEVICE_THERMOSTAT.value.heat_link;
+        } else {
+          raw[cloud.parent].value.technicalInformation = {
+            serialNumber: 'PARENT123', model: family === 'thermostat E' ? 'NEST_THERMOSTAT_E_DISPLAY.1' : 'UNKNOWN',
+          };
+          delete raw[cloud.parent].value.heatLinkInformation;
+        }
+        let config = { devices: [{ serialNumber: 'PARENT123', heatLinkSerialNumber: 'LINK123', heatLinkSoftwareVersion: '1.2.3' }] };
+        let mapped = heatlink(undefined, raw, config).LINK123;
+        assert.equal(mapped.data.model, family === 'thermostat E' ? 'Heat Link for Thermostat E (1st gen, EU/UK)' : 'Heat Link');
+      });
+    }
+  }
+
+  for (let reverse of [false, true]) {
+    test('reported Heat Link metadata takes precedence over another source fallback: ' + reverse, () => {
+      let cloud = thermostatPairedHeatlink();
+      let raw = { ...rawData(), ...cloud.raw };
+      delete raw[cloud.parent].value.heatLinkInformation.model;
+      delete raw[cloud.parent].value.heatLinkInformation.softwareVersion;
+      raw.DEVICE_THERMOSTAT.value.heat_link.heatLinkModel.value = 'Agate';
+      let config = { devices: [{ serialNumber: 'THERMOSTAT_SERIAL', heatLinkSoftwareVersion: '9.9.9' }] };
+      if (reverse === true) {
+        raw = Object.fromEntries(Object.entries(raw).reverse());
+      }
+      let mapped = heatlink(undefined, raw, config).HEATLINK_SERIAL.data;
+      assert.equal(mapped.model, 'Heat Link for Thermostat E (1st gen, EU/UK)');
+      assert.equal(mapped.softwareVersion, '1.2.3');
+    });
+  }
+
+  for (let reverse of [false, true]) {
+    test('partial Heat Link sources retain metadata fallbacks regardless of arrival order: ' + reverse, () => {
+      let cloud = homegraphHeatlink();
+      let raw = { ...rawData(), ...cloud.raw };
+      raw.DEVICE_THERMOSTAT.value.device_identity = { serialNumber: 'PARENT123' };
+      delete raw.DEVICE_THERMOSTAT.value.heat_link.heatLinkSwVersion;
+      delete cloud.raw[cloud.device].value.googleHome.hardware.softwareVersion;
+      // Only protobuf can associate this thermostat override with the child.
+      let config = { options: {}, devices: [{ serialNumber: 'PARENT123', heatLinkSoftwareVersion: '3.2.1' }] };
+      if (reverse === true) {
+        raw = Object.fromEntries(Object.entries(raw).reverse());
+      }
+      let mapped = heatlink(undefined, raw, config).HEATLINK_SERIAL;
+      assert.equal(mapped.full, true);
+      assert.equal(mapped.data.softwareVersion, '3.2.1');
+      assert.equal(mapped.data.nest_google_device_uuid, 'DEVICE_THERMOSTAT');
+    });
+  }
+
+  for (let invalid of ['parent serial', 'blank parent', 'duplicate assignment', 'invalid serial', 'invalid firmware']) {
+    test('Heat Link discovery rejects unsafe unprocessed overrides: ' + invalid, async () => {
+      let { identifyDevice } = await importSource(new URL('../src/plugins/heatlink.js', import.meta.url));
+      let cloud = thermostatPairedHeatlink();
+      let value = cloud.raw[cloud.parent].value;
+      value.technicalInformation.serialNumber = 'PARENT123';
+      delete value.heatLinkInformation;
+      let override = { serialNumber: 'PARENT123', heatLinkSerialNumber: 'LINK123', heatLinkSoftwareVersion: '2.1.2' };
+      let config = { devices: [override] };
+      if (invalid === 'blank parent') {
+        value.technicalInformation.serialNumber = '';
+        override.serialNumber = '';
+      }
+      if (invalid === 'parent serial') {
+        override.heatLinkSerialNumber = 'PARENT123';
+      }
+      if (invalid === 'invalid serial') {
+        override.heatLinkSerialNumber = '../invalid';
+      }
+      if (invalid === 'invalid firmware') {
+        override.heatLinkSoftwareVersion = 'invalid';
+      }
+      if (invalid === 'duplicate assignment') {
+        config.devices.push({ serialNumber: 'OTHER123', heatLinkSerialNumber: 'LINK123' });
+      }
+      let identity = identifyDevice(cloud.raw, cloud.parent, DEVICE_TYPE.HEATLINK, config);
+      if (invalid === 'invalid firmware') {
+        assert.equal(identity.serialNumber, 'LINK123');
+        assert.equal(identity.softwareVersion, undefined);
+      } else {
+        assert.equal(identity, undefined);
+      }
+    });
+  }
+
+  for (let [model, expected] of [
+    ['Amber-2.5', 'Heat Link for Learning Thermostat (3rd gen, EU/UK)'],
+    ['Amber-1.0', 'Heat Link for Learning Thermostat (2nd gen, EU/UK)'],
+    ['Agate', 'Heat Link for Thermostat E (1st gen, EU/UK)'],
+    [' Heat Link E ', 'Heat Link for Thermostat E (1st gen, EU/UK)'],
+    ['Heat Link for Learning Thermostat (3rd gen, EU/UK)', 'Heat Link for Learning Thermostat (3rd gen, EU/UK)'],
+    ['Heat Link for Learning Thermostat (2nd gen, EU/UK)', 'Heat Link for Learning Thermostat (2nd gen, EU/UK)'],
+    ['Heat Link for Thermostat E (1st gen, EU/UK)', 'Heat Link for Thermostat E (1st gen, EU/UK)'],
+    ['Heat Link', 'Heat Link'],
+    ['Heat Link New', 'Heat Link (unknown - Heat Link New)'],
+  ]) {
+    test('Heat Link model names agree across sources and discovery: ' + model, async () => {
+      let { discoverDevices } = await importSource(new URL('../src/devices.js', import.meta.url));
+      let module = await importSource(new URL('../src/plugins/heatlink.js', import.meta.url));
+      let cloud = /heat[ _-]?link/i.test(model) === true ? homegraphHeatlink() : thermostatPairedHeatlink();
+      let protobuf = rawData();
+      protobuf.DEVICE_THERMOSTAT.value.heat_link.heatLinkModel.value = model;
+      if (cloud.raw[cloud.device] !== undefined) {
+        cloud.raw[cloud.device].value.googleHome.hardware.model = model;
+      } else {
+        cloud.raw[cloud.parent].value.heatLinkInformation.model = model;
+      }
+      for (let raw of [protobuf, cloud.raw]) {
+        let before = structuredClone(raw);
+        assert.equal(heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data.model, expected);
+        assert.equal(discoverDevices(raw, new Map([[DEVICE_TYPE.HEATLINK, module]]))[0].model, expected);
+        assert.deepEqual(raw, before);
+      }
+    });
+  }
+
+  for (let [global, override, expected] of [
+    [undefined, undefined, false], [true, undefined, true], [true, false, false], [false, true, true], [false, false, false],
+  ]) {
+    test('Heat Link event logging inherits globally with a child override: ' + global + '/' + override, () => {
+      let cloud = thermostatPairedHeatlink();
+      cloud.raw[cloud.parent].value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: 3, boostTimerEnd: {} } };
+      for (let raw of [rawData(), cloud.raw]) {
+        let devices = [{ serialNumber: 'THERMOSTAT_SERIAL', logHotWaterEvents: true }];
+        if (override !== undefined) {
+          devices.push({ serialNumber: 'HEATLINK_SERIAL', logHotWaterEvents: override });
+        }
+        let result = heatlink(undefined, raw, { options: { logHotWaterEvents: global }, devices }).HEATLINK_SERIAL;
+        assert.equal(result.full, true);
+        assert.equal(result.data.logHotWaterEvents, expected);
+      }
+    });
+  }
+
   for (let standalone of [false, true]) {
     test('HomeGraph Heat Link hot-water status maps boost transitions: standalone=' + standalone, () => {
       let cloud = standalone === true ? homegraphHeatlink() : thermostatPairedHeatlink();
@@ -1209,17 +1407,28 @@ import hap from './helpers/homebridge-hap.js';
       assert.deepEqual(cloud.raw, before);
     });
   }
-  for (let [state, boost] of [[1, false], [2, false], [3, false], [4, false], [5, false], [6, true]]) {
-    test('HomeGraph hot-water state determines boost independently of the timer: ' + state, () => {
+  for (let state of [1, 2, 3, 4, 5, 6]) {
+    for (let boost of [false, true]) {
+      test('HomeGraph boost timer takes precedence over a lagging state: ' + state + '/' + boost, () => {
+        let cloud = thermostatPairedHeatlink();
+        cloud.raw[cloud.parent].value.thermostatStatus = {
+          deviceId: 'thermostat', hotWater: { hotWaterState: state, boostTimerEnd: boost === true ? { seconds: '1796631557' } : {} },
+        };
+        let mapped = heatlink(undefined, cloud.raw, { options: {} }).HEATLINK_SERIAL;
+        assert.equal(mapped.full, true);
+        assert.equal(mapped.data.has_hot_water_control, true);
+        assert.equal(mapped.data.hot_water_boost_active, boost);
+        assert.equal(mapped.data.hot_water_active, state === 5 ? true : [2, 3, 4].includes(state) === true ? false : undefined);
+      });
+    }
+  }
+  for (let timer of [undefined, null, { seconds: 'invalid' }, { seconds: -1 }, { seconds: 1.5 }]) {
+    test('invalid HomeGraph boost timestamp stays unavailable: ' + JSON.stringify(timer), () => {
       let cloud = thermostatPairedHeatlink();
-      cloud.raw[cloud.parent].value.thermostatStatus = {
-        deviceId: 'thermostat', hotWater: { hotWaterState: state, boostTimerEnd: state === 6 ? {} : { seconds: '1796631557' } },
-      };
+      cloud.raw[cloud.parent].value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: 6, boostTimerEnd: timer } };
       let mapped = heatlink(undefined, cloud.raw, { options: {} }).HEATLINK_SERIAL;
-      assert.equal(mapped.full, true);
-      assert.equal(mapped.data.has_hot_water_control, true);
-      assert.equal(mapped.data.hot_water_boost_active, boost);
-      assert.equal(mapped.data.hot_water_active, state === 5 ? true : [2, 3, 4].includes(state) === true ? false : undefined);
+      assert.equal(mapped.full, false);
+      assert.equal(mapped.data.hot_water_boost_active, undefined);
     });
   }
   for (let hotWater of [{}, { hotWaterState: 0 }, { hotWaterState: 7 }, { hotWaterState: '6' }]) {
@@ -1309,7 +1518,7 @@ import hap from './helpers/homebridge-hap.js';
       let raw = { ...rawData(), ...cloud.raw };
       raw.DEVICE_THERMOSTAT.value.hot_water_trait.boilerActive = boiler;
       for (let [state, expected] of [[6, boiler], [5, true], [3, false]]) {
-        raw[cloud.parent].value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: state } };
+        raw[cloud.parent].value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: state, boostTimerEnd: {} } };
         let mapped = heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL;
         assert.equal(mapped.data.hot_water_active, expected);
         assert.equal(mapped.data.associated_thermostat, 'DEVICE_THERMOSTAT');
@@ -1343,7 +1552,7 @@ import hap from './helpers/homebridge-hap.js';
     let result = heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL;
     assert.equal(result.full, false);
     assert.equal(result.data.serialNumber, 'HEATLINK_SERIAL');
-    assert.equal(result.data.model, 'Heat Link E');
+    assert.equal(result.data.model, 'Heat Link for Thermostat E (1st gen, EU/UK)');
     assert.equal(result.data.softwareVersion, '1.2.3');
     assert.equal(result.data.nest_google_device_uuid, device);
     assert.equal(result.data.nest_google_home_uuid, home);

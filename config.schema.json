@@ -141,6 +141,10 @@
             "type": "boolean",
             "default": true
           },
+          "logHotWaterEvents": {
+            "type": "boolean",
+            "default": false
+          },
           "logThermostatEvents": {
             "type": "boolean",
             "default": false
@@ -212,6 +216,18 @@
               "type": "string",
               "description": "How long hot-water boost runs when started from Apple Home"
             },
+            "heatLinkSerialNumber": {
+              "type": "string",
+              "title": "Heat Link serial number",
+              "pattern": "^\\s*(?:[a-zA-Z0-9]{1,128})?\\s*$",
+              "description": "Physical Heat Link serial number, entered on its parent thermostat override. Letters and digits only"
+            },
+            "heatLinkSoftwareVersion": {
+              "type": "string",
+              "title": "Heat Link software version",
+              "pattern": "^\\s*(?:[0-9]{1,4}(?:[.-][0-9]{1,4}){0,7})?\\s*$",
+              "description": "Heat Link firmware version, entered on its parent thermostat override; for example, 2.1.2-1"
+            },
             "hotwaterMaxTemp": {
               "type": "string",
               "description": "Highest hot-water temperature selectable in Apple Home, in °C"
@@ -223,6 +239,10 @@
             "humiditySensor": {
               "type": "boolean",
               "description": "Expose the thermostat's humidity reading as a separate Apple Home sensor"
+            },
+            "logHotWaterEvents": {
+              "type": "boolean",
+              "description": "Write hot-water boost, heating activity and target-temperature changes to the Homebridge log"
             },
             "logThermostatEvents": {
               "type": "boolean",
@@ -427,6 +447,11 @@
               "key": "options.logMotionEvents",
               "title": "Motion events",
               "description": "Write detected motion events to the Homebridge log"
+            },
+            {
+              "key": "options.logHotWaterEvents",
+              "title": "Hot water changes",
+              "description": "Write hot-water boost, heating activity and target-temperature changes to the Homebridge log"
             },
             {
               "key": "options.logThermostatEvents",

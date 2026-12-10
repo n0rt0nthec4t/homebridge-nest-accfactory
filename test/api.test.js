@@ -204,11 +204,13 @@ async function cameraHistorySetup(context) {
             progress: 'COMPLETE',
             event: {
               event: {
-                cameraEventWindow: {
-                  cameraEvent: [
-                    { eventId: 'motion', startTime: { seconds: '100' }, eventType: ['EVENT_MOTION'], activityZone: [{ zoneIndex: 1 }] },
-                  ],
-                },
+                cameraEventWindow: [
+                  {
+                    cameraEvent: [
+                      { eventId: 'motion', startTime: { seconds: '100' }, eventType: ['EVENT_MOTION'], activityZone: [{ zoneIndex: 1 }] },
+                    ],
+                  },
+                ],
               },
             },
           },

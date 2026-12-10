@@ -3,15 +3,16 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import hap from './helpers/homebridge-hap.js';
+import { PlatformAccessory } from '../node_modules/homebridge/dist/platformAccessory.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { importSource } from './helpers/import-source.js';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
-import { DEVICE_TYPE, DEVICE_CATEGORY_MAP, DATA_SOURCE } from '../src/consts.js';
+import { DEVICE_TYPE, DEVICE_CATEGORY_MAP, DATA_SOURCE, NESTLABS_MAC_PREFIX } from '../src/consts.js';
 import { fixtures, config, home } from './helpers/discovery-fixtures.js';
-import { getResourceKey } from '../src/utils.js';
+import { getResourceKey, crc24 } from '../src/utils.js';
 import { createMappingContext } from '../src/translator.js';
 
 // platform fixtures and contracts.
@@ -225,7 +226,9 @@ import { createMappingContext } from '../src/translator.js';
                 ? 'Temperature Sensor'
                 : type === DEVICE_TYPE.FLOODLIGHT
                   ? 'Cam with Floodlight (1st gen, wired)'
-                  : model,
+                  : type === DEVICE_TYPE.HEATLINK
+                    ? 'Heat Link for Thermostat E (1st gen, EU/UK)'
+                    : model,
         softwareVersion: '5.0.38',
       };
       assert.deepEqual(module.identifyDevice(raw, key, type), expected);
@@ -483,6 +486,166 @@ import { createMappingContext } from '../src/translator.js';
   for (const name of ['weather', 'homeaway']) {
     const module = await importSource(new URL('../src/plugins/' + name + '.js', import.meta.url));
     const type = module.default.TYPE;
+    test('cached virtual home binds once and survives restart and source switches: ' + name, async (context) => {
+      const originalSerial = NESTLABS_MAC_PREFIX + crc24(type.toUpperCase() + ':OLD-NEST-HOME').toUpperCase();
+      const originalUUID = HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, originalSerial);
+      const accessory = new PlatformAccessory('Existing home', originalUUID);
+      accessory._associatedPlugin = HomeKitDevice.PLUGIN_NAME;
+      accessory._associatedPlatform = HomeKitDevice.PLATFORM_NAME;
+      accessory.context = { otherPluginData: { retained: true } };
+      accessory.getService(hap.Service.AccessoryInformation).updateCharacteristic(hap.Characteristic.SerialNumber, originalSerial);
+      const serviceType = name === 'homeaway' ? hap.Service.OccupancySensor : hap.Service.TemperatureSensor;
+      const service = accessory.addService(serviceType, '', 1);
+      const registrations = [];
+      const updates = [];
+      const api = {
+        version: 2.7,
+        hap,
+        registerPlatformAccessories: (...args) => registrations.push(args),
+        unregisterPlatformAccessories: (...args) => registrations.push(args),
+        updatePlatformAccessories: (...args) => updates.push(args),
+      };
+      const identityContext = { cachedAccessories: [accessory], api };
+      const raw = {
+        STRUCTURE_HOME: {
+          source: DATA_SOURCE.PROTOBUF,
+          value: {
+            structure_info: { rtsStructureId: 'old-nest-home', hgId: { value: 'google-home' }, name: 'Home' },
+            structure_mode: { structureMode: 'STRUCTURE_MODE_HOME' },
+            weather: { current_temperature: 20 },
+          },
+        },
+      };
+      const configuration = {
+        options: { exclude: true, eveHistory: true },
+        devices: [{ serialNumber: originalSerial, exclude: false, eveHistory: false }],
+        homes: [{ protobuf_home_uuid: 'STRUCTURE_HOME', weather: true }],
+      };
+      const mapped = module.processRawData(undefined, raw, configuration, type, undefined, identityContext);
+      assert.deepEqual(Object.keys(mapped), [originalSerial]);
+      assert.equal(mapped[originalSerial].full, true);
+      assert.equal(mapped[originalSerial].data.excluded, false);
+      assert.equal(mapped[originalSerial].data.eveHistory, false);
+      let device = new module.default(identityContext.cachedAccessories, api, mapped[originalSerial].data);
+      context.after(() => device.shutdown());
+      await device.add({ enableHistory: false });
+      assert.equal(device.accessory, accessory);
+      assert.equal(device.uuid, originalUUID);
+      assert.equal(accessory.getServiceById(serviceType, 1), service);
+      assert.deepEqual(accessory.context.NestVirtualHome, { homeGraphId: 'GOOGLE-HOME', serialNumber: originalSerial, type });
+      assert.deepEqual(accessory.context.otherPluginData, { retained: true });
+      assert.equal(updates.length > 0, true);
+      assert.deepEqual(registrations, []);
+      const serialized = JSON.parse(JSON.stringify(PlatformAccessory.serialize(accessory)));
+      await device.shutdown();
+      const restored = PlatformAccessory.deserialize(serialized);
+      restored._associatedPlatform = HomeKitDevice.PLATFORM_NAME;
+      identityContext.cachedAccessories = [restored];
+      const graphId = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'google-home', 'STRUCTURE');
+      const graph = {
+        [graphId]: {
+          source: DATA_SOURCE.HOMEGRAPH,
+          value: {
+            home: {
+              uuid: 'google-home',
+              name: 'Home',
+              weather: { current_temperature: 19 },
+              traits: [
+                {
+                  name: 'home.platform.traits.AreaPresenceStateTrait',
+                  fields: {
+                    presenceState: { stringValue: 'PRESENCE_STATE_VACANT' },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      };
+      configuration.homes.push({ homegraph_home_uuid: graphId, weather: true });
+      // Both source records may be present before ADD has persisted the binding.
+      const mixedContext = { api, cachedAccessories: [{ UUID: originalUUID }] };
+      assert.deepEqual(Object.keys(module.processRawData(undefined, { ...graph, ...raw }, configuration, type, undefined, mixedContext)), [
+        originalSerial,
+      ]);
+      const switched = module.processRawData(undefined, graph, configuration, type, undefined, identityContext);
+      assert.deepEqual(Object.keys(switched), [originalSerial]);
+      assert.equal(switched[originalSerial].full, true);
+      assert.equal(switched[originalSerial].data.excluded, false);
+      device = new module.default(identityContext.cachedAccessories, api, switched[originalSerial].data);
+      await device.add({ enableHistory: false });
+      assert.equal(device.accessory, restored);
+      assert.equal(device.uuid, originalUUID);
+      assert.equal(restored.getServiceById(serviceType, 1).UUID, service.UUID);
+      assert.equal(restored.getServiceById(serviceType, 1).subtype, service.subtype);
+      delete raw.STRUCTURE_HOME.value.structure_info.rtsStructureId;
+      const returned = module.processRawData(undefined, raw, configuration, type, undefined, identityContext);
+      assert.deepEqual(Object.keys(returned), [originalSerial]);
+      await device.update(returned[originalSerial].data);
+      assert.equal(device.uuid, originalUUID);
+      assert.equal(restored.context.NestVirtualHome.homeGraphId, 'GOOGLE-HOME');
+      assert.deepEqual(registrations, []);
+    });
+
+    test('virtual home migration rejects another home or type and prefers an existing canonical cache: ' + name, () => {
+      const originalSerial = NESTLABS_MAC_PREFIX + crc24(type.toUpperCase() + ':OLD-NEST-HOME').toUpperCase();
+      const raw = {
+        STRUCTURE_HOME: {
+          source: DATA_SOURCE.PROTOBUF,
+          value: {
+            structure_info: { rtsStructureId: 'old-nest-home', hgId: { value: 'google-home' }, name: 'Home' },
+          },
+        },
+      };
+      const canonical = module.identifyDevice(raw, 'STRUCTURE_HOME').serialNumber;
+      const cached = { UUID: HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, originalSerial) };
+      const identityContext = { api: { hap }, cachedAccessories: [cached] };
+      for (const binding of [
+        { type, serialNumber: originalSerial, homeGraphId: 'ANOTHER-HOME' },
+        { type: 'another-type', serialNumber: originalSerial, homeGraphId: 'GOOGLE-HOME' },
+        { type, serialNumber: 'wrong-serial', homeGraphId: 'GOOGLE-HOME' },
+      ]) {
+        cached.context = { NestVirtualHome: binding };
+        assert.deepEqual(Object.keys(module.processRawData(undefined, raw, { options: {} }, type, undefined, identityContext)), [
+          canonical,
+        ]);
+      }
+      delete cached.context;
+      identityContext.cachedAccessories.push({ UUID: HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, canonical) });
+      assert.deepEqual(Object.keys(module.processRawData(undefined, raw, { options: {} }, type, undefined, identityContext)), [canonical]);
+      identityContext.cachedAccessories = [cached, { ...cached }];
+      const errors = [];
+      assert.deepEqual(
+        module.processRawData({ error: (...args) => errors.push(args) }, raw, { options: {} }, type, undefined, identityContext),
+        {},
+      );
+      assert.equal(errors.length, 1);
+    });
+
+    test('virtual home identity and HomeKit UUID match across sources: ' + name, () => {
+      const protobuf = {
+        STRUCTURE_HOME: {
+          source: DATA_SOURCE.PROTOBUF,
+          value: { structure_info: { rtsStructureId: 'legacy-home', hgId: { value: ' foyer-home ' }, name: 'Home' } },
+        },
+      };
+      const key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'foyer-home', 'STRUCTURE');
+      const graph = { [key]: { source: DATA_SOURCE.HOMEGRAPH, value: { home: { uuid: 'foyer-home', name: 'Home' } } } };
+      const original = module.identifyDevice(protobuf, 'STRUCTURE_HOME');
+      const switched = module.identifyDevice(graph, key);
+      assert.equal(original.serialNumber, switched.serialNumber);
+      assert.equal(
+        HomeKitDevice.generateUUID('NestAccfactory', { hap }, original.serialNumber),
+        HomeKitDevice.generateUUID('NestAccfactory', { hap }, switched.serialNumber),
+      );
+      protobuf.STRUCTURE_HOME.value.structure_info.rtsStructureId = 'different-legacy-home';
+      assert.equal(module.identifyDevice(protobuf, 'STRUCTURE_HOME').serialNumber, original.serialNumber);
+      for (const invalid of [undefined, null, {}, { value: '' }, { value: '   ' }, { value: 123 }, 'foyer-home']) {
+        protobuf.STRUCTURE_HOME.value.structure_info.hgId = invalid;
+        assert.equal(module.identifyDevice(protobuf, 'STRUCTURE_HOME'), undefined);
+        assert.deepEqual(module.processRawData(undefined, protobuf, { options: {} }), {});
+      }
+    });
     for (const source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
       test('home-derived identity retains runtime serial without operational readings: ' + name + ' / ' + source, () => {
         const key = source === DATA_SOURCE.PROTOBUF ? 'STRUCTURE_HOME' : getResourceKey('account', source, 'home', 'STRUCTURE');
@@ -493,7 +656,7 @@ import { createMappingContext } from '../src/translator.js';
             value:
               source === DATA_SOURCE.PROTOBUF
                 ? {
-                    structure_info: { rtsStructureId: 'structure.home', name: 'Home' },
+                    structure_info: { rtsStructureId: 'structure.home', hgId: { value: 'foyer-home' }, name: 'Home' },
                     structure_location: { city: { value: 'City' }, state: { value: 'State' } },
                     weather: { current_temperature: 20 },
                     structure_mode: { structureMode: 'STRUCTURE_MODE_HOME' },
@@ -570,7 +733,7 @@ import { createMappingContext } from '../src/translator.js';
         assert.equal(module.identifyDevice(raw, key), undefined);
         raw[key].source = source;
         if (source === DATA_SOURCE.PROTOBUF) {
-          delete raw[key].value.structure_info.rtsStructureId;
+          delete raw[key].value.structure_info.hgId;
         } else {
           delete raw[key].value.home.uuid;
         }
@@ -586,7 +749,7 @@ import { createMappingContext } from '../src/translator.js';
       STRUCTURE_HOME: {
         source: DATA_SOURCE.PROTOBUF,
         value: {
-          structure_info: { rtsStructureId: 'structure.home', name: 'Home' },
+          structure_info: { rtsStructureId: 'structure.home', hgId: { value: 'foyer-home' }, name: 'Home' },
         },
       },
     };

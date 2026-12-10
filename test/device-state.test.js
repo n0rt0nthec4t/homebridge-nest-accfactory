@@ -596,6 +596,51 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     ]);
   });
 
+  test('Heat Link event logging is opt-in and distinguishes requests from reported changes', async (context) => {
+    for (let enabled of [undefined, false, true]) {
+      let flow = await setup(context, 'heatlink', { logHotWaterEvents: enabled });
+      let entries = [];
+      flow.device.log = { info: (...args) => entries.push(args) };
+      let boost = flow.device.switchService.getCharacteristic(C.On);
+      await boost.handleSetRequest(true);
+      await flow.device.update({ hot_water_boost_active: true });
+      assert.equal(entries.length, enabled === true ? 1 : 0, 'matching boost echo is silent');
+      await flow.device.update({ hot_water_boost_active: false });
+      await flow.device.update({ hot_water_active: true });
+      await flow.device.update({ hot_water_active: true, current_water_temperature: 51 });
+      await flow.device.thermostatService.getCharacteristic(C.TargetTemperature).handleSetRequest(60);
+      await flow.device.update({ hot_water_temperature: 60 });
+      await flow.device.update({ hot_water_temperature: 60 });
+      assert.deepEqual(entries.map((entry) => entry[0]), enabled === true ? [
+        'HomeKit requested hot-water boost "%s" on "%s"',
+        '%s on "%s" changed to "%s"',
+        '%s on "%s" changed to "%s"',
+        'HomeKit requested a hot-water target of "%s °C" on "%s"',
+        'Hot-water target on "%s" changed to "%s °C"',
+      ] : []);
+      if (enabled === true) {
+        assert.equal(entries[1][1], 'Hot-water boost');
+        assert.equal(entries[2][1], 'Water heating');
+      }
+      assert.deepEqual(flow.warnings, []);
+    }
+  });
+
+  test('Heat Link does not log rejected requests or unknown activity as a state transition', async (context) => {
+    let flow = await setup(context, 'heatlink', { logHotWaterEvents: true, hot_water_active: undefined });
+    let entries = [];
+    flow.device.log = { info: (...args) => entries.push(args) };
+    await flow.device.update({ hot_water_active: true });
+    assert.deepEqual(entries, [], 'first known state is a baseline');
+    flow.device.set = async () => {
+      throw new Error('Fixture rejection');
+    };
+    await assert.rejects(flow.device.switchService.getCharacteristic(C.On).handleSetRequest(true));
+    await assert.rejects(flow.device.thermostatService.getCharacteristic(C.TargetTemperature).handleSetRequest(60));
+    assert.deepEqual(entries, []);
+    assert.equal(flow.device.deviceData.hot_water_boost_active, false);
+  });
+
   test('Home/Away event logging defaults on and can be disabled without changing occupancy or service identity', async (context) => {
     for (const enabled of [undefined, false, true]) {
       const flow = await setup(context, 'homeaway', enabled === undefined ? {} : { logHomeAwayEvents: enabled });
@@ -679,7 +724,7 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
   ]) {
     for (let accepted of [false, true]) {
       test('Heat Link HAP waits for ' + operation + ' cloud outcome, accepted=' + accepted, async (context) => {
-        let flow = await setup(context, 'heatlink', { [key]: initial });
+        let flow = await setup(context, 'heatlink', { [key]: initial, logHotWaterEvents: true });
         let info = context.mock.fn();
         flow.device.log = { info, warn() {}, debug() {} };
         // Exercise the accessory SET lifecycle while delaying the parent thermostat request.

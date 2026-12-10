@@ -125,8 +125,9 @@ import { fileURLToPath } from 'node:url';
     let prefix = 'google.internal.home.foyer.v1.';
     let read = getProtoType(schema, prefix + 'GetThermostatStatusResponse');
     // Fixed synthetic bytes from the independently recovered Foyer status layout.
-    let snapshot = read.decode(Buffer.from('1202080122021001280130013a201a050d0000c4412a020102620178e20102083c82020a0806120208641a020878',
-      'hex')).toJSON();
+    let snapshot = read
+      .decode(Buffer.from('1202080122021001280130013a201a050d0000c4412a020102620178e20102083c82020a0806120208641a020878', 'hex'))
+      .toJSON();
     assert.equal(snapshot.thermostatStatus.deviceId, 'x');
     assert.equal(snapshot.thermostatStatus.coolSetpointC.value, 24.5);
     assert.deepEqual(snapshot.thermostatStatus.availableModes, [1, 2]);
@@ -138,8 +139,12 @@ import { fileURLToPath } from 'node:url';
     let status = getProtoType(schema, prefix + 'ThermostatStatus');
     assert.equal(status.decode(Buffer.from('2063', 'hex')).toJSON().mode, 99);
     assert.deepEqual(status.decode(Buffer.from('0a00', 'hex')).toJSON().ambientTemperatureC, {});
-    assert.deepEqual(getProtoType(schema, prefix + 'GetThermostatStatusRequest').encode({ deviceId: 'x' }).finish(),
-      Buffer.from('0a0178', 'hex'));
+    assert.deepEqual(
+      getProtoType(schema, prefix + 'GetThermostatStatusRequest')
+        .encode({ deviceId: 'x' })
+        .finish(),
+      Buffer.from('0a0178', 'hex'),
+    );
   });
 
   test('reference Foyer bytes preserve multiple homes, camera IDs and device metadata', () => {
@@ -273,8 +278,12 @@ import { fileURLToPath } from 'node:url';
 
   test('Foyer preference writes encode the APK page, device, item and selected-state fields', () => {
     let type = getProtoType(schema, 'google.internal.home.foyer.v1.SetUserPreferencesRequest');
-    let request = { structureId: 'home', pageCode: 198, deviceId: { uuid: 'protect' },
-      updates: [{ itemRef: { id: 2101 }, selected: { state: 2 } }] };
+    let request = {
+      structureId: 'home',
+      pageCode: 198,
+      deviceId: { uuid: 'protect' },
+      updates: [{ itemRef: { id: 2101 }, selected: { state: 2 } }],
+    };
     let expected = '0a04686f6d6512090a0310b5101202080220c6012a090a0770726f74656374';
     assert.equal(Buffer.from(type.encode(request).finish()).toString('hex'), expected);
     assert.deepEqual(type.decode(Buffer.from(expected, 'hex')).toJSON(), request);
@@ -525,6 +534,24 @@ import { fileURLToPath } from 'node:url';
     }
   });
 
+  test('Foyer camera join action status decodes field 8 independently of extension status', () => {
+    let type = getProtoType(schema, 'google.internal.home.foyer.v1.JoinStreamResponse');
+    // Independent wire fixtures pin the field number and retain future rejection reasons.
+    for (let [hex, status] of [
+      ['2801400b', 11],
+      ['40e707', 999],
+      ['4000', 0],
+      ['', 0],
+    ]) {
+      let decoded = type.decode(Buffer.from(hex, 'hex'));
+      assert.equal(decoded.joinStreamStatus, status);
+      if (hex.startsWith('28') === true) {
+        assert.equal(decoded.toJSON().streamExtensionStatus, 'STATUS_STREAM_EXTENDED');
+      }
+    }
+    assert.equal(Buffer.from(type.encode({ joinStreamStatus: 11 }).finish()).toString('hex'), '400b');
+  });
+
   test('Foyer hot-water state names preserve the status wire codes', () => {
     let schema = fileURLToPath(new URL('../src/protobuf/googlehome/foyer.proto', import.meta.url));
     let prefix = 'google.internal.home.foyer.v1.';
@@ -564,8 +591,8 @@ import { fileURLToPath } from 'node:url';
 
   test('Foyer client header retains Android release context', () => {
     let type = getProtoType(schema, 'google.internal.home.foyer.v1.ClientEnvironment');
-    let values = { platform: 1, androidClientInfo: { appReleaseVersion: '4.33.27.5' } };
-    let hex = '0801120b1209342e33332e32372e35';
+    let values = { platform: 1, androidClientInfo: { appReleaseVersion: '4.41.28.1' } };
+    let hex = '0801120b1209342e34312e32382e31';
     assert.equal(Buffer.from(type.encode(values).finish()).toString('hex'), hex);
     assert.deepEqual(type.decode(Buffer.from(hex, 'hex')).toJSON(), values);
   });
@@ -590,6 +617,55 @@ import { fileURLToPath } from 'node:url';
   let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
   let response = getProtoType(schema, 'nest.trait.history.CameraObservationHistoryTrait.CameraObservationHistoryResponse');
 
+  test('camera history preserves separate windows and refreshes detection ends through GET', async (context) => {
+    let { platformHarness } = await import('./helpers/platform-harness.js');
+    let flow = await platformHarness(context);
+    let window = response.lookupType('CameraEventTimeWindow');
+    let decoded = undefined;
+    flow.connection.grpcTransport.command = async () => ({
+      status: 0,
+      data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: decoded } }] }],
+    });
+    for (let end of [102, 130]) {
+      let windows = [
+        {
+          uuid: 'first-window',
+          startTime: { seconds: '98' },
+          endTime: { seconds: String(end + 2) },
+          cameraEvent: [
+            { eventId: 'motion', startTime: { seconds: '100' }, endTime: { seconds: String(end) }, eventType: ['EVENT_MOTION'] },
+          ],
+        },
+        {
+          uuid: 'second-window',
+          startTime: { seconds: '108' },
+          endTime: { seconds: '114' },
+          cameraEvent: [{ eventId: 'person', startTime: { seconds: '110' }, endTime: { seconds: '112' }, eventType: ['EVENT_PERSON'] }],
+        },
+        { uuid: 'empty-window' },
+      ];
+      // Assemble repeated field 1 occurrences independently of the response
+      // schema, so a singular declaration cannot make this fixture pass.
+      let wire = Buffer.concat(
+        windows.map((entry) => {
+          let bytes = window.encode(window.fromObject(entry)).finish();
+          assert.ok(bytes.length < 128);
+          return Buffer.concat([Buffer.from([0x0a, bytes.length]), bytes]);
+        }),
+      );
+      decoded = response.decode(wire).toJSON();
+      assert.deepEqual(decoded.cameraEventWindow, windows);
+      let events = (await flow.device.get({ uuid: 'DEVICE_TEST', camera_events: true })).camera_events;
+      assert.deepEqual(
+        events.map((event) => [event.id, event.start_time, event.end_time]),
+        [
+          ['person', 110000, 112000],
+          ['motion', 100000, end * 1000],
+        ],
+      );
+    }
+  });
+
   test('camera history decodes wrapped thumbnail URL and unidentified timestamp from fixed wire bytes', () => {
     // Response field 1 contains window fields 8 (URLs, with wrapped field 5) and 11 (timestamp).
     let payload = Buffer.from(
@@ -597,10 +673,12 @@ import { fileURLToPath } from 'node:url';
       'hex',
     );
     assert.deepEqual(response.decode(payload).toJSON(), {
-      cameraEventWindow: {
-        timeWindowUrls: { thumbnailUrl: { value: 'https://example.invalid/thumbnail' } },
-        unknown11: { seconds: '1794261779', nanos: 367234903 },
-      },
+      cameraEventWindow: [
+        {
+          timeWindowUrls: { thumbnailUrl: { value: 'https://example.invalid/thumbnail' } },
+          unknown11: { seconds: '1794261779', nanos: 367234903 },
+        },
+      ],
     });
   });
 
@@ -608,7 +686,7 @@ import { fileURLToPath } from 'node:url';
     // Window: URLs.snapshotUrl = "old", unknown field 9 = 4, unknown field 14 = 2.
     let payload = Buffer.from('0a0d42070a036f6c64120048047002', 'hex');
     assert.deepEqual(response.decode(payload).toJSON(), {
-      cameraEventWindow: { timeWindowUrls: { snapshotUrl: 'old', clipUrl: {} } },
+      cameraEventWindow: [{ timeWindowUrls: { snapshotUrl: 'old', clipUrl: {} } }],
     });
     let window = response.lookupType('CameraEventTimeWindow');
     assert.equal(window.fieldsById[9], undefined);
@@ -639,9 +717,11 @@ import { fileURLToPath } from 'node:url';
           response
             .encode(
               response.fromObject({
-                cameraEventWindow: {
-                  cameraEvent: [{ eventId: 'fixture-motion', ...timestamps, eventType: ['EVENT_MOTION', 'EVENT_PERSON'] }],
-                },
+                cameraEventWindow: [
+                  {
+                    cameraEvent: [{ eventId: 'fixture-motion', ...timestamps, eventType: ['EVENT_MOTION', 'EVENT_PERSON'] }],
+                  },
+                ],
               }),
             )
             .finish(),
@@ -692,9 +772,11 @@ import { fileURLToPath } from 'node:url';
           response
             .encode(
               response.fromObject({
-                cameraEventWindow: {
-                  cameraEvent: [{ eventId: 'bad-start', startTime, endTime: { seconds: '1700000002' }, eventType: ['EVENT_MOTION'] }],
-                },
+                cameraEventWindow: [
+                  {
+                    cameraEvent: [{ eventId: 'bad-start', startTime, endTime: { seconds: '1700000002' }, eventType: ['EVENT_MOTION'] }],
+                  },
+                ],
               }),
             )
             .finish(),
@@ -709,3 +791,26 @@ import { fileURLToPath } from 'node:url';
     });
   }
 }
+
+test('thermostat unit request matches independently encoded APK client-context and selection fields', () => {
+  let schema = fileURLToPath(new URL('../src/protobuf/googlehome/foyer.proto', import.meta.url));
+  let type = getProtoType(schema, 'google.internal.home.foyer.v1.SetUserPreferencesRequest');
+  let request = {
+    structureId: 'home',
+    updates: [
+      { itemRef: { id: 276 }, selected: { state: 1 } },
+      { itemRef: { id: 275 }, selected: { state: 2 } },
+    ],
+    clientContext: { platform: 1, android: { appVersion: '4.41.28.1' }, timeZone: 'Australia/Sydney' },
+    pageCode: 18,
+    deviceId: { uuid: 'thermostat' },
+  };
+  // Independent varint/length-delimited fixture, using APK bafc/bahh/bahd field numbers.
+  let bytes = Buffer.from(
+    '0a04686f6d6512090a031094021202080112090a03109302120208021a210801120b1209342e34312e32382e31' +
+      '6a104175737472616c69612f5379646e657920122a0c0a0a746865726d6f73746174',
+    'hex',
+  );
+  assert.deepEqual(type.decode(bytes).toJSON(), request);
+  assert.deepEqual(Buffer.from(type.encode(type.fromObject(request)).finish()), bytes);
+});

@@ -8,7 +8,7 @@
 // Owns receiver credentials, the TLS socket, queued delivery and recovery timers.
 // AccountSession owns OAuth; HomeGraphAPI owns the gRPC transport and device cache.
 //
-// Code version 2026.12.07
+// Code version 2026.12.10
 // Mark Hulskamp
 
 // Define node.js modules
@@ -27,7 +27,7 @@ import { fetchWrapper } from '../fetchWrapper.js';
 import { getProtoRoot } from '../protobuf.js';
 
 // Define constants
-import { __dirname, GOOGLE_HOME_FOYER_PREFIX } from '../consts.js';
+import { __dirname, GOOGLE_HOME_FOYER_PREFIX, GOOGLE_HOME_APP_VERSION, GOOGLE_HOME_APP_VERSION_CODE } from '../consts.js';
 
 // Upstream MCS schema: https://github.com/chromium/chromium/blob/main/google_apis/gcm/protocol/mcs.proto
 const mcs = getProtoRoot(path.join(__dirname, 'protobuf/googlehome/mcs.proto'));
@@ -41,8 +41,8 @@ const SENDER = APP_ID.split(':')[1];
 const CERT = '24BB24C05E47E0AEFA68A58A766179D9B613A600';
 const INSTALL = 'https://firebaseinstallations.googleapis.com/v1/projects/google.com:api-project-' + SENDER + '/installations';
 // One Android client profile across check-in, Firebase, GCM and notification binding.
-// App/SDK versions come from Google Home 4.33.27.5; the Pixel build is verified
-// against Google's tokay OTA metadata. These describe our receiver, not the host.
+// App version/code share the APK manifest constants used by Foyer. The tested
+// Android/SDK profile and Pixel build describe our receiver, not the host.
 const CLIENT = {
   model: 'Pixel 9',
   device: 'tokay',
@@ -51,8 +51,8 @@ const CLIENT = {
   sdk: 36,
   build: 'BP2A.250705.008',
   fingerprint: 'google/tokay/tokay:16/BP2A.250705.008/13578956:user/release-keys',
-  appVersion: '4.33.27.5',
-  appVersionCode: '30585756',
+  appVersion: GOOGLE_HOME_APP_VERSION,
+  appVersionCode: GOOGLE_HOME_APP_VERSION_CODE,
   targetSdk: 36,
   cronet: '155.0.8059.16',
   installations: '19.1.1_1p',

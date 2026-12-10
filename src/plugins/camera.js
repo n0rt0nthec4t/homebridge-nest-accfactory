@@ -47,6 +47,25 @@ import {
   REDACTED,
 } from '../consts.js';
 
+// Shared model names for protobuf resource types and HomeGraph firmware prefixes.
+// Floodlights still require related-light detection before this lookup.
+const CAMERA_MODELS = [
+  [/^(?:google\.resource\.GreenQuartzResource|gq-user)$/, 'Doorbell (2nd gen, battery)'],
+  // The HomeGraph prefix is inferred from the resource name and awaits a device sample.
+  [/^(?:google\.resource\.UsticaResource|ustica-user)$/, 'Cam Indoor (3rd gen, wired)'],
+  [/^(?:google\.resource\.SpencerResource|spencer-user)$/, 'Cam (2nd gen, wired)'],
+  [/^(?:google\.resource\.VenusResource|venus-user)$/, 'Doorbell (2nd gen, wired)'],
+  [/^(?:google\.resource\.RhodesResource|2rs4-user)$/, 'Doorbell (3rd gen, wired)'],
+  [/^(?:nest\.resource\.NestCamOutdoorResource|nestcamoutdoor-user)$/, 'Cam Outdoor (1st gen, wired)'],
+  [/^(?:google\.resource\.LinosaResource|bla4-user)$/, 'Cam Outdoor (2nd gen, wired)'],
+  [/^(?:nest\.resource\.NestCamIndoorResource|quartz-user)$/, 'Cam Indoor (1st gen)'],
+  [/^nest\.resource\.NestCamIQResource$/, 'Cam IQ Indoor (1st gen)'],
+  [/^nest\.resource\.NestCamIQOutdoorResource$/, 'Cam IQ Outdoor (1st gen, wired)'],
+  [/^(?:nest\.resource\.NestHelloResource|rquartz-user)$/, 'Doorbell (1st gen, wired)'],
+  [/^google\.resource\.GoogleNewmanResource$/, 'Max Hub (1st gen, wired)'],
+  [/^nq-user$/, 'Cam (2nd gen, battery)'],
+];
+
 const STREAMING_PROTOCOL = {
   WEBRTC: 'PROTOCOL_WEBRTC',
   NEXUSTALK: 'PROTOCOL_NEXUSTALK',
@@ -62,7 +81,7 @@ const PREBUFFER_LENGTH = 4000;
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.05'; // Code version
+  static VERSION = '2026.12.10'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -158,6 +177,13 @@ export default class NestCamera extends HomeKitDevice {
       // A cloud power switch is remotely reversible. ManuallyDisabled prevents
       // Apple Home from sending the mode writes needed to turn it back on.
       this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ManuallyDisabled);
+
+      // Cached accessories can retain legacy controls with no supported API writes.
+      this.removeCharacteristic(
+        this.controller?.recordingManagement?.operatingModeService,
+        this.hap.Characteristic.CameraOperatingModeIndicator,
+      );
+      this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.NightVision);
     }
 
     // Setup battery service if required and not already present on the accessory
@@ -166,54 +192,6 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     // Setup set characteristics
-    if (this.controller?.recordingManagement?.operatingModeService !== undefined && this.deviceData?.has_statusled === true) {
-      this.addCharacteristic(
-        this.controller.recordingManagement.operatingModeService,
-        this.hap.Characteristic.CameraOperatingModeIndicator,
-        {
-          onSet: async (value) => {
-            // 0 = auto, 1 = low, 2 = high
-            // We'll use auto mode for led on and low for led off
-            // Newer HAP runtimes expose this control as a 0/1 enum; older ones use a boolean.
-            let enabled = value === true || value === 1;
-            if (
-              (enabled === true && this.deviceData.statusled_brightness !== 0) ||
-              (enabled === false && this.deviceData.statusled_brightness !== 1)
-            ) {
-              // Let the shared characteristic boundary report rejected writes.
-              await this.set({
-                uuid: this.deviceData.nest_google_device_uuid,
-                statusled_brightness: enabled === true ? 0 : 1,
-              });
-              this?.log?.info?.('Recording status LED on "%s" was turned %s', this.deviceData.description, enabled === true ? 'on' : 'off');
-            }
-          },
-          onGet: () => {
-            return this.deviceData.statusled_brightness !== 1;
-          },
-        },
-      );
-    }
-
-    if (this.controller?.recordingManagement?.operatingModeService !== undefined && this.deviceData?.has_irled === true) {
-      this.addCharacteristic(this.controller.recordingManagement.operatingModeService, this.hap.Characteristic.NightVision, {
-        onSet: async (value) => {
-          // only change IRLed status value if different than on-device
-          if ((value === false && this.deviceData.irled_enabled === true) || (value === true && this.deviceData.irled_enabled === false)) {
-            await this.set({
-              uuid: this.deviceData.nest_google_device_uuid,
-              irled_enabled: value,
-            });
-
-            this?.log?.info?.('Night vision on "%s" was turned %s', this.deviceData.description, value === true ? 'on' : 'off');
-          }
-        },
-        onGet: () => {
-          return this.deviceData.irled_enabled;
-        },
-      });
-    }
-
     if (this.controller?.recordingManagement?.operatingModeService !== undefined) {
       this.addCharacteristic(this.controller.recordingManagement.operatingModeService, this.hap.Characteristic.HomeKitCameraActive, {
         onSet: async (value) => {
@@ -245,29 +223,27 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     if (this.controller?.recordingManagement?.recordingManagementService !== undefined && this.deviceData.has_microphone === true) {
-      this.addCharacteristic(this.controller.recordingManagement.recordingManagementService, this.hap.Characteristic.RecordingAudioActive, {
-        onSet: async (value) => {
-          if (
-            (this.deviceData.audio_enabled === true && value === this.hap.Characteristic.RecordingAudioActive.DISABLE) ||
-            (this.deviceData.audio_enabled === false && value === this.hap.Characteristic.RecordingAudioActive.ENABLE)
-          ) {
-            await this.set({
-              uuid: this.deviceData.nest_google_device_uuid,
-              audio_enabled: value === this.hap.Characteristic.RecordingAudioActive.ENABLE ? true : false,
-            });
-            this?.log?.info?.(
+      // HAP owns and persists the HKSV audio choice, independently of the cloud microphone.
+      let recordingAudio = this.addCharacteristic(
+        this.controller.recordingManagement.recordingManagementService,
+        this.hap.Characteristic.RecordingAudioActive,
+        {
+          onSet: (value) => {
+            if (value === recordingAudio.value) {
+              return;
+            }
+            // An existing MP4 session cannot change its audio tracks in place.
+            if (value === this.hap.Characteristic.RecordingAudioActive.DISABLE) {
+              this.#cleanupRecordingSession();
+            }
+            this.log?.info?.(
               'Audio recording on "%s" was turned %s',
               this.deviceData.description,
               value === this.hap.Characteristic.RecordingAudioActive.ENABLE ? 'on' : 'off',
             );
-          }
+          },
         },
-        onGet: () => {
-          return this.deviceData.audio_enabled === true
-            ? this.hap.Characteristic.RecordingAudioActive.ENABLE
-            : this.hap.Characteristic.RecordingAudioActive.DISABLE;
-        },
-      });
+      );
     }
 
     if (this.deviceData.migrating === true) {
@@ -444,25 +420,6 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     if (this.controller?.recordingManagement?.operatingModeService !== undefined) {
-      if (deviceData?.has_statusled === true) {
-        // Set camera recording indicator. This cannot be turned off on Nest Cameras/Doorbells
-        // 0 = auto
-        // 1 = low
-        // 2 = high
-        this.controller.recordingManagement.operatingModeService.updateCharacteristic(
-          this.hap.Characteristic.CameraOperatingModeIndicator,
-          deviceData.statusled_brightness !== 1,
-        );
-      }
-
-      if (deviceData?.has_irled === true) {
-        // Set nightvision status in HomeKit
-        this.controller.recordingManagement.operatingModeService.updateCharacteristic(
-          this.hap.Characteristic.NightVision,
-          deviceData.irled_enabled === true,
-        );
-      }
-
       if (deviceData?.has_video_flip === true) {
         // Update image flip status
         this.controller.recordingManagement.operatingModeService.updateCharacteristic(
@@ -470,16 +427,6 @@ export default class NestCamera extends HomeKitDevice {
           deviceData.video_flipped === true ? 180 : 0,
         );
       }
-    }
-
-    if (this.controller?.recordingManagement?.recordingManagementService !== undefined) {
-      // Update recording audio status
-      this.controller.recordingManagement.recordingManagementService.updateCharacteristic(
-        this.hap.Characteristic.RecordingAudioActive,
-        deviceData.audio_enabled === true
-          ? this.hap.Characteristic.RecordingAudioActive.ENABLE
-          : this.hap.Characteristic.RecordingAudioActive.DISABLE,
-      );
     }
 
     if (this.controller?.microphoneService !== undefined) {
@@ -778,6 +725,10 @@ export default class NestCamera extends HomeKitDevice {
       // Keep isLast false for HAP-NodeJS issue #966. The readable owns stdout
       // backpressure and drains complete fragments even after FFmpeg exits.
       for await (let data of recording.output.fragments()) {
+        // A pending read can finish after audio was disabled or this owner retired.
+        if (recording.controller.signal.aborted === true) {
+          break;
+        }
         yield { data, isLast: false };
       }
     } finally {
@@ -1482,21 +1433,7 @@ const CAMERA_FIELD_MAP = {
           return hasLight === true ? 'Cam with Floodlight (1st gen, wired)' : 'Cam (2nd gen, battery)';
         }
 
-        let models = {
-          'google.resource.GreenQuartzResource': 'Doorbell (2nd gen, battery)',
-          'google.resource.UsticaResource': 'Cam Indoor (3rd gen, wired)',
-          'google.resource.SpencerResource': 'Cam (2nd gen, wired)',
-          'google.resource.VenusResource': 'Doorbell (2nd gen, wired)',
-          'google.resource.RhodesResource': 'Doorbell (3rd gen, wired)',
-          'nest.resource.NestCamOutdoorResource': 'Cam Outdoor (1st gen, wired)',
-          'google.resource.LinosaResource': 'Cam Outdoor (2nd gen, wired)',
-          'nest.resource.NestCamIndoorResource': 'Cam Indoor (1st gen)',
-          'nest.resource.NestCamIQResource': 'Cam IQ Indoor (1st gen)',
-          'nest.resource.NestCamIQOutdoorResource': 'Cam IQ Outdoor (1st gen, wired)',
-          'nest.resource.NestHelloResource': 'Doorbell (1st gen, wired)',
-          'google.resource.GoogleNewmanResource': 'Max Hub (1st gen, wired)',
-        };
-        return Object.hasOwn(models, typeName) === true ? models[typeName] : 'Camera (unknown)';
+        return CAMERA_MODELS.find(([pattern]) => pattern.test(typeName) === true)?.[1] ?? 'Camera (unknown)';
       },
     },
     prefer: 'googlehome',
@@ -1508,21 +1445,8 @@ const CAMERA_FIELD_MAP = {
           return 'Cam with Floodlight (1st gen, wired)';
         }
 
-        let models = {
-          'nestcamoutdoor-user': 'Cam Outdoor (1st gen, wired)',
-          'rquartz-user': 'Doorbell (1st gen, wired)',
-          'quartz-user': 'Cam Indoor (1st gen)',
-          'venus-user': 'Doorbell (2nd gen, wired)',
-          'nq-user': 'Cam (2nd gen, battery)',
-          'gq-user': 'Doorbell (2nd gen, battery)',
-          'spencer-user': 'Cam (2nd gen, wired)',
-          'bla4-user': 'Cam Outdoor (2nd gen, wired)',
-          '2rs4-user': 'Doorbell (3rd gen, wired)',
-          // Inferred from the resource name; this prefix awaits a device sample.
-          'ustica-user': 'Cam Indoor (3rd gen, wired)',
-        };
-        let prefix = raw.value.googleHome?.hardware?.softwareVersion?.split(' ')[0];
-        return Object.hasOwn(models, prefix) === true ? models[prefix] : raw.value.googleHome?.hardware?.model;
+        let prefix = raw.value.googleHome?.hardware?.softwareVersion?.split(' ')[0] ?? '';
+        return CAMERA_MODELS.find(([pattern]) => pattern.test(prefix) === true)?.[1] ?? raw.value.googleHome?.hardware?.model;
       },
     },
   },

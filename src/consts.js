@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.12.07
+// Code version 2026.12.10
 // Mark Hulskamp
 'use strict';
 
@@ -201,9 +201,12 @@ export const MAX_ELEVATION = 8848;
 
 // Shared Foyer service routing for camera ID lookup and WebRTC signalling.
 // Foyer preference and trait visibility depends on the client release context.
+// Version name/code are paired from the Google Home APK manifest.
+export const GOOGLE_HOME_APP_VERSION = '4.41.28.1';
+export const GOOGLE_HOME_APP_VERSION_CODE = '30596140';
 export const GOOGLE_HOME_CLIENT_ENVIRONMENT = {
   platform: 1,
-  androidClientInfo: { appReleaseVersion: '4.33.27.5' },
+  androidClientInfo: { appReleaseVersion: GOOGLE_HOME_APP_VERSION },
 };
 export const GOOGLE_HOME_FOYER_PREFIX = 'google.internal.home.foyer.v1.';
 export const GOOGLE_HOME_FOYER_ENDPOINTS = {
@@ -221,6 +224,8 @@ export const GOOGLE_HOME_PREFERENCE_PAGE = {
 
 // Item references inside preference pages; these are not page codes.
 export const GOOGLE_HOME_PREFERENCE_ITEM = {
+  THERMOSTAT_TEMPERATURE_UNIT_C: 275,
+  THERMOSTAT_TEMPERATURE_UNIT_F: 276,
   TECHNICAL_INFORMATION: 238,
   TECHNICAL_INFORMATION_ALTERNATE: 1360,
   FLOODLIGHT_SETTINGS: 1118,

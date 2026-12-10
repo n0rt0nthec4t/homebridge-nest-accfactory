@@ -172,6 +172,9 @@ import { DATA_SOURCE } from '../src/consts.js';
         .seconds,
       120,
     );
+    // Independently assembled wire fixture: request field 3 -> entities field 1.
+    let homeRequest = method.resolvedRequestType.decode(Buffer.from('1a060a04686f6d65', 'hex'));
+    assert.equal(homeRequest.subscriptionEntities.structureId, 'home');
     socket.emit('data', push());
     await settle();
     assert.equal(flow.data[0].value.category[0].traits[0].value.text, 'cool');
@@ -248,10 +251,22 @@ import { DATA_SOURCE } from '../src/consts.js';
     socket.emit('data', push(state, { appData: [{ key: 'gcm_notification_proto', value: 'FABRICATED_PRIVATE_NOTIFICATION' }] }));
     await settle();
     assert.deepEqual(summaries, [
-      { payloadKinds: ['gcm_realtime_message_proto'], unknownPayloadKeys: 0, eventFields: [2] },
-      { payloadKinds: ['gcm_realtime_message_proto'], unknownPayloadKeys: 0, eventFields: [12] },
+      {
+        payloadKinds: ['gcm_realtime_message_proto'],
+        unknownPayloadKeys: 0,
+        eventFields: [2],
+      },
+      {
+        payloadKinds: ['gcm_realtime_message_proto'],
+        unknownPayloadKeys: 0,
+        eventFields: [12],
+      },
       { payloadKinds: ['casp'], unknownPayloadKeys: 1, eventFields: [] },
-      { payloadKinds: ['gcm_notification_proto'], unknownPayloadKeys: 0, eventFields: [] },
+      {
+        payloadKinds: ['gcm_notification_proto'],
+        unknownPayloadKeys: 0,
+        eventFields: [],
+      },
     ]);
     assert.equal(JSON.stringify(summaries).includes('FABRICATED_'), false);
     assert.equal(flow.data.length, 1);
@@ -862,8 +877,8 @@ import { DATA_SOURCE } from '../src/consts.js';
     assert.equal(proto.lookupType('homebridge.nest.push.StoreTargetRequest').decode(target.options.body).deviceInfo.timeZone, 'GMT');
     assert.equal(Object.hasOwn(client, 'countryCode'), false);
     assert.equal(client.field5, 'BP2A.250705.008');
-    assert.equal(client.appVersion, '4.33.27.5');
-    assert.equal(client.appVersionCode, '30585756');
+    assert.equal(client.appVersion, '4.41.28.1');
+    assert.equal(client.appVersionCode, '30596140');
     assert.equal(gcm.get('X-osv'), String(client.field7));
     assert.equal(gcm.get('X-app_ver_name'), client.appVersion);
     assert.equal(gcm.get('X-app_ver'), client.appVersionCode);

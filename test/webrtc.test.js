@@ -803,6 +803,8 @@ test('WebRTC late remote-description completion cannot install timers on a repla
 
 for (let [label, response] of [
   ['status', { status: 14, data: answer.data }],
+  ['privacy switch status', { status: 0, data: [{ ...answer.data[0], joinStreamStatus: 11 }] }],
+  ['unknown join status', { status: 0, data: [{ ...answer.data[0], joinStreamStatus: 999 }] }],
   ['type', { status: 0, data: [{ ...answer.data[0], responseType: 'offer' }] }],
   ['stream ID', { status: 0, data: [{ responseType: 'answer', sdp: 'sdp' }] }],
   ['SDP', { status: 0, data: [{ responseType: 'answer', streamId: 'stream' }] }],
@@ -810,14 +812,44 @@ for (let [label, response] of [
   test('WebRTC rejects an invalid answer ' + label + ' and permits the next open', async (context) => {
     let attempts = 0;
     let flow = setup(context, { offer: () => (attempts++ === 0 ? response : answer) });
+    let logs = [];
+    flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
     await flow.transport.open();
     assert.equal(flow.transport.closed, true);
     assert.equal(flow.peers[0].closed, 1);
+    assert.equal(flow.peers[0].remoteDescription, undefined);
+    assert.equal(logs.some((line) => line.includes('answer-sdp')), false);
+    if (response.data[0]?.joinStreamStatus !== undefined) {
+      assert.equal(logs.some((line) => line.includes('join status: ' + response.data[0].joinStreamStatus)), true);
+    }
     await flow.transport.open();
     assert.equal(flow.peers.length, 2);
     assert.deepEqual(flow.peers[1].remoteDescription, { type: 'answer', sdp: 'answer-sdp' });
   });
 }
+
+test('WebRTC accepts an explicit zero join status', async (context) => {
+  let flow = setup(context, { offer: { status: 0, data: [{ ...answer.data[0], joinStreamStatus: 0 }] } });
+  await flow.transport.open();
+  assert.equal(flow.peers[0].closed, 0);
+  assert.deepEqual(flow.peers[0].remoteDescription, { type: 'answer', sdp: 'answer-sdp' });
+});
+
+test('WebRTC ignores a delayed join rejection after a replacement opens', async (context) => {
+  let pending = Promise.withResolvers();
+  let attempts = 0;
+  let flow = setup(context, { offer: () => (attempts++ === 0 ? pending.promise : answer) });
+  let opening = flow.transport.open();
+  await setImmediate();
+  await flow.transport.close();
+  await flow.transport.open();
+  pending.resolve({ status: 0, data: [{ ...answer.data[0], joinStreamStatus: 11 }] });
+  await opening;
+  assert.equal(flow.peers.length, 2);
+  assert.equal(flow.peers[0].remoteDescription, undefined);
+  assert.equal(flow.peers[1].closed, 0);
+  assert.deepEqual(flow.peers[1].remoteDescription, { type: 'answer', sdp: 'answer-sdp' });
+});
 test('WebRTC close while view intent is pending never joins the ended session', async (context) => {
   let intent = Promise.withResolvers();
   let flow = setup(context, { SendCameraViewIntent: () => intent.promise });

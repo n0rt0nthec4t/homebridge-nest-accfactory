@@ -20,6 +20,16 @@ import { buildDeviceIdentity } from '../devices.js';
 // Define constants
 import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM_CHARACTERISTIC_UUID } from '../consts.js';
 
+// Shared model names for the resource types and technical model families returned by either API.
+// First-generation HomeGraph prefixes are inferred from protobuf resource names;
+// second-generation prefixes are confirmed by HomeGraph captures.
+const PROTECT_MODELS = [
+  [/^(?:nest\.resource\.NestProtect1LinePoweredResource$|NEST_PROTECT_1_LINE\.)/, 'Protect (1st gen, wired)'],
+  [/^(?:nest\.resource\.NestProtect1BatteryPoweredResource$|NEST_PROTECT_1_BATTERY\.)/, 'Protect (1st gen, battery)'],
+  [/^(?:nest\.resource\.NestProtect2LinePoweredResource$|NEST_PROTECT_2_LINE\.)/, 'Protect (2nd gen, wired)'],
+  [/^(?:nest\.resource\.NestProtect2BatteryPoweredResource$|NEST_PROTECT_2_BATTERY\.)/, 'Protect (2nd gen, battery)'],
+];
+
 function hasSafetySummaryFailure(raw, failureType) {
   if (typeof failureType !== 'string' || failureType.trim() === '') {
     return false;
@@ -34,7 +44,7 @@ function hasSafetySummaryFailure(raw, failureType) {
 
 export default class NestProtect extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.PROTECT;
-  static VERSION = '2026.12.07'; // Code version
+  static VERSION = '2026.12.10'; // Code version
 
   batteryService = undefined;
   smokeService = undefined;
@@ -344,17 +354,8 @@ const PROTECT_FIELD_MAP = {
     google: {
       fields: ['device_info'],
       translate: ({ raw }) => {
-        let typeName = raw?.value?.device_info?.typeName ?? '';
-
-        return typeName === 'nest.resource.NestProtect1LinePoweredResource'
-          ? 'Protect (1st gen, wired)'
-          : typeName === 'nest.resource.NestProtect1BatteryPoweredResource'
-            ? 'Protect (1st gen, battery)'
-            : typeName === 'nest.resource.NestProtect2LinePoweredResource'
-              ? 'Protect (2nd gen, wired)'
-              : typeName === 'nest.resource.NestProtect2BatteryPoweredResource'
-                ? 'Protect (2nd gen, battery)'
-                : 'Protect (unknown)';
+        let model = raw?.value?.device_info?.typeName ?? '';
+        return PROTECT_MODELS.find(([pattern]) => pattern.test(model) === true)?.[1] ?? 'Protect (unknown)';
       },
     },
     prefer: 'googlehome',
@@ -363,17 +364,7 @@ const PROTECT_FIELD_MAP = {
       translate: ({ raw }) => {
         // The technical model identifies the variant; a generic display model does not.
         let model = raw.value.technicalInformation?.model ?? '';
-        // First-generation prefixes are inferred from protobuf resource names;
-        // second-generation prefixes are confirmed by HomeGraph captures.
-        return model.startsWith('NEST_PROTECT_1_LINE.') === true
-          ? 'Protect (1st gen, wired)'
-          : model.startsWith('NEST_PROTECT_1_BATTERY.') === true
-            ? 'Protect (1st gen, battery)'
-            : model.startsWith('NEST_PROTECT_2_LINE.') === true
-              ? 'Protect (2nd gen, wired)'
-              : model.startsWith('NEST_PROTECT_2_BATTERY.') === true
-                ? 'Protect (2nd gen, battery)'
-                : raw.value.googleHome?.hardware?.model;
+        return PROTECT_MODELS.find(([pattern]) => pattern.test(model) === true)?.[1] ?? raw.value.googleHome?.hardware?.model;
       },
     },
   },

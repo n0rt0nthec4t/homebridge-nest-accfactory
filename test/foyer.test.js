@@ -236,7 +236,7 @@ for (let fieldTest of [false, true]) {
       assert.equal(headers['user-agent'], GOOGLE_HOME_USER_AGENT);
       assert.match(headers['user-agent'], /Version\/27\.2 Safari\/605\.1\.15$/);
       assert.equal(headers.authorization, 'Bearer fabricated-oauth');
-      assert.equal(Buffer.from(headers['foyer-gha-environment'], 'base64').toString('hex'), '0801120b1209342e33332e32372e35');
+      assert.equal(Buffer.from(headers['foyer-gha-environment'], 'base64').toString('hex'), '0801120b1209342e34312e32382e31');
     }
   });
 }

@@ -23,7 +23,12 @@ import { DATA_SOURCE, DEVICE_TYPE, MAX_ELEVATION, MIN_ELEVATION, NESTLABS_MAC_PR
 
 export default class NestWeather extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.WEATHER;
-  static VERSION = '2026.12.06'; // Code version
+  static VERSION = '2026.12.10'; // Code version
+  static PERSISTENCE_NAMESPACE = 'NestVirtualHome';
+
+  constructor(accessory, api, deviceData) {
+    super(accessory, api, deviceData, ['homeGraphId', 'serialNumber', 'type']);
+  }
 
   batteryService = undefined;
   airPressureService = undefined;
@@ -221,23 +226,26 @@ const WEATHER_FIELD_MAP = {
   serialNumber: {
     required: true,
     google: {
-      // Use the legacy REST structure ID supplied by protobuf to preserve the existing synthetic serial number.
-      // Include it on every delta so weather-only changes can reach the tracked accessory.
+      // Always resolve identity, including deltas that only change operating state.
       fields: [],
       translate: ({ raw }) =>
-        typeof raw?.value?.structure_info?.rtsStructureId === 'string' && raw.value.structure_info.rtsStructureId.trim() !== ''
+        typeof raw?.value?.structure_info?.hgId?.value === 'string' && raw.value.structure_info.hgId.value.trim() !== ''
           ? NESTLABS_MAC_PREFIX +
-            crc24(DEVICE_TYPE.WEATHER.toUpperCase() + ':' + raw.value.structure_info.rtsStructureId.trim().toUpperCase()).toUpperCase()
+            crc24(DEVICE_TYPE.WEATHER.toUpperCase() + ':' + raw.value.structure_info.hgId.value.trim().toUpperCase()).toUpperCase()
           : undefined,
     },
     googlehome: {
       fields: ['home'],
-      // Use the native home UUID without guessing an equivalent legacy structure ID.
       translate: ({ raw }) =>
         typeof raw.value.home?.uuid === 'string' && raw.value.home.uuid.trim() !== ''
           ? NESTLABS_MAC_PREFIX + crc24(DEVICE_TYPE.WEATHER.toUpperCase() + ':' + raw.value.home.uuid.trim().toUpperCase()).toUpperCase()
           : undefined,
     },
+  },
+
+  homeGraphId: {
+    google: { fields: [], translate: ({ raw }) => raw.value?.structure_info?.hgId?.value?.trim?.().toUpperCase() },
+    googlehome: { fields: ['home'], translate: ({ raw }) => raw.value?.home?.uuid?.trim?.().toUpperCase() },
   },
 
   nest_google_device_uuid: {
@@ -406,7 +414,7 @@ const WEATHER_FIELD_MAP = {
 
 // Function to process our RAW source data for this device type
 // eslint-disable-next-line no-unused-vars
-export function processRawData(log, rawData, config, deviceType = undefined, changedData = undefined) {
+export function processRawData(log, rawData, config, deviceType = undefined, changedData = undefined, identityContext = undefined) {
   if (
     rawData === null ||
     typeof rawData !== 'object' ||
@@ -449,6 +457,40 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       );
 
       let serialNumber = identity.serialNumber;
+      if (Array.isArray(identityContext?.cachedAccessories) === true) {
+        // Bind an RTS-era cache once; afterwards the saved Google Home ID works
+        // with either API. HomeKitDevice persists these fields without changing UUIDs.
+        let canonicalUUID = HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, identityContext.api, serialNumber);
+        let legacyId = Object.values(rawData).find(
+          (raw) =>
+            raw?.source === DATA_SOURCE.PROTOBUF &&
+            raw.value?.structure_info?.hgId?.value?.trim?.().toUpperCase() === mappedResult.data.homeGraphId,
+        )?.value?.structure_info?.rtsStructureId;
+        let legacySerial =
+          typeof legacyId === 'string' && legacyId.trim() !== ''
+            ? NESTLABS_MAC_PREFIX + crc24(DEVICE_TYPE.WEATHER.toUpperCase() + ':' + legacyId.trim().toUpperCase()).toUpperCase()
+            : undefined;
+        if (identityContext.cachedAccessories.some((accessory) => accessory?.UUID === canonicalUUID) === false) {
+          let matches = identityContext.cachedAccessories.filter((accessory) => {
+            let saved = accessory?.context?.NestVirtualHome;
+            return saved !== undefined
+              ? saved?.type === DEVICE_TYPE.WEATHER &&
+                  saved.homeGraphId === mappedResult.data.homeGraphId &&
+                  typeof saved.serialNumber === 'string' &&
+                  saved.serialNumber.trim() !== '' &&
+                  accessory.UUID === HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, identityContext.api, saved.serialNumber)
+              : legacySerial !== undefined &&
+                  accessory?.UUID === HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, identityContext.api, legacySerial);
+          });
+          if (matches.length > 1) {
+            throw new Error('Conflicting cached virtual home identities');
+          }
+          if (matches.length === 1) {
+            serialNumber = matches[0].context?.NestVirtualHome?.serialNumber ?? legacySerial;
+            mappedResult.data.serialNumber = serialNumber;
+          }
+        }
+      }
       let existingDevice = devices[serialNumber];
 
       // If we have all required fields, build a full weather device

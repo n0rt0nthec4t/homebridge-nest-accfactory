@@ -10,7 +10,7 @@
 // device ownership checks prevent retired work from updating a replacement.
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Code version 2026.12.07
+// Code version 2026.12.10
 // Mark Hulskamp
 
 // Define node.js modules
@@ -34,6 +34,7 @@ import {
   DEVICE_TYPE,
   GOOGLE_HOME_FOYER_PREFIX,
   GOOGLE_HOME_CLIENT_ENVIRONMENT,
+  GOOGLE_HOME_APP_VERSION,
   GOOGLE_HOME_FOYER_ENDPOINTS,
   GOOGLE_HOME_PREFERENCE_PAGE,
   GOOGLE_HOME_PREFERENCE_ITEM,
@@ -1005,6 +1006,12 @@ export default class HomeGraphAPI {
       ...(Object.hasOwn(values, 'hvac_mode') === true ? { hvac_mode: values.hvac_mode } : {}),
       ...values,
     };
+    // Setpoints use the observed unit. Change display units last so a combined
+    // request needs no speculative cache update or separate conversion state.
+    if (Object.hasOwn(settings, 'temperature_scale') === true) {
+      delete settings.temperature_scale;
+      settings.temperature_scale = values.temperature_scale;
+    }
     for (let [key, value] of Object.entries(settings)) {
       try {
         if (
@@ -1100,6 +1107,36 @@ export default class HomeGraphAPI {
     // Cases select protocol requests; set() executes them and reports partial failures.
     // Protect preferences and camera/lock controls each retain their own routing rules.
     switch (key) {
+      case 'temperature_scale': {
+        if (
+          resource?.metadata?.type !== DEVICE_TYPE.THERMOSTAT ||
+          typeof resource.structureId !== 'string' ||
+          typeof value !== 'string' ||
+          ['C', 'F'].includes(value.toUpperCase()) !== true
+        ) {
+          break;
+        }
+        service = 'UsersService';
+        method = 'SetUserPreferences';
+        // Verified C/F/C device preferences. Body client context is required in
+        // addition to Foyer headers; select one radio option and clear its sibling.
+        let units = [GOOGLE_HOME_PREFERENCE_ITEM.THERMOSTAT_TEMPERATURE_UNIT_C, GOOGLE_HOME_PREFERENCE_ITEM.THERMOSTAT_TEMPERATURE_UNIT_F];
+        if (value.toUpperCase() === 'F') {
+          units.reverse();
+        }
+        request = {
+          clientContext: {
+            platform: 1,
+            android: { appVersion: GOOGLE_HOME_APP_VERSION },
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          },
+          structureId: resource.structureId,
+          pageCode: GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_SETTINGS,
+          deviceId: { uuid: resourceId },
+          updates: units.map((id, index) => ({ itemRef: { id }, selected: { state: index + 1 } })),
+        };
+        break;
+      }
       case 'ntp_green_led_enable': {
         if (resource?.metadata.type !== DEVICE_TYPE.PROTECT || typeof resource.structureId !== 'string' || typeof value !== 'boolean') {
           break;

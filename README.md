@@ -31,8 +31,8 @@ Connect your supported Nest and Google Home devices to Apple Home through Homebr
 
 ### Requirements
 
-- **Homebridge 2.4 or later** — Homebridge 2.5 or later is recommended.
-- **Node.js 22, 24 or 26** — Node.js 22 requires version 22.13.0 or later. Support for Node.js 22 ends on 30 April 2027. Ensure your Homebridge version supports your chosen Node.js version.
+- **Homebridge 2.4 or later:** Homebridge 2.5 or later is recommended.
+- **Node.js 22, 24 or 26:** Node.js 22 requires version 22.13.0 or later. Support for Node.js 22 ends on 30 April 2027. Ensure your Homebridge version supports your chosen Node.js version.
 - A Nest or Google account with access to the supported devices.
 - **FFmpeg 8.0 or later** for cameras and doorbells. See [FFmpeg setup](#ffmpeg) for a compatible build.
 
@@ -84,19 +84,19 @@ Advanced settings can also be configured directly in `config.json`. See the [con
 
 ### Google Home
 
-Google Home authentication uses a Google Single Sign-On (SSO) Refresh Token to authenticate access to Google Home.
+Google Home authentication uses a Google Single Sign On (SSO) Refresh Token to authenticate access to Google Home.
 
 Unlike the Google (Nest) authentication method, this method does not require capturing cookies or network requests from a web browser.
 
 #### Obtaining your credentials
 
-Use the macOS command-line sign-in helper to obtain your Google Home credentials.
+Use the macOS command line sign in helper to obtain your Google Home credentials.
 
-1. Follow the [macOS sign-in helper instructions](tools/macos-sign-in/README.md) to download and run the helper.
+1. Follow the [macOS sign in helper instructions](tools/macos-sign-in/README.md) to download and run the helper.
 2. Sign in using the Google account associated with your Google Home devices.
 3. Copy the printed **Refresh Token** and associated **Device ID** for the account setup below.
 
-The sign-in helper runs independently of Homebridge. You do not need to run Homebridge on a Mac to use this authentication method. Homebridge can continue to run on a Raspberry Pi, Linux server or any other supported platform.
+The sign in helper runs independently of Homebridge. You do not need to run Homebridge on a Mac to use this authentication method. Homebridge can continue to run on a Raspberry Pi, Linux server or any other supported platform.
 
 Download the **universal DMG** from [GitHub Releases](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/releases/tag/mac-sign-in-v0.1.0). Open the disk image, then run the following in Terminal:
 
@@ -117,13 +117,13 @@ Keep the disk image mounted until the command finishes. One download includes na
 7. Select **Add account**.
 8. Select **Save** to apply your configuration.
 
-Although the Device ID is optional, it is recommended that you retain the original Device ID obtained alongside your Refresh Token. If omitted, the plugin will generate an account-specific Device ID.
+Although the Device ID is optional, it is recommended that you retain the original Device ID obtained alongside your Refresh Token. If omitted, the plugin will generate a Device ID for the account.
 
 **Note:** Browser `oauth_token` cookies and Android master tokens are not supported by this authentication method.
 
 #### Reconnecting your account
 
-If your authentication credentials become invalid, obtain new credentials using the sign-in helper. Select **Edit** for the existing account, replace the credentials and select **Check connection** to verify them. Select **Apply account**, then **Save**.
+If your authentication credentials become invalid, obtain new credentials using the sign in helper. Select **Edit** for the existing account, replace the credentials and select **Check connection** to verify them. Select **Apply account**, then **Save**.
 
 Google Home accounts also offer **Use HomeGraph API (experimental)**. Leave this unchecked to use the default protobuf connection, or enable it to use the experimental HomeGraph API.
 
@@ -202,7 +202,7 @@ Do not sign out of [home.nest.com](https://home.nest.com), as this will invalida
 
 The custom settings UI supports Google Home, Google (Nest) and unmigrated Nest accounts.
 
-Under **Accounts**, select **Connect Account**, choose your account type and enter the sign-in details described above. Select **Check connection** to verify your credentials. A green check icon indicates a successful check. Select **Add account**, then **Save**.
+Under **Accounts**, select **Connect Account**, choose your account type and enter the sign in details described above. Select **Check connection** to verify your credentials. A green check icon indicates a successful check. Select **Add account**, then **Save**.
 
 To update an existing account, select **Edit**, replace or update its credentials and use **Check connection** to verify them. Select **Apply account**, then **Save**. Checking the connection is recommended but is not required before applying changes.
 
@@ -214,7 +214,7 @@ You can also add homes and devices manually before running discovery or if disco
 
 ### Multiple Accounts
 
-Add an account entry in the plugin settings for each Nest or Google account you want to use. You can use all three account types together. Each account needs its own sign-in details.
+Add an account entry in the plugin settings for each Nest or Google account you want to use. You can use all three account types together. Each account needs its own sign in details.
 
 To temporarily skip an account, enable its `exclude` setting. Leave `fieldTest` off unless your account specifically uses Nest's test service.
 
@@ -232,9 +232,9 @@ Physical indoor chime settings and Quiet Time are managed directly through the N
 
 ## FFmpeg
 
-FFmpeg handles live camera video, recordings and two-way audio. You only need it if you use cameras or doorbells.
+FFmpeg handles live camera video, recordings and two way audio. You only need it if you use cameras or doorbells.
 
-The plugin looks for FFmpeg automatically and checks that it has the features needed. If it cannot find a suitable installation, the Homebridge log explains what is missing. The [ffmpeg-for-homebridge](https://github.com/homebridge/ffmpeg-for-homebridge) project provides ready-made downloads.
+The plugin looks for FFmpeg automatically and checks that it has the features needed. If it cannot find a suitable installation, the Homebridge log explains what is missing. The [ffmpeg-for-homebridge](https://github.com/homebridge/ffmpeg-for-homebridge) project provides prebuilt downloads.
 
 If you install FFmpeg yourself, the requirements are:
 
@@ -282,7 +282,7 @@ Choose which events to save, such as people, animals, vehicles or packages, in A
 
 Compatible HomeKit apps such as [Eve](https://www.evehome.com/en-us/eve-app) can display additional device information and historical data that are not shown in Apple Home.
 
-Examples include supported device history and a Nest Protect's **Replace By Date**. The extra information and controls available, including support for scenes and automations, depend on your device and the app. Read-only values, such as the replacement date, cannot be changed.
+Examples include supported device history and a Nest Protect's **Replace By Date**. The extra information and controls available, including support for scenes and automations, depend on your device and the app. Some values, such as the replacement date, cannot be changed.
 
 ## Configuration Reference
 
@@ -292,7 +292,7 @@ Most users can manage settings through the Homebridge UI. This section explains 
 
 <summary>Example config.json entry for manual setup</summary>
 
-The example below is **one plugin entry**, placed inside Homebridge's `platforms` list. This example shows Nest and Google (Nest) accounts only; Google Home accounts are omitted. Include only the accounts you use and replace the placeholder sign-in details.
+The example below is **one plugin entry**, placed inside Homebridge's `platforms` list. This example shows Nest and Google (Nest) accounts only; Google Home accounts are omitted. Include only the accounts you use and replace the placeholder sign in details.
 
 ```json
 {
@@ -352,13 +352,14 @@ These settings apply to all devices. Most can be customised using device overrid
 | ffmpegDebug          | Collect camera troubleshooting details; also enable `debug` to see the logs                   | false               |
 | ffmpegHWAccel        | Enable video hardware acceleration for camera(s) and doorbell(s) where supported               | false               |
 | ffmpegPath           | Where to find FFmpeg; leave unset to let the plugin find it automatically                     | Automatic detection |
-| ffmpegTranscode      | Re-encode live camera video for compatibility; uses more CPU                                   | false               |
+| ffmpegTranscode      | Encode live camera video again for compatibility; uses more CPU                                   | false               |
+| logHotWaterEvents    | Log Heat Link hot water requests and boost, heating activity and target changes unless overridden per device | false       |
 | logMotionEvents      | Log supported camera, doorbell and Nest Protect motion events unless overridden per device    | true                |
-| logThermostatEvents  | Log thermostat mode and target-temperature changes with their source unless overridden per device | false           |
+| logThermostatEvents  | Log thermostat mode and target temperature changes with their source unless overridden per device | false           |
 | maxStreams           | Maximum simultaneous live views per camera (1–4); HKSV recording is separate                                              | 2                   |
 | supportDump          | Log Nest/Google device data to help investigate a problem                                      | false               |
 
-Use `supportDump` when requested for troubleshooting. These dumps hide sign-in details, personal information, network addresses and camera URLs. Other logs can still include device names and identifiers, so check them before sharing.
+Use `supportDump` when requested for troubleshooting. These dumps hide sign in details, personal information, network addresses and camera URLs. Other logs can still include device names and identifiers, so check them before sharing.
 
 ### Device Overrides
 
@@ -366,15 +367,15 @@ Device overrides allow you to customise settings for individual devices rather t
 
 In **Accounts**, select **Discover homes and devices** to find homes and devices associated with your enabled accounts, including virtual Weather and Home/Away devices. Under **Device Settings → Device Overrides**, select a discovered device to customise its settings. The available options will depend on the type of device selected.
 
-When no devices have been discovered, you can manually add a device using its serial number. Once devices are discovered, use their tiles or the separate **Add a discovered device** picker. Serial numbers are not case-sensitive.
+When no devices have been discovered, you can manually add a device using its serial number. Once devices are discovered, use their tiles or the separate **Add a discovered device** picker. Serial numbers are not case sensitive.
 
-By default, devices inherit applicable home and global settings. Motion and thermostat event logging use the corresponding global default unless explicitly set for a device. A subtle outline marks controls with an explicit device override, even when the value matches the default. Changing a setting creates an override for that device.
+By default, devices inherit applicable home and global settings. Motion, thermostat and hot water event logging use the corresponding global default unless explicitly set for a device. A subtle outline marks controls with an explicit device override, even when the value matches the default. Changing a setting creates an override for that device.
 
-Some device-specific options include:
+Some device specific options include:
 
 - **Cameras and doorbells:** Cooldown durations can be set between 0 and 300 seconds. Leave these blank to use the default.
-- **Thermostats:** Fan duration can be selected from supported Nest presets or left at the device default. **Log events** follows the global thermostat event logging setting, which defaults to off. Enable it to log HomeKit requests and mode or target-temperature updates reported by Nest/Google. HomeKit requests include commands from Apple Home and the Homebridge Accessories menu. When disabled, these routine messages are suppressed at both normal and debug levels. Errors and warnings remain visible.
-- **Heat Links:** Hot-water boost duration offers 30 minutes, 1 hour or 2 hours. Temperature limits use Celsius in half-degree steps. Leave overrides blank to use the defaults: 30 minutes and 30–70°C. Temperature control requires a compatible Heat Link.
+- **Thermostats:** Fan duration can be selected from supported Nest presets or left at the device default. **Log events** follows the global thermostat event logging setting, which defaults to off. Enable it to log HomeKit requests and mode or target temperature updates reported by Nest/Google. HomeKit requests include commands from Apple Home and the Homebridge Accessories menu. When disabled, these routine messages are suppressed at both normal and debug levels. Errors and warnings remain visible.
+- **Heat Links:** Hot water boost duration offers 30 minutes, 1 hour or 2 hours. Temperature limits use Celsius in half degree steps. Leave overrides blank to use the defaults: 30 minutes and 30–70°C. Temperature control requires a compatible Heat Link. **Log events** follows the global hot water logging setting, which defaults to off. Enable it to log HomeKit requests and reported changes to boost, water heating activity and supported target temperatures. Set this override on the Heat Link itself.
 
 Most device overrides take priority over global settings. However, camera debugging, hardware acceleration and transcoding remain enabled for all cameras when enabled globally. To enable these features for selected cameras only, leave them disabled globally and enable them individually.
 
@@ -387,30 +388,33 @@ Device names shown in the settings are provided by Nest or Google. You can also 
 | doorbellCooldown     | Time between doorbell press events                                                             | 60s                          |
 | eveHistory           | Provide Eve history where supported                                                            | Inherits global setting      |
 | exclude              | Exclude this device; explicit `false` can include it despite a home/global exclusion           | Inherits home/global setting |
-| fanDuration          | Thermostat fan runtime, rounded to a supported Nest preset                                     | Device-reported duration     |
+| fanDuration          | Thermostat fan runtime, rounded to a supported Nest preset                                     | Reported by device     |
 | ffmpegDebug          | Collect camera troubleshooting details; also enable global `debug` to see the logs            | Inherits global setting; global enable takes priority |
 | ffmpegHWAccel        | Enable video hardware acceleration for camera(s) and doorbell(s) where supported               | Inherits global setting; global enable takes priority |
-| ffmpegTranscode      | Re-encode live camera video for compatibility; uses more CPU                                   | Inherits global setting; global enable takes priority |
-| hotwaterBoostTime    | Heat Link hot-water boost duration, rounded to 30, 60 or 120 minutes                           | `30m`                        |
-| hotwaterMaxTemp      | Upper hot-water target limit in °C, where temperature control is supported                     | 70                           |
-| hotwaterMinTemp      | Lower hot-water target limit in °C, where temperature control is supported                     | 30                           |
+| ffmpegTranscode      | Encode live camera video again for compatibility; uses more CPU                                   | Inherits global setting; global enable takes priority |
+| heatLinkSerialNumber | Physical Heat Link serial to use when missing; set on the parent thermostat entry in JSON       | Reported by device           |
+| heatLinkSoftwareVersion | Heat Link firmware version to use when missing; set on the parent thermostat entry in JSON  | Reported by device           |
+| hotwaterBoostTime    | Heat Link hot water boost duration, rounded to 30, 60 or 120 minutes                           | `30m`                        |
+| hotwaterMaxTemp      | Upper hot water target limit in °C, where temperature control is supported                     | 70                           |
+| hotwaterMinTemp      | Lower hot water target limit in °C, where temperature control is supported                     | 30                           |
 | humiditySensor       | Enable a separate humidity sensor for thermostat(s) where supported                            | false                        |
+| logHotWaterEvents    | Log Heat Link hot water requests and boost, heating activity and target changes                | Inherits global setting      |
 | logMotionEvents      | Log supported camera, doorbell and Nest Protect motion events                                  | Inherits global setting      |
-| logThermostatEvents  | Log thermostat mode and target-temperature changes, including their source                    | Inherits global setting      |
+| logThermostatEvents  | Log thermostat mode and target temperature changes, including their source                    | Inherits global setting      |
 | maxStreams           | Maximum simultaneous live views for this camera or doorbell (1–4); HKSV is separate           | Inherits global setting      |
 | motionCooldown       | How long motion remains active after the latest event                                           | `30s`                          |
 | name                 | Optional label to help identify this device entry                                              |                              |
 | serialNumber         | Device serial number this configuration applies to                                             |                              |
 
-Duration options accept strings such as `"60s"`, `"30m"` or `"1h"`. Plain numeric strings are interpreted as seconds. Camera motion and doorbell cooldowns are limited to 0–300 seconds. Hot-water temperature limits are numeric values in °C, without a unit suffix (for example `"70"`).
+Duration options accept strings such as `"60s"`, `"30m"` or `"1h"`. Plain numeric strings are interpreted as seconds. Camera motion and doorbell cooldowns are limited to 0–300 seconds. Hot water temperature limits are numeric values in °C, without a unit suffix (for example `"70"`).
 
 ### Home Settings
 
-Use **Home Settings** in the Homebridge UI to enable weather information, configure Home/Away logging or exclude devices in a particular home. After discovery from **Accounts**, choose a home from the picker. Before discovery, or if discovery fails, you can enter its name manually. Homes with the same name share these settings, including across accounts. If editing `config.json`, add an entry to `"homes"` using the home's name from Nest or Google Home. Upper- and lower-case letters and spaces at the start or end of the name are ignored.
+Use **Home Settings** in the Homebridge UI to enable weather information, configure Home/Away logging or exclude devices in a particular home. After discovery from **Accounts**, choose a home from the picker. Before discovery, or if discovery fails, you can enter its name manually. Homes with the same name share these settings, including across accounts. If editing `config.json`, add an entry to `"homes"` using the home's name from Nest or Google Home. Capitalisation and spaces at the start or end of the name are ignored.
 
 | Name                 | Description                                                                                    | Default                 |
 | -------------------- | ---------------------------------------------------------------------------------------------- | ----------------------- |
-| elevation            | Weather-station elevation in metres above sea level, from 0 to 8848                            | 0                       |
+| elevation            | Weather station elevation in metres above sea level, from 0 to 8848                            | 0                       |
 | name                 | Home name from Nest/Google Home                                                                | Required                |
 | exclude              | Exclude devices in this home unless explicitly included by a device override                   | Inherits global setting |
 | weather              | Virtual weather station for this Home                                                          | false                   |
@@ -418,7 +422,7 @@ Use **Home Settings** in the Homebridge UI to enable weather information, config
 
 ## Support Policy
 
-Support covers the official **`homebridge-nest-accfactory`** package maintained by **n0rt0nthec4t**, used with **Apple Home through Homebridge**. Integration with other smart-home platforms is outside this project's scope.
+Support covers the official **`homebridge-nest-accfactory`** package maintained by **n0rt0nthec4t**, used with **Apple Home through Homebridge**. Integration with other smart home platforms is outside this project's scope.
 
 For forks, renamed packages or modified versions, contact their maintainer. These versions are not endorsed or supported here. If the same problem occurs with the official package in a supported Homebridge installation, you can report it in [this repository](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory).
 
@@ -426,7 +430,7 @@ For forks, renamed packages or modified versions, contact their maintainer. Thes
 
 Supported environments include Homebridge installations running on common platforms such as Linux or macOS, as well as official container or image distributions such as **docker-homebridge**, **homebridge-vm-image**, and **homebridge-raspbian-image**.
 
-Platforms that bundle, modify, or wrap Homebridge — including **HOOBS**, **Home Assistant add-ons that bundle Homebridge**, and similar third-party environments — are **not officially supported**. Issues specific to unsupported environments may be closed without investigation.
+Platforms that bundle, modify, or wrap Homebridge, including **HOOBS**, **Home Assistant add-ons that bundle Homebridge**, and similar third party environments, are **not officially supported**. Issues specific to unsupported environments may be closed without investigation.
 
 ### Reporting Issues
 
@@ -439,9 +443,9 @@ Include:
 - Your plugin and Homebridge versions, Node.js version and operating system.
 - The affected device model and what you expected to happen.
 - What happened instead and the steps needed to repeat the problem.
-- Relevant logs, with sign-in details and any personal information removed.
+- Relevant logs, with sign in details and any personal information removed.
 
-For camera problems, also include your FFmpeg version and whether the problem affects live view, recordings or two-way audio.
+For camera problems, also include your FFmpeg version and whether the problem affects live view, recordings or two way audio.
 
 <details>
 
@@ -454,11 +458,11 @@ For camera timing problems:
 3. Reproduce the problem, then close the live view or recording.
 4. Include the `Media stream summary`, `Media timing`, `Media delivery` and `Media source` lines from the log. `Media source` counters cover the shared source session up to that point, including all viewers; its gap maxima measure time between complete frames emitted by the transport, before output scheduling.
 
-Enable `supportDump` separately if requested for a Nest/Google account or device-data problem. Turn these troubleshooting options off when finished. Support dumps hide sensitive API data, but other logs can still contain device names and identifiers. Check all logs before sharing them.
+Enable `supportDump` separately if requested for a Nest/Google account or device data problem. Turn these troubleshooting options off when finished. Support dumps hide sensitive API data, but other logs can still contain device names and identifiers. Check all logs before sharing them.
 
 </details>
 
-Feature requests and enhancements are welcome, but please keep in mind that this is a personal open-source project maintained in spare time.
+Feature requests and enhancements are welcome, but please keep in mind that this is a personal open source project maintained in spare time.
 
 ## Development and Verification
 
@@ -472,6 +476,6 @@ This is an independent project and is not affiliated with or endorsed by Apple o
 
 Apple, Apple Home and HomeKit are trademarks of Apple Inc. Google, Google Home and Nest are trademarks of Google LLC or its affiliates. Other trademarks belong to their respective owners.
 
-The Google Nest logo, Google Home app icon and Nest app icon displayed in the account-type selector are trademarks of Google LLC or its affiliates and identify the corresponding account types. These third-party brand assets are not covered by this project's Apache-2.0 licence. Their inclusion does not imply sponsorship, affiliation or endorsement.
+The Google Nest logo, Google Home app icon and Nest app icon displayed in the account type selector are trademarks of Google LLC or its affiliates and identify the corresponding account types. These third party brand assets are not covered by this project's Apache-2.0 licence. Their inclusion does not imply sponsorship, affiliation or endorsement.
 
-Account-selector artwork comes directly from the official [Google Home Google Play listing](https://play.google.com/store/apps/details?id=com.google.android.apps.chromecast.app), [Google Nest developer page](https://developers.google.com/home/smart-device-management), and [Nest Google Play listing](https://play.google.com/store/apps/details?id=com.nest.android). The downloaded PNG artwork is preserved unchanged; the UI only scales its display size.
+Account selector artwork comes directly from the official [Google Home Google Play listing](https://play.google.com/store/apps/details?id=com.google.android.apps.chromecast.app), [Google Nest developer page](https://developers.google.com/home/smart-device-management), and [Nest Google Play listing](https://play.google.com/store/apps/details?id=com.nest.android). The downloaded PNG artwork is preserved unchanged; the UI only scales its display size.

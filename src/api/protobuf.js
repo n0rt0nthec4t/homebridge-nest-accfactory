@@ -14,7 +14,7 @@
 // enriched here before notifying consumers. Camera Foyer signalling
 // belongs to the WebRTC transport, not this account transport.
 //
-// Code version 2026.12.07
+// Code version 2026.12.10
 // Mark Hulskamp
 
 // Define node.js modules
@@ -703,6 +703,19 @@ export default class GoogleProtobufAPI {
           throw Object.assign(new Error('Normal temperatures require Eco Off'), {
             code: 'ERR_ECO_TEMPERATURE_READ_ONLY',
           });
+        }
+        break;
+
+      case 'ntp_green_led_enable':
+        if (typeof value === 'boolean' && resource?.value?.night_time_promise_settings?.constructor === Object) {
+          // Nightly Promise owns the green LED; mask only its enable flag so
+          // the existing brightness remains unchanged, including when disabled.
+          setUpdateTrait(
+            'night_time_promise_settings',
+            'type.nestlabs.com/nest.trait.product.protect.NightTimePromiseSettingsTrait',
+            undefined,
+            { greenLedEnabled: value },
+          );
         }
         break;
 
@@ -1472,8 +1485,10 @@ export default class GoogleProtobufAPI {
           : undefined;
       };
       let events =
-        Array.isArray(commandResponse?.traitOperations?.[0]?.event?.event?.cameraEventWindow?.cameraEvent) === true
-          ? commandResponse.traitOperations[0].event.event.cameraEventWindow.cameraEvent
+        Array.isArray(commandResponse?.traitOperations?.[0]?.event?.event?.cameraEventWindow) === true
+          ? commandResponse.traitOperations[0].event.event.cameraEventWindow
+              // Window bounds include media padding; motion keeps each detection's own times.
+              .flatMap((window) => (Array.isArray(window?.cameraEvent) === true ? window.cameraEvent : []))
               .map((event) => {
                 let start = milliseconds(event.startTime);
                 if (start === undefined || start <= 0) {

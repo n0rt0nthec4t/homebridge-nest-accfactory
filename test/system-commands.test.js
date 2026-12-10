@@ -88,6 +88,51 @@ import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
       assert.deepEqual(flow.raw.DEVICE_TEST.value, before, 'commands must not mutate the Observe cache');
     });
   }
+  for (let enabled of [true, false]) {
+    test('protobuf Nightly Promise LED writes preserve brightness: ' + enabled, async (context) => {
+      let original = { greenLedEnabled: enabled === false, greenLedBrightness: 'NIGHT_TIME_PROMISE_BRIGHTNESS_HIGH' };
+      let flow = await platformHarness(context, { value: { night_time_promise_settings: original } });
+      flow.device.deviceData.ntp_green_led_enable = enabled === false;
+      await flow.device.set({ uuid: 'DEVICE_TEST', ntp_green_led_enable: enabled });
+      assert.equal(flow.commands.length, 1);
+      let [namespace, service, method, request] = flow.commands[0];
+      assert.deepEqual([namespace, service, method], ['nestlabs.gateway.v1.', 'TraitBatchApi', 'BatchUpdateState']);
+      let update = request.batchUpdateStateRequest[0];
+      assert.equal(update.traitRequest.resourceId, 'DEVICE_TEST');
+      assert.equal(update.traitRequest.traitLabel, 'night_time_promise_settings');
+      assert.equal(update.state.type_url, 'type.nestlabs.com/nest.trait.product.protect.NightTimePromiseSettingsTrait');
+      assert.deepEqual(update.stateMask.paths, ['green_led_enabled']);
+      assert.deepEqual(update.state.value, { ...original, greenLedEnabled: enabled });
+      assert.deepEqual(flow.raw.DEVICE_TEST.value.night_time_promise_settings, original);
+      assert.equal(flow.device.deviceData.ntp_green_led_enable, enabled);
+    });
+  }
+
+  test('protobuf Nightly Promise accepts a present empty trait and rejects unsupported devices or non-boolean values', async (context) => {
+    let flow = await platformHarness(context, { value: { night_time_promise_settings: {} } });
+    await flow.device.set({ uuid: 'DEVICE_TEST', ntp_green_led_enable: true });
+    assert.equal(flow.commands[0][3].batchUpdateStateRequest[0].state.value.greenLedEnabled, true);
+    await assert.rejects(flow.device.set({ uuid: 'DEVICE_TEST', ntp_green_led_enable: 1 }), AggregateError);
+    await flow.send('DEVICE_OTHER', { fixture: {} });
+    await assert.rejects(flow.connection.googleProtobufAPI.set('DEVICE_OTHER', { ntp_green_led_enable: false }), AggregateError);
+    assert.equal(flow.commands.length, 1);
+  });
+
+  test('rejected protobuf Nightly Promise writes retain observed and local state', async (context) => {
+    let original = { greenLedEnabled: true, greenLedBrightness: 'NIGHT_TIME_PROMISE_BRIGHTNESS_LOW' };
+    let flow = await platformHarness(context, { value: { night_time_promise_settings: original } });
+    flow.device.deviceData.ntp_green_led_enable = true;
+    let writes = 0;
+    flow.connection.grpcTransport.command = async () => {
+      writes++;
+      return { status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE', status: { code: 7 } }] }] };
+    };
+    await assert.rejects(flow.device.set({ uuid: 'DEVICE_TEST', ntp_green_led_enable: false }), AggregateError);
+    assert.equal(writes, 1);
+    assert.equal(flow.device.deviceData.ntp_green_led_enable, true);
+    assert.deepEqual(flow.raw.DEVICE_TEST.value.night_time_promise_settings, original);
+  });
+
   for (let [values, label, resource, expected] of [
     [{ bolt_lock: true }, 'bolt_lock', 'DEVICE_TEST', { state: 'BOLT_STATE_EXTENDED' }],
     [{ bolt_lock: false }, 'bolt_lock', 'DEVICE_TEST', { state: 'BOLT_STATE_RETRACTED' }],
@@ -922,18 +967,20 @@ import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
               progress: 'COMPLETE',
               event: {
                 event: {
-                  cameraEventWindow: {
-                    cameraEvent: [
-                      {
-                        eventId: 'older',
-                        startTime: { seconds: '10', nanos: '500000000' },
-                        endTime: { seconds: '11', nanos: '0' },
-                        activityZone: [{ zoneIndex: 2 }, { internalIndex: 4 }],
-                        eventType: ['EVENT_PERSON', 'EVENT_FUTURE_TYPE', 'OTHER'],
-                      },
-                      { eventId: 'newer', startTime: { seconds: '20', nanos: '0' }, endTime: { seconds: '21', nanos: '0' } },
-                    ],
-                  },
+                  cameraEventWindow: [
+                    {
+                      cameraEvent: [
+                        {
+                          eventId: 'older',
+                          startTime: { seconds: '10', nanos: '500000000' },
+                          endTime: { seconds: '11', nanos: '0' },
+                          activityZone: [{ zoneIndex: 2 }, { internalIndex: 4 }],
+                          eventType: ['EVENT_PERSON', 'EVENT_FUTURE_TYPE', 'OTHER'],
+                        },
+                        { eventId: 'newer', startTime: { seconds: '20', nanos: '0' }, endTime: { seconds: '21', nanos: '0' } },
+                      ],
+                    },
+                  ],
                 },
               },
             },
@@ -1468,27 +1515,29 @@ import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
               progress: 'COMPLETE',
               event: {
                 event: {
-                  cameraEventWindow: {
-                    cameraEvent: [
-                      {
-                        startTime: { seconds: 100, nanos: 0 },
-                        endTime: { seconds: 101, nanos: 0 },
-                        eventId: 'event-id',
-                        eventType: [
-                          'EVENT_MOTION',
-                          'EVENT_UNFAMILIAR_FACE',
-                          'EVENT_PERSON_TALKING',
-                          'EVENT_DOG_BARKING',
-                          'EVENT_VEHICLE',
-                          'EVENT_PACKAGE_DELIVERED',
-                          'EVENT_PACKAGE_RETRIEVED',
-                          'EVENT_PACKAGE_IN_TRANSIT',
-                          'EVENT_FUTURE_EVENT_TYPE',
-                          'NOT_AN_EVENT',
-                        ],
-                      },
-                    ],
-                  },
+                  cameraEventWindow: [
+                    {
+                      cameraEvent: [
+                        {
+                          startTime: { seconds: 100, nanos: 0 },
+                          endTime: { seconds: 101, nanos: 0 },
+                          eventId: 'event-id',
+                          eventType: [
+                            'EVENT_MOTION',
+                            'EVENT_UNFAMILIAR_FACE',
+                            'EVENT_PERSON_TALKING',
+                            'EVENT_DOG_BARKING',
+                            'EVENT_VEHICLE',
+                            'EVENT_PACKAGE_DELIVERED',
+                            'EVENT_PACKAGE_RETRIEVED',
+                            'EVENT_PACKAGE_IN_TRANSIT',
+                            'EVENT_FUTURE_EVENT_TYPE',
+                            'NOT_AN_EVENT',
+                          ],
+                        },
+                      ],
+                    },
+                  ],
                 },
               },
             },

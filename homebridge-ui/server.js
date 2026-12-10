@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.12.05
+// Code version 2026.12.09
 // Mark Hulskamp
 'use strict';
 
@@ -118,13 +118,15 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
           Array.from({ length: Math.min(3, payload.accounts.length) }, async () => {
             while (next < payload.accounts.length) {
               const index = next++;
-              const [result = { status: 'failed', devices: [], homes: [] }] = await this.#readInventory([payload.accounts[index]]);
+              const [result = { status: 'failed', devices: [], homes: [] }] = await this.#readInventory(
+                [payload.accounts[index]], payload.deviceOverrides,
+              );
               results[index] = { ...result, index, priority: result.priority ?? 0 };
             }
           }),
         );
       } else {
-        results = await this.#readInventory(payload.accounts);
+        results = await this.#readInventory(payload.accounts, payload.deviceOverrides);
       }
       // Serial identity is independent of the account that discovered it. Keep
       // only one entry per serial without persisting account associations in overrides.
@@ -183,7 +185,7 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
 
   // Each read owns its temporary registry and cleanup. Request admission and
   // multi-account presentation stay with the caller, never recurse into IPC routes.
-  async #readInventory(accounts) {
+  async #readInventory(accounts, deviceOverrides = []) {
     let manager = undefined;
     const pending = new Map();
     try {
@@ -262,7 +264,10 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
                     // activity and repeated trait snapshots must not keep discovery
                     // open until its deadline. Maps compare independent of arrival order.
                     const next = {
-                      devices: new Map(discoverDevices(raw, modules, manager).map((device) => [device.serialNumber, device])),
+                      devices: new Map(
+                        discoverDevices(raw, modules, manager, undefined, { devices: deviceOverrides })
+                          .map((device) => [device.serialNumber, device]),
+                      ),
                       homes: new Map(
                         Object.values(raw)
                           .filter((resource) => typeof resource.home?.name === 'string' && resource.home.name.trim() !== '')
@@ -330,7 +335,7 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
       if (payload?.discover === true) {
         // Saved enabled accounts verify and discover through one isolated session.
         // Disabled accounts and credential drafts retain authentication-only checks.
-        const [result = { status: 'failed', devices: [], homes: [] }] = await this.#readInventory([payload]);
+        const [result = { status: 'failed', devices: [], homes: [] }] = await this.#readInventory([payload], payload.deviceOverrides);
         return {
           status: result.verification ?? 'failed',
           discoveryStatus: result.status,

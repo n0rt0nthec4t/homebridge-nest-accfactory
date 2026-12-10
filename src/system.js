@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.05
+// Code version 2026.12.10
 // Mark Hulskamp
 'use strict';
 
@@ -389,7 +389,11 @@ export default class NestAccfactory {
       let devices = {};
       for (let [, view] of views) {
         try {
-          let mapped = deviceModule.processRawData(this.log, view.raw, view.config, deviceType, view.changed);
+          // Virtual home plugins use restored context only to retain established identities.
+          let mapped = deviceModule.processRawData(this.log, view.raw, view.config, deviceType, view.changed, {
+            cachedAccessories: this.cachedAccessories,
+            api: this.api,
+          });
           if (typeof mapped !== 'object' || mapped === null) {
             continue;
           }

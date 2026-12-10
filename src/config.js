@@ -8,7 +8,7 @@
 // processConfig() mutates runtime configuration only. Homebridge owns saving;
 // obsolete formats are reported without converting or writing credential files.
 //
-// Code version 2026.12.06
+// Code version 2026.12.09
 // Mark Hulskamp
 'use strict';
 
@@ -17,9 +17,21 @@ import chalk from 'chalk';
 
 // Define our modules
 import FFmpeg from './plugins/camera/ffmpeg.js';
+import { processSoftwareVersion } from './utils.js';
 
 // Define constants
 import { ACCOUNT_TYPE, FFMPEG_VERSION } from './consts.js';
+
+// Optional string overrides and their cross-device identity constraints.
+const DEVICE_OVERRIDE_RULES = {
+  heatLinkSerialNumber: {
+    pattern: /^[a-z0-9]{1,128}$/i,
+    normalise: (value) => value.toUpperCase(),
+    differentFrom: 'serialNumber',
+    uniqueOwner: 'serialNumber',
+  },
+  heatLinkSoftwareVersion: { pattern: /^\d{1,4}(?:[.-]\d{1,4}){0,7}$/, normalise: processSoftwareVersion },
+};
 
 function processConfig(config, log) {
   // Process account configuration(s)
@@ -146,9 +158,42 @@ function processConfig(config, log) {
   }
 
   if (Array.isArray(config.devices) === true) {
-    // Drop UI-generated placeholder device rows from runtime config.
-    // A device override is usable only when it identifies a device serial number.
+    // Ignore device overrides without a non-empty serial number.
     config.devices = config.devices.filter((device) => typeof device?.serialNumber === 'string' && device.serialNumber.trim() !== '');
+
+    // Validate declared overrides while preserving other device settings.
+    for (let [key, rule] of Object.entries(DEVICE_OVERRIDE_RULES)) {
+      let owners = new Map();
+      for (let [index, device] of config.devices.entries()) {
+        let value = typeof device[key] === 'string' ? device[key].trim() : device[key];
+        if (typeof value !== 'string' || rule.pattern.test(value) !== true) {
+          delete device[key];
+          if (value !== undefined && value !== '') {
+            log?.warn?.('Invalid %s in device override %s; ignoring this field', key, index + 1);
+          }
+          continue;
+        }
+        device[key] = rule.normalise === undefined ? value : rule.normalise(value);
+        // Identity references ignore surrounding whitespace and letter case.
+        if (rule.differentFrom !== undefined && device[key] === device[rule.differentFrom]?.trim?.().toUpperCase()) {
+          log?.warn?.('%s matches %s in device override %s; ignoring this field', key, rule.differentFrom, index + 1);
+          delete device[key];
+        } else if (rule.uniqueOwner !== undefined) {
+          let owner = device[rule.uniqueOwner]?.trim?.().toUpperCase();
+          let previous = owners.get(device[key]);
+          // A null owner keeps all conflicting assignments rejected, regardless of order.
+          owners.set(device[key], previous === undefined || previous === owner ? owner : null);
+        }
+      }
+      if (rule.uniqueOwner !== undefined) {
+        for (let [index, device] of config.devices.entries()) {
+          if (owners.get(device[key]) === null) {
+            log?.warn?.('%s has conflicting %s owners in device override %s; ignoring this field', key, rule.uniqueOwner, index + 1);
+            delete device[key];
+          }
+        }
+      }
+    }
   }
 
   // Per home configuration(s)

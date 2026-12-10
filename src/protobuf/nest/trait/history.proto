@@ -95,7 +95,8 @@ message CameraObservationHistoryTrait {
             google.protobuf.Timestamp unknown11 = 11;
         }
 
-        CameraEventTimeWindow cameraEventWindow = 1;
+        // History responses contain separate windows, each with its own metadata and detections.
+        repeated CameraEventTimeWindow cameraEventWindow = 1;
     }
 }
 

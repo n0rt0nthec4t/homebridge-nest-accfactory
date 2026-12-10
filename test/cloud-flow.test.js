@@ -320,10 +320,12 @@ async function setup(context, options = {}, homegraph = false, withHeatLink = fa
 
 // Redacted before/boost/cancel status shape supplied by no1knows in issue #363.
 test('HomeGraph wireless Heat Link follows status snapshots and routes boost writes to its thermostat', async (context) => {
-  let flow = await setup(context, {}, true, true);
+  let flow = await setup(context, { options: { logHotWaterEvents: true } }, true, true);
   await setImmediate();
   let link = flow.heatLink;
   assert.notEqual(link, undefined);
+  let events = [];
+  link.log = { info: (...args) => events.push(args) };
   let C = hap.Characteristic;
   let service = link.switchService;
   assert.notEqual(service, undefined);
@@ -337,7 +339,9 @@ test('HomeGraph wireless Heat Link follows status snapshots and routes boost wri
   let control = service.getCharacteristic(C.On);
   assert.equal(await control.handleGetRequest(), false);
   for (let [hotWater, active] of [
+    [{ hotWaterState: 3, boostTimerEnd: { seconds: '1796631557', nanos: 594784000 } }, true],
     [{ hotWaterState: 6, boostTimerEnd: { seconds: '1796631557', nanos: 594784000 } }, true],
+    [{ hotWaterState: 6, boostTimerEnd: {} }, false],
     [{ hotWaterState: 3, boostTimerEnd: {} }, false],
   ]) {
     await flow.send({ thermostatStatus: { deviceId: 'thermostat', mode: 4, availableModes: [1, 4, 5], temperatureScale: 1, hotWater } });
@@ -349,8 +353,24 @@ test('HomeGraph wireless Heat Link follows status snapshots and routes boost wri
   let offset = flow.commands.length;
   await control.handleSetRequest(true);
   assert.equal(await control.handleGetRequest(), true);
+  for (let state of [3, 6]) {
+    await flow.send({ thermostatStatus: { deviceId: 'thermostat', temperatureScale: 1, hotWater: {
+      hotWaterState: state, boostTimerEnd: { seconds: '1796631557', nanos: 594784000 },
+    } } });
+    assert.equal(control.value, true, 'timer-first start snapshots must not bounce the accepted switch off');
+    assert.equal(await control.handleGetRequest(), true);
+  }
   await control.handleSetRequest(false);
   assert.equal(await control.handleGetRequest(), false);
+  for (let state of [6, 3]) {
+    await flow.send({ thermostatStatus: { deviceId: 'thermostat', temperatureScale: 1, hotWater: {
+      hotWaterState: state, boostTimerEnd: {},
+    } } });
+    assert.equal(control.value, false, 'timer-first cancel snapshots must not bounce the accepted switch on');
+    assert.equal(await control.handleGetRequest(), false);
+  }
+  assert.equal(events.filter((entry) => entry[0] === '%s on "%s" changed to "%s"').length, 2);
+  assert.equal(events.filter((entry) => entry[0] === 'HomeKit requested hot-water boost "%s" on "%s"').length, 2);
   let writes = flow.commands.slice(offset);
   assert.equal(writes.length, 2);
   assert.deepEqual(

@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.06
+// Code version 2026.12.10
 // Mark Hulskamp
 
 // Define our modules
@@ -641,7 +641,7 @@ export async function startSettings(homebridge, document) {
     block().options ??= {};
     setValue(block().options, key, value);
     changed();
-    if (['eveHistory', 'exclude', 'logMotionEvents', 'logThermostatEvents'].includes(key) === true) {
+    if (['eveHistory', 'exclude', 'logMotionEvents', 'logThermostatEvents', 'logHotWaterEvents'].includes(key) === true) {
       renderDevices();
     }
     if (key === 'ffmpegPath') {
@@ -1396,7 +1396,7 @@ export async function startSettings(homebridge, document) {
           : identity?.type === DEVICE_TYPE.THERMOSTAT
             ? ['humiditySensor', 'fanDuration', 'logThermostatEvents']
             : identity?.type === DEVICE_TYPE.HEATLINK
-              ? ['hotwaterBoostTime', 'hotwaterMinTemp', 'hotwaterMaxTemp']
+              ? ['hotwaterBoostTime', 'hotwaterMinTemp', 'hotwaterMaxTemp', 'logHotWaterEvents']
               : identity?.type === DEVICE_TYPE.PROTECT && identity.model?.endsWith(', wired)') === true
                 ? ['logMotionEvents']
                 : [];
@@ -1414,7 +1414,7 @@ export async function startSettings(homebridge, document) {
           hotwaterMinTemp: 'Minimum hot water temperature',
           hotwaterMaxTemp: 'Maximum hot water temperature',
         };
-        const eventLogging = ['logMotionEvents', 'logThermostatEvents'].includes(key);
+        const eventLogging = ['logMotionEvents', 'logThermostatEvents', 'logHotWaterEvents'].includes(key);
         const cooldown = ['motionCooldown', 'doorbellCooldown'].includes(key);
         const presets = key === 'fanDuration' ? FAN_DURATION_TIMES : key === 'hotwaterBoostTime' ? HOTWATER_BOOST_TIMES : undefined;
         const temperature = ['hotwaterMinTemp', 'hotwaterMaxTemp'].includes(key);
@@ -1672,7 +1672,7 @@ export async function startSettings(homebridge, document) {
       const result = await homebridge.request('/accounts/test', {
         type: account.type,
         ...(inventory !== undefined || extendInventory === true
-          ? { discover: true, name: accounts()[accountIndex]?.name ?? account.name }
+          ? { discover: true, name: accounts()[accountIndex]?.name ?? account.name, deviceOverrides: block().devices ?? [] }
           : {}),
         ...(account.type === ACCOUNT_TYPE.GOOGLE_HOME
           ? { refreshToken: account.refreshToken, deviceId: account.deviceId, useHomeGraph: account.useHomeGraph === true }
@@ -2337,7 +2337,12 @@ export async function startSettings(homebridge, document) {
 
   homebridge.hideSchemaForm();
 
-  await startSetup(guide, document);
+  const setup = await startSetup(guide, document);
+  // First-time settings open directly in the existing account form. Do this only
+  // at startup so cancelling or removing the last account still leaves settings usable.
+  if (accounts().length === 0) {
+    await setup.open();
+  }
   updateSaveState();
 
   // Each enabled account authenticates and loads inventory through one bounded

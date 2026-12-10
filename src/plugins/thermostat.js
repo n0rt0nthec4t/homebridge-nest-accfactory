@@ -45,9 +45,25 @@ import {
   CUSTOM_CHARACTERISTIC_UUID,
 } from '../consts.js';
 
+// Shared model names for the resource types and technical model families returned by either API.
+// HomeGraph revision suffixes require a dot boundary to avoid matching unrelated families.
+const THERMOSTAT_MODELS = [
+  [/^NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK(?:\.|$)/, 'Learning Thermostat (3rd gen, EU/UK)'],
+  [
+    /^(?:nest\.resource\.(?:NestLearningThermostat3(?:v2)?Resource|NestAmber2DisplayResource)$|NEST_THERMOSTAT_3_DISPLAY(?:\.|$))/,
+    'Learning Thermostat (3rd gen)',
+  ],
+  [/^google\.resource\.GoogleBismuth1Resource$/, 'Learning Thermostat (4th gen)'],
+  [
+    /^(?:nest\.resource\.(?:NestOnyxResource|NestAgateDisplayResource)$|NEST_THERMOSTAT_E_DISPLAY(?:\.|$))/,
+    'Thermostat E (1st gen)',
+  ],
+  [/^google\.resource\.GoogleZirconium1Resource$/, 'Thermostat (2020)'],
+];
+
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.12.07'; // Code version
+  static VERSION = '2026.12.10'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;
@@ -1637,49 +1653,16 @@ const THERMOSTAT_FIELD_MAP = {
     google: {
       fields: ['device_info'],
       translate: ({ raw }) => {
-        let typeName = raw?.value?.device_info?.typeName ?? '';
-
-        if (
-          typeName === 'nest.resource.NestLearningThermostat3Resource' ||
-          typeName === 'nest.resource.NestLearningThermostat3v2Resource' ||
-          typeName === 'nest.resource.NestAmber2DisplayResource'
-        ) {
-          return 'Learning Thermostat (3rd gen)';
-        }
-        if (typeName === 'google.resource.GoogleBismuth1Resource') {
-          return 'Learning Thermostat (4th gen)';
-        }
-        if (typeName === 'nest.resource.NestOnyxResource' || typeName === 'nest.resource.NestAgateDisplayResource') {
-          return 'Thermostat E (1st gen)';
-        }
-        if (typeName === 'google.resource.GoogleZirconium1Resource') {
-          return 'Thermostat (2020)';
-        }
-
-        return 'Thermostat (unknown)';
+        let model = raw?.value?.device_info?.typeName ?? '';
+        return THERMOSTAT_MODELS.find(([pattern]) => pattern.test(model) === true)?.[1] ?? 'Thermostat (unknown)';
       },
     },
     prefer: 'googlehome',
     googlehome: {
       fields: ['technicalInformation', 'googleHome'],
       translate: ({ raw }) => {
-        // Technical model families identify the thermostat generation; the
-        // revision suffix varies within the same family. Require the dot boundary
-        // so similarly prefixed future models retain their reported hardware name.
-        let model = raw.value.technicalInformation?.model;
-        if (
-          model === 'NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK' ||
-          model?.startsWith('NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.') === true
-        ) {
-          return 'Learning Thermostat (3rd gen, EU/UK)';
-        }
-        if (model === 'NEST_THERMOSTAT_3_DISPLAY' || model?.startsWith('NEST_THERMOSTAT_3_DISPLAY.') === true) {
-          return 'Learning Thermostat (3rd gen)';
-        }
-        if (model === 'NEST_THERMOSTAT_E_DISPLAY' || model?.startsWith('NEST_THERMOSTAT_E_DISPLAY.') === true) {
-          return 'Thermostat E (1st gen)';
-        }
-        return raw.value.googleHome?.hardware?.model;
+        let model = raw.value.technicalInformation?.model ?? '';
+        return THERMOSTAT_MODELS.find(([pattern]) => pattern.test(model) === true)?.[1] ?? raw.value.googleHome?.hardware?.model;
       },
     },
   },

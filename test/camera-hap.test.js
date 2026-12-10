@@ -24,7 +24,6 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   // Protocol transports and FFmpeg probes are isolated; source lifecycle and Streamer remain real.
 
   let C = hap.Characteristic;
-  let indicatorUsesEnum = new C.CameraOperatingModeIndicator().props.format === hap.Formats.UINT8;
   let transport =
     'data:text/javascript,' +
     encodeURIComponent(
@@ -74,10 +73,6 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         has_microphone: true,
         has_speaker: true,
         speaker_volume: 50,
-        has_statusled: true,
-        statusled_brightness: 0,
-        has_irled: true,
-        irled_enabled: true,
         has_video_flip: true,
         video_flipped: false,
         has_light: name === 'floodlight',
@@ -90,7 +85,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       },
     );
     device.accessory = new hap.Accessory(name, hap.uuid.generate(device.deviceData.serialNumber));
-    prepareAccessory?.(device.accessory);
+    device.accessory = prepareAccessory?.(device.accessory, device) ?? device.accessory;
     let writes = [];
     device.set = async (values) => {
       writes.push(values);
@@ -434,38 +429,153 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal((await device.handleRecordingStreamRequest('still-off').next()).done, true);
   });
 
-  for (let [label, type, value, expected] of [
-    ['status LED off', C.CameraOperatingModeIndicator, indicatorUsesEnum === true ? 0 : false, { statusled_brightness: 1 }],
-    ['night vision off', C.NightVision, false, { irled_enabled: false }],
-    ['camera off', C.HomeKitCameraActive, 0, { streaming_enabled: false }],
-  ]) {
-    test('camera HomeKit control: ' + label, async (context) => {
-      let flow = await setup(context);
-      let service = flow.device.controller.recordingManagement.operatingModeService;
-      await service.getCharacteristic(type).handleSetRequest(value);
-      assert.deepEqual(flow.writes, [{ uuid: 'DEVICE_CAMERA', ...expected }]);
+  test('camera HomeKit control: camera off', async (context) => {
+    let flow = await setup(context);
+    let service = flow.device.controller.recordingManagement.operatingModeService;
+    await service.getCharacteristic(C.HomeKitCameraActive).handleSetRequest(C.HomeKitCameraActive.OFF);
+    assert.deepEqual(flow.writes, [{ uuid: 'DEVICE_CAMERA', streaming_enabled: false }]);
+  });
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
+      test(name + ' keeps HKSV audio independent of cloud microphone updates: ' + protocol, async (context) => {
+        let flow = await setup(context, name, { streaming_protocols: [protocol] });
+        let device = flow.device;
+        let recording = device.controller.recordingManagement.recordingManagementService.getCharacteristic(C.RecordingAudioActive);
+        await device.update({ speaker_volume: 51 });
+        await device.updateRecordingActive(true);
+        for (let enabled of [true, false]) {
+          await recording.handleSetRequest(enabled === true ? C.RecordingAudioActive.ENABLE : C.RecordingAudioActive.DISABLE);
+          // Repeated writes must not change the source or retire unrelated streams.
+          await recording.handleSetRequest(recording.value);
+          for (let microphone of [false, true]) {
+            await device.update({ audio_enabled: microphone });
+            assert.equal(
+              await recording.handleGetRequest(),
+              enabled === true ? C.RecordingAudioActive.ENABLE : C.RecordingAudioActive.DISABLE,
+            );
+            assert.equal(device.streamer.audioEnabled, microphone);
+            assert.equal(device.controller.microphoneService.getCharacteristic(C.Mute).value, microphone === false);
+            assert.equal(device.controller.speakerService.getCharacteristic(C.Mute).value, microphone === false);
+            assert.equal(device.streamer.isBuffering(), true);
+          }
+        }
+        assert.deepEqual(flow.writes, []);
+      });
+    }
+  }
+
+  for (let enabled of [true, false]) {
+    test('cached HKSV audio choice survives HAP restoration and cloud updates: ' + enabled, async (context) => {
+      let state = undefined;
+      let characteristic = undefined;
+      let flow = await setup(context, 'camera', {}, (accessory, device) => {
+        let controller = new hap.CameraController(device.generateControllerOptions());
+        accessory.configureController(controller);
+        controller.recordingManagement.recordingManagementService.updateCharacteristic(
+          C.RecordingAudioActive,
+          enabled === true ? C.RecordingAudioActive.ENABLE : C.RecordingAudioActive.DISABLE,
+        );
+        state = controller.recordingManagement.serialize();
+        let restored = hap.Accessory.deserialize(hap.Accessory.serialize(accessory));
+        characteristic = restored.getService(hap.Service.CameraRecordingManagement).getCharacteristic(C.RecordingAudioActive);
+        return restored;
+      });
+      flow.device.controller.recordingManagement.deserialize(state);
+      for (let microphone of [false, true]) {
+        await flow.device.update({ audio_enabled: microphone });
+        assert.equal(
+          flow.device.controller.recordingManagement.recordingManagementService.getCharacteristic(C.RecordingAudioActive),
+          characteristic,
+        );
+        assert.equal(
+          await characteristic.handleGetRequest(),
+          enabled === true ? C.RecordingAudioActive.ENABLE : C.RecordingAudioActive.DISABLE,
+        );
+      }
+      assert.deepEqual(flow.writes, []);
     });
   }
-  test('camera recording audio control forwards enable/disable to the device', async (context) => {
+
+  for (let microphone of [false, true]) {
+    for (let enabled of [false, true]) {
+      test('HKSV output includes audio only when microphone and recording allow it: ' + microphone + '/' + enabled, async (context) => {
+        let flow = await setup(context, 'camera', { audio_enabled: microphone });
+        let device = flow.device;
+        await device.update({ speaker_volume: 51 });
+        let audio = device.controller.recordingManagement.recordingManagementService.getCharacteristic(C.RecordingAudioActive);
+        await audio.handleSetRequest(enabled === true ? C.RecordingAudioActive.ENABLE : C.RecordingAudioActive.DISABLE);
+        device.motionService.updateCharacteristic(C.MotionDetected, true);
+        device.updateRecordingConfiguration({ videoCodec: { parameters: {}, resolution: [320, 240, 15] } });
+        let start = context.mock.fn();
+        let stop = context.mock.fn(async () => {});
+        let original = device.streamer.onMessage.bind(device.streamer);
+        let options = undefined;
+        context.mock.method(device.streamer, 'onMessage', async (type, request) => {
+          if (type === Streamer.MESSAGE_TYPE.START_RECORD) {
+            options = request.options;
+            return {
+              start,
+              stop,
+              fragments: async function* () {
+                yield Buffer.from('fixture fragment');
+              },
+            };
+          }
+          return original(type, request);
+        });
+        let generator = device.handleRecordingStreamRequest('audio-matrix');
+        assert.equal((await generator.next()).done, false);
+        assert.equal(options.includeAudio, microphone === true && enabled === true);
+        assert.equal(start.mock.calls[0].arguments[1].includeAudio, options.includeAudio);
+        await generator.return();
+        assert.equal(options.signal.aborted, true);
+        assert.deepEqual(flow.writes, []);
+      });
+    }
+  }
+
+  test('disabling HKSV audio retires the active recording before a pending fragment can escape', async (context) => {
     let flow = await setup(context);
-    let service = flow.device.controller.recordingManagement.recordingManagementService;
-    assert.equal(await service.getCharacteristic(C.RecordingAudioActive).handleGetRequest(), C.RecordingAudioActive.ENABLE);
-    await service.getCharacteristic(C.RecordingAudioActive).handleSetRequest(C.RecordingAudioActive.DISABLE);
-    assert.deepEqual(flow.writes, [{ uuid: 'DEVICE_CAMERA', audio_enabled: false }]);
+    let device = flow.device;
+    await device.update({ speaker_volume: 51 });
+    let audio = device.controller.recordingManagement.recordingManagementService.getCharacteristic(C.RecordingAudioActive);
+    await audio.handleSetRequest(C.RecordingAudioActive.ENABLE);
+    device.motionService.updateCharacteristic(C.MotionDetected, true);
+    device.updateRecordingConfiguration({ videoCodec: { parameters: {}, resolution: [320, 240, 15] } });
+    let pending = Promise.withResolvers();
+    let signal = undefined;
+    let original = device.streamer.onMessage.bind(device.streamer);
+    context.mock.method(device.streamer, 'onMessage', async (type, request) => {
+      if (type === Streamer.MESSAGE_TYPE.START_RECORD) {
+        signal = request.options.signal;
+        return {
+          start() {},
+          stop: async () => pending.resolve(Buffer.from('queued audio fragment')),
+          fragments: async function* () {
+            yield await pending.promise;
+          },
+        };
+      }
+      return original(type, request);
+    });
+    let generator = device.handleRecordingStreamRequest('audio-disable');
+    let next = generator.next();
+    await setImmediate();
+    assert.equal(signal.aborted, false);
+    await audio.handleSetRequest(C.RecordingAudioActive.DISABLE);
+    assert.equal(signal.aborted, true);
+    assert.equal((await next).done, true);
+    assert.equal(device.deviceData.audio_enabled, true);
+    assert.equal(device.streamer.audioEnabled, true);
+    assert.equal(device.controller.microphoneService.getCharacteristic(C.Mute).value, false);
+    assert.deepEqual(flow.writes, []);
   });
-  for (let [type, requested, settings] of [
-    [C.CameraOperatingModeIndicator, indicatorUsesEnum === true ? 0 : false, { statusled_brightness: 1 }],
-    [C.NightVision, false, { irled_enabled: false }],
-    [C.HomeKitCameraActive, C.HomeKitCameraActive.OFF, { streaming_enabled: false }],
-    [C.RecordingAudioActive, C.RecordingAudioActive.DISABLE, { audio_enabled: false }],
-  ]) {
+
+  for (let [type, requested, settings] of [[C.HomeKitCameraActive, C.HomeKitCameraActive.OFF, { streaming_enabled: false }]]) {
     for (let accepted of [false, true]) {
       test('camera HAP waits for ' + type.name + ', accepted=' + accepted, async (context) => {
         let flow = await setup(context);
-        let service =
-          type === C.RecordingAudioActive
-            ? flow.device.controller.recordingManagement.recordingManagementService
-            : flow.device.controller.recordingManagement.operatingModeService;
+        let service = flow.device.controller.recordingManagement.operatingModeService;
         let characteristic = service.getCharacteristic(type);
         let before = characteristic.value;
         let info = context.mock.fn();
@@ -517,50 +627,6 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       });
     }
   }
-
-  test('camera status LED accepts boolean and numeric HAP controls', async (context) => {
-    let flow = await setup(context);
-    let characteristic = flow.device.controller.recordingManagement.operatingModeService.getCharacteristic(C.CameraOperatingModeIndicator);
-    flow.device.set = HomeKitDevice.prototype.set;
-    HomeKitDevice.message(flow.device.uuid, HomeKitDevice.SET, async (values) => {
-      flow.writes.push(values);
-    });
-    for (let [requested, brightness] of [
-      [0, 1],
-      [1, 0],
-      [false, 1],
-      [true, 0],
-    ]) {
-      await characteristic.handleSetRequest(requested);
-      assert.equal(flow.device.deviceData.statusled_brightness, brightness);
-    }
-    assert.deepEqual(
-      flow.writes,
-      [1, 0, 1, 0].map((brightness) => ({ uuid: 'DEVICE_CAMERA', statusled_brightness: brightness })),
-    );
-  });
-
-  test('consecutive night-vision writes retain boolean state before cloud reconciliation', async (context) => {
-    let flow = await setup(context);
-    let characteristic = flow.device.controller.recordingManagement.operatingModeService.getCharacteristic(C.NightVision);
-    flow.device.set = HomeKitDevice.prototype.set;
-    HomeKitDevice.message(flow.device.uuid, HomeKitDevice.SET, async (values) => {
-      flow.writes.push(values);
-    });
-
-    // No upstream UPDATE occurs between writes: successful SET commits must preserve
-    // the boolean used by the next toggle and by HomeKit reads.
-    for (let enabled of [false, true, false]) {
-      await characteristic.handleSetRequest(enabled);
-      assert.equal(flow.device.deviceData.irled_enabled, enabled);
-      assert.equal(await characteristic.handleGetRequest(), enabled);
-      await characteristic.handleSetRequest(enabled);
-    }
-    assert.deepEqual(
-      flow.writes,
-      [false, true, false].map((enabled) => ({ uuid: 'DEVICE_CAMERA', irled_enabled: enabled })),
-    );
-  });
 
   for (let name of ['camera', 'doorbell', 'floodlight']) {
     for (let [source, start] of [
@@ -671,7 +737,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   });
   for (let [label, data] of [
     ['not battery powered', { model: 'Camera' }],
-    ['no optional controls', { has_statusled: false, has_irled: false, has_video_flip: false, has_microphone: false, has_speaker: false }],
+    ['no optional controls', { has_video_flip: false, has_microphone: false, has_speaker: false }],
     ['no FFmpeg', { ffmpeg: {} }],
     ['protocol unavailable', { streaming_protocols: [] }],
     ['NexusTalk', { streaming_protocols: ['PROTOCOL_NEXUSTALK'] }],
@@ -752,6 +818,41 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal(flow.device.streamer.isBuffering(), false);
   });
 
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    test(name + ' removes cached legacy controls while preserving controller services', async (context) => {
+      let cached = undefined;
+      let flow = await setup(context, name, {}, (accessory, device) => {
+        let controller =
+          name === 'doorbell'
+            ? new hap.DoorbellController(device.generateControllerOptions())
+            : new hap.CameraController(device.generateControllerOptions());
+        accessory.configureController(controller);
+        let operating = controller.recordingManagement.operatingModeService;
+        operating.addCharacteristic(C.CameraOperatingModeIndicator);
+        operating.addCharacteristic(C.NightVision);
+        // Restore the serialized accessory through HAP's real controller cache path.
+        let restored = hap.Accessory.deserialize(hap.Accessory.serialize(accessory));
+        cached = { uuid: restored.UUID, services: [...restored.services] };
+        cached.operating = restored.services.find((service) => service.UUID === hap.Service.CameraOperatingMode.UUID);
+        return restored;
+      });
+      let operating = flow.device.controller.recordingManagement.operatingModeService;
+      assert.equal(flow.device.accessory.UUID, cached.uuid);
+      assert.equal(operating, cached.operating);
+      for (let service of cached.services) {
+        assert.equal(flow.device.accessory.services.includes(service), true);
+      }
+      for (let type of [C.CameraOperatingModeIndicator, C.NightVision]) {
+        assert.equal(operating.testCharacteristic(type), false);
+      }
+      assert.equal(operating.testCharacteristic(C.HomeKitCameraActive), true);
+      await flow.device.update({ online: true });
+      assert.equal(operating.testCharacteristic(C.CameraOperatingModeIndicator), false);
+      assert.equal(operating.testCharacteristic(C.NightVision), false);
+      assert.deepEqual(flow.writes, []);
+    });
+  }
+
   test('cached camera cleanup retains the primary motion service and replaces obsolete services', async (context) => {
     let primary = undefined;
     let legacyMotion = undefined;
@@ -788,24 +889,12 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   for (let enabled of [false, true]) {
     test('camera optional control getters and matching writes: enabled=' + enabled, async (context) => {
       let flow = await setup(context, 'camera', {
-        statusled_brightness: enabled === true ? 0 : 1,
-        irled_enabled: enabled,
         streaming_enabled: enabled,
         video_flipped: enabled,
         audio_enabled: enabled,
       });
       let operating = flow.device.controller.recordingManagement.operatingModeService;
-      for (let [type, expected] of [
-        [C.CameraOperatingModeIndicator, indicatorUsesEnum === true ? Number(enabled) : enabled],
-        [C.NightVision, enabled],
-        [C.ImageRotation, enabled === true ? 180 : 0],
-      ]) {
-        assert.equal(await operating.getCharacteristic(type).handleGetRequest(), expected);
-      }
-      await operating
-        .getCharacteristic(C.CameraOperatingModeIndicator)
-        .handleSetRequest(indicatorUsesEnum === true ? Number(enabled) : enabled);
-      await operating.getCharacteristic(C.NightVision).handleSetRequest(enabled);
+      assert.equal(await operating.getCharacteristic(C.ImageRotation).handleGetRequest(), enabled === true ? 180 : 0);
       await operating.getCharacteristic(C.HomeKitCameraActive).handleSetRequest(enabled === true ? 1 : 0);
       let recording = flow.device.controller.recordingManagement.recordingManagementService;
       await recording.getCharacteristic(C.RecordingAudioActive).handleSetRequest(enabled === true ? 1 : 0);

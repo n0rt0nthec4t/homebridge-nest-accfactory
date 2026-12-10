@@ -180,6 +180,8 @@ message AppSubscriptionUpdateRequest {
   }
 
   message SubscriptionEntities {
+    // Foreground app subscriptions include the current home (APK bafe field 1).
+    string structureId = 1;
     google.protobuf.Duration smartPollingInterval = 3;
     repeated AppSubscriptionUpdateRequest.DeviceWithTraits deviceWithTraitsArray = 4;
   }
@@ -193,6 +195,14 @@ message AppSubscriptionUpdateResponse {
 }
 
 message SetUserPreferencesRequest {
+  // APK zvo injects this body context independently of Foyer headers.
+  message ClientContext {
+    message Android { string appVersion = 2; }
+    int32 platform = 1;
+    ClientContext.Android android = 2;
+    string timeZone = 13;
+  }
+  ClientContext clientContext = 3;
   message PreferenceUpdate {
     GetUserPreferencesResponse.ItemRef itemRef = 1;
     GetUserPreferencesResponse.PrefsItemSelected selected = 2;
@@ -542,6 +552,8 @@ message JoinStreamResponse {
   string streamId = 3;
   JoinStreamResponse.StreamTerminationStatus streamTerminationStatus = 4;
   JoinStreamResponse.StreamExtensionStatus streamExtensionStatus = 5;
+  // Zero/absent reports no action rejection; retain unknown non-zero reason codes.
+  int32 joinStreamStatus = 8;
 }
 
 message SendTalkbackRequest {
