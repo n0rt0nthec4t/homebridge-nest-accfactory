@@ -34,8 +34,8 @@ import {
   DEVICE_TYPE,
   GOOGLE_HOME_FOYER_PREFIX,
   GOOGLE_HOME_CLIENT_ENVIRONMENT,
-  GOOGLE_HOME_APP_VERSION,
   GOOGLE_HOME_FOYER_ENDPOINTS,
+  GOOGLE_HOME_APP_VERSION,
   GOOGLE_HOME_PREFERENCE_PAGE,
   GOOGLE_HOME_PREFERENCE_ITEM,
   GOOGLE_HOME_REFERER,
@@ -60,6 +60,7 @@ const HUMIDITY_SETTINGS = ['humidifier_enabled', 'dehumidifier_enabled', 'target
 const PREFERENCE_ITEM_LIMIT = 4096;
 const PREFERENCE_SUBTITLE_LIMIT = 65536;
 const PUSH_REFRESH_DELAY = 250;
+const CAMERA_LOOKUP_REFRESH_INTERVAL = 5000; // Bound graph downloads when a camera ID is still absent.
 const THERMOSTAT_STATUS_MODES = { 1: 'heat', 2: 'cool', 3: 'heatcool', 4: 'off', 5: 'eco' };
 // Retain the thermostat and hot-water fields consumed by device mappings.
 // Captions, opaque bytes and cloud Heat Link references are not accessory identity.
@@ -123,6 +124,7 @@ export default class HomeGraphAPI {
   resources = new Map(); // Device records keyed by the account's Foyer UUIDs.
   homes = new Map(); // Home records keyed by the account's structure UUIDs.
   #options = {}; // Account session, current-token callback, logging and source-change consumer.
+  #cameraLookup = undefined; // Account-owned lightweight discovery for Protobuf camera IDs.
   #connection = undefined; // Current transport, push receiver, cache commits and reconciliation timer.
   #pushEnrollment = undefined; // Private same-account enrollment, cleared on logout and explicit shutdown.
 
@@ -131,7 +133,7 @@ export default class HomeGraphAPI {
     this.#pushEnrollment = { uuid: options.uuid };
     options.session?.on('disconnect', (refreshing) => {
       // First login announces credential replacement before any transport exists.
-      if (refreshing !== true || this.#connection?.transport !== undefined) {
+      if (refreshing !== true || this.#connection?.transport !== undefined || this.#cameraLookup !== undefined) {
         this.#stop(true, refreshing === true);
       }
     });
@@ -161,6 +163,8 @@ export default class HomeGraphAPI {
   // Retire callbacks before releasing transport resources. Session-driven stops retain
   // the intent to reconnect; an explicit disconnect clears it. Keep the last resource cache.
   #stop(reconnect = false, retainEnrollment = false) {
+    this.#cameraLookup?.transport?.release();
+    this.#cameraLookup = undefined;
     let connection = this.#connection;
     this.#connection = reconnect === true && connection !== undefined ? {} : undefined;
     clearTimeout(connection?.timer);
@@ -208,20 +212,10 @@ export default class HomeGraphAPI {
     }
     if (connection.transport === undefined) {
       let fieldTest = this.#options.session?.account.fieldTest ?? this.#options.fieldTest;
-      let protoPath = path.join(__dirname, 'protobuf/googlehome/foyer.proto');
-      let environmentType = getProtoType(protoPath, GOOGLE_HOME_FOYER_PREFIX + 'ClientEnvironment');
-      connection.transport = new GrpcTransport({
+      connection.transport = createFoyerTransport({
         log: this.#options.log,
         uuid: this.#options.uuid,
-        protoPath,
-        foyerEnvironment: Buffer.from(environmentType.encode(GOOGLE_HOME_CLIENT_ENVIRONMENT).finish()).toString('base64'),
-        endpointHost: fieldTest === true ? GOOGLE_HOME_FOYER_ENDPOINTS.FIELD_TEST : GOOGLE_HOME_FOYER_ENDPOINTS.PRODUCTION,
-        userAgent: GOOGLE_HOME_USER_AGENT,
-        referer: GOOGLE_HOME_REFERER,
-        origin: GOOGLE_HOME_REFERER,
-        requestTimeout: 15000,
-        bufferInitial: 8 * 1024,
-        bufferMax: 10 * 1024 * 1024,
+        fieldTest,
         getAuthHeader: () => {
           let token = this.#token();
           return token === undefined ? '' : 'Bearer ' + token;
@@ -719,7 +713,11 @@ export default class HomeGraphAPI {
             connection.cameraEvents.delete(id);
           }
         }
-        connection.graph = next.graph;
+        // Trait updates retain the graph reference; rebuild aliases only for a new inventory.
+        if (connection.graph !== next.graph) {
+          connection.cameraIds = indexCameraIds(next.graph);
+          connection.graph = next.graph;
+        }
         if (next.categories !== undefined && connection.readUpdates !== undefined) {
           let { id, categories } = next;
           connection.readUpdates.set(id, this.#mergeTraits(connection.readUpdates.get(id) ?? [], categories));
@@ -1514,6 +1512,85 @@ export default class HomeGraphAPI {
     return { request, service, method, targetId, targetCurrent, mode };
   }
 
+  // Protobuf cameras share a lightweight graph request; HomeGraph cameras reuse
+  // committed discovery. This path never starts polling, push or trait enrichment.
+  async getCameraIds(resourceId) {
+    // AccountSession owns authentication and retry. An unavailable account cannot
+    // start camera discovery or return IDs retained from an earlier login.
+    let token = this.#token();
+    if (token === undefined || typeof resourceId !== 'string' || resourceId.trim() === '') {
+      return;
+    }
+    // The active HomeGraph source already downloaded and accepted this inventory.
+    // Camera startup can reuse it without another graph request.
+    if (this.#connection?.ready === true) {
+      return { ...this.#connection.cameraIds?.get(resourceId) };
+    }
+    // Protobuf accounts need a separate, lightweight lookup. Its cache and client
+    // belong to this login and endpoint; releasing it drops only its own pool reference.
+    let fieldTest = this.#options.session?.account.fieldTest ?? this.#options.fieldTest;
+    if (this.#cameraLookup !== undefined && (this.#cameraLookup.token !== token || this.#cameraLookup.fieldTest !== fieldTest)) {
+      this.#cameraLookup.transport.release();
+      this.#cameraLookup = undefined;
+    }
+    let read = this.#cameraLookup;
+    // Use one ownership check for credentials, cache adoption and returned IDs.
+    let isCurrent = () =>
+      this.#cameraLookup === read &&
+      this.#token() === token &&
+      fieldTest === (this.#options.session?.account.fieldTest ?? this.#options.fieldTest);
+    if (read === undefined) {
+      // This object identifies the lookup owner. Late replies can still finish,
+      // but must not populate a replacement owner's cache after refresh or shutdown.
+      read = { token, fieldTest };
+      this.#cameraLookup = read;
+      read.transport = createFoyerTransport({
+        uuid: this.#options.uuid,
+        log: this.#options.log,
+        fieldTest,
+        // Recheck ownership for each request/retry so a retired client cannot reuse credentials.
+        getAuthHeader: () => (isCurrent() === true ? 'Bearer ' + token : ''),
+      });
+    }
+    // Reuse known IDs immediately. A fresh accepted graph also answers misses for
+    // a short interval, so sequential camera retries do not each download it again.
+    let cached = read.cameraIds?.get(resourceId);
+    if (cached?.googleDeviceId !== undefined || cached?.legacyDeviceId !== undefined) {
+      return { ...cached };
+    }
+    if (read.pending === undefined && read.refreshAfter > Date.now()) {
+      return {};
+    }
+    // Every camera awaiting this account shares the same in-flight download.
+    // The account owns the request, so stopping one camera does not cancel the others.
+    read.pending ??= read.transport
+      .command(GOOGLE_HOME_FOYER_PREFIX, 'StructuresService', 'GetHomeGraph', { requestId: crypto.randomUUID() }, { retry: 2 })
+      .then((response) => {
+        if (response?.status !== 0 || response.data?.[0] === undefined) {
+          throw new Error('Camera identity discovery failed');
+        }
+        if (isCurrent() === true) {
+          read.cameraIds = indexCameraIds(response.data[0]);
+        }
+      })
+      .catch(() => {
+        // Lookup failures pass through the ordinary GET logger; never forward request details or credentials.
+        throw new Error('Camera identity discovery failed');
+      })
+      .finally(() => {
+        // Keep known IDs through failed refreshes, and rate-limit further misses.
+        // An initial failure has no index, so callers can retry the failed discovery.
+        read.pending = undefined;
+        if (isCurrent() === true && read.cameraIds !== undefined) {
+          read.refreshAfter = Date.now() + CAMERA_LOOKUP_REFRESH_INTERVAL;
+        }
+      });
+    await read.pending;
+    // Authentication or endpoint selection may change while the request completes.
+    // Return undefined for a retired lookup so Streamer cannot open it.
+    return isCurrent() === true ? { ...read.cameraIds?.get(resourceId) } : undefined;
+  }
+
   // A graph GET may start discovery. Device queries use this account's discovered
   // resources; location_weather uses the shared virtual weather field names.
   async get(resourceId = undefined, key = undefined) {
@@ -1522,6 +1599,9 @@ export default class HomeGraphAPI {
         return;
       }
       return { source: DATA_SOURCE.HOMEGRAPH, value: structuredClone(this.#connection.graph) };
+    }
+    if (key === 'camera_ids' && this.#connection?.pending !== undefined) {
+      await this.#connection.pending;
     }
     if (key === 'location_weather') {
       let connection = this.#connection;
@@ -1560,6 +1640,16 @@ export default class HomeGraphAPI {
       resource.value !== null &&
       resource.value.googleHome?.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
       this.#connection.transport !== undefined;
+
+    if (
+      key === 'camera_ids' &&
+      cameraAvailable === true &&
+      ['action.devices.types.CAMERA', 'action.devices.types.DOORBELL'].includes(resource.value.googleHome.type) === true
+    ) {
+      let connection = this.#connection;
+      let ids = await this.getCameraIds(id);
+      return this.#connection === connection && this.#isDeviceCurrent(id, resource) === true ? ids : undefined;
+    }
 
     if (key === 'camera_snapshot') {
       let type = resource?.value?.googleHome?.type;
@@ -2356,3 +2446,114 @@ export default class HomeGraphAPI {
     return details;
   }
 }
+
+// Each caller owns its client; the account UUID pools the underlying HTTP/2 session.
+function createFoyerTransport(options) {
+  // Discovery and camera signalling use the same schema and Google Home client profile.
+  let protoPath = path.join(__dirname, 'protobuf/googlehome/foyer.proto');
+  let environmentType = getProtoType(protoPath, GOOGLE_HOME_FOYER_PREFIX + 'ClientEnvironment');
+  // Construction is lazy: GrpcTransport opens/attaches the HTTP/2 session on request.
+  // Separate clients share that session and release their references independently.
+  return new GrpcTransport({
+    log: options.log,
+    protoPath,
+    foyerEnvironment: Buffer.from(environmentType.encode(GOOGLE_HOME_CLIENT_ENVIRONMENT).finish()).toString('base64'),
+    endpointHost: options.fieldTest === true ? GOOGLE_HOME_FOYER_ENDPOINTS.FIELD_TEST : GOOGLE_HOME_FOYER_ENDPOINTS.PRODUCTION,
+    // This is the account UUID, not the camera ID; the endpoint completes the pool key.
+    uuid: options.uuid,
+    userAgent: GOOGLE_HOME_USER_AGENT,
+    referer: GOOGLE_HOME_REFERER,
+    origin: GOOGLE_HOME_REFERER,
+    requestTimeout: 15000,
+    bufferInitial: 8 * 1024,
+    bufferMax: 10 * 1024 * 1024,
+    // Resolve credentials when sending, including retries, rather than freezing them here.
+    getAuthHeader: options.getAuthHeader,
+  });
+}
+
+// Index one account's accepted inventory once; camera startup only reads this map.
+function indexCameraIds(graph) {
+  let index = new Map();
+  // Foyer can place cameras under a home, inside its rooms, or in the unassigned
+  // list. Discovery and streaming must recognise the same topology.
+  let groups = Object.values(graph?.homes ?? {}).flatMap((home) => [
+    home?.devices,
+    ...Object.values(home?.rooms ?? {}).map((room) => room?.devices),
+  ]);
+  groups.push(graph?.unassignedDevices);
+  for (let devices of groups) {
+    for (let device of Object.values(devices ?? {})) {
+      let provider = device?.id?.thirdPartyId?.idType;
+      let keys = new Set([device?.id?.googleUuid]);
+      let streamingDeviceId = undefined;
+      let legacyDeviceId = undefined;
+      // Collect routable aliases and transport IDs together. Provider namespaces
+      // prevent another integration's matching ID text from routing a Nest camera.
+      for (let alias of [device?.id?.thirdPartyId, ...Object.values(device?.otherIds?.otherThirdPartyId ?? {})]) {
+        let { id, idType } = alias ?? {};
+        if (
+          typeof id !== 'string' ||
+          (idType !== undefined &&
+            (typeof idType !== 'string' || (idType.startsWith('nest') !== true && ['PHX', 'CAMERA'].includes(idType) !== true)))
+        ) {
+          continue;
+        }
+        keys.add(id);
+        // JoinStream keeps the PHX prefix; NexusTalk Hello needs the bare Quartz ID.
+        if (idType === 'PHX' && id.startsWith('DEVICE_') === true && id.length > 7) {
+          streamingDeviceId ??= id;
+        }
+        if (idType === 'CAMERA' && id.startsWith('quartz.') === true && id.length > 7) {
+          legacyDeviceId ??= id.slice(7);
+        }
+      }
+      // Older partial records can omit the provider, but must establish Nest
+      // ownership through a typed PHX or Quartz alias. Explicit foreign providers fail closed.
+      if (
+        (device?.type !== undefined && ['action.devices.types.CAMERA', 'action.devices.types.DOORBELL'].includes(device.type) !== true) ||
+        (provider === undefined
+          ? streamingDeviceId === undefined && legacyDeviceId === undefined
+          : typeof provider !== 'string' || (provider.startsWith('nest') !== true && ['PHX', 'CAMERA'].includes(provider) !== true))
+      ) {
+        continue;
+      }
+      // Some Google Home records supply PHX only as the primary third-party ID.
+      let primaryId = device?.id?.thirdPartyId?.id;
+      if (typeof primaryId === 'string' && primaryId.startsWith('DEVICE_') === true && primaryId.length > 7) {
+        streamingDeviceId ??= primaryId;
+      }
+      for (let key of keys) {
+        if (typeof key !== 'string' || key.trim() === '') {
+          continue;
+        }
+        // Untyped legacy PHX aliases supply JoinStream's ID only when looked up
+        // by that alias; they do not establish it for the Google UUID.
+        let ids = {
+          streamingDeviceId: streamingDeviceId ?? (key.startsWith('DEVICE_') === true && key.length > 7 ? key : undefined),
+          googleDeviceId: device?.id?.googleUuid,
+          legacyDeviceId,
+        };
+        // Null permanently marks an ambiguous alias for this inventory. Later
+        // duplicates must not restore it, while independent aliases remain usable.
+        let previous = index.get(key);
+        if (previous === null) {
+          continue;
+        }
+        if (previous !== undefined) {
+          for (let name of Object.keys(ids)) {
+            if (ids[name] !== undefined && previous[name] !== undefined && previous[name] !== ids[name]) {
+              ids = null;
+              break;
+            }
+            ids[name] ??= previous[name];
+          }
+        }
+        index.set(key, ids);
+      }
+    }
+  }
+  return index;
+}
+
+export { createFoyerTransport };

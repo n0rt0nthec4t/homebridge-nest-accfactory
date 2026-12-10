@@ -16,7 +16,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.03
+// Code version 2026.12.10
 // Mark Hulskamp
 'use strict';
 
@@ -94,6 +94,9 @@ export default class Streamer {
   nest_google_device_uuid = undefined; // Account/source routing identity used to detect source replacement
 
   // Internal data only for this class
+  #resolveCameraIds = undefined; // Account-scoped GET callback, never persisted in device data.
+  #apiAccess = undefined;
+  #connectGeneration = 0; // A stop invalidates pending ID resolution without cancelling another camera's request.
   #transport = undefined; // Active protocol transport
   #HomeKitDeviceUUID = undefined; // HomeKitDevice uuid for this streamer
   #bufferDuration = 0; // Duration of media to keep in the shared buffer based on media timestamps
@@ -131,6 +134,8 @@ export default class Streamer {
     }
 
     this.#HomeKitDeviceUUID = uuid;
+    this.#resolveCameraIds = options.resolveCameraIds;
+    this.#apiAccess = deviceData?.apiAccess;
 
     this.migrating = deviceData?.migrating === true;
     this.online = deviceData?.online === true;
@@ -243,15 +248,23 @@ export default class Streamer {
     transportOptions = {
       uuid: deviceData?.apiAccess?.resourceId ?? deviceData?.nest_google_device_uuid,
       host: deviceData?.nexustalk_host,
-      apiAccess: deviceData?.apiAccess,
+      apiAccess: deviceData.apiAccess ?? this.#apiAccess,
       fieldTest: deviceData?.apiAccess?.fieldTest === true,
     };
 
-    // Source identity changed.
-    // Existing transport session cannot be trusted, so force reconnect.
-    if (deviceData?.nest_google_device_uuid !== undefined && this.nest_google_device_uuid !== deviceData.nest_google_device_uuid) {
-      this.nest_google_device_uuid = deviceData.nest_google_device_uuid;
+    // Close under the old account/endpoint before installing replacement credentials.
+    if (
+      (deviceData.nest_google_device_uuid !== undefined && this.nest_google_device_uuid !== deviceData.nest_google_device_uuid) ||
+      this.#apiAccess?.accountUUID !== transportOptions.apiAccess?.accountUUID ||
+      this.#apiAccess?.fieldTest !== transportOptions.apiAccess?.fieldTest
+    ) {
+      await this.#doClose();
       reconnect = true;
+    }
+    this.#apiAccess = transportOptions.apiAccess;
+
+    if (deviceData.nest_google_device_uuid !== undefined) {
+      this.nest_google_device_uuid = deviceData.nest_google_device_uuid;
     }
 
     // Allow transport to refresh runtime configuration such as:
@@ -1044,6 +1057,33 @@ export default class Streamer {
         return;
       }
 
+      // Resolve IDs only when acquiring a cloud source, before protocol signalling.
+      // The callback uses the selected account; Streamer does not own its shared request.
+      if (typeof this.#resolveCameraIds === 'function' && typeof this.#apiAccess?.oauth2 === 'string') {
+        let generation = this.#connectGeneration;
+        let source = this.nest_google_device_uuid;
+        let access = this.#apiAccess;
+        let cameraIds = await this.#resolveCameraIds(source);
+        // A stop, account/source change or credential refresh retires this acquisition
+        // even if another camera still needs the shared request to finish.
+        if (
+          generation !== this.#connectGeneration ||
+          source !== this.nest_google_device_uuid ||
+          access.oauth2 !== this.#apiAccess?.oauth2 ||
+          access.accountUUID !== this.#apiAccess?.accountUUID ||
+          access.fieldTest !== this.#apiAccess?.fieldTest ||
+          this.hasActiveStreams() !== true ||
+          this.online !== true ||
+          this.videoEnabled !== true
+        ) {
+          return;
+        }
+        if (cameraIds === undefined) {
+          throw new Error('Camera identity unavailable');
+        }
+        await this.#transport.update({ cameraIds });
+      }
+
       if (typeof this.#transport?.open === 'function') {
         let opened = await this.#transport.open(this.#connectOptions);
         // Transports contain their own exceptions and can reject an offer by
@@ -1061,6 +1101,8 @@ export default class Streamer {
   }
 
   async #doClose() {
+    // Retire pending ID resolution immediately, before queued transport teardown runs.
+    this.#connectGeneration++;
     return await this.#queueLifecycle(async () => {
       this.#resetSourceState();
 

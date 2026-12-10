@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.09
+// Code version 2026.12.10
 // Mark Hulskamp
 'use strict';
 
@@ -27,7 +27,7 @@ import { setInterval, clearInterval, setTimeout, clearTimeout } from 'node:timer
 // Define our modules
 import Streamer from './streamer.js';
 import StreamTransport from './streamtransport.js';
-import { setupGoogleHomeFoyer } from './foyer.js';
+import { createFoyerTransport } from '../../api/homegraph.js';
 import H264 from './h264.js';
 
 // Define constants
@@ -72,7 +72,7 @@ export default class WebRTC extends StreamTransport {
   #streamId = undefined; // Stream ID
   #streamingDeviceId = undefined; // PHX resource ID used by JoinStream
   #googleHomeDeviceUUID = undefined; // Normal Nest/Google protobuf device ID translated to a Google Foyer device ID
-  #googleHomeDeviceUUIDPromise = undefined; // Promise for in-flight HomeGraph lookup of Google Foyer device UUID
+  #accountUUID = undefined; // Stable account scope for pooled signalling connections.
   #peerConnection = undefined;
   #videoTransceiver = undefined;
   #audioTransceiver = undefined;
@@ -107,8 +107,6 @@ export default class WebRTC extends StreamTransport {
     this.talkback.channels = 2;
 
     this.update(options);
-
-    this.#setupGoogleHomeFoyer();
   }
 
   // Class functions
@@ -140,26 +138,6 @@ export default class WebRTC extends StreamTransport {
     this.#streamId = undefined;
     this.#reconnectPending = false;
     this.#tracks = { audio: {}, video: {}, talkback: {} };
-
-    // Resolve Google Foyer device ID lazily so constructor prefetch failure
-    // does not permanently prevent future stream attempts.
-    if (
-      (typeof this.#googleHomeDeviceUUID !== 'string' || this.#streamingDeviceId === undefined) &&
-      this.#googleHomeDeviceUUIDPromise instanceof Promise !== true
-    ) {
-      this.#setupGoogleHomeFoyer();
-    }
-
-    // Wait for any in-flight Google Home device ID lookup to finish.
-    if (this.#googleHomeDeviceUUIDPromise instanceof Promise) {
-      await this.#googleHomeDeviceUUIDPromise;
-    }
-
-    // open() can overlap with close() during fast stop/reopen cycles.
-    // Abort if teardown happened while waiting for Google Home lookup.
-    if (this.connecting !== true || this.#closeInProgress === true || this.#peerConnection !== undefined) {
-      return;
-    }
 
     // Both the Google UUID and stream signalling ID must resolve to this camera.
     // Without this mapping we cannot start streaming or recording.
@@ -580,8 +558,6 @@ export default class WebRTC extends StreamTransport {
   // Release the retained gRPC connection after Streamer has closed the media transport.
   // Ordinary stream stops and reconnects keep this connection attached.
   async shutdown() {
-    // Let constructor lookup retries finish before detaching, so they cannot reattach after teardown.
-    await this.#googleHomeDeviceUUIDPromise;
     this.#grpcTransport?.release();
   }
 
@@ -652,6 +628,8 @@ export default class WebRTC extends StreamTransport {
   }
 
   doUpdate(options = {}) {
+    let oldAccount = this.#accountUUID;
+    let oldFieldTest = this.fieldTest;
     let newToken = undefined;
     let newUuid = undefined;
     let hadToken = typeof this.token === 'string' && this.token !== '';
@@ -662,19 +640,7 @@ export default class WebRTC extends StreamTransport {
       return;
     }
 
-    // Normalise updated values from transport options.
-    // Undefined means "leave existing value unchanged".
-    //
-    // Streamer now passes a shared transport update payload:
-    // {
-    //   uuid,
-    //   apiAccess,
-    //   fieldTest
-    // }
-    //
-    // WebRTC derives:
-    // - token from apiAccess.oauth2
-    // - field test mode from fieldTest
+    // Streamer supplies account credentials and resolved IDs; omitted options retain their values.
     newUuid = typeof options?.uuid === 'string' && options.uuid !== '' ? options.uuid : undefined;
     newToken = typeof options?.apiAccess?.oauth2 === 'string' && options.apiAccess.oauth2 !== '' ? options.apiAccess.oauth2 : undefined;
 
@@ -691,7 +657,6 @@ export default class WebRTC extends StreamTransport {
       // UUID changed, so cached Google Foyer mapping is no longer valid.
       this.#streamingDeviceId = undefined;
       this.#googleHomeDeviceUUID = undefined;
-      this.#googleHomeDeviceUUIDPromise = undefined;
     }
 
     // Update OAuth2 access token.
@@ -709,6 +674,28 @@ export default class WebRTC extends StreamTransport {
     // This allows partial update() calls without accidentally changing behaviour.
     if (typeof options?.fieldTest === 'boolean') {
       this.fieldTest = options.fieldTest === true;
+    }
+    if (typeof options.apiAccess?.accountUUID === 'string') {
+      this.#accountUUID = options.apiAccess.accountUUID;
+    }
+    if (oldAccount !== this.#accountUUID || oldFieldTest !== this.fieldTest) {
+      this.#googleHomeDeviceUUID = undefined;
+      this.#streamingDeviceId = undefined;
+    }
+    if (options.cameraIds !== undefined) {
+      this.#googleHomeDeviceUUID = options.cameraIds?.googleDeviceId;
+      this.#streamingDeviceId = options.cameraIds?.streamingDeviceId;
+    }
+    // Keep this camera's own client reference; GrpcTransport shares the account's
+    // HTTP/2 session. Changing account/endpoint releases only the previous reference.
+    if (this.#grpcTransport === undefined || oldAccount !== this.#accountUUID || oldFieldTest !== this.fieldTest) {
+      this.#grpcTransport?.release();
+      this.#grpcTransport = createFoyerTransport({
+        log: this.log,
+        uuid: this.#accountUUID,
+        fieldTest: this.fieldTest,
+        getAuthHeader: () => (typeof this.token === 'string' && this.token.trim() !== '' ? 'Bearer ' + this.token : ''),
+      });
     }
   }
 
@@ -1987,55 +1974,5 @@ export default class WebRTC extends StreamTransport {
     this.#reconnectPending = true;
 
     this.setState(StreamTransport.STATE.RECONNECTING, { reason: reason, sessionId: this.#streamId });
-  }
-
-  #setupGoogleHomeFoyer() {
-    // Avoid duplicate lookups if one is already running.
-    if (this.#googleHomeDeviceUUIDPromise instanceof Promise) {
-      return;
-    }
-
-    // Shared setup creates or reuses this transport's authenticated Foyer client.
-    let { transport, promise } = setupGoogleHomeFoyer(
-      {
-        log: this.log,
-        uuid: this.uuid,
-        fieldTest: this.fieldTest,
-        getAuthHeader: () => (typeof this.token === 'string' && this.token.trim() !== '' ? 'Bearer ' + this.token : ''),
-      },
-      this.#grpcTransport,
-    );
-    this.#grpcTransport = transport;
-
-    let uuid = this.uuid;
-    let token = this.token;
-    let lookup = promise
-      .then(({ googleDeviceId, streamingDeviceId }) => {
-        // The shared lookup captures its source ID; a superseded response cannot update its replacement.
-        if (this.#googleHomeDeviceUUIDPromise !== lookup || this.uuid !== uuid || this.token !== token) {
-          return undefined;
-        }
-
-        // Preserve the protobuf input ID for Nest callers. HomeGraph callers must
-        // resolve the same camera's PHX alias instead of sending its Google UUID.
-        this.#streamingDeviceId = streamingDeviceId ?? (uuid !== googleDeviceId ? uuid : undefined);
-        this.#googleHomeDeviceUUID = googleDeviceId;
-        return this.#googleHomeDeviceUUID;
-      })
-      .catch((error) => {
-        this.log?.warn?.(
-          'Unable to resolve Google Home device ID for "%s". Stream video/recording will be unavailable: %s',
-          this.uuid,
-          String(error),
-        );
-
-        return undefined;
-      })
-      .finally(() => {
-        if (this.#googleHomeDeviceUUIDPromise === lookup) {
-          this.#googleHomeDeviceUUIDPromise = undefined;
-        }
-      });
-    this.#googleHomeDeviceUUIDPromise = lookup;
   }
 }

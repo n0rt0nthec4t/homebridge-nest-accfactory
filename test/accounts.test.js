@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { URL } from 'node:url';
 import test from 'node:test';
-import { ACCOUNT_TYPE, DATA_SOURCE } from '../src/consts.js';
+import { ACCOUNT_TYPE, DATA_SOURCE, PROTOBUF_RESOURCES } from '../src/consts.js';
 import { stageAccount } from '../homebridge-ui/public/accounts.js';
 
 let networkModule =
@@ -1491,4 +1491,28 @@ test('concurrent Google Home accounts keep Nest JWT and HomeGraph credentials se
   assert.equal(nest.oauth2, 'fixture-nest-oauth');
   assert.equal(graph.token, 'fixture-graph-oauth');
   assert.deepEqual(graph.cameraAuth, { oauth2: 'fixture-graph-oauth', fieldTest: false });
+});
+
+test('Protobuf camera ID queries use their owning account HomeGraph client', async (context) => {
+  let { manager } = setup(context, [{ ...account, name: 'First' }, { ...account, name: 'Second' }]);
+  for (let [uuid, connection] of manager.entries()) {
+    connection.authorised = true;
+    let ids = { googleDeviceId: uuid, streamingDeviceId: 'DEVICE_CAMERA' };
+    let resolve = context.mock.method(connection.homegraphAPI, 'getCameraIds', async () => ids);
+    manager.start(uuid);
+    await setImmediate();
+    connection.googleProtobufAPI.resources.set('DEVICE_CAMERA', { value: { device_info: { typeName: PROTOBUF_RESOURCES.CAMERA[0] } } });
+    assert.deepEqual(await connection.googleProtobufAPI.get('DEVICE_CAMERA', 'camera_ids'), ids);
+    assert.deepEqual(resolve.mock.calls[0].arguments, ['DEVICE_CAMERA']);
+    connection.googleProtobufAPI.resources.set('DEVICE_OTHER', { value: { device_info: { typeName: 'thermostat' } } });
+    assert.equal(await connection.googleProtobufAPI.get('DEVICE_OTHER', 'camera_ids'), undefined);
+    assert.equal(resolve.mock.callCount(), 1);
+    await assert.rejects(connection.googleProtobufAPI.get('DEVICE_FOREIGN', 'camera_ids'), /available resource/);
+    let pending = Promise.withResolvers();
+    resolve.mock.mockImplementation(() => pending.promise);
+    let previous = connection.googleProtobufAPI.get('DEVICE_CAMERA', 'camera_ids');
+    connection.googleProtobufAPI.resources.delete('DEVICE_CAMERA');
+    pending.resolve(ids);
+    assert.equal(await previous, undefined, 'a removed source cannot receive a late identity result');
+  }
 });

@@ -8,6 +8,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Rejected conflicting camera identities and limited repeated discovery for missing cameras.
+
+### Changed
+
+- Shared camera HomeGraph lookups and Foyer connections per account, indexing accepted camera IDs once and passing them through Streamer. Thanks to [@no1knows](https://github.com/no1knows) for reporting this in [#375](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/375).
+
 ## [1.0.0-beta.15] - 2026-12-10
 
 Thanks to [@no1knows](https://github.com/no1knows) for reporting the camera audio and obsolete controls, thermostat temperature-unit writes, Protect LED writes, and Home/Away and Weather identity issues addressed from [#375](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/375), and for the captures supporting the hot water boost switch fix in [#363](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/363#issuecomment-7495951548).

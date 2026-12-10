@@ -1284,6 +1284,7 @@ export default class NestCamera extends HomeKitDevice {
       ffmpegDebug: deviceData.ffmpeg?.debug === true,
       bufferDuration: PREBUFFER_LENGTH * 2,
       transport: transportInstance,
+      resolveCameraIds: async (uuid) => (await this.get({ uuid, camera_ids: true }))?.camera_ids,
     });
   }
 

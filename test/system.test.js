@@ -67,6 +67,7 @@ import { importSource } from './helpers/import-source.js';
             );
             assert.deepEqual(runtime.messages[0].apiAccess, {
               ...account.cameraAuth,
+              accountUUID: owner,
               resourceId: owner === 'account' ? 'DEVICE_TEST' : 'DEVICE_OTHER',
             });
           }
@@ -123,7 +124,7 @@ import { importSource } from './helpers/import-source.js';
         await flow.authorise(id, account, { wasAuthorised: true });
         assert.equal(runtime.messages.length, owner === id ? 1 : 0);
         if (owner === id) {
-          assert.deepEqual(flow.device.deviceData.apiAccess, { ...account.cameraAuth, resourceId: resource });
+          assert.deepEqual(flow.device.deviceData.apiAccess, { ...account.cameraAuth, accountUUID: id, resourceId: resource });
         }
       }
     }
@@ -509,7 +510,11 @@ import { importSource } from './helpers/import-source.js';
       assert.deepEqual(flow.device.deviceData.apiAccess, before);
       flow.connection.cameraAuth = { token: 'refreshed-owner-token' };
       await flow.authorise('account', flow.connection, { wasAuthorised: true });
-      assert.deepEqual(flow.device.deviceData.apiAccess, { ...flow.connection.cameraAuth, resourceId: 'DEVICE_TEST' });
+      assert.deepEqual(flow.device.deviceData.apiAccess, {
+        ...flow.connection.cameraAuth,
+        accountUUID: 'account',
+        resourceId: 'DEVICE_TEST',
+      });
       assert.equal(flow.registered.length, 1);
     });
   }
@@ -862,6 +867,7 @@ import { importSource } from './helpers/import-source.js';
     await setImmediate();
     assert.deepEqual(flow.device.deviceData.apiAccess, {
       token: 'fabricated-refreshed-during-add',
+      accountUUID: 'account',
       resourceId: 'DEVICE_TEST',
     });
     assert.equal(flow.registered.length, 1);

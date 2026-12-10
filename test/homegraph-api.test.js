@@ -4442,3 +4442,510 @@ for (let unit of ['C', 'F']) {
     assert.deepEqual(calls[0][3], temperatureRequest({ thermostatTemperatureSetpoint: { number: unit === 'F' ? 77 : 25 } }));
   });
 }
+
+// Camera discovery is owned by the account, independently of individual media consumers.
+test('camera lookups share one Protobuf-account graph request and retain IDs without starting discovery', async (context) => {
+  let flow = setup(context);
+  flow.graph = {
+    homes: [
+      {
+        uuid: 'home',
+        devices: ['one', 'two'].map((name) => ({
+          ...device(name, 'CAMERA'),
+          otherIds: {
+            otherThirdPartyId: [
+              { idType: 'PHX', id: 'DEVICE_' + name },
+              { idType: 'CAMERA', id: 'quartz.' + name },
+            ],
+          },
+        })),
+      },
+    ],
+  };
+  let [one, two] = await Promise.all([flow.client.getCameraIds('DEVICE_one'), flow.client.getCameraIds('DEVICE_two')]);
+  assert.deepEqual(one, { googleDeviceId: 'one', streamingDeviceId: 'DEVICE_one', legacyDeviceId: 'one' });
+  assert.deepEqual(two, { googleDeviceId: 'two', streamingDeviceId: 'DEVICE_two', legacyDeviceId: 'two' });
+  assert.deepEqual(await flow.client.getCameraIds('one'), one);
+  one.googleDeviceId = 'caller-mutation';
+  assert.equal((await flow.client.getCameraIds('one')).googleDeviceId, 'one');
+  assert.equal(flow.transports.length, 1);
+  assert.deepEqual(
+    flow.transports[0].command.mock.calls.map((call) => call.arguments[2]),
+    ['GetHomeGraph'],
+  );
+  assert.equal(flow.transports[0].options.uuid, 'account');
+  assert.deepEqual(flow.transports[0].command.mock.calls[0].arguments[4], { retry: 2 });
+  assert.equal(flow.pushes.length, 0);
+  assert.equal(flow.session.connect.mock.callCount(), 0);
+  assert.equal(flow.client.resources.size, 0);
+  flow.client.disconnect();
+  assert.equal(flow.transports[0].release.mock.callCount(), 1);
+});
+
+test('HomeGraph camera lookups reuse committed discovery with no additional graph request', async (context) => {
+  let flow = setup(context);
+  flow.graph.homes[0].devices.push({
+    ...device('camera', 'CAMERA'),
+    otherIds: { otherThirdPartyId: [{ idType: 'PHX', id: 'DEVICE_CAMERA' }] },
+  });
+  flow.traits.push({ uuid: { value: 'camera' }, category: [] });
+  await flow.client.connect();
+  let reads = flow.transports[0].command.mock.calls.length;
+  assert.deepEqual(await flow.client.get('camera', 'camera_ids'), {
+    googleDeviceId: 'camera',
+    streamingDeviceId: 'DEVICE_CAMERA',
+    legacyDeviceId: undefined,
+  });
+  assert.equal(flow.transports.length, 1);
+  assert.equal(flow.transports[0].command.mock.calls.length, reads);
+});
+
+for (let retire of ['refresh', 'disconnect', 'field-test']) {
+  test('retired camera ID requests cannot replace current account data: ' + retire, async (context) => {
+    let flow = setup(context);
+    flow.graph = {
+      homes: [{ devices: [{ ...device('camera', 'CAMERA'), otherIds: { otherThirdPartyId: [{ idType: 'PHX', id: 'DEVICE_CAMERA' }] } }] }],
+    };
+    let create = runtime.create;
+    let pending = Promise.withResolvers();
+    runtime.create = (options) => {
+      let transport = create(options);
+      if (flow.transports.length === 1) {
+        transport.command = context.mock.fn(() => pending.promise);
+      }
+      return transport;
+    };
+    let previous = flow.client.getCameraIds('DEVICE_CAMERA');
+    let transport = flow.transports[0];
+    if (retire === 'refresh') {
+      flow.session.emit('disconnect', true);
+      flow.session.account.cameraAuth.oauth2 = 'replacement-token';
+    } else if (retire === 'disconnect') {
+      flow.client.disconnect();
+    } else {
+      flow.session.account.fieldTest = true;
+    }
+    let current = await flow.client.getCameraIds('DEVICE_CAMERA');
+    assert.equal(current.googleDeviceId, 'camera');
+    pending.resolve({ status: 0, data: [{ homes: [{ devices: [device('wrong-camera', 'CAMERA')] }] }] });
+    assert.equal(await previous, undefined);
+    assert.equal((await flow.client.getCameraIds('DEVICE_CAMERA')).googleDeviceId, 'camera');
+    assert.equal(transport.release.mock.callCount(), 1);
+    assert.equal(transport.options.getAuthHeader(), '');
+    assert.equal(flow.pushes.length, 0);
+  });
+}
+
+test('failed camera discovery retries without leaking credentials or retaining a rejected promise', async (context) => {
+  let flow = setup(context);
+  flow.graph.homes[0].devices = [device('camera', 'CAMERA')];
+  let create = runtime.create;
+  let attempts = 0;
+  runtime.create = (options) => {
+    let transport = create(options);
+    let command = transport.command;
+    transport.command = context.mock.fn((...args) => {
+      return ++attempts === 1 ? Promise.reject(new Error('Bearer fabricated-secret')) : command(...args);
+    });
+    return transport;
+  };
+  await assert.rejects(flow.client.getCameraIds('camera'), (error) => {
+    assert.equal(error.message, 'Camera identity discovery failed');
+    assert.equal(String(error).includes('fabricated-secret'), false);
+    return true;
+  });
+  assert.equal((await flow.client.getCameraIds('camera')).googleDeviceId, 'camera');
+  assert.equal(attempts, 2);
+  flow.session.account.authorised = false;
+  assert.equal(await flow.client.getCameraIds('camera'), undefined);
+});
+
+test('a camera GET during HomeGraph startup waits for committed discovery without another graph request', async (context) => {
+  let pending = undefined;
+  let flow = setup(context, {
+    onData: () => {
+      pending ??= flow.client.get('camera', 'camera_ids');
+    },
+  });
+  flow.graph.homes[0].devices.push({
+    ...device('camera', 'CAMERA'),
+    otherIds: { otherThirdPartyId: [{ idType: 'PHX', id: 'DEVICE_CAMERA' }] },
+  });
+  flow.traits.push({ uuid: { value: 'camera' }, category: [] });
+  await flow.client.connect();
+  assert.equal((await pending).streamingDeviceId, 'DEVICE_CAMERA');
+  assert.equal(flow.transports.length, 1);
+  assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetHomeGraph').length, 1);
+});
+
+test('lightweight camera lookup is isolated across configured accounts', async (context) => {
+  let flow = setup(context);
+  flow.graph = {
+    homes: [{ devices: [{ ...device('first', 'CAMERA'), otherIds: { otherThirdPartyId: [{ idType: 'PHX', id: 'DEVICE_CAMERA' }] } }] }],
+  };
+  assert.equal((await flow.client.getCameraIds('DEVICE_CAMERA')).googleDeviceId, 'first');
+  let session = new EventEmitter();
+  session.account = { authorised: true, cameraAuth: { oauth2: 'other-account-oauth' } };
+  let second = new HomeGraphAPI({ session, uuid: 'second-account' });
+  context.after(() => second.disconnect());
+  flow.graph.homes[0].devices[0].id.googleUuid = 'second';
+  assert.equal((await second.getCameraIds('DEVICE_CAMERA')).googleDeviceId, 'second');
+  assert.equal((await flow.client.getCameraIds('DEVICE_CAMERA')).googleDeviceId, 'first');
+  assert.equal(flow.transports[1].options.uuid, 'second-account');
+  assert.equal(flow.transports[1].options.getAuthHeader(), 'Bearer other-account-oauth');
+});
+
+test('Protobuf-account discovery caches Quartz-only mappings as well as WebRTC IDs', async (context) => {
+  let flow = setup(context);
+  flow.graph = {
+    unassignedDevices: [
+      {
+        otherIds: {
+          otherThirdPartyId: [
+            { idType: 'PHX', id: 'DEVICE_QUARTZ' },
+            { idType: 'CAMERA', id: 'quartz.original' },
+          ],
+        },
+      },
+    ],
+  };
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await flow.client.getCameraIds('DEVICE_QUARTZ')).legacyDeviceId, 'original');
+  }
+  assert.equal(flow.transports[0].command.mock.callCount(), 1);
+});
+
+test('missing camera IDs reuse a fresh graph and refresh after bounded backoff', async (context) => {
+  let now = 100000;
+  context.mock.method(Date, 'now', () => now);
+  let flow = setup(context);
+  flow.graph.homes[0].devices = [device('known', 'CAMERA')];
+  assert.equal((await flow.client.getCameraIds('known')).googleDeviceId, 'known');
+  let transport = flow.transports[0];
+  assert.deepEqual(await flow.client.getCameraIds('missing'), {});
+  assert.deepEqual(await flow.client.getCameraIds('another-missing'), {});
+  assert.equal(transport.command.mock.callCount(), 1);
+  flow.graph.homes[0].devices.push(device('missing', 'CAMERA'));
+  now += 4999;
+  assert.deepEqual(await flow.client.getCameraIds('missing'), {});
+  assert.equal(transport.command.mock.callCount(), 1);
+  now++;
+  let results = await Promise.all([flow.client.getCameraIds('missing'), flow.client.getCameraIds('another-missing')]);
+  assert.equal(results[0].googleDeviceId, 'missing');
+  assert.deepEqual(results[1], {});
+  assert.equal(transport.command.mock.callCount(), 2);
+  assert.equal((await flow.client.getCameraIds('known')).googleDeviceId, 'known');
+  assert.equal(transport.command.mock.callCount(), 2);
+});
+
+test('a failed graph refresh retains known cameras and rate-limits further missing-ID retries', async (context) => {
+  let now = 100000;
+  context.mock.method(Date, 'now', () => now);
+  let flow = setup(context);
+  flow.graph.homes[0].devices = [device('known', 'CAMERA')];
+  await flow.client.getCameraIds('known');
+  let transport = flow.transports[0];
+  let command = transport.command;
+  transport.command = context.mock.fn(async () => {
+    throw new Error('fabricated failure');
+  });
+  now += 5000;
+  await assert.rejects(flow.client.getCameraIds('missing'), /Camera identity discovery failed/);
+  assert.equal((await flow.client.getCameraIds('known')).googleDeviceId, 'known');
+  assert.deepEqual(await flow.client.getCameraIds('missing'), {});
+  assert.equal(transport.command.mock.callCount(), 1);
+  flow.graph.homes[0].devices.push(device('missing', 'CAMERA'));
+  transport.command = command;
+  now += 5000;
+  assert.equal((await flow.client.getCameraIds('missing')).googleDeviceId, 'missing');
+});
+
+// Reuse the API boundary for identity vectors instead of exporting its private index builder.
+async function cameraIds(flow, inventory, resourceId) {
+  flow.client.disconnect();
+  flow.graph = inventory ?? {};
+  return (await flow.client.getCameraIds(resourceId)) ?? {};
+}
+
+function cameraGraph(devices) {
+  return { data: [{ homes: [{ devices }] }] };
+}
+function cameraDevice(id, aliases) {
+  return {
+    id: { googleUuid: id, thirdPartyId: { idType: 'nest-home-assistant-prod', id: 'private-' + id } },
+    type: 'action.devices.types.CAMERA',
+    otherIds: { otherThirdPartyId: aliases },
+  };
+}
+
+for (const location of ['room', 'unassigned']) {
+  for (const sourceId of ['google-match', 'DEVICE_MATCH']) {
+    test('Foyer resolves a ' + location + ' camera using ' + sourceId, async (context) => {
+      let flow = setup(context);
+      const cameras = [
+        cameraDevice('other-google', [{ id: 'DEVICE_OTHER' }, { idType: 'CAMERA', id: 'quartz.wrong' }]),
+        cameraDevice('google-match', [{ id: 'DEVICE_MATCH' }, { idType: 'CAMERA', id: 'quartz.original' }]),
+      ];
+      const response = {
+        data: [
+          location === 'room' ? { homes: [{ devices: [], rooms: [{ devices: cameras }] }] } : { homes: [], unassignedDevices: cameras },
+        ],
+      };
+      const before = structuredClone(response);
+      assert.deepEqual(await cameraIds(flow, response?.data?.[0], sourceId), {
+        googleDeviceId: 'google-match',
+        legacyDeviceId: 'original',
+        streamingDeviceId: sourceId === 'DEVICE_MATCH' ? 'DEVICE_MATCH' : undefined,
+      });
+      assert.deepEqual(response, before);
+    });
+  }
+}
+
+test('Foyer finds both HomeGraph cameras when devices are nested only inside rooms', async (context) => {
+  let flow = setup(context);
+  const response = {
+    data: [
+      {
+        homes: [
+          {
+            rooms: [
+              { devices: [cameraDevice('camera-one', [{ idType: 'CAMERA', id: 'quartz.one' }])] },
+              { devices: [cameraDevice('camera-two', [{ idType: 'CAMERA', id: 'quartz.two' }])] },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(await cameraIds(flow, response?.data?.[0], 'camera-one'), {
+    googleDeviceId: 'camera-one',
+    legacyDeviceId: 'one',
+    streamingDeviceId: undefined,
+  });
+  assert.deepEqual(await cameraIds(flow, response?.data?.[0], 'camera-two'), {
+    googleDeviceId: 'camera-two',
+    legacyDeviceId: 'two',
+    streamingDeviceId: undefined,
+  });
+});
+
+for (const resourceId of [undefined, null, '', '   ', 42]) {
+  test('Foyer rejects an absent camera identity before lookup: ' + JSON.stringify(resourceId), async (context) => {
+    let flow = setup(context);
+    assert.deepEqual(await cameraIds(flow, undefined, resourceId), {});
+  });
+}
+
+test('Foyer resolves both IDs from the same device in a single bounded request', async (context) => {
+  let flow = setup(context);
+  let response = cameraGraph([
+    cameraDevice('other-google', [
+      { idType: 'PHX', id: 'DEVICE_OTHER' },
+      { idType: 'CAMERA', id: 'quartz.wrong' },
+    ]),
+    cameraDevice('google-match', [
+      { idType: 'PHX', id: 'DEVICE_MATCH' },
+      { idType: 'CAMERA', id: 'quartz.original' },
+    ]),
+  ]);
+  let before = structuredClone(response);
+  assert.deepEqual(await cameraIds(flow, response?.data?.[0], 'DEVICE_MATCH'), {
+    googleDeviceId: 'google-match',
+    legacyDeviceId: 'original',
+    streamingDeviceId: 'DEVICE_MATCH',
+  });
+  assert.deepEqual(response, before);
+  assert.equal(new URL(GOOGLE_HOME_FOYER_ENDPOINTS.PRODUCTION).protocol, 'https:');
+  assert.equal(new URL(GOOGLE_HOME_FOYER_ENDPOINTS.FIELD_TEST).protocol, 'https:');
+});
+
+for (let aliases of [
+  [{ id: 'DEVICE_MATCH' }],
+  [{ id: 'DEVICE_MATCH' }, null, { idType: 'CAMERA' }],
+  [{ id: 'DEVICE_MATCH' }, { idType: 'CAMERA', id: 42 }],
+  [{ id: 'DEVICE_MATCH' }, { idType: 'CAMERA', id: 'quartz.' }],
+  [{ id: 'DEVICE_MATCH' }, { idType: 'CAMERA', id: 'DEVICE_OTHER' }],
+  [{ id: 'DEVICE_MATCH' }, { idType: 'PHX', id: 'quartz.wrong-type' }],
+]) {
+  test('Foyer retains a WebRTC UUID without a valid Quartz alias: ' + JSON.stringify(aliases), async (context) => {
+    let flow = setup(context);
+    assert.deepEqual(await cameraIds(flow, cameraGraph([cameraDevice('google-only', aliases)]).data[0], 'DEVICE_MATCH'), {
+      googleDeviceId: 'google-only',
+      legacyDeviceId: undefined,
+      streamingDeviceId: 'DEVICE_MATCH',
+    });
+  });
+}
+
+test('Foyer resolves a Quartz-only device without requiring a Google UUID', async (context) => {
+  let flow = setup(context);
+  let response = cameraGraph([
+    {
+      otherIds: {
+        otherThirdPartyId: [
+          { idType: 'PHX', id: 'DEVICE_MATCH' },
+          { idType: 'CAMERA', id: 'quartz.original' },
+        ],
+      },
+    },
+  ]);
+  assert.deepEqual(await cameraIds(flow, response?.data?.[0], 'DEVICE_MATCH'), {
+    googleDeviceId: undefined,
+    legacyDeviceId: 'original',
+    streamingDeviceId: 'DEVICE_MATCH',
+  });
+});
+
+for (let response of [
+  undefined,
+  {},
+  { data: [] },
+  { data: [{}] },
+  { data: [{ homes: [null, {}] }] },
+  cameraGraph([null, {}, { otherIds: {} }]),
+  cameraGraph([cameraDevice('other', [{ id: 'DEVICE_OTHER' }])]),
+]) {
+  test('Foyer returns no IDs for an unmatched or incomplete graph: ' + JSON.stringify(response), async (context) => {
+    let flow = setup(context);
+    assert.deepEqual(await cameraIds(flow, response?.data?.[0], 'DEVICE_MATCH'), {});
+  });
+}
+
+for (let native of [false, true]) {
+  test('Foyer resolves native IDs or aliases and keeps Quartz IDs on the matched device: native=' + native, async (context) => {
+    let flow = setup(context);
+    let id = 'ba370022-d5a3-4839-943c-45dd4b5377aa';
+    let key = native === true ? id : 'DEVICE_MATCH';
+    let response = cameraGraph([
+      cameraDevice('different-device', [{ idType: 'CAMERA', id: 'quartz.other' }]),
+      cameraDevice(id, [
+        { idType: 'PHX', id: 'DEVICE_MATCH' },
+        { idType: 'CAMERA', id: 'quartz.correct' },
+      ]),
+    ]);
+    assert.deepEqual(await cameraIds(flow, response?.data?.[0], key), {
+      googleDeviceId: id,
+      legacyDeviceId: 'correct',
+      streamingDeviceId: 'DEVICE_MATCH',
+    });
+    assert.deepEqual(await cameraIds(flow, cameraGraph([cameraDevice('foreign-device', [])]).data[0], key), {});
+  });
+}
+
+for (let primary of [false, true]) {
+  test('Foyer resolves the PHX stream ID from the matched camera: primary=' + primary, async (context) => {
+    let flow = setup(context);
+    let camera = cameraDevice('google-target', primary === true ? [] : [{ idType: 'PHX', id: 'DEVICE_TARGET' }]);
+    if (primary === true) {
+      camera.id.thirdPartyId = { idType: 'nest-home-assistant-prod', id: 'DEVICE_TARGET' };
+    }
+    let response = cameraGraph([cameraDevice('google-other', [{ idType: 'PHX', id: 'DEVICE_OTHER' }]), camera]);
+    for (let input of ['google-target', 'DEVICE_TARGET']) {
+      assert.deepEqual(await cameraIds(flow, response.data[0], input), {
+        googleDeviceId: 'google-target',
+        streamingDeviceId: 'DEVICE_TARGET',
+        legacyDeviceId: undefined,
+      });
+    }
+  });
+}
+
+test('camera matching ignores foreign providers and non-camera Nest devices sharing an alias', async (context) => {
+  let flow = setup(context);
+  let camera = cameraDevice('nest-camera', [{ idType: 'PHX', id: 'DEVICE_TARGET' }]);
+  let foreign = cameraDevice('foreign-camera', [{ idType: 'PHX', id: 'DEVICE_TARGET' }]);
+  foreign.id.thirdPartyId.idType = 'external-provider';
+  let thermostat = cameraDevice('thermostat', [{ idType: 'PHX', id: 'DEVICE_TARGET' }]);
+  thermostat.type = 'action.devices.types.THERMOSTAT';
+  for (let devices of [
+    [foreign, thermostat, camera],
+    [camera, thermostat, foreign],
+  ]) {
+    assert.equal((await cameraIds(flow, cameraGraph(devices).data[0], 'DEVICE_TARGET')).googleDeviceId, 'nest-camera');
+  }
+  assert.deepEqual(await cameraIds(flow, cameraGraph([foreign, thermostat]).data[0], 'DEVICE_TARGET'), {});
+  camera.otherIds.otherThirdPartyId.push({ idType: 'external-provider', id: 'DEVICE_FOREIGN_ALIAS' });
+  assert.deepEqual(await cameraIds(flow, cameraGraph([camera]).data[0], 'DEVICE_FOREIGN_ALIAS'), {});
+});
+
+test('conflicting camera alias matches fail closed while identical repeated records remain valid', async (context) => {
+  let flow = setup(context);
+  let camera = cameraDevice('first', [{ idType: 'PHX', id: 'DEVICE_SHARED' }]);
+  let other = cameraDevice('second', [{ idType: 'PHX', id: 'DEVICE_SHARED' }]);
+  for (let devices of [
+    [camera, other],
+    [other, camera],
+  ]) {
+    assert.deepEqual(await cameraIds(flow, cameraGraph(devices).data[0], 'DEVICE_SHARED'), {});
+  }
+  let repeated = structuredClone(camera);
+  assert.equal(
+    (await cameraIds(flow, { homes: [{ devices: [camera], rooms: [{ devices: [repeated] }] }] }, 'DEVICE_SHARED')).googleDeviceId,
+    'first',
+  );
+});
+
+for (let provider of [undefined, null, 42, '', 'unrecognised-provider', 'PHX', 'CAMERA']) {
+  test('partial legacy camera records require a recognized Nest identity: ' + JSON.stringify(provider), async (context) => {
+    let flow = setup(context);
+    let camera = {
+      id: { googleUuid: 'legacy-camera' },
+      otherIds: {
+        otherThirdPartyId: [
+          { idType: 'PHX', id: 'DEVICE_LEGACY' },
+          { idType: 'CAMERA', id: 'quartz.original' },
+        ],
+      },
+    };
+    if (provider !== undefined) {
+      camera.id.thirdPartyId = { idType: provider, id: 'DEVICE_LEGACY' };
+    }
+    let result = await cameraIds(flow, cameraGraph([camera]).data[0], 'DEVICE_LEGACY');
+    assert.deepEqual(
+      result,
+      [undefined, 'PHX', 'CAMERA'].includes(provider) === true
+        ? {
+            googleDeviceId: 'legacy-camera',
+            streamingDeviceId: 'DEVICE_LEGACY',
+            legacyDeviceId: 'original',
+          }
+        : {},
+    );
+  });
+}
+
+test('repeated camera records can fill missing aliases without being treated as conflicting devices', async (context) => {
+  let flow = setup(context);
+  let full = cameraDevice('camera', [
+    { idType: 'PHX', id: 'DEVICE_CAMERA' },
+    { idType: 'CAMERA', id: 'quartz.original' },
+  ]);
+  let partial = structuredClone(full);
+  partial.otherIds.otherThirdPartyId.pop();
+  for (let devices of [
+    [full, partial],
+    [partial, full],
+  ]) {
+    assert.deepEqual(await cameraIds(flow, cameraGraph(devices).data[0], 'DEVICE_CAMERA'), {
+      googleDeviceId: 'camera',
+      streamingDeviceId: 'DEVICE_CAMERA',
+      legacyDeviceId: 'original',
+    });
+  }
+});
+
+test('camera IDs retain a validated snapshot and reject an ambiguous alias after later duplicates', async (context) => {
+  let flow = setup(context);
+  let first = cameraDevice('first', [{ idType: 'PHX', id: 'DEVICE_SHARED' }]);
+  let second = cameraDevice('second', [{ idType: 'PHX', id: 'DEVICE_SHARED' }]);
+  flow.graph = cameraGraph([first, second, structuredClone(first)]).data[0];
+  assert.deepEqual(await flow.client.getCameraIds('DEVICE_SHARED'), {});
+  assert.equal((await flow.client.getCameraIds('first')).googleDeviceId, 'first');
+  assert.equal((await flow.client.getCameraIds('second')).googleDeviceId, 'second');
+  flow.graph.homes = undefined;
+  first.id.googleUuid = 'replacement';
+  assert.equal((await flow.client.getCameraIds('first')).googleDeviceId, 'first');
+  flow.client.disconnect();
+  assert.deepEqual(await flow.client.getCameraIds('first'), {});
+});

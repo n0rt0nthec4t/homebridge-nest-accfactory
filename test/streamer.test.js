@@ -42,8 +42,8 @@ let muxerModule =
   );
 let { hooks } = await import(muxerModule);
 let source = (await readFile(location, 'utf8'))
-  .replace("from 'node:timers'", 'from ' + JSON.stringify(timers))
-  .replace("from './rtpmuxer.js'", 'from ' + JSON.stringify(muxerModule));
+  .replace('from \'node:timers\'', 'from ' + JSON.stringify(timers))
+  .replace('from \'./rtpmuxer.js\'', 'from ' + JSON.stringify(muxerModule));
 let { default: Streamer } = await importSource(location, source);
 let nextID = 0;
 class Transport extends StreamTransport {
@@ -2373,8 +2373,6 @@ for (let type of ['live', 'record']) {
   });
 }
 
-
-
 for (let missingMedia of [false, true]) {
   test('two viewers distinguish delayed source audio from missing media: missing=' + missingMedia, async (context) => {
     context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
@@ -2462,4 +2460,90 @@ test('joining a live source delivers a decodable frame before the next scheduled
     transport.calls.map(([action]) => action),
     ['open'],
   );
+});
+
+// Discovery stays account-owned; Streamer only waits for the current acquisition's IDs.
+test('Streamer resolves camera IDs through its selected resource before opening the transport', async (context) => {
+  let ids = { googleDeviceId: 'google-camera', streamingDeviceId: 'DEVICE_CAMERA', legacyDeviceId: 'quartz-camera' };
+  let resolve = context.mock.fn(async () => ids);
+  let flow = setup(
+    context,
+    {
+      nest_google_device_uuid: 'scoped-camera',
+      apiAccess: { oauth2: 'fixture-oauth', accountUUID: 'account', resourceId: 'DEVICE_CAMERA' },
+    },
+    { resolveCameraIds: resolve },
+  );
+  let update = context.mock.method(flow.transport, 'update', () => {});
+  await flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  assert.deepEqual(resolve.mock.calls[0].arguments, ['scoped-camera']);
+  assert.deepEqual(update.mock.calls[0].arguments, [{ cameraIds: ids }]);
+  assert.equal(flow.transport.calls.filter(([type]) => type === 'open').length, 1);
+});
+
+test('stopping one Streamer during shared lookup cannot open a retired acquisition', async (context) => {
+  let pending = Promise.withResolvers();
+  let calls = 0;
+  let ids = { googleDeviceId: 'google-camera', streamingDeviceId: 'DEVICE_CAMERA' };
+  let flow = setup(
+    context,
+    { apiAccess: { oauth2: 'fixture-oauth' } },
+    { resolveCameraIds: () => (++calls === 1 ? pending.promise : Promise.resolve(ids)) },
+  );
+  let opening = flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  await setImmediate();
+  let stopping = flow.streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_BUFFER);
+  pending.resolve(ids);
+  await Promise.all([opening, stopping]);
+  assert.equal(
+    flow.transport.calls.some(([type]) => type === 'open'),
+    false,
+  );
+  await flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  assert.equal(flow.transport.calls.filter(([type]) => type === 'open').length, 1);
+});
+
+test('Streamer discards old credential lookup results and retries acquisition with refreshed credentials', async (context) => {
+  let pending = Promise.withResolvers();
+  let calls = 0;
+  let flow = setup(
+    context,
+    { apiAccess: { oauth2: 'previous' } },
+    { resolveCameraIds: () => (++calls === 1 ? pending.promise : Promise.resolve({ googleDeviceId: 'current' })) },
+  );
+  let update = context.mock.method(flow.transport, 'update', () => {});
+  let opening = flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  await setImmediate();
+  let refreshing = flow.streamer.onUpdate({ apiAccess: { oauth2: 'current' } });
+  pending.resolve({ googleDeviceId: 'obsolete' });
+  await Promise.all([opening, refreshing]);
+  assert.equal(flow.transport.calls.filter(([type]) => type === 'open').length, 1);
+  assert.deepEqual(
+    update.mock.calls.filter((call) => call.arguments[0].cameraIds !== undefined).map((call) => call.arguments[0].cameraIds),
+    [{ googleDeviceId: 'current' }],
+  );
+});
+
+test('Streamer fails closed when the selected account cannot supply camera identity', async (context) => {
+  let flow = setup(context, { apiAccess: { oauth2: 'fixture-oauth' } }, { resolveCameraIds: async () => undefined });
+  await assert.rejects(flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER), /Camera identity unavailable/);
+  assert.equal(
+    flow.transport.calls.some(([type]) => type === 'open'),
+    false,
+  );
+});
+
+test('Streamer closes the old account before replacing transport credentials and IDs', async (context) => {
+  let flow = setup(
+    context,
+    { apiAccess: { accountUUID: 'first', oauth2: 'first', fieldTest: false } },
+    { resolveCameraIds: async () => ({ googleDeviceId: 'camera' }) },
+  );
+  await flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  let update = context.mock.method(flow.transport, 'update', (options) => flow.transport.calls.push(['update', options]));
+  await flow.streamer.onUpdate({ apiAccess: { accountUUID: 'second', oauth2: 'second', fieldTest: true } });
+  let close = flow.transport.calls.findIndex(([type]) => type === 'close');
+  let replacement = flow.transport.calls.findIndex(([type, options]) => type === 'update' && options.apiAccess?.accountUUID === 'second');
+  assert.equal(close < replacement, true);
+  assert.equal(update.mock.calls[0].arguments[0].apiAccess.accountUUID, 'second');
 });

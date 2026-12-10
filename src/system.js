@@ -175,7 +175,11 @@ export default class NestAccfactory {
           try {
             // Send an update message onto the device so it can update its api access details if needed.
             await HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.UPDATE, {
-              apiAccess: { ...account.cameraAuth, resourceId: this.#rawData[trackedDevice.nest_google_device_uuid].resourceId },
+              apiAccess: {
+                ...account.cameraAuth,
+                accountUUID: uuid,
+                resourceId: this.#rawData[trackedDevice.nest_google_device_uuid].resourceId,
+              },
             });
           } catch (error) {
             this?.log?.debug?.(
@@ -525,6 +529,7 @@ export default class NestAccfactory {
             let resource = this.#rawData[deviceData.nest_google_device_uuid];
             deviceData.apiAccess = {
               ...this.#accounts.get(resource.connection)?.cameraAuth,
+              accountUUID: resource.connection,
               resourceId: resource.resourceId,
             };
           }
@@ -584,6 +589,7 @@ export default class NestAccfactory {
         if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(trackedDevice.type) === true) {
           deviceData.apiAccess = {
             ...this.#accounts.get(resourceData.connection)?.cameraAuth,
+            accountUUID: resourceData.connection,
             resourceId: resourceData.resourceId,
           };
         }

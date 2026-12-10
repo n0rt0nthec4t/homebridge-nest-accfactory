@@ -56,23 +56,6 @@ function event() {
   };
 }
 
-let homeGraph = {
-  status: 0,
-  data: [
-    {
-      homes: [
-        {
-          devices: [
-            {
-              id: { googleUuid: 'google-camera' },
-              otherIds: { otherThirdPartyId: [{ id: 'camera' }] },
-            },
-          ],
-        },
-      ],
-    },
-  ],
-};
 let answer = { status: 0, data: [{ responseType: 'answer', streamId: 'stream', sdp: 'answer-sdp' }] };
 
 function setup(t, responses = {}, peerOptions = {}) {
@@ -85,7 +68,7 @@ function setup(t, responses = {}, peerOptions = {}) {
     if (typeof responses[key] === 'function') {
       return responses[key](values);
     }
-    return responses[key] ?? (key === 'GetHomeGraph' ? homeGraph : key === 'offer' ? answer : { status: 0 });
+    return responses[key] ?? (key === 'offer' ? answer : { status: 0 });
   });
   let released = t.mock.method(GrpcTransport.prototype, 'release', () => {});
   runtime.create = (options) => {
@@ -120,7 +103,8 @@ function setup(t, responses = {}, peerOptions = {}) {
   };
   let transport = new WebRTC({
     uuid: 'camera',
-    apiAccess: { oauth2: 'oauth-token' },
+    apiAccess: { oauth2: 'oauth-token', accountUUID: 'account' },
+    cameraIds: responses.cameraIds ?? { googleDeviceId: 'google-camera', streamingDeviceId: 'camera' },
     consumer: {
       active: () => active,
       media: (item) =>
@@ -149,7 +133,7 @@ function setup(t, responses = {}, peerOptions = {}) {
 test('WebRTC caches its device ID across close, shutdown and reopen', async (t) => {
   let context = setup(t);
   await context.transport.open();
-  assert.equal(context.calls('GetHomeGraph').length, 1);
+  assert.equal(context.calls('GetHomeGraph').length, 0);
   assert.equal(context.calls('SendCameraViewIntent')[0].request.googleDeviceId.value, 'google-camera');
   context.stopConsumers();
   await context.transport.close();
@@ -157,41 +141,12 @@ test('WebRTC caches its device ID across close, shutdown and reopen', async (t) 
   await context.transport.shutdown();
   assert.equal(context.released.mock.callCount(), 1);
   await context.transport.open();
-  assert.equal(context.calls('GetHomeGraph').length, 1);
+  assert.equal(context.calls('GetHomeGraph').length, 0);
   assert.equal(context.peers.length, 2);
 });
 
-test('WebRTC shutdown waits for constructor lookup even when media never opened', async (t) => {
-  let pending = Promise.withResolvers();
-  let context = setup(t, { GetHomeGraph: () => pending.promise });
-  let shutdown = context.transport.shutdown();
-  await setImmediate();
-  assert.equal(context.released.mock.callCount(), 0);
-  pending.resolve(homeGraph);
-  await shutdown;
-  assert.equal(context.released.mock.callCount(), 1);
-  assert.equal(context.peers.length, 0);
-});
-
-test('WebRTC retries a failed initial device lookup on a later open', async (t) => {
-  let lookups = 0;
-  let context = setup(t, {
-    GetHomeGraph: () => {
-      lookups++;
-      if (lookups === 1) {
-        throw new Error('lookup unavailable');
-      }
-      return homeGraph;
-    },
-  });
-  await setImmediate();
-  await context.transport.open();
-  assert.equal(lookups, 2);
-  assert.equal(context.peers.length, 1);
-});
-
 test('WebRTC does not create a peer when the device ID is missing', async (t) => {
-  let context = setup(t, { GetHomeGraph: { status: 0, data: [] } });
+  let context = setup(t, { cameraIds: {} });
   await context.transport.open();
   assert.equal(context.transport.closed, true);
   assert.equal(context.peers.length, 0);
@@ -251,7 +206,7 @@ test('WebRTC ICE failure defers reconnect until close finishes and ignores stale
   peer.iceConnectionState = 'connected';
   peer.iceConnectionStateChange.emit();
   assert.equal(context.transport.connecting, true);
-  assert.equal(context.calls('GetHomeGraph').length, 1);
+  assert.equal(context.calls('GetHomeGraph').length, 0);
 });
 
 test('WebRTC serialises talkback start/stop when stop arrives before start completes', async (t) => {
@@ -760,18 +715,7 @@ test('WebRTC preserves native ordered Opus payloads and source timing', async (c
 });
 
 // Close can finish before a pending signalling operation returns. Its continuation must stay stale.
-test('WebRTC close during device lookup prevents a late lookup from opening a peer', async (context) => {
-  let lookup = Promise.withResolvers();
-  let flow = setup(context, { GetHomeGraph: () => lookup.promise });
-  let opening = flow.transport.open();
-  await setImmediate();
-  await flow.transport.close();
-  lookup.resolve(homeGraph);
-  await opening;
-  assert.equal(flow.peers.length, 0);
-  assert.equal(flow.calls('SendCameraViewIntent').length, 0);
-  assert.equal(flow.transport.closed, true);
-});
+
 test('WebRTC late remote-description completion cannot install timers on a replacement peer', async (context) => {
   let description = Promise.withResolvers();
   let attempts = 0;
@@ -818,9 +762,15 @@ for (let [label, response] of [
     assert.equal(flow.transport.closed, true);
     assert.equal(flow.peers[0].closed, 1);
     assert.equal(flow.peers[0].remoteDescription, undefined);
-    assert.equal(logs.some((line) => line.includes('answer-sdp')), false);
+    assert.equal(
+      logs.some((line) => line.includes('answer-sdp')),
+      false,
+    );
     if (response.data[0]?.joinStreamStatus !== undefined) {
-      assert.equal(logs.some((line) => line.includes('join status: ' + response.data[0].joinStreamStatus)), true);
+      assert.equal(
+        logs.some((line) => line.includes('join status: ' + response.data[0].joinStreamStatus)),
+        true,
+      );
     }
     await flow.transport.open();
     assert.equal(flow.peers.length, 2);
@@ -1422,8 +1372,16 @@ for (let [earlyReports, offset, videoOrigin = 0, audioOrigin = 456000, startupDe
   [false, 40, 0, 456000, 8000],
 ]) {
   test(
-    'WebRTC pairs sender clocks without rewinding media; early=' + earlyReports + ' offset=' + offset +
-      ' delay=' + startupDelay + ' origins=' + videoOrigin + '/' + audioOrigin,
+    'WebRTC pairs sender clocks without rewinding media; early=' +
+      earlyReports +
+      ' offset=' +
+      offset +
+      ' delay=' +
+      startupDelay +
+      ' origins=' +
+      videoOrigin +
+      '/' +
+      audioOrigin,
     async (context) => {
       let flow = await videoFlow(context);
       let clockLogs = [];
@@ -1795,124 +1753,37 @@ test('WebRTC revalidates a waiting recovery IDR when more packets change its com
   assert.equal(H264.getNALUnits(flow.media[1].data).length, 3);
 });
 
-test('WebRTC shared lookup cannot replace a newer device mapping with an older result', async (context) => {
-  let oldLookup = Promise.withResolvers();
-  let newLookup = Promise.withResolvers();
-  let requests = 0;
-  let flow = setup(context, { GetHomeGraph: () => (++requests === 1 ? oldLookup.promise : newLookup.promise) });
-  await flow.transport.update({ uuid: 'replacement-camera' });
-  let opening = flow.transport.open();
-  oldLookup.resolve(homeGraph);
-  await setImmediate();
-  assert.equal(flow.peers.length, 0);
-  assert.equal(requests, 2);
-  let replacement = structuredClone(homeGraph);
-  replacement.data[0].homes[0].devices[0].id.googleUuid = 'replacement-google-id';
-  replacement.data[0].homes[0].devices[0].otherIds.otherThirdPartyId[0].id = 'replacement-camera';
-  newLookup.resolve(replacement);
-  await opening;
-  assert.equal(flow.calls('SendCameraViewIntent')[0].request.googleDeviceId.value, 'replacement-google-id');
-});
-
-test('WebRTC retries shared lookup after credentials changed during prefetch', async (context) => {
-  let pending = Promise.withResolvers();
-  let requests = 0;
-  let flow = setup(context, { GetHomeGraph: () => (++requests === 1 ? pending.promise : homeGraph) });
-  await flow.transport.update({ apiAccess: { oauth2: 'replacement-oauth-fixture' } });
-  let opening = flow.transport.open();
-  pending.resolve(homeGraph);
-  await opening;
-  assert.equal(flow.peers.length, 0, 'a result from superseded credentials is ignored');
-  await flow.transport.open();
-  assert.equal(requests, 2);
-  assert.equal(flow.peers.length, 1);
-});
-
-for (let primary of [false, true]) {
-  test('WebRTC separates HomeGraph and PHX IDs for stream lifecycle: primary=' + primary, async (t) => {
-    let id = 'ba370022-d5a3-4839-943c-45dd4b5377aa';
-    let flow = setup(t, {
-      extend: { status: 0, data: [{ streamExtensionStatus: 'STATUS_STREAM_EXTENDED' }] },
-      GetHomeGraph: {
-        status: 0,
-        data: [
-          {
-            homes: [
-              {
-                devices: [
-                  {
-                    id: {
-                      googleUuid: id,
-                      ...(primary === true ? { thirdPartyId: { idType: 'nest-home-assistant-prod', id: 'DEVICE_CAMERA' } } : {}),
-                    },
-                    otherIds: primary === true ? undefined : { otherThirdPartyId: [{ idType: 'PHX', id: 'DEVICE_CAMERA' }] },
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    });
-    await flow.transport.update({ uuid: id });
-    await flow.transport.open();
-    assert.equal(flow.peers.length, 1);
-    assert.equal(flow.calls('SendCameraViewIntent')[0].request.googleDeviceId.value, id);
-    assert.equal(flow.calls('JoinStream')[0].deviceId, 'DEVICE_CAMERA');
-    assert.equal(flow.transport.closed, false);
-    // Exercise renewal before media starts its separate inactivity watchdog.
-    flow.transport.setState(StreamTransport.STATE.READY);
-    t.mock.timers.tick(30000);
-    await setImmediate();
-    let peer = flow.peers[0];
-    let track = { codec: { payloadType: 111 }, onReceiveRtp: event() };
-    peer.transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(track);
-    for (let n = 0; n < 3; n++) {
-      track.onReceiveRtp.emit({
-        header: { sequenceNumber: n, timestamp: n * 960, payloadType: 111, ssrc: 7 },
-        payload: Buffer.from([1, 2]),
-      });
-      t.mock.timers.tick(160);
-    }
-    assert.ok(flow.media.length > 0);
-    flow.stopConsumers();
-    await flow.transport.close();
-    let calls = flow.calls('JoinStream');
-    assert.equal(
-      calls.every((call) => call.deviceId === 'DEVICE_CAMERA'),
-      true,
-    );
-    assert.equal(
-      calls.some((call) => call.command === 'extend'),
-      true,
-    );
-    assert.equal(
-      calls.some((call) => call.command === 'end'),
-      true,
-    );
-  });
-}
-
-test('WebRTC does not send a HomeGraph UUID to JoinStream when its PHX alias is missing', async (t) => {
+test('WebRTC uses supplied Google and PHX IDs throughout stream signalling', async (t) => {
   let id = 'ba370022-d5a3-4839-943c-45dd4b5377aa';
   let flow = setup(t, {
-    GetHomeGraph: {
-      status: 0,
-      data: [
-        {
-          homes: [
-            {
-              devices: [
-                { id: { googleUuid: 'other-camera' }, otherIds: { otherThirdPartyId: [{ idType: 'PHX', id: 'DEVICE_OTHER' }] } },
-                { id: { googleUuid: id } },
-              ],
-            },
-          ],
-        },
-      ],
-    },
+    extend: { status: 0, data: [{ streamExtensionStatus: 'STATUS_STREAM_EXTENDED' }] },
+    cameraIds: { googleDeviceId: id, streamingDeviceId: 'DEVICE_CAMERA' },
   });
-  await flow.transport.update({ uuid: id });
+  await flow.transport.open();
+  assert.equal(flow.calls('GetHomeGraph').length, 0);
+  assert.equal(flow.calls('SendCameraViewIntent')[0].request.googleDeviceId.value, id);
+  assert.equal(flow.calls('JoinStream')[0].deviceId, 'DEVICE_CAMERA');
+  flow.transport.setState(StreamTransport.STATE.READY);
+  t.mock.timers.tick(30000);
+  await setImmediate();
+  flow.stopConsumers();
+  await flow.transport.close();
+  assert.equal(
+    flow.calls('JoinStream').every((call) => call.deviceId === 'DEVICE_CAMERA'),
+    true,
+  );
+  assert.equal(
+    flow.calls('JoinStream').some((call) => call.command === 'extend'),
+    true,
+  );
+  assert.equal(
+    flow.calls('JoinStream').some((call) => call.command === 'end'),
+    true,
+  );
+});
+
+test('WebRTC does not send a Google UUID as a PHX ID when mapping is incomplete', async (t) => {
+  let flow = setup(t, { cameraIds: { googleDeviceId: 'google-camera' } });
   await flow.transport.open();
   assert.equal(flow.calls('JoinStream').length, 0);
   assert.equal(flow.peers.length, 0);

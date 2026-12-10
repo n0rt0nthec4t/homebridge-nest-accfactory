@@ -14,7 +14,7 @@
 //
 // Note: Based on foundational work from https://github.com/Brandawg93/homebridge-nest-cam
 //
-// Code version 2026.12.05
+// Code version 2026.12.10
 // Mark Hulskamp
 'use strict';
 
@@ -29,7 +29,6 @@ import crypto from 'crypto';
 import Streamer from './streamer.js';
 import StreamTransport from './streamtransport.js';
 import RingBuffer from '../../ringbuffer.js';
-import { setupGoogleHomeFoyer } from './foyer.js';
 import H264 from './h264.js';
 import { getProtoType } from '../../protobuf.js';
 
@@ -98,8 +97,6 @@ export default class NexusTalk extends StreamTransport {
   };
 
   #legacyDeviceId = undefined; // Quartz ID resolved from the same HomeGraph device as the protobuf ID
-  #legacyDeviceIdPromise = undefined;
-  #grpcTransport = undefined; // Foyer client used to resolve the original Quartz camera ID
 
   #socket = undefined; // TCP socket object
   #packetBuffer = undefined; // Incoming packet buffer
@@ -179,14 +176,9 @@ export default class NexusTalk extends StreamTransport {
   }
 
   async shutdown() {
-    let lookup = this.#legacyDeviceIdPromise;
-    this.#legacyDeviceIdPromise = undefined;
     this.#legacyDeviceId = undefined;
     this.apiAccess = {};
     await this.close();
-    // Each lookup releases its captured client, including superseded requests.
-    await lookup;
-    this.#grpcTransport = undefined;
   }
 
   // Class functions
@@ -194,31 +186,18 @@ export default class NexusTalk extends StreamTransport {
     if (this.#socket !== undefined && this.#socket.destroyed === false) {
       return;
     }
-    if (this.uuid?.startsWith('DEVICE_') === true) {
-      this.setState(StreamTransport.STATE.CONNECTING, { reason: 'camera-id-lookup' });
-      this.#setupGoogleHomeFoyer();
-      let uuid = this.uuid;
-      let oauth2 = this.apiAccess.oauth2;
-      let fieldTest = this.apiAccess.fieldTest;
-      await this.#legacyDeviceIdPromise;
-      // Do not start TLS if lookup outlived a stop or a credential/device update.
-      if (this.connecting !== true || this.uuid !== uuid || this.apiAccess.oauth2 !== oauth2 || this.apiAccess.fieldTest !== fieldTest) {
-        return;
-      }
-      if (this.#legacyDeviceId === undefined) {
-        this.setState(StreamTransport.STATE.CLOSED, { reason: 'camera-id-missing' });
-        return;
-      }
+    if (
+      (this.useGoogleAuth === true || this.uuid?.startsWith('DEVICE_') === true) &&
+      this.#legacyDeviceId === undefined &&
+      this.uuid?.includes('.') !== true
+    ) {
+      this.setState(StreamTransport.STATE.CLOSED, { reason: 'google-device-id-missing' });
+      return;
     }
     let connectHost = typeof options?.host === 'string' && options.host !== '' ? options.host : this.nexustalk_host;
 
     if (typeof connectHost !== 'string' || connectHost === '') {
       this.setState(StreamTransport.STATE.CLOSED, { reason: 'host-missing' });
-      return;
-    }
-
-    if (this.#socket !== undefined && this.#socket.destroyed === false) {
-      // Existing socket is still opening/open, avoid duplicate concurrent connects.
       return;
     }
 
@@ -420,19 +399,7 @@ export default class NexusTalk extends StreamTransport {
       return;
     }
 
-    // Normalise updated values from transport options.
-    // Undefined means "leave existing value unchanged".
-    //
-    // Streamer passes a shared transport update payload:
-    // {
-    //   uuid,
-    //   host,
-    //   apiAccess
-    // }
-    //
-    // NexusTalk derives:
-    // - token from apiAccess.token
-    // - Google auth mode from apiAccess.oauth2 presence
+    // Streamer supplies account credentials and resolved IDs; omitted options retain their values.
     newUuid = typeof options?.uuid === 'string' && options.uuid !== '' ? options.uuid : undefined;
     newHost = typeof options?.host === 'string' && options.host !== '' ? options.host : undefined;
     newToken = typeof options?.apiAccess?.token === 'string' && options.apiAccess.token !== '' ? options.apiAccess.token : undefined;
@@ -461,9 +428,9 @@ export default class NexusTalk extends StreamTransport {
 
     if (oldUuid !== this.uuid || oldOAuth2 !== this.apiAccess.oauth2 || oldFieldTest !== this.apiAccess.fieldTest) {
       this.#legacyDeviceId = undefined;
-      this.#legacyDeviceIdPromise = undefined;
-      this.#grpcTransport = undefined;
-      this.#setupGoogleHomeFoyer();
+    }
+    if (options.cameraIds !== undefined) {
+      this.#legacyDeviceId = options.cameraIds?.legacyDeviceId;
     }
 
     // Host changes require reconnecting the active NexusTalk session.
@@ -725,7 +692,7 @@ export default class NexusTalk extends StreamTransport {
           protocolVersion: 'VERSION_3',
           // Protobuf IDs require HomeGraph resolution; only legacy bucket IDs can be stripped directly.
           uuid:
-            typeof this.uuid === 'string' && this.uuid.startsWith('DEVICE_') === true
+            this.#legacyDeviceId !== undefined
               ? this.#legacyDeviceId
               : typeof this.uuid === 'string' && this.uuid.includes('.') === true
                 ? this.uuid.split(/[.]+/)[1]
@@ -1507,53 +1474,4 @@ export default class NexusTalk extends StreamTransport {
   }
 
   // Look up only this camera's CAMERA alias, using its account's OAuth credentials.
-  // Prefetch the ID and reuse the client for lazy retries; each request releases its session when complete.
-  #setupGoogleHomeFoyer() {
-    if (
-      this.#legacyDeviceId !== undefined ||
-      this.#legacyDeviceIdPromise !== undefined ||
-      this.uuid?.startsWith('DEVICE_') !== true ||
-      typeof this.apiAccess.oauth2 !== 'string'
-    ) {
-      return;
-    }
-    let uuid = this.uuid;
-    let oauth2 = this.apiAccess.oauth2;
-    let { transport, promise } = setupGoogleHomeFoyer(
-      {
-        log: this.log,
-        uuid,
-        fieldTest: this.apiAccess.fieldTest,
-        getAuthHeader: () => 'Bearer ' + oauth2,
-      },
-      this.#grpcTransport,
-    );
-    this.#grpcTransport = transport;
-    let lookup = promise
-      .then(({ legacyDeviceId }) => {
-        // Discard results from superseded credentials, identities or shutdown.
-        if (this.#legacyDeviceIdPromise !== lookup) {
-          return;
-        }
-        if (legacyDeviceId !== undefined) {
-          this.#legacyDeviceId = legacyDeviceId;
-          this.log?.debug?.('Resolved NexusTalk camera ID from HomeGraph for "%s" as "%s"', uuid, 'quartz.' + legacyDeviceId);
-        } else {
-          this.log?.debug?.('No matching NexusTalk camera ID in HomeGraph for "%s"', uuid);
-        }
-      })
-      .catch(() => {
-        // Transport errors can contain request details; do not log OAuth credentials.
-        if (this.#legacyDeviceIdPromise === lookup) {
-          this.log?.debug?.('Unable to resolve NexusTalk camera ID from HomeGraph for "%s"', uuid);
-        }
-      })
-      .finally(() => {
-        transport.release();
-        if (this.#legacyDeviceIdPromise === lookup) {
-          this.#legacyDeviceIdPromise = undefined;
-        }
-      });
-    this.#legacyDeviceIdPromise = lookup;
-  }
 }

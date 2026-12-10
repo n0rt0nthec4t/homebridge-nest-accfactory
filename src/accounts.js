@@ -9,7 +9,7 @@
 // acknowledge System cache commits independently of HomeKit delivery. System owns
 // the combined resource view and accessories.
 //
-// Code version 2026.12.05
+// Code version 2026.12.10
 // Mark Hulskamp
 'use strict';
 
@@ -123,9 +123,13 @@ export default class Accounts {
     };
 
     // Clients survive session refresh; each owns its subscription identity and retry timer.
-    account.googleProtobufAPI = new GoogleProtobufAPI(options);
-    // HomeGraph is available on demand or as the primary source for opted-in Google Home accounts.
     account.homegraphAPI = new HomeGraphAPI(options);
+    // Both sources resolve camera IDs through this account's HomeGraph client,
+    // keeping the shared request/cache independent of individual camera lifetimes.
+    account.googleProtobufAPI = new GoogleProtobufAPI({
+      ...options,
+      cameraIds: (id) => account.homegraphAPI.getCameraIds(id),
+    });
 
     // Declare source ownership and preference once; System consumes this registry
     // without interpreting protocol names or choosing a client implementation.

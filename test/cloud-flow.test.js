@@ -21,10 +21,12 @@ let googleSource = (await readFile(googleLocation, 'utf8')).replace(
   'from ' + JSON.stringify(transportModule),
 );
 let { default: GoogleProtobufAPI } = await importSource(googleLocation, googleSource);
-let pushModule = 'data:text/javascript,' + encodeURIComponent(
-  'export const runtime = {}; export default class { constructor(options) { runtime.options = options; } ' +
-  'async connect() { runtime.options.onStatus(true); } disconnect() {} }',
-);
+let pushModule =
+  'data:text/javascript,' +
+  encodeURIComponent(
+    'export const runtime = {}; export default class { constructor(options) { runtime.options = options; } ' +
+      'async connect() { runtime.options.onStatus(true); } disconnect() {} }',
+  );
 let { runtime: pushRuntime } = await import(pushModule);
 let homegraphLocation = new URL('../src/api/homegraph.js', import.meta.url);
 let homegraphSource = (await readFile(homegraphLocation, 'utf8'))
@@ -144,7 +146,8 @@ async function setup(context, options = {}, homegraph = false, withHeatLink = fa
                       {
                         itemRef: { id: 238 },
                         subtitle:
-                          'Serial no.: ' + serialNumber +
+                          'Serial no.: ' +
+                          serialNumber +
                           (withHeatLink === true ? '<br/>Model: NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.7' : ''),
                       },
                       ...(withHeatLink === true
@@ -220,9 +223,10 @@ async function setup(context, options = {}, homegraph = false, withHeatLink = fa
       grpcRuntime.transport = account.grpcTransport;
       account.googleProtobufAPI = new GoogleProtobufAPI(options);
       account.homegraphAPI = homegraph === true ? new HomeGraphAPI(options) : undefined;
-      account.sources = homegraph === true
-        ? new Map([[DATA_SOURCE.HOMEGRAPH, { api: account.homegraphAPI, priority: 1 }]])
-        : new Map([[DATA_SOURCE.PROTOBUF, { api: account.googleProtobufAPI, priority: 0 }]]);
+      account.sources =
+        homegraph === true
+          ? new Map([[DATA_SOURCE.HOMEGRAPH, { api: account.homegraphAPI, priority: 1 }]])
+          : new Map([[DATA_SOURCE.PROTOBUF, { api: account.googleProtobufAPI, priority: 0 }]]);
       await supplied.onAuthorised(uuid, account);
       if (homegraph === true) {
         await account.homegraphAPI.connect();
@@ -354,18 +358,32 @@ test('HomeGraph wireless Heat Link follows status snapshots and routes boost wri
   await control.handleSetRequest(true);
   assert.equal(await control.handleGetRequest(), true);
   for (let state of [3, 6]) {
-    await flow.send({ thermostatStatus: { deviceId: 'thermostat', temperatureScale: 1, hotWater: {
-      hotWaterState: state, boostTimerEnd: { seconds: '1796631557', nanos: 594784000 },
-    } } });
+    await flow.send({
+      thermostatStatus: {
+        deviceId: 'thermostat',
+        temperatureScale: 1,
+        hotWater: {
+          hotWaterState: state,
+          boostTimerEnd: { seconds: '1796631557', nanos: 594784000 },
+        },
+      },
+    });
     assert.equal(control.value, true, 'timer-first start snapshots must not bounce the accepted switch off');
     assert.equal(await control.handleGetRequest(), true);
   }
   await control.handleSetRequest(false);
   assert.equal(await control.handleGetRequest(), false);
   for (let state of [6, 3]) {
-    await flow.send({ thermostatStatus: { deviceId: 'thermostat', temperatureScale: 1, hotWater: {
-      hotWaterState: state, boostTimerEnd: {},
-    } } });
+    await flow.send({
+      thermostatStatus: {
+        deviceId: 'thermostat',
+        temperatureScale: 1,
+        hotWater: {
+          hotWaterState: state,
+          boostTimerEnd: {},
+        },
+      },
+    });
     assert.equal(control.value, false, 'timer-first cancel snapshots must not bounce the accepted switch on');
     assert.equal(await control.handleGetRequest(), false);
   }
@@ -394,10 +412,17 @@ test('HomeGraph typed snapshots follow API cache, System and real HAP while pres
   let identity = [device.accessory.UUID, service.UUID, service.subtype];
   assert.equal(service.getCharacteristic(C.TargetTemperature).value, 20);
   for (let temperature of [25, 25.5, 25]) {
-    await flow.send({ thermostatStatus: {
-      deviceId: 'thermostat', mode: 2, availableModes: [1, 2, 3, 4, 5], temperatureScale: 1,
-      ambientTemperatureC: { value: 23.84 }, ambientHumidityPercent: { value: 55.1 }, coolSetpointC: { value: temperature },
-    } });
+    await flow.send({
+      thermostatStatus: {
+        deviceId: 'thermostat',
+        mode: 2,
+        availableModes: [1, 2, 3, 4, 5],
+        temperatureScale: 1,
+        ambientTemperatureC: { value: 23.84 },
+        ambientHumidityPercent: { value: 55.1 },
+        coolSetpointC: { value: temperature },
+      },
+    });
     assert.equal(service.getCharacteristic(C.TargetHeatingCoolingState).value, C.TargetHeatingCoolingState.COOL);
     assert.equal(await service.getCharacteristic(C.TargetTemperature).handleGetRequest(), temperature);
     assert.equal(service.getCharacteristic(C.CurrentRelativeHumidity).value, 55);
@@ -405,10 +430,18 @@ test('HomeGraph typed snapshots follow API cache, System and real HAP while pres
   }
   await service.getCharacteristic(C.TargetTemperature).handleSetRequest(26);
   assert.equal(flow.commands.at(-1)[2], 'UpdateTraits');
-  assert.deepEqual(flow.commands.at(-1)[3].request[0].categories[0].traits,
-    [{ name: 'thermostatTemperatureSetpoint', value: { number: 26 } }]);
-  await flow.send({ thermostatStatus: { deviceId: 'thermostat', mode: 4, temperatureScale: 1,
-    ambientTemperatureC: { value: 23.84 }, ambientHumidityPercent: { value: 55.1 } } });
+  assert.deepEqual(flow.commands.at(-1)[3].request[0].categories[0].traits, [
+    { name: 'thermostatTemperatureSetpoint', value: { number: 26 } },
+  ]);
+  await flow.send({
+    thermostatStatus: {
+      deviceId: 'thermostat',
+      mode: 4,
+      temperatureScale: 1,
+      ambientTemperatureC: { value: 23.84 },
+      ambientHumidityPercent: { value: 55.1 },
+    },
+  });
   assert.equal(service.getCharacteristic(C.TargetHeatingCoolingState).value, C.TargetHeatingCoolingState.OFF);
   assert.equal(Number.isFinite(await service.getCharacteristic(C.TargetTemperature).handleGetRequest()), true);
   assert.deepEqual([device.accessory.UUID, service.UUID, service.subtype], identity);
@@ -443,7 +476,10 @@ test('thermostat event logs distinguish HomeKit requests and cloud reports witho
   settings.targetTemperature.heatingTarget.value = 21;
   await flow.send([trait('DEVICE_THERMOSTAT', 'target_temperature_settings', settings)]);
   assert.equal(entries.length, 4);
-  assert.equal(entries.slice(2).every((entry) => (entry[0].includes(' was set on ') || entry[0].includes(' was changed to '))), true);
+  assert.equal(
+    entries.slice(2).every((entry) => entry[0].includes(' was set on ') || entry[0].includes(' was changed to ')),
+    true,
+  );
   await flow.send([trait('DEVICE_THERMOSTAT', 'target_temperature_settings', settings)]);
   assert.equal(entries.length, 4, 'unchanged backend snapshots are silent');
   flow.connection.grpcTransport.command = async () => ({ status: 13, data: [] });
@@ -562,10 +598,7 @@ test('dual humidity settings keep enabled modes separate from equipment activity
   assert.equal(flow.device.deviceData.dehumidifier_state, false);
   assert.deepEqual(
     flow.commands.map((entry) => entry[3].batchUpdateStateRequest[0].stateMask.paths),
-    [
-      ['humidifier_target_humidity.enabled'],
-      ['dehumidifier_target_humidity.enabled'],
-    ],
+    [['humidifier_target_humidity.enabled'], ['dehumidifier_target_humidity.enabled']],
   );
 });
 test('HomeKit temperature source writes target the parent and Observe updates both accessories', async (context) => {
@@ -800,9 +833,7 @@ test('Eco characteristic writes use the existing command path and publish accept
   assert.equal(flow.device.deviceData.target_temperature_high, 24);
   assert.deepEqual(
     info.mock.calls.map((call) => call.arguments),
-    ['On', 'Off', 'Off', 'On'].map((state) => [
-      'HomeKit requested Eco mode "%s" on "%s"', state, flow.device.deviceData.description,
-    ]),
+    ['On', 'Off', 'Off', 'On'].map((state) => ['HomeKit requested Eco mode "%s" on "%s"', state, flow.device.deviceData.description]),
   );
 });
 
