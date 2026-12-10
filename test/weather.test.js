@@ -286,3 +286,34 @@ test('HomeGraph weather prefers city and state with home-name fallback and stabl
     assert.equal(result.data.serialNumber, NESTLABS_MAC_PREFIX + crc24('WEATHER:HOME').toUpperCase());
   }
 });
+
+for (let source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
+  test('weather opt-in remains independent of common device inclusion: ' + source, () => {
+    let homegraph = source === DATA_SOURCE.HOMEGRAPH;
+    let id = homegraph === true ? getResourceKey('account', source, 'home', 'STRUCTURE') : 'STRUCTURE_HOME';
+    let raw = {
+      [id]: {
+        source,
+        connection: 'account',
+        value:
+          homegraph === true
+            ? { home: { uuid: 'home', name: 'Home', weather: { current_temperature: 20, condition: 'Clear' } } }
+            : structuredClone(traits),
+      },
+    };
+    let configuration = {
+      options: { exclude: true, eveHistory: true },
+      homes: [{ [homegraph === true ? 'homegraph_home_uuid' : 'protobuf_home_uuid']: id, weather: true, elevation: 75 }],
+    };
+    let initial = Object.values(processRawData(undefined, raw, configuration))[0].data;
+    configuration.devices = [{ serialNumber: initial.serialNumber, exclude: false, eveHistory: false }];
+    for (let enabled of [false, true]) {
+      configuration.homes[0].weather = enabled;
+      let mapped = Object.values(processRawData(undefined, raw, configuration))[0];
+      assert.equal(mapped.full, true);
+      assert.equal(mapped.data.excluded, enabled !== true);
+      assert.equal(mapped.data.eveHistory, false);
+      assert.equal(mapped.data.elevation, 75);
+    }
+  });
+}

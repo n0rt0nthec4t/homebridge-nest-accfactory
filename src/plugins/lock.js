@@ -13,6 +13,7 @@
 'use strict';
 
 // Define our modules
+import { resolveDeviceOptions } from '../config.js';
 import HomeKitDevice from '../HomeKitDevice.js';
 import { getResourceKey, processSoftwareVersion, scaleValue, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
@@ -23,7 +24,7 @@ import { DATA_SOURCE, DEVICE_TYPE, PROTOBUF_RESOURCES, LOW_BATTERY_LEVEL } from 
 
 export default class NestLock extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.LOCK;
-  static VERSION = '2026.12.06'; // Code version
+  static VERSION = '2026.12.10'; // Code version
 
   // Define lock bolt states
   static STATE = {
@@ -606,22 +607,11 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           ...mappedResult.data,
         };
 
-        let deviceOptions = config?.devices?.find(
-          (device) => device?.serialNumber?.toUpperCase?.() === tempDevice?.serialNumber?.toUpperCase?.(),
-        );
-        let homeOptions = config?.homes?.find(
-          (home) =>
-            home?.homegraph_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.() ||
-            home?.protobuf_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.(),
-        );
+        let { eveHistory, excluded } = resolveDeviceOptions(config, tempDevice);
 
-        tempDevice.eveHistory =
-          deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
+        tempDevice.eveHistory = eveHistory;
 
-        tempDevice.excluded =
-          deviceOptions?.exclude === true ||
-          (deviceOptions?.exclude !== false &&
-            (homeOptions?.exclude === true || (homeOptions?.exclude !== false && config?.options?.exclude === true)));
+        tempDevice.excluded = excluded;
 
         devices[serialNumber] = { full: true, data: tempDevice };
       } else if (mappedResult.data.serialNumber !== undefined) {

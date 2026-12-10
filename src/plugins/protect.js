@@ -12,6 +12,7 @@
 'use strict';
 
 // Define our modules
+import { resolveDeviceOptions } from '../config.js';
 import HomeKitDevice from '../HomeKitDevice.js';
 import { getResourceKey, processSoftwareVersion, scaleValue, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
@@ -803,17 +804,9 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           continue;
         }
 
-        let deviceOptions = config?.devices?.find(
-          (device) => device?.serialNumber?.toUpperCase?.() === tempDevice?.serialNumber?.toUpperCase?.(),
-        );
-        let homeOptions = config?.homes?.find(
-          (home) =>
-            home?.protobuf_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.() ||
-            home?.homegraph_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.(),
-        );
+        let { deviceOptions, eveHistory, excluded } = resolveDeviceOptions(config, tempDevice);
 
-        tempDevice.eveHistory =
-          deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
+        tempDevice.eveHistory = eveHistory;
         tempDevice.logMotionEvents =
           deviceOptions?.logMotionEvents !== undefined
             ? deviceOptions.logMotionEvents === true
@@ -821,10 +814,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
               ? false
               : true;
 
-        tempDevice.excluded =
-          deviceOptions?.exclude === true ||
-          (deviceOptions?.exclude !== false &&
-            (homeOptions?.exclude === true || (homeOptions?.exclude !== false && config?.options?.exclude === true)));
+        tempDevice.excluded = excluded;
 
         devices[serialNumber] = { full: true, data: tempDevice };
       } else if (mappedResult.data.serialNumber !== undefined) {

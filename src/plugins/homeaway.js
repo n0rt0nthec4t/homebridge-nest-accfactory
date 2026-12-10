@@ -11,6 +11,7 @@
 'use strict';
 
 // Define our modules
+import { resolveDeviceOptions } from '../config.js';
 import HomeKitDevice from '../HomeKitDevice.js';
 import { crc24 } from '../utils.js';
 import { buildMappedObject, createMappingContext } from '../translator.js';
@@ -259,29 +260,14 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           ...mappedResult.data,
         };
 
-        // Lookup device-specific and home-level configuration
-        let deviceOptions = config?.devices?.find(
-          (device) => device?.serialNumber?.toUpperCase?.() === tempDevice?.serialNumber?.toUpperCase?.(),
-        );
+        let { homeOptions, eveHistory, excluded } = resolveDeviceOptions(config, tempDevice);
 
-        let homeOptions = config?.homes?.find(
-          (home) =>
-            home?.protobuf_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.() ||
-            home?.homegraph_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.(),
-        );
-
-        // Apply Eve history setting (device overrides global)
-        tempDevice.eveHistory =
-          deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
+        tempDevice.eveHistory = eveHistory;
 
         // Home/Away logging belongs to the matched home, independently of device or global options.
         tempDevice.logHomeAwayEvents = homeOptions?.logHomeAwayEvents !== false;
 
-        // Process additional exclusion details
-        tempDevice.excluded =
-          deviceOptions?.exclude === true ||
-          (deviceOptions?.exclude !== false &&
-            (homeOptions?.exclude === true || (homeOptions?.exclude !== false && config?.options?.exclude === true)));
+        tempDevice.excluded = excluded;
 
         // Store full device
         // Full always overrides partial if present

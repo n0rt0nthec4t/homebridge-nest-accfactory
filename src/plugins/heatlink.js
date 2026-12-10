@@ -16,6 +16,7 @@
 import path from 'node:path';
 
 // Define our modules
+import { resolveDeviceOptions } from '../config.js';
 import HomeKitDevice from '../HomeKitDevice.js';
 import { getResourceKey, processSoftwareVersion, adjustTemperature, parseDurationToSeconds, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, hasRequiredFields, normaliseSourceContext } from '../translator.js';
@@ -743,20 +744,10 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           ...mappedResult.data,
         };
 
-        // Check for any device or home configuration options that match this device
-        // We'll use the serial number to match against device options, and the home uuid to match against home options
-        let deviceOptions = config?.devices?.find(
-          (device) => device?.serialNumber?.toUpperCase?.() === tempDevice?.serialNumber?.toUpperCase?.(),
-        );
-        let homeOptions = config?.homes?.find(
-          (home) =>
-            home?.protobuf_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.() ||
-            home?.homegraph_home_uuid?.toUpperCase?.() === tempDevice?.nest_google_home_uuid?.toUpperCase?.(),
-        );
+        let { deviceOptions, eveHistory, excluded } = resolveDeviceOptions(config, tempDevice);
 
         // Insert configuration options
-        tempDevice.eveHistory =
-          deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
+        tempDevice.eveHistory = eveHistory;
 
         tempDevice.logHotWaterEvents = deviceOptions?.logHotWaterEvents !== undefined
           ? deviceOptions.logHotWaterEvents === true : config?.options?.logHotWaterEvents === true;
@@ -783,11 +774,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
             ? adjustTemperature(deviceOptions.hotwaterMaxTemp, 'C', 'C', true)
             : HOTWATER_MAX_TEMPERATURE;
 
-        // Process additional exclusion details
-        tempDevice.excluded =
-          deviceOptions?.exclude === true ||
-          (deviceOptions?.exclude !== false &&
-            (homeOptions?.exclude === true || (homeOptions?.exclude !== false && config?.options?.exclude === true)));
+        tempDevice.excluded = excluded;
 
         // Parent commands are the only requests this accessory may route away
         // from its own resource; System also checks account and source ownership.

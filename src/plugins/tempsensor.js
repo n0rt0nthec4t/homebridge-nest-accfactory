@@ -12,6 +12,7 @@
 'use strict';
 
 // Define our modules
+import { resolveDeviceOptions } from '../config.js';
 import HomeKitDevice from '../HomeKitDevice.js';
 import { getResourceKey, adjustTemperature, scaleValue, buildDeviceDescription, processSoftwareVersion } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
@@ -22,7 +23,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.06'; // Code version
+  static VERSION = '2026.12.10'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -480,22 +481,11 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       continue;
     }
 
-    let deviceOptions = config?.devices?.find(
-      (device) => device?.serialNumber?.toUpperCase?.() === candidate?.serialNumber?.toUpperCase?.(),
-    );
-    let homeOptions = config?.homes?.find(
-      (home) =>
-        home?.protobuf_home_uuid?.toUpperCase?.() === candidate?.nest_google_home_uuid?.toUpperCase?.() ||
-        home?.homegraph_home_uuid?.toUpperCase?.() === candidate?.nest_google_home_uuid?.toUpperCase?.(),
-    );
+    let { eveHistory, excluded } = resolveDeviceOptions(config, candidate);
 
-    candidate.eveHistory =
-      deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true;
+    candidate.eveHistory = eveHistory;
 
-    candidate.excluded =
-      deviceOptions?.exclude === true ||
-      (deviceOptions?.exclude !== false &&
-        (homeOptions?.exclude === true || (homeOptions?.exclude !== false && config?.options?.exclude === true)));
+    candidate.excluded = excluded;
 
     devices[candidate.serialNumber] = {
       full: true,

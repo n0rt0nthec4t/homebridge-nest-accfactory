@@ -7,8 +7,10 @@
 //
 // processConfig() mutates runtime configuration only. Homebridge owns saving;
 // obsolete formats are reported without converting or writing credential files.
+// resolveDeviceOptions() reads matching device/home overrides and their common
+// history/exclusion policy after identity is known; it performs no probes or mutations.
 //
-// Code version 2026.12.09
+// Code version 2026.12.10
 // Mark Hulskamp
 'use strict';
 
@@ -208,5 +210,29 @@ function processConfig(config, log) {
   return config;
 }
 
+// Resolve common mapper policy once; device-specific settings remain with each plugin.
+function resolveDeviceOptions(config, deviceData) {
+  let deviceOptions = config?.devices?.find(
+    (device) => device?.serialNumber?.toUpperCase?.() === deviceData?.serialNumber?.toUpperCase?.(),
+  );
+  let homeOptions = config?.homes?.find(
+    (home) =>
+      home?.protobuf_home_uuid?.toUpperCase?.() === deviceData?.nest_google_home_uuid?.toUpperCase?.() ||
+      home?.homegraph_home_uuid?.toUpperCase?.() === deviceData?.nest_google_home_uuid?.toUpperCase?.(),
+  );
+
+  // Explicit inclusion must override an excluded home or plugin default.
+  // Non-boolean exclusions inherit, matching the existing mapper behavior.
+  let excluded =
+    [deviceOptions?.exclude, homeOptions?.exclude, config?.options?.exclude].find((value) => typeof value === 'boolean') === true;
+
+  return {
+    deviceOptions,
+    homeOptions,
+    eveHistory: deviceOptions?.eveHistory !== undefined ? deviceOptions.eveHistory === true : config?.options?.eveHistory === true,
+    excluded,
+  };
+}
+
 // Define exports
-export { processConfig };
+export { processConfig, resolveDeviceOptions };

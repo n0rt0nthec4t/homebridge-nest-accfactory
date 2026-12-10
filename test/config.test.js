@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import test from 'node:test';
 import { URL } from 'node:url';
-import { processConfig } from '../src/config.js';
+import { processConfig, resolveDeviceOptions } from '../src/config.js';
 import { ACCOUNT_TYPE } from '../src/consts.js';
 import { accountCredentials as runtimeCredentials } from '../src/credentials.js';
 import { accountCredentials as browserCredentials } from '../homebridge-ui/public/credentials.js';
@@ -556,5 +556,79 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
 
   test('generated browser validator matches the runtime implementation', () => {
     assert.equal(browserCredentials.toString(), runtimeCredentials.toString());
+  });
+}
+
+// Resolution runs after discovery knows identity; it does not validate or rewrite the user's overrides.
+test('device option resolution matches both home ID forms and preserves first-match overrides', (context) => {
+  let spawn = context.mock.method(child_process, 'spawnSync', () => {
+    throw new Error('Unexpected probe');
+  });
+  for (let homeKey of ['protobuf_home_uuid', 'homegraph_home_uuid']) {
+    let first = Object.freeze({ serialNumber: 'device', eveHistory: false, custom: 'first' });
+    let home = Object.freeze({ [homeKey]: 'home', exclude: true, elevation: 100 });
+    let configuration = Object.freeze({
+      devices: Object.freeze([first, Object.freeze({ serialNumber: 'DEVICE', custom: 'second' })]),
+      homes: Object.freeze([Object.freeze({ [homeKey]: 'another' }), home]),
+      options: Object.freeze({ eveHistory: true }),
+    });
+    let result = resolveDeviceOptions(configuration, { serialNumber: 'DEVICE', nest_google_home_uuid: 'HOME' });
+    assert.equal(result.deviceOptions, first);
+    assert.equal(result.homeOptions, home);
+    assert.equal(result.eveHistory, false);
+    assert.equal(result.excluded, true);
+  }
+  assert.equal(spawn.mock.callCount(), 0);
+  assert.deepEqual(resolveDeviceOptions({}, { serialNumber: 'UNMATCHED', nest_google_home_uuid: 'UNMATCHED' }), {
+    deviceOptions: undefined,
+    homeOptions: undefined,
+    eveHistory: false,
+    excluded: false,
+  });
+});
+
+for (let [plugin, home, device, expected] of [
+  [true, undefined, undefined, true],
+  [true, false, undefined, false],
+  [false, true, undefined, true],
+  [true, true, false, false],
+  [false, false, true, true],
+  [true, null, 'false', true],
+  [false, true, 0, true],
+  [true, false, null, false],
+  [undefined, undefined, undefined, false],
+]) {
+  test('common exclusion honours explicit booleans: ' + JSON.stringify([plugin, home, device]), () => {
+    let result = resolveDeviceOptions(
+      {
+        options: { exclude: plugin },
+        devices: [{ serialNumber: 'DEVICE', exclude: device }],
+        homes: [{ protobuf_home_uuid: 'HOME', exclude: home }],
+      },
+      { serialNumber: 'DEVICE', nest_google_home_uuid: 'HOME' },
+    );
+    assert.equal(result.excluded, expected);
+  });
+}
+
+for (let [plugin, device, expected] of [
+  [true, undefined, true],
+  [false, undefined, false],
+  [true, false, false],
+  [false, true, true],
+  [true, null, false],
+  [true, 'true', false],
+  [undefined, undefined, false],
+]) {
+  test('history retains its existing undefined-only inheritance: ' + JSON.stringify([plugin, device]), () => {
+    let result = resolveDeviceOptions(
+      {
+        options: { eveHistory: plugin },
+        devices: [{ serialNumber: 'DEVICE', eveHistory: device }],
+        homes: [{ protobuf_home_uuid: 'HOME', eveHistory: true }],
+      },
+      { serialNumber: 'DEVICE', nest_google_home_uuid: 'HOME' },
+    );
+    assert.equal(result.eveHistory, expected);
   });
 }
