@@ -4638,6 +4638,51 @@ test('missing camera IDs reuse a fresh graph and refresh after bounded backoff',
   assert.equal(transport.command.mock.callCount(), 2);
 });
 
+test('failed initial Protect preferences retry with backoff and stop polling after success', async (context) => {
+  let now = 100000;
+  context.mock.method(Date, 'now', () => now);
+  let flow = setup(context);
+  flow.graph.homes[0].devices = [device('protect', 'SMOKE_DETECTOR')];
+  flow.traits = [{ uuid: { value: 'protect' }, category: [] }];
+  let create = runtime.create;
+  let reads = 0;
+  runtime.create = (options) => {
+    let transport = create(options);
+    let command = transport.command;
+    transport.command = context.mock.fn((...args) => {
+      if (args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 198) {
+        reads++;
+        if (reads < 3) {
+          return Promise.reject(new Error('fabricated transient failure'));
+        }
+        return Promise.resolve({
+          status: 0,
+          data: [{ item: { subitems: [{ itemRef: { id: 2101, associatedId: { value: 'protect' } }, selected: { state: 1 } }] } }],
+        });
+      }
+      return command(...args);
+    });
+    return transport;
+  };
+  await flow.client.connect();
+  assert.equal(reads, 1);
+  await flow.client.refresh();
+  assert.equal(reads, 1);
+  now += 59999;
+  await flow.client.refresh();
+  assert.equal(reads, 1);
+  now++;
+  await flow.client.refresh();
+  assert.equal(reads, 2);
+  now += 60000;
+  await flow.client.refresh();
+  assert.equal(reads, 3);
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+  now += 120000;
+  await flow.client.refresh();
+  assert.equal(reads, 3);
+});
+
 test('a failed graph refresh retains known cameras and rate-limits further missing-ID retries', async (context) => {
   let now = 100000;
   context.mock.method(Date, 'now', () => now);

@@ -61,6 +61,7 @@ const PREFERENCE_ITEM_LIMIT = 4096;
 const PREFERENCE_SUBTITLE_LIMIT = 65536;
 const PUSH_REFRESH_DELAY = 250;
 const CAMERA_LOOKUP_REFRESH_INTERVAL = 5000; // Bound graph downloads when a camera ID is still absent.
+const PREFERENCE_RETRY_INTERVAL = 60000; // Retry failed preference reads during reconciliation, at most once a minute.
 const THERMOSTAT_STATUS_MODES = { 1: 'heat', 2: 'cool', 3: 'heatcool', 4: 'off', 5: 'eco' };
 // Retain the thermostat and hot-water fields consumed by device mappings.
 // Captions, opaque bytes and cloud Heat Link references are not accessory identity.
@@ -2244,18 +2245,20 @@ export default class HomeGraphAPI {
         }
       }
       if (isCurrent() === true) {
-        (connection.technicalRetry ??= new Map()).set(resource.id, Date.now() + 60000);
+        (connection.technicalRetry ??= new Map()).set(resource.id, Date.now() + PREFERENCE_RETRY_INTERVAL);
       }
     }
-    // Read Nightly Promise initially; subsequent modes pushes trigger a
-    // coalesced read for that Protect. Ordinary reconciliation does not poll it.
+    // Read Nightly Promise initially; failed reads retry with backoff. After a
+    // successful read, modes pushes own refreshes instead of ordinary polling.
     for (let resource of resources.values()) {
       let previousRead = connection.protectSettingsReads?.get(resource.id);
       if (
         this.#options.discoveryOnly === true ||
         resource.metadata.type !== DEVICE_TYPE.PROTECT ||
         typeof resource.structureId !== 'string' ||
-        (previousRead?.home === resource.structureId && isDeepStrictEqual(previousRead.identity, resource.device.id) === true)
+        (previousRead?.home === resource.structureId &&
+          isDeepStrictEqual(previousRead.identity, resource.device.id) === true &&
+          (previousRead.retryAfter === undefined || previousRead.retryAfter > Date.now()))
       ) {
         continue;
       }
@@ -2276,6 +2279,11 @@ export default class HomeGraphAPI {
         // unknown; they must not manufacture an Off value or retain an old On.
         resource.value.protectSettings = settings ?? {};
       } catch {
+        // Keep the failed attempt scoped to this device identity. A later full
+        // reconciliation retries it; a successful marker has no retry deadline.
+        if (isCurrent() === true && connection.protectSettingsReads.get(resource.id) === settingsRead) {
+          settingsRead.retryAfter = Date.now() + PREFERENCE_RETRY_INTERVAL;
+        }
         this.#options.log?.debug?.('HomeGraph Protect settings unavailable; existing state retained');
       }
     }
