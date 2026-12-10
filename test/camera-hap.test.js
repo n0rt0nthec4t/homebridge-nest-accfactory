@@ -104,6 +104,34 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     return { device, writes };
   }
 
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    test(name + ' retries ADD without replacing its controller or HAP services', async (context) => {
+      let previousPlatform = HomeKitDevice.PLATFORM_NAME;
+      HomeKitDevice.PLATFORM_NAME = 'camera-hap-test';
+      context.after(() => {
+        HomeKitDevice.PLATFORM_NAME = previousPlatform;
+      });
+      let { device } = await setup(context, name);
+      let controller = device.controller;
+      let services = [...device.accessory.services];
+      let update = device.onUpdate.bind(device);
+      let fail = true;
+      context.mock.method(device, 'onUpdate', async (...args) => {
+        if (fail === true) {
+          fail = false;
+          throw new Error('fabricated initial UPDATE failure');
+        }
+        return await update(...args);
+      });
+      await assert.rejects(device.add({ enableHistory: false }), /fabricated initial UPDATE failure/);
+      assert.equal(await device.add({ enableHistory: false }), true);
+      assert.equal(device.controller, controller);
+      for (let service of services) {
+        assert.ok(device.accessory.services.includes(service));
+      }
+    });
+  }
+
   // Exercise the advertised controller options for every camera-family plugin.
   for (let name of ['camera', 'doorbell', 'floodlight']) {
     for (let aspectRatio of [16 / 9, 4 / 3, 3 / 4]) {

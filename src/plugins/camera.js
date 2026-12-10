@@ -164,16 +164,18 @@ export default class NestCamera extends HomeKitDevice {
     // Setup HomeKit camera controller
     // Doorbell device, we'll setup a doorbell controller instead of a standard camera controller
     // Otherwise we'll setup as a standard camera controller
-    if (this.deviceData.type === DEVICE_TYPE.DOORBELL) {
-      this.controller = new this.hap.DoorbellController(this.generateControllerOptions());
-    } else {
-      this.controller = new this.hap.CameraController(this.generateControllerOptions());
+    // A failed initial UPDATE can retry ADD on this same instance. Its controller
+    // and services already belong to the accessory, so keep their HomeKit identity.
+    if (this.controller === undefined) {
+      if (this.deviceData.type === DEVICE_TYPE.DOORBELL) {
+        this.controller = new this.hap.DoorbellController(this.generateControllerOptions());
+      } else {
+        this.controller = new this.hap.CameraController(this.generateControllerOptions());
+      }
+      this.accessory.configureController(this.controller);
     }
 
     if (this.controller !== undefined) {
-      // Configure the controller that's been created
-      this.accessory.configureController(this.controller);
-
       // A cloud power switch is remotely reversible. ManuallyDisabled prevents
       // Apple Home from sending the mode writes needed to turn it back on.
       this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ManuallyDisabled);

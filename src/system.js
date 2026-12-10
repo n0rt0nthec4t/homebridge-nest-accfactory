@@ -38,6 +38,7 @@ export default class NestAccfactory {
   #accounts = undefined; // Accounts manager
   #rawData = {}; // Account/source-scoped records and their mapping identities.
   #trackedDevices = new Map(); // Devices we've created, keyed by serial number
+  #pendingDevices = new Map(); // Retry the same partially configured instance until ADD succeeds.
   #pendingData = new Map(); // Coalesced fields/removals per account, not queued payloads
   #processingData = false; // One accessory reconciliation worker across account sources
   #deviceModules = undefined; // No loaded device support modules to start
@@ -111,6 +112,7 @@ export default class NestAccfactory {
 
       // Cleanup internal data
       this.#trackedDevices.clear();
+      this.#pendingDevices.clear();
       this.#pendingData.clear();
       this.#rawData = {};
       this.#supportDumpWriter = undefined;
@@ -311,6 +313,15 @@ export default class NestAccfactory {
 
   // Retire accessories still selecting a removed resource after fallback reconciliation.
   async #removeDevice(resourceId) {
+    // Failed setup still owns a registered runtime and timers. A removed source
+    // must retire that provisional instance just like an active accessory.
+    for (let [serialNumber, pending] of this.#pendingDevices) {
+      if (pending.tracked.nest_google_device_uuid === resourceId) {
+        await pending.device.remove();
+        this.#pendingDevices.delete(serialNumber);
+      }
+    }
+
     // One thermostat resource can own both thermostat and Heat Link accessories.
     // Match selected resources rather than serials so an unused fallback source
     // disappearing cannot remove an accessory currently served by the other API.
@@ -534,18 +545,37 @@ export default class NestAccfactory {
             };
           }
 
-          let tempDevice = new deviceModule.class(this.cachedAccessories, this.api, deviceData);
-          // ADD performs an initial UPDATE, which can start camera buffering and
-          // query IDs before the accessory is published. Permit scoped reads using
-          // the provisional routes; later requests follow the current tracked owner.
-          HomeKitDevice.message(tempDevice.uuid, HomeKitDevice.GET, async (values) => {
-            return await this.#get(this.#trackedDevices.get(serialNumber) ?? trackedDevice, values);
-          });
-          await tempDevice.add({
-            hapAccessoryName: accessoryName,
-            hapCategory: getDeviceHKCategory(deviceModule.class.TYPE),
-            enableHistory: deviceData.eveHistory === true,
-          });
+          let pending = this.#pendingDevices.get(serialNumber);
+          if (pending === undefined) {
+            pending = { device: new deviceModule.class(this.cachedAccessories, this.api, deviceData), tracked: trackedDevice };
+            this.#pendingDevices.set(serialNumber, pending);
+            // Writes require an active tracked owner. Installing the handler now
+            // rejects writes during failed setup instead of acknowledging a local no-op.
+            HomeKitDevice.message(pending.device.uuid, HomeKitDevice.SET, async (values) => {
+              await this.#set(this.#trackedDevices.get(serialNumber), values);
+            });
+            // ADD's initial UPDATE may start camera buffering before publication.
+            // Retries use fresh provisional routes; registered devices use their current owner.
+            HomeKitDevice.message(pending.device.uuid, HomeKitDevice.GET, async (values) => {
+              return await this.#get(this.#trackedDevices.get(serialNumber) ?? pending.tracked, values);
+            });
+          } else {
+            // Preserve the instance, services and camera controller created before
+            // a transient failure, while refreshing credentials and source selection.
+            pending.tracked = trackedDevice;
+            await pending.device.update(deviceData);
+          }
+          let tempDevice = pending.device;
+          if (
+            (await tempDevice.add({
+              hapAccessoryName: accessoryName,
+              hapCategory: getDeviceHKCategory(deviceModule.class.TYPE),
+              enableHistory: deviceData.eveHistory === true,
+            })) !== true
+          ) {
+            continue;
+          }
+          this.#pendingDevices.delete(serialNumber);
 
           // Resource commits continue while ADD awaits HomeKit. Retire an accessory
           // whose source vanished during publication, before installing its routes.
@@ -553,12 +583,6 @@ export default class NestAccfactory {
             await tempDevice.remove();
             continue;
           }
-
-          // Resolve tracking when each request runs: fallback selection may have
-          // changed both the owner and the permitted relationships since registration.
-          HomeKitDevice.message(tempDevice.uuid, HomeKitDevice.SET, async (values) => {
-            await this.#set(this.#trackedDevices.get(serialNumber), values);
-          });
 
           trackedDevice.uuid = tempDevice.uuid;
           this.#trackedDevices.set(serialNumber, trackedDevice);

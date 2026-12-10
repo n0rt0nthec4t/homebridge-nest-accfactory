@@ -1226,3 +1226,57 @@ test('camera identity GETs are routed during ADD and its initial UPDATE', async 
   assert.equal(flow.registered.length, 1);
   assert.equal(flow.removed.length, 0);
 });
+
+for (let cached of [false, true]) {
+  test('failed ADD retries the same instance and preserves services: cached=' + cached, async (context) => {
+    let attempts = 0;
+    let accessory = new hap.Accessory('Cached', HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, 'FIXTURE'));
+    let flow = await platformHarness(context, {
+      cachedAccessories: cached === true ? [accessory] : [],
+      onAdd: (device) => {
+        device.addService(hap.Service.MotionSensor, '', 1);
+        if (++attempts === 1) {
+          throw new Error('fabricated transient setup failure');
+        }
+      },
+    });
+    let original = flow.device;
+    let originalAccessory = original.accessory;
+    let service = originalAccessory.getService(hap.Service.MotionSensor);
+    let set = context.mock.method(flow.connection.googleProtobufAPI, 'set', async () => {});
+    let setting = { uuid: flow.device.deviceData.nest_google_device_uuid, streaming_enabled: false };
+    await assert.rejects(flow.device.set(setting), /available authorised device account/);
+    assert.equal(set.mock.callCount(), 0);
+    await flow.send('DEVICE_TEST', { fixture: { changed: true } });
+    await flow.device.set(setting);
+    assert.equal(set.mock.callCount(), 1);
+    assert.equal(attempts, 2);
+    assert.equal(runtime.devices.length, 1);
+    assert.equal(flow.device, original);
+    assert.equal(flow.device.accessory, originalAccessory);
+    assert.equal(flow.device.accessory.getService(hap.Service.MotionSensor), service);
+    assert.equal(flow.registered.length, cached === true ? 0 : 1);
+    assert.equal(flow.removed.length, 0);
+    assert.equal(
+      flow.logs.some((entry) => entry.some((value) => String(value).includes('Device UUID is already registered'))),
+      false,
+    );
+  });
+}
+
+test('removal retires a pending failed setup and permits rediscovery', async (context) => {
+  let attempts = 0;
+  let flow = await platformHarness(context, {
+    onAdd: () => {
+      if (++attempts === 1) {
+        throw new Error('fabricated ADD failure');
+      }
+    },
+  });
+  await flow.consume({ resourceMetas: [{ resourceId: 'DEVICE_TEST', status: 'REMOVED' }] });
+  await setImmediate();
+  assert.equal(flow.removed.length, 1);
+  await flow.send('DEVICE_TEST', { fixture: { returned: true } });
+  assert.equal(attempts, 2);
+  assert.equal(runtime.devices.length, 2);
+});
