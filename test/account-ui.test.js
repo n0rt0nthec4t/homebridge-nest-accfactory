@@ -1828,7 +1828,7 @@ test('Home/Away logging is configured once per home, defaults on and never creat
   assert.deepEqual(flow.config, before, 'opening home settings does not save default logging');
   const editor = flow.get('homes-list').querySelector('.selected-home');
   const row = editor.querySelectorAll('.setting-row').find((field) => field['data-option'] === 'logHomeAwayEvents');
-  assert.equal(row.querySelector('label').textContent, 'Log Home/Away changes');
+  assert.equal(row.querySelector('label').textContent, 'Home/Away change logging');
   assert.equal(row.querySelector('.form-text').textContent, 'Write changes between Home and Away to the Homebridge log');
   const input = row.querySelector('input');
   assert.equal(input.checked, true);
@@ -2278,7 +2278,7 @@ test('device settings explain cooldown timing and thermostat controls without wr
   assert.match(doorbell.querySelector('.form-text').textContent, /reporting another doorbell press/);
   assert.deepEqual(flow.config.devices, [{ serialNumber: 'DOORBELL' }, { serialNumber: 'THERMOSTAT' }]);
   const logging = rows.find((row) => row['data-option'] === 'logThermostatEvents');
-  assert.equal(logging.querySelector('label').textContent, 'Log thermostat changes');
+  assert.equal(logging.querySelector('label').textContent, 'Thermostat change logging');
   assert.equal(
     logging.querySelector('.form-text').textContent,
     'Write mode and target-temperature changes, including their source, to the Homebridge log',
@@ -2359,7 +2359,7 @@ test('device video options share global labels and help without changing scope o
   const deviceRows = flow.get('devices-list').querySelectorAll('.setting-row');
   for (const [key, title] of Object.entries({
     maxStreams: 'Maximum simultaneous viewers',
-    logMotionEvents: 'Log motion events',
+    logMotionEvents: 'Motion event logging',
     ffmpegDebug: 'Video processing logging',
     ffmpegHWAccel: 'Video hardware acceleration',
     ffmpegTranscode: 'Live video transcoding',
@@ -2446,9 +2446,9 @@ test('Heat Link event logging card edits are per-device and remain independent o
 
 test('global event logging updates inherited device controls while preserving explicit overrides', async () => {
   const kinds = [
-    ['Camera', 'logMotionEvents', true, 'Log motion events'],
-    ['Thermostat', 'logThermostatEvents', false, 'Log thermostat changes'],
-    ['Heatlink', 'logHotWaterEvents', false, 'Log hot water changes'],
+    ['Camera', 'logMotionEvents', true, 'Motion event logging'],
+    ['Thermostat', 'logThermostatEvents', false, 'Thermostat change logging'],
+    ['Heatlink', 'logHotWaterEvents', false, 'Hot water change logging'],
   ];
   const devices = kinds.flatMap(([type]) => [
     { serialNumber: type + '-DEFAULT', name: type + ' default', type },
