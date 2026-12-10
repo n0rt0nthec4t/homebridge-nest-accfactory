@@ -535,6 +535,12 @@ export default class NestAccfactory {
           }
 
           let tempDevice = new deviceModule.class(this.cachedAccessories, this.api, deviceData);
+          // ADD performs an initial UPDATE, which can start camera buffering and
+          // query IDs before the accessory is published. Permit scoped reads using
+          // the provisional routes; later requests follow the current tracked owner.
+          HomeKitDevice.message(tempDevice.uuid, HomeKitDevice.GET, async (values) => {
+            return await this.#get(this.#trackedDevices.get(serialNumber) ?? trackedDevice, values);
+          });
           await tempDevice.add({
             hapAccessoryName: accessoryName,
             hapCategory: getDeviceHKCategory(deviceModule.class.TYPE),
@@ -552,9 +558,6 @@ export default class NestAccfactory {
           // changed both the owner and the permitted relationships since registration.
           HomeKitDevice.message(tempDevice.uuid, HomeKitDevice.SET, async (values) => {
             await this.#set(this.#trackedDevices.get(serialNumber), values);
-          });
-          HomeKitDevice.message(tempDevice.uuid, HomeKitDevice.GET, async (values) => {
-            return await this.#get(this.#trackedDevices.get(serialNumber), values);
           });
 
           trackedDevice.uuid = tempDevice.uuid;

@@ -1194,3 +1194,35 @@ import { importSource } from './helpers/import-source.js';
     });
   }
 }
+
+// Camera setup starts buffering during ADD's forced UPDATE, before publication finishes.
+test('camera identity GETs are routed during ADD and its initial UPDATE', async (context) => {
+  let entered = Promise.withResolvers();
+  let release = Promise.withResolvers();
+  context.after(() => release.resolve());
+  let duringAdd = undefined;
+  let duringUpdate = undefined;
+  let flow = await platformHarness(context, {
+    type: DEVICE_TYPE.CAMERA,
+    onAdd: async (device) => {
+      entered.resolve();
+      await release.promise;
+      let query = () => device.get({ uuid: device.deviceData.nest_google_device_uuid, camera_ids: true });
+      duringAdd = await query();
+      HomeKitDevice.message(device.uuid, HomeKitDevice.UPDATE, async () => {
+        duringUpdate = await query();
+      });
+    },
+  });
+  await entered.promise;
+  let ids = { googleDeviceId: 'fixture-google', streamingDeviceId: 'DEVICE_TEST' };
+  let get = context.mock.method(flow.connection.googleProtobufAPI, 'get', async () => ids);
+  release.resolve();
+  await setImmediate();
+  assert.deepEqual(duringAdd?.camera_ids, ids);
+  assert.deepEqual(duringUpdate?.camera_ids, ids);
+  assert.ok(get.mock.calls.length >= 2);
+  assert.deepEqual(get.mock.calls[0].arguments, ['DEVICE_TEST', 'camera_ids', undefined]);
+  assert.equal(flow.registered.length, 1);
+  assert.equal(flow.removed.length, 0);
+});
