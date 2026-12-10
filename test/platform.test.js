@@ -2,8 +2,7 @@
 // Fixture setup remains local to the contract it supports.
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import hap from './helpers/homebridge-hap.js';
-import { PlatformAccessory } from '../node_modules/homebridge/dist/platformAccessory.js';
+import hap, { PlatformAccessory } from './helpers/homebridge-hap.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
