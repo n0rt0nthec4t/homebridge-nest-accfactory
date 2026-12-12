@@ -42,6 +42,7 @@ export const CUSTOM_CHARACTERISTIC_UUID = {
 };
 
 export const TIMERS = {
+  CAMERA_BATTERY: { name: 'camera_battery', delay: 2000, interval: 300000 },
   CAMERA_EVENTS: { name: 'camera_events', interval: 2000 }, // Camera events polling interval (ms)
   WEATHER: { name: 'weather', interval: 300000 }, // Weather location data refresh interval (ms)
   TALKBACK_AUDIO: { name: 'talkback-audio', interval: 1000 }, // Audio talkback timeout (ms)
