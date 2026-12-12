@@ -122,22 +122,22 @@ import { createMappingContext } from '../src/translator.js';
 {
   // Physical identity discovery reuses plugin field maps without sessions, accessories or media.
 
-  const { buildDeviceIdentity, discoverDevices, loadDeviceModules } = await importSource(new URL('../src/devices.js', import.meta.url));
-  const modules = new Map();
-  for (const name of ['camera', 'doorbell', 'floodlight', 'thermostat', 'protect', 'lock', 'tempsensor', 'heatlink']) {
-    const module = await importSource(new URL('../src/plugins/' + name + '.js', import.meta.url));
+  let { buildDeviceIdentity, discoverDevices, loadDeviceModules } = await importSource(new URL('../src/devices.js', import.meta.url));
+  let modules = new Map();
+  for (let name of ['camera', 'doorbell', 'floodlight', 'thermostat', 'protect', 'lock', 'tempsensor', 'heatlink']) {
+    let module = await importSource(new URL('../src/plugins/' + name + '.js', import.meta.url));
     modules.set(module.default.TYPE, module);
   }
 
-  for (const fixture of fixtures.filter((entry) => modules.has(entry.type) === true)) {
+  for (let fixture of fixtures.filter((entry) => modules.has(entry.type) === true)) {
     test('protobuf identity matches the operational mapper: ' + fixture.name, () => {
-      const raw = {
+      let raw = {
         STRUCTURE_HOME: structuredClone(home),
         DEVICE_TEST: { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixture.value) },
       };
-      const module = modules.get(fixture.type);
-      const expected = Object.values(module.processRawData(undefined, raw, config, fixture.type))[0].data;
-      const before = structuredClone(raw);
+      let module = modules.get(fixture.type);
+      let expected = Object.values(module.processRawData(undefined, raw, config, fixture.type))[0].data;
+      let before = structuredClone(raw);
       assert.deepEqual(module.identifyDevice(raw, 'DEVICE_TEST', fixture.type), {
         serialNumber: expected.serialNumber,
         name: expected.description,
@@ -155,7 +155,7 @@ import { createMappingContext } from '../src/translator.js';
       delete raw.DEVICE_TEST.value.configuration_done;
       assert.equal(module.identifyDevice(raw, 'DEVICE_TEST', fixture.type).serialNumber, expected.serialNumber);
       assert.equal(module.identifyDevice(raw, 'DEVICE_TEST', 'Unsupported'), undefined);
-      for (const key of ['OTHER', undefined, 12]) {
+      for (let key of ['OTHER', undefined, 12]) {
         assert.equal(module.identifyDevice(raw, key, fixture.type), undefined);
       }
       raw.DEVICE_TEST.source = 'Unsupported';
@@ -163,7 +163,7 @@ import { createMappingContext } from '../src/translator.js';
     });
   }
 
-  for (const [type, cloudType, model] of [
+  for (let [type, cloudType, model] of [
     [DEVICE_TYPE.CAMERA, 'CAMERA', 'Nest Cam'],
     [DEVICE_TYPE.DOORBELL, 'DOORBELL', 'Nest Doorbell'],
     [DEVICE_TYPE.FLOODLIGHT, 'CAMERA', 'Nest Cam with Floodlight'],
@@ -174,9 +174,9 @@ import { createMappingContext } from '../src/translator.js';
     [DEVICE_TYPE.HEATLINK, 'SENSOR', 'Heat Link E'],
   ]) {
     test('HomeGraph physical identity without operational traits: ' + type, () => {
-      const key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'device');
-      const lightKey = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'light');
-      const raw = {
+      let key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'device');
+      let lightKey = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'light');
+      let raw = {
         [getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE')]: {
           connection: 'account',
           source: DATA_SOURCE.HOMEGRAPH,
@@ -210,9 +210,9 @@ import { createMappingContext } from '../src/translator.js';
           },
         },
       };
-      const before = structuredClone(raw);
-      const module = modules.get(type);
-      const expected = {
+      let before = structuredClone(raw);
+      let module = modules.get(type);
+      let expected = {
         serialNumber: 'SERIAL',
         name: 'Device - Kitchen',
         type,
@@ -232,13 +232,13 @@ import { createMappingContext } from '../src/translator.js';
       };
       assert.deepEqual(module.identifyDevice(raw, key, type), expected);
       assert.deepEqual(raw, before);
-      const entries = discoverDevices(raw, new Map([[type, module]]));
+      let entries = discoverDevices(raw, new Map([[type, module]]));
       assert.deepEqual(entries, [expected]);
-      const homeKey = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE');
+      let homeKey = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE');
       raw[homeKey].home = { name: 'Lawson', values: { private: 'not projected' } };
       assert.deepEqual(discoverDevices(raw, new Map([[type, module]])), [{ ...expected, homeName: 'Lawson' }]);
       delete raw[homeKey].home;
-      for (const serial of [undefined, '', 12]) {
+      for (let serial of [undefined, '', 12]) {
         raw[key].value.technicalInformation.serialNumber = serial;
         assert.equal(module.identifyDevice(raw, key, type), undefined);
       }
@@ -250,7 +250,7 @@ import { createMappingContext } from '../src/translator.js';
       assert.equal(module.identifyDevice(raw, key, type).serialNumber, 'SERIAL');
       assert.equal(module.identifyDevice(raw, key, type).name, undefined);
       assert.deepEqual(discoverDevices(raw, new Map([[type, module]])), []);
-      const partial = module.processRawData(undefined, raw, config, type);
+      let partial = module.processRawData(undefined, raw, config, type);
       if (type !== DEVICE_TYPE.TEMPSENSOR) {
         assert.equal(partial.SERIAL.data.serialNumber, 'SERIAL');
         assert.equal(partial.SERIAL.full, false);
@@ -269,7 +269,7 @@ import { createMappingContext } from '../src/translator.js';
   }
 
   test('protobuf temperature sensor identity does not require a ready thermostat or current temperature', () => {
-    const raw = {
+    let raw = {
       DEVICE_SENSOR: {
         source: DATA_SOURCE.PROTOBUF,
         value: {
@@ -288,12 +288,12 @@ import { createMappingContext } from '../src/translator.js';
   });
 
   test('identity projection retains serial candidates without names and skips operational resolvers', () => {
-    const map = {
+    let map = {
       serialNumber: { google: { translate: () => ' serial ' } },
       description: { google: { translate: () => ' Device ' } },
       operational: { required: true, google: { translate: () => assert.fail('operational resolver called') } },
     };
-    const context = createMappingContext({}, 'DEVICE_TEST', { google: {} });
+    let context = createMappingContext({}, 'DEVICE_TEST', { google: {} });
     assert.deepEqual(buildDeviceIdentity(map, context, 'Camera'), { serialNumber: 'SERIAL', name: 'Device', type: 'Camera' });
     assert.equal(buildDeviceIdentity({ ...map, serialNumber: {} }, context, 'Camera'), undefined);
     assert.deepEqual(buildDeviceIdentity({ ...map, description: {} }, context, 'Camera'), {
@@ -302,13 +302,13 @@ import { createMappingContext } from '../src/translator.js';
       type: 'Camera',
     });
     assert.equal(buildDeviceIdentity(map, context, undefined), undefined);
-    const metadataMap = {
+    let metadataMap = {
       ...map,
       model: { google: { translate: ({ raw }) => raw.model } },
       softwareVersion: { google: { translate: ({ raw }) => raw.softwareVersion } },
     };
-    for (const invalid of [undefined, null, '', '   ', 12, {}, []]) {
-      const invalidContext = createMappingContext({}, 'DEVICE_TEST', { google: { model: invalid, softwareVersion: invalid } });
+    for (let invalid of [undefined, null, '', '   ', 12, {}, []]) {
+      let invalidContext = createMappingContext({}, 'DEVICE_TEST', { google: { model: invalid, softwareVersion: invalid } });
       assert.deepEqual(buildDeviceIdentity(metadataMap, invalidContext, 'Camera'), {
         serialNumber: 'SERIAL',
         name: 'Device',
@@ -326,9 +326,9 @@ import { createMappingContext } from '../src/translator.js';
   });
 
   test('registry collects isolated views and deduplicates physical serials using account source policy', () => {
-    const fixture = fixtures.find((entry) => entry.name === 'lock');
-    const raw = {};
-    for (const account of ['first', 'second']) {
+    let fixture = fixtures.find((entry) => entry.name === 'lock');
+    let raw = {};
+    for (let account of ['first', 'second']) {
       raw[getResourceKey(account, DATA_SOURCE.PROTOBUF, 'device')] = {
         connection: account,
         source: DATA_SOURCE.PROTOBUF,
@@ -359,9 +359,9 @@ import { createMappingContext } from '../src/translator.js';
       home: { name: 'Foreign home' },
       value: { home: { uuid: 'home', rooms: [{ uuid: 'room', name: 'Foreign' }] } },
     };
-    const registry = new Map([[DEVICE_TYPE.LOCK, modules.get(DEVICE_TYPE.LOCK)]]);
-    const before = structuredClone(raw);
-    const accounts = new Map([['first', { sources: new Map([[DATA_SOURCE.HOMEGRAPH, { priority: 5 }]]) }]]);
+    let registry = new Map([[DEVICE_TYPE.LOCK, modules.get(DEVICE_TYPE.LOCK)]]);
+    let before = structuredClone(raw);
+    let accounts = new Map([['first', { sources: new Map([[DATA_SOURCE.HOMEGRAPH, { priority: 5 }]]) }]]);
     assert.deepEqual(discoverDevices(raw, registry, accounts), [
       { serialNumber: 'TEST', name: 'Preferred', type: DEVICE_TYPE.LOCK, model: 'x Yale Lock' },
     ]);
@@ -370,11 +370,11 @@ import { createMappingContext } from '../src/translator.js';
   });
 
   test('malformed snapshots and plugin failures do not expose raw data or prevent other identities', () => {
-    for (const invalid of [null, undefined, [], 12]) {
+    for (let invalid of [null, undefined, [], 12]) {
       assert.deepEqual(discoverDevices(invalid, modules), []);
     }
     assert.deepEqual(discoverDevices({}, undefined), []);
-    const registry = new Map([
+    let registry = new Map([
       ['Ignored', {}],
       [
         'Broken',
@@ -386,15 +386,15 @@ import { createMappingContext } from '../src/translator.js';
       ],
       [DEVICE_TYPE.LOCK, modules.get(DEVICE_TYPE.LOCK)],
     ]);
-    const raw = {
+    let raw = {
       invalid: { source: DATA_SOURCE.PROTOBUF, value: null },
       missing: {},
       DEVICE_LOCK: { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixtures.find((entry) => entry.name === 'lock').value) },
     };
-    const logs = [];
+    let logs = [];
     assert.equal(discoverDevices(raw, registry, undefined, { warn: (...args) => logs.push(args) }).length, 1);
     assert.equal(JSON.stringify(logs).includes('fabricated-secret'), false);
-    const identity = {
+    let identity = {
       serialNumber: 'TEST',
       name: 'Device',
       type: DEVICE_TYPE.LOCK,
@@ -402,7 +402,7 @@ import { createMappingContext } from '../src/translator.js';
       softwareVersion: ' 1.2.3 ',
       secret: 'fabricated-secret',
     };
-    const metadataRegistry = new Map([[DEVICE_TYPE.LOCK, { identifyDevice: () => identity }]]);
+    let metadataRegistry = new Map([[DEVICE_TYPE.LOCK, { identifyDevice: () => identity }]]);
     assert.deepEqual(discoverDevices(raw, metadataRegistry), [
       {
         serialNumber: 'TEST',
@@ -418,14 +418,14 @@ import { createMappingContext } from '../src/translator.js';
   });
 
   test('module loading exposes identity functions without constructing accessories', async () => {
-    const registry = await loadDeviceModules(undefined, 'plugins');
-    for (const type of modules.keys()) {
+    let registry = await loadDeviceModules(undefined, 'plugins');
+    for (let type of modules.keys()) {
       assert.equal(typeof registry.get(type)?.identifyDevice, 'function');
     }
   });
 
   test('temperature sensor identity also accepts an explicit thermostat association without a type name', () => {
-    const raw = {
+    let raw = {
       DEVICE_SENSOR: {
         source: DATA_SOURCE.PROTOBUF,
         connection: 'account',
@@ -443,15 +443,15 @@ import { createMappingContext } from '../src/translator.js';
         },
       },
     };
-    const module = modules.get(DEVICE_TYPE.TEMPSENSOR);
+    let module = modules.get(DEVICE_TYPE.TEMPSENSOR);
     assert.equal(module.identifyDevice(raw, 'DEVICE_SENSOR').serialNumber, 'SENSOR');
     raw.DEVICE_PARENT.connection = 'foreign';
     assert.equal(module.identifyDevice(raw, 'DEVICE_SENSOR'), undefined);
   });
 
   test('floodlight family waits for missing type evidence rather than publishing an ambiguous identity', () => {
-    const module = modules.get(DEVICE_TYPE.CAMERA);
-    const raw = {
+    let module = modules.get(DEVICE_TYPE.CAMERA);
+    let raw = {
       DEVICE_CAMERA: {
         source: DATA_SOURCE.PROTOBUF,
         value: {
@@ -467,12 +467,12 @@ import { createMappingContext } from '../src/translator.js';
   });
 
   test('collector ignores malformed aliases, values and plugin identity results', () => {
-    const raw = {
+    let raw = {
       badAlias: { source: DATA_SOURCE.PROTOBUF, mappingId: 1, value: {} },
       badValue: { source: DATA_SOURCE.PROTOBUF, value: [] },
       DEVICE_BAD: { source: DATA_SOURCE.PROTOBUF, value: {} },
     };
-    for (const identity of [
+    for (let identity of [
       undefined,
       {},
       { serialNumber: 'X', name: '', type: DEVICE_TYPE.LOCK },
@@ -482,30 +482,30 @@ import { createMappingContext } from '../src/translator.js';
     }
   });
 
-  for (const name of ['weather', 'homeaway']) {
-    const module = await importSource(new URL('../src/plugins/' + name + '.js', import.meta.url));
-    const type = module.default.TYPE;
+  for (let name of ['weather', 'homeaway']) {
+    let module = await importSource(new URL('../src/plugins/' + name + '.js', import.meta.url));
+    let type = module.default.TYPE;
     test('cached virtual home binds once and survives restart and source switches: ' + name, async (context) => {
-      const originalSerial = NESTLABS_MAC_PREFIX + crc24(type.toUpperCase() + ':OLD-NEST-HOME').toUpperCase();
-      const originalUUID = HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, originalSerial);
-      const accessory = new PlatformAccessory('Existing home', originalUUID);
+      let originalSerial = NESTLABS_MAC_PREFIX + crc24(type.toUpperCase() + ':OLD-NEST-HOME').toUpperCase();
+      let originalUUID = HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, originalSerial);
+      let accessory = new PlatformAccessory('Existing home', originalUUID);
       accessory._associatedPlugin = HomeKitDevice.PLUGIN_NAME;
       accessory._associatedPlatform = HomeKitDevice.PLATFORM_NAME;
       accessory.context = { otherPluginData: { retained: true } };
       accessory.getService(hap.Service.AccessoryInformation).updateCharacteristic(hap.Characteristic.SerialNumber, originalSerial);
-      const serviceType = name === 'homeaway' ? hap.Service.OccupancySensor : hap.Service.TemperatureSensor;
-      const service = accessory.addService(serviceType, '', 1);
-      const registrations = [];
-      const updates = [];
-      const api = {
+      let serviceType = name === 'homeaway' ? hap.Service.OccupancySensor : hap.Service.TemperatureSensor;
+      let service = accessory.addService(serviceType, '', 1);
+      let registrations = [];
+      let updates = [];
+      let api = {
         version: 2.7,
         hap,
         registerPlatformAccessories: (...args) => registrations.push(args),
         unregisterPlatformAccessories: (...args) => registrations.push(args),
         updatePlatformAccessories: (...args) => updates.push(args),
       };
-      const identityContext = { cachedAccessories: [accessory], api };
-      const raw = {
+      let identityContext = { cachedAccessories: [accessory], api };
+      let raw = {
         STRUCTURE_HOME: {
           source: DATA_SOURCE.PROTOBUF,
           value: {
@@ -515,12 +515,12 @@ import { createMappingContext } from '../src/translator.js';
           },
         },
       };
-      const configuration = {
+      let configuration = {
         options: { exclude: true, eveHistory: true },
         devices: [{ serialNumber: originalSerial, exclude: false, eveHistory: false }],
         homes: [{ protobuf_home_uuid: 'STRUCTURE_HOME', weather: true }],
       };
-      const mapped = module.processRawData(undefined, raw, configuration, type, undefined, identityContext);
+      let mapped = module.processRawData(undefined, raw, configuration, type, undefined, identityContext);
       assert.deepEqual(Object.keys(mapped), [originalSerial]);
       assert.equal(mapped[originalSerial].full, true);
       assert.equal(mapped[originalSerial].data.excluded, false);
@@ -535,13 +535,13 @@ import { createMappingContext } from '../src/translator.js';
       assert.deepEqual(accessory.context.otherPluginData, { retained: true });
       assert.equal(updates.length > 0, true);
       assert.deepEqual(registrations, []);
-      const serialized = JSON.parse(JSON.stringify(PlatformAccessory.serialize(accessory)));
+      let serialized = JSON.parse(JSON.stringify(PlatformAccessory.serialize(accessory)));
       await device.shutdown();
-      const restored = PlatformAccessory.deserialize(serialized);
+      let restored = PlatformAccessory.deserialize(serialized);
       restored._associatedPlatform = HomeKitDevice.PLATFORM_NAME;
       identityContext.cachedAccessories = [restored];
-      const graphId = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'google-home', 'STRUCTURE');
-      const graph = {
+      let graphId = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'google-home', 'STRUCTURE');
+      let graph = {
         [graphId]: {
           source: DATA_SOURCE.HOMEGRAPH,
           value: {
@@ -563,11 +563,11 @@ import { createMappingContext } from '../src/translator.js';
       };
       configuration.homes.push({ homegraph_home_uuid: graphId, weather: true });
       // Both source records may be present before ADD has persisted the binding.
-      const mixedContext = { api, cachedAccessories: [{ UUID: originalUUID }] };
+      let mixedContext = { api, cachedAccessories: [{ UUID: originalUUID }] };
       assert.deepEqual(Object.keys(module.processRawData(undefined, { ...graph, ...raw }, configuration, type, undefined, mixedContext)), [
         originalSerial,
       ]);
-      const switched = module.processRawData(undefined, graph, configuration, type, undefined, identityContext);
+      let switched = module.processRawData(undefined, graph, configuration, type, undefined, identityContext);
       assert.deepEqual(Object.keys(switched), [originalSerial]);
       assert.equal(switched[originalSerial].full, true);
       assert.equal(switched[originalSerial].data.excluded, false);
@@ -578,7 +578,7 @@ import { createMappingContext } from '../src/translator.js';
       assert.equal(restored.getServiceById(serviceType, 1).UUID, service.UUID);
       assert.equal(restored.getServiceById(serviceType, 1).subtype, service.subtype);
       delete raw.STRUCTURE_HOME.value.structure_info.rtsStructureId;
-      const returned = module.processRawData(undefined, raw, configuration, type, undefined, identityContext);
+      let returned = module.processRawData(undefined, raw, configuration, type, undefined, identityContext);
       assert.deepEqual(Object.keys(returned), [originalSerial]);
       await device.update(returned[originalSerial].data);
       assert.equal(device.uuid, originalUUID);
@@ -587,8 +587,8 @@ import { createMappingContext } from '../src/translator.js';
     });
 
     test('virtual home migration rejects another home or type and prefers an existing canonical cache: ' + name, () => {
-      const originalSerial = NESTLABS_MAC_PREFIX + crc24(type.toUpperCase() + ':OLD-NEST-HOME').toUpperCase();
-      const raw = {
+      let originalSerial = NESTLABS_MAC_PREFIX + crc24(type.toUpperCase() + ':OLD-NEST-HOME').toUpperCase();
+      let raw = {
         STRUCTURE_HOME: {
           source: DATA_SOURCE.PROTOBUF,
           value: {
@@ -596,10 +596,10 @@ import { createMappingContext } from '../src/translator.js';
           },
         },
       };
-      const canonical = module.identifyDevice(raw, 'STRUCTURE_HOME').serialNumber;
-      const cached = { UUID: HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, originalSerial) };
-      const identityContext = { api: { hap }, cachedAccessories: [cached] };
-      for (const binding of [
+      let canonical = module.identifyDevice(raw, 'STRUCTURE_HOME').serialNumber;
+      let cached = { UUID: HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, originalSerial) };
+      let identityContext = { api: { hap }, cachedAccessories: [cached] };
+      for (let binding of [
         { type, serialNumber: originalSerial, homeGraphId: 'ANOTHER-HOME' },
         { type: 'another-type', serialNumber: originalSerial, homeGraphId: 'GOOGLE-HOME' },
         { type, serialNumber: 'wrong-serial', homeGraphId: 'GOOGLE-HOME' },
@@ -613,7 +613,7 @@ import { createMappingContext } from '../src/translator.js';
       identityContext.cachedAccessories.push({ UUID: HomeKitDevice.generateUUID(HomeKitDevice.PLUGIN_NAME, { hap }, canonical) });
       assert.deepEqual(Object.keys(module.processRawData(undefined, raw, { options: {} }, type, undefined, identityContext)), [canonical]);
       identityContext.cachedAccessories = [cached, { ...cached }];
-      const errors = [];
+      let errors = [];
       assert.deepEqual(
         module.processRawData({ error: (...args) => errors.push(args) }, raw, { options: {} }, type, undefined, identityContext),
         {},
@@ -622,16 +622,16 @@ import { createMappingContext } from '../src/translator.js';
     });
 
     test('virtual home identity and HomeKit UUID match across sources: ' + name, () => {
-      const protobuf = {
+      let protobuf = {
         STRUCTURE_HOME: {
           source: DATA_SOURCE.PROTOBUF,
           value: { structure_info: { rtsStructureId: 'legacy-home', hgId: { value: ' foyer-home ' }, name: 'Home' } },
         },
       };
-      const key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'foyer-home', 'STRUCTURE');
-      const graph = { [key]: { source: DATA_SOURCE.HOMEGRAPH, value: { home: { uuid: 'foyer-home', name: 'Home' } } } };
-      const original = module.identifyDevice(protobuf, 'STRUCTURE_HOME');
-      const switched = module.identifyDevice(graph, key);
+      let key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'foyer-home', 'STRUCTURE');
+      let graph = { [key]: { source: DATA_SOURCE.HOMEGRAPH, value: { home: { uuid: 'foyer-home', name: 'Home' } } } };
+      let original = module.identifyDevice(protobuf, 'STRUCTURE_HOME');
+      let switched = module.identifyDevice(graph, key);
       assert.equal(original.serialNumber, switched.serialNumber);
       assert.equal(
         HomeKitDevice.generateUUID('NestAccfactory', { hap }, original.serialNumber),
@@ -639,16 +639,16 @@ import { createMappingContext } from '../src/translator.js';
       );
       protobuf.STRUCTURE_HOME.value.structure_info.rtsStructureId = 'different-legacy-home';
       assert.equal(module.identifyDevice(protobuf, 'STRUCTURE_HOME').serialNumber, original.serialNumber);
-      for (const invalid of [undefined, null, {}, { value: '' }, { value: '   ' }, { value: 123 }, 'foyer-home']) {
+      for (let invalid of [undefined, null, {}, { value: '' }, { value: '   ' }, { value: 123 }, 'foyer-home']) {
         protobuf.STRUCTURE_HOME.value.structure_info.hgId = invalid;
         assert.equal(module.identifyDevice(protobuf, 'STRUCTURE_HOME'), undefined);
         assert.deepEqual(module.processRawData(undefined, protobuf, { options: {} }), {});
       }
     });
-    for (const source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
+    for (let source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
       test('home-derived identity retains runtime serial without operational readings: ' + name + ' / ' + source, () => {
-        const key = source === DATA_SOURCE.PROTOBUF ? 'STRUCTURE_HOME' : getResourceKey('account', source, 'home', 'STRUCTURE');
-        const raw = {
+        let key = source === DATA_SOURCE.PROTOBUF ? 'STRUCTURE_HOME' : getResourceKey('account', source, 'home', 'STRUCTURE');
+        let raw = {
           [key]: {
             source,
             connection: 'account',
@@ -678,12 +678,12 @@ import { createMappingContext } from '../src/translator.js';
                   },
           },
         };
-        const full = Object.values(module.processRawData(undefined, raw, config, type))[0];
+        let full = Object.values(module.processRawData(undefined, raw, config, type))[0];
         assert.equal(full.full, true);
         if (name === 'homeaway') {
           assert.equal(full.data.logHomeAwayEvents, true, 'missing option preserves existing logging');
-          for (const enabled of [undefined, false, true]) {
-            const options = {
+          for (let enabled of [undefined, false, true]) {
+            let options = {
               ...config,
               options: { ...config.options, logHomeAwayEvents: false },
               devices: [{ serialNumber: full.data.serialNumber, logHomeAwayEvents: false }],
@@ -696,11 +696,11 @@ import { createMappingContext } from '../src/translator.js';
                 },
               ],
             };
-            const mapped = Object.values(module.processRawData(undefined, raw, options, type))[0];
+            let mapped = Object.values(module.processRawData(undefined, raw, options, type))[0];
             assert.equal(mapped.data.logHomeAwayEvents, enabled !== false, 'only the matched home controls logging');
           }
         }
-        const expected = {
+        let expected = {
           serialNumber: full.data.serialNumber,
           name: full.data.description,
           type,
@@ -719,10 +719,10 @@ import { createMappingContext } from '../src/translator.js';
           delete raw[key].value.home.weather;
           delete raw[key].value.home.traits;
         }
-        const before = structuredClone(raw);
+        let before = structuredClone(raw);
         assert.deepEqual(module.identifyDevice(raw, key), expected);
         assert.deepEqual(discoverDevices(raw, new Map([[type, module]])), [expected]);
-        const partial = module.processRawData(undefined, raw, config, type)[expected.serialNumber];
+        let partial = module.processRawData(undefined, raw, config, type)[expected.serialNumber];
         assert.equal(partial.data.serialNumber, expected.serialNumber);
         assert.equal(partial.full, false);
         assert.deepEqual(raw, before);
@@ -743,8 +743,8 @@ import { createMappingContext } from '../src/translator.js';
   }
 
   test('one home provides distinct Weather and Home/Away discovery entries through the registry', async () => {
-    const registry = await loadDeviceModules(undefined, 'plugins');
-    const raw = {
+    let registry = await loadDeviceModules(undefined, 'plugins');
+    let raw = {
       STRUCTURE_HOME: {
         source: DATA_SOURCE.PROTOBUF,
         value: {
@@ -752,7 +752,7 @@ import { createMappingContext } from '../src/translator.js';
         },
       },
     };
-    const entries = discoverDevices(raw, registry);
+    let entries = discoverDevices(raw, registry);
     assert.deepEqual(new Set(entries.map((entry) => entry.type)), new Set([DEVICE_TYPE.WEATHER, DEVICE_TYPE.HOMEAWAY]));
     assert.equal(new Set(entries.map((entry) => entry.serialNumber)).size, 2);
     assert.equal(
@@ -784,9 +784,9 @@ import { createMappingContext } from '../src/translator.js';
     };
   }
 
-  for (const relation of ['thermostat', 'direct', 'untyped', 'parent-pairer-missing']) {
+  for (let relation of ['thermostat', 'direct', 'untyped', 'parent-pairer-missing']) {
     test('protobuf sensor discovery resolves its home before operational traits: ' + relation, () => {
-      const raw = protobufSensorHomeFixture();
+      let raw = protobufSensorHomeFixture();
       if (relation === 'direct') {
         delete raw.DEVICE_PARENT;
       }
@@ -799,8 +799,8 @@ import { createMappingContext } from '../src/translator.js';
       if (relation === 'direct' || relation === 'parent-pairer-missing') {
         raw.DEVICE_SENSOR.value.device_info.pairerId = { resourceId: 'STRUCTURE_HOME' };
       }
-      const before = structuredClone(raw);
-      const registry = new Map([[DEVICE_TYPE.TEMPSENSOR, modules.get(DEVICE_TYPE.TEMPSENSOR)]]);
+      let before = structuredClone(raw);
+      let registry = new Map([[DEVICE_TYPE.TEMPSENSOR, modules.get(DEVICE_TYPE.TEMPSENSOR)]]);
       assert.deepEqual(discoverDevices(raw, registry), [
         {
           serialNumber: 'SENSOR',
@@ -816,7 +816,7 @@ import { createMappingContext } from '../src/translator.js';
     });
   }
 
-  for (const foreign of [
+  for (let foreign of [
     'parent-account',
     'parent-source',
     'home-account',
@@ -828,7 +828,7 @@ import { createMappingContext } from '../src/translator.js';
     'malformed-association',
   ]) {
     test('protobuf sensor discovery never guesses a foreign or ambiguous home: ' + foreign, () => {
-      const raw = protobufSensorHomeFixture();
+      let raw = protobufSensorHomeFixture();
       if (foreign.startsWith('direct-') === true) {
         delete raw.DEVICE_PARENT;
         raw.DEVICE_SENSOR.value.device_info.pairerId = { resourceId: 'STRUCTURE_HOME' };
@@ -866,16 +866,16 @@ import { createMappingContext } from '../src/translator.js';
   }
 
   test('protobuf sensor discovery accepts multiple associated thermostats in one home', () => {
-    const raw = protobufSensorHomeFixture();
+    let raw = protobufSensorHomeFixture();
     raw.DEVICE_OTHER_PARENT = structuredClone(raw.DEVICE_PARENT);
     assert.equal(modules.get(DEVICE_TYPE.TEMPSENSOR).identifyDevice(raw, 'DEVICE_SENSOR').homeName, 'Lawson');
   });
 
   test('scoped sensor identity moves under its home when parent and structure metadata arrive', () => {
-    const fixture = protobufSensorHomeFixture();
-    const registry = new Map([[DEVICE_TYPE.TEMPSENSOR, modules.get(DEVICE_TYPE.TEMPSENSOR)]]);
-    const raw = {};
-    const add = (key, resource, account = 'account') => {
+    let fixture = protobufSensorHomeFixture();
+    let registry = new Map([[DEVICE_TYPE.TEMPSENSOR, modules.get(DEVICE_TYPE.TEMPSENSOR)]]);
+    let raw = {};
+    let add = (key, resource, account = 'account') => {
       raw[getResourceKey(account, resource.source, key, key.startsWith('STRUCTURE_') === true ? 'STRUCTURE' : 'DEVICE')] = {
         ...structuredClone(resource),
         connection: account,

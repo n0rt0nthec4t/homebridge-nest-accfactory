@@ -1,6 +1,7 @@
 // Test the shared source/output lifecycle with real Streamer and an injected transport; no sockets or FFmpeg.
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
@@ -115,6 +116,67 @@ function addVideo(transport, timestamp = 100000, keyFrame = true) {
 function media(muxer, track = 'video') {
   return muxer.packets.filter((packet) => packet.kind === 'rtp' && packet.track === track);
 }
+
+test('fallback video resources share parsed NALs without caching missing files or changing shared frames', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let warnings = [];
+  let log = { info() {}, success() {}, warn: (...args) => warnings.push(args), error() {}, debug() {} };
+  let exists = context.mock.method(fs, 'existsSync', () => false);
+  setup(context, {}, { log });
+  setup(context, {}, { log });
+  assert.equal(warnings.length, 6, 'each streamer warns for every missing file');
+  for (let warning of warnings) {
+    assert.match(warning[0], /^Failed to load .* video resource/);
+  }
+  exists.mock.restore();
+
+  let readFileSync = fs.readFileSync;
+  let resourceReads = 0;
+  context.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (String(file).endsWith('.h264') === true) {
+      resourceReads++;
+    }
+    return readFileSync.call(fs, file, ...args);
+  });
+  let parse = context.mock.method(H264, 'getNALUnits');
+  let { streamer: first } = setup(context, { online: false }, { log });
+  let { streamer: second } = setup(context, { online: false }, { log });
+  assert.equal(resourceReads, 3);
+  assert.equal(parse.mock.callCount(), 3, 'parse each bundled frame only once');
+  assert.equal(warnings.length, 6, 'previous misses must not prevent later loads');
+  let originals = parse.mock.calls.map(({ result }) => result.map(({ data }) => Buffer.from(data)));
+
+  let writes = context.mock.method(RTPMuxer.prototype, 'writeVideo');
+  for (let streamer of [first, second]) {
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'live' });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'record' });
+  }
+  for (let [index, flags] of [
+    [0, { online: false, videoEnabled: true, migrating: false }],
+    [1, { online: true, videoEnabled: false, migrating: false }],
+    [2, { online: true, videoEnabled: true, migrating: true }],
+  ]) {
+    Object.assign(first, flags);
+    Object.assign(second, flags);
+    let start = writes.mock.callCount();
+    let counts = hooks.instances.map((muxer) => media(muxer).length);
+    advance(context, 100);
+    let frames = writes.mock.calls.slice(start).map(({ arguments: args }) => args[0]);
+    assert.ok(frames.length >= 4, 'both live and recording outputs receive fallback frames');
+    for (let frame of frames) {
+      assert.equal(frame, frames[0], 'all outputs share the parsed NAL array');
+      assert.deepEqual(frame, originals[index], 'packetization preserves the original NAL bytes');
+    }
+    for (let [output, muxer] of hooks.instances.entries()) {
+      let packets = media(muxer).slice(counts[output]);
+      let types = packets.map(({ data }) => data[12] & 31);
+      assert.ok(types.includes(7) === true && types.includes(8) === true, 'each output retains SPS and PPS');
+    }
+  }
+  assert.equal(resourceReads, 3);
+  assert.equal(parse.mock.callCount(), 3);
+});
+
 for (let [label, data] of [
   ['offline', { online: false }],
   ['disabled', { streaming_enabled: false }],
@@ -2441,12 +2503,12 @@ test('a new live output requests a keyframe from the shared ready source', async
 
 test('joining a live source delivers a decodable frame before the next scheduled keyframe', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
-  const { streamer, transport } = setup(context);
+  let { streamer, transport } = setup(context);
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'existing' });
   addVideo(transport, Date.now());
   advance(context, 400);
   assert.equal(media(hooks.instances[0]).length, 3);
-  const joinAt = Date.now();
+  let joinAt = Date.now();
   transport.requestKeyframe = context.mock.fn(() => {
     setTimeout(() => addVideo(transport, Date.now()), 50);
   });

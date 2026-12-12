@@ -16,19 +16,19 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   // Verify RTP wire formats through the output backend contract.
   // Synthetic payloads exercise framing and clocks, not codec decoding.
 
-  const opus = { codec: 'opus', sampleRate: 48000, channels: 2 };
-  const aac = { codec: 'aac-lc', sampleRate: 48000, channels: 1, config: Buffer.from('1188', 'hex') };
+  let opus = { codec: 'opus', sampleRate: 48000, channels: 2 };
+  let aac = { codec: 'aac-lc', sampleRate: 48000, channels: 1, config: Buffer.from('1188', 'hex') };
 
   function setup({ audio, maxPacketBytes = 1200, keyNal = Buffer.from([0x65, 1]) } = {}) {
     let now = 0;
-    const packets = [];
-    const muxer = new RTPMuxer({
+    let packets = [];
+    let muxer = new RTPMuxer({
       audio,
       maxPacketBytes,
       unixNow: () => 1700000000000 + now,
       writePacket: (data, metadata) => packets.push({ data, ...metadata }),
     });
-    const video = (timestamp, nalUnits) =>
+    let video = (timestamp, nalUnits) =>
       muxer.writeVideo(Buffer.concat(nalUnits.flatMap((nal) => [Buffer.from([0, 0, 0, 1]), nal])), timestamp);
     video(0, [Buffer.from([0x67, 0x42]), Buffer.from([0x68, 1]), keyNal]);
     return {
@@ -45,13 +45,13 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   }
 
   test('H264 timestamps follow VFR source intervals independently of delivery time', () => {
-    const flow = setup();
+    let flow = setup();
     flow.pump(0);
-    for (const timestamp of [100, 200, 250, 300]) {
+    for (let timestamp of [100, 200, 250, 300]) {
       flow.video(timestamp, [Buffer.from([0x61, 1])]);
     }
     flow.pump(300);
-    const times = flow
+    let times = flow
       .media('video')
       .filter((data) => (data[1] & 0x80) !== 0)
       .map((data) => data.readUInt32BE(4));
@@ -63,10 +63,10 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('FU-A preserves NAL bytes, packet bounds and the access-unit marker', () => {
-    const nal = Buffer.concat([Buffer.from([0x65]), Buffer.alloc(35, 0x33)]);
-    const flow = setup({ maxPacketBytes: 24, keyNal: nal });
+    let nal = Buffer.concat([Buffer.from([0x65]), Buffer.alloc(35, 0x33)]);
+    let flow = setup({ maxPacketBytes: 24, keyNal: nal });
     flow.pump(0);
-    const packets = flow.media('video');
+    let packets = flow.media('video');
     assert.equal(
       packets.every((data) => data.length <= 24),
       true,
@@ -79,7 +79,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       packets.every((data) => data.readUInt32BE(4) === packets[0].readUInt32BE(4)),
       true,
     );
-    const fragments = packets.slice(2);
+    let fragments = packets.slice(2);
     assert.equal(fragments[0][13] & 0x80, 0x80);
     assert.equal(fragments.at(-1)[13] & 0x40, 0x40);
     assert.deepEqual(
@@ -93,16 +93,16 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('Opus payloads remain compressed with source timing on a 48 kHz clock', () => {
-    const format = { ...opus };
-    const flow = setup({ audio: format });
+    let format = { ...opus };
+    let flow = setup({ audio: format });
     format.sampleRate = 16000;
-    const data = Buffer.from([0xf8, 0xff, 0xfe]);
-    for (const timestamp of [20, 40, 100]) {
+    let data = Buffer.from([0xf8, 0xff, 0xfe]);
+    for (let timestamp of [20, 40, 100]) {
       flow.audio(timestamp, data);
     }
     flow.pump(0);
     flow.pump(100);
-    const packets = flow.media('audio');
+    let packets = flow.media('audio');
     assert.deepEqual(
       packets.map((packet) => packet.subarray(12)),
       [data, data, data],
@@ -117,11 +117,11 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('AAC-hbr includes a correctly sized raw AU and an access-unit marker', () => {
-    const flow = setup({ audio: aac });
-    const data = Buffer.from([0x21, 2, 3]);
+    let flow = setup({ audio: aac });
+    let data = Buffer.from([0x21, 2, 3]);
     flow.audio(0, data);
     flow.pump(0);
-    const packet = flow.media('audio')[0];
+    let packet = flow.media('audio')[0];
     assert.equal(packet.readUInt16BE(12), 16);
     assert.equal(packet.readUInt16BE(14), data.length << 3);
     assert.deepEqual(packet.subarray(16), data);
@@ -130,7 +130,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('invalid audio configuration is rejected without guessing codec metadata', () => {
-    const flow = setup({ audio: aac });
+    let flow = setup({ audio: aac });
     assert.throws(() => new RTPMuxer({ audio: { ...opus, sampleRate: 16000 }, writePacket: () => {} }), /48000/);
     assert.throws(() => new RTPMuxer({ audio: { ...aac, channels: 2 }, writePacket: () => {} }), /AudioSpecificConfig/);
     flow.pump(0);
@@ -139,16 +139,16 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('RTCP relates independent track origins to common NTP and retains their A/V offset', () => {
-    const flow = setup({ audio: opus });
+    let flow = setup({ audio: opus });
     flow.audio(40, Buffer.from([0xf8, 0xff, 0xfe]));
     flow.pump(0);
     flow.pump(1000);
-    const reports = flow.packets.filter((packet) => packet.kind === 'rtcp').slice(-2);
+    let reports = flow.packets.filter((packet) => packet.kind === 'rtcp').slice(-2);
     assert.deepEqual(reports[0].data.subarray(8, 16), reports[1].data.subarray(8, 16));
-    const offsets = [];
-    for (const { data, track } of reports) {
-      const media = flow.media(track)[0];
-      const rate = track === 'video' ? 90000 : 48000;
+    let offsets = [];
+    for (let { data, track } of reports) {
+      let media = flow.media(track)[0];
+      let rate = track === 'video' ? 90000 : 48000;
       offsets.push(1000 + (((media.readUInt32BE(4) - data.readUInt32BE(16)) | 0) * 1000) / rate);
       assert.equal(data[0], 0x80);
       assert.equal(data[1], 200);
@@ -174,12 +174,12 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('sender reports advance with the playback clock rather than the last media frame', () => {
-    const flow = setup();
+    let flow = setup();
     flow.pump(0);
     flow.video(1000, [Buffer.from([0x61, 1])]);
     flow.pump(1100);
-    const origin = flow.media('video')[0].readUInt32BE(4);
-    const report = flow.packets.filter((packet) => packet.kind === 'rtcp').at(-1).data;
+    let origin = flow.media('video')[0].readUInt32BE(4);
+    let report = flow.packets.filter((packet) => packet.kind === 'rtcp').at(-1).data;
     assert.equal((flow.media('video').at(-1).readUInt32BE(4) - origin) >>> 0, 90000);
     assert.equal((report.readUInt32BE(16) - origin) >>> 0, 99000);
     assert.equal(report.readUInt32BE(20), 4);
@@ -187,16 +187,16 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('unsupported audio framing and RTCP sink failures surface to the backend owner', () => {
-    for (const [audio, data, expected] of [
+    for (let [audio, data, expected] of [
       [aac, Buffer.from([0xff, 0xf1, 0x4c]), /ADTS/],
       [aac, Buffer.alloc(1500), /fragmentation/],
       [opus, Buffer.alloc(1500), /packet budget/],
     ]) {
-      const flow = setup({ audio });
+      let flow = setup({ audio });
       assert.throws(() => flow.audio(0, data), expected);
       flow.muxer.close();
     }
-    const output = new RTPMuxer({
+    let output = new RTPMuxer({
       unixNow: () => 1700000000000,
       writePacket: (data, metadata) => {
         if (metadata.kind === 'rtcp') {
@@ -211,12 +211,12 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('RTP timestamp arithmetic wraps at 32 bits without changing source duration', () => {
-    const flow = setup();
+    let flow = setup();
     flow.pump(0);
-    const timestamp = (0x100000000 + 9000) / 90;
+    let timestamp = (0x100000000 + 9000) / 90;
     flow.video(timestamp, [Buffer.from([0x61, 1])]);
     flow.pump(timestamp);
-    const packets = flow.media('video');
+    let packets = flow.media('video');
     assert.equal((packets.at(-1).readUInt32BE(4) - packets[0].readUInt32BE(4)) >>> 0, 9000);
     assert.throws(() => new RTPMuxer({ maxPacketBytes: 10, writePacket: () => {} }), /packet size/);
     flow.muxer.close();
@@ -633,10 +633,10 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
 
   async function connect(context, output) {
     await output.prepare();
-    const url = new URL(output.input.url);
-    const socket = net.connect({ host: url.hostname, port: Number(url.port) });
-    const packets = [];
-    const pending = new Map();
+    let url = new URL(output.input.url);
+    let socket = net.connect({ host: url.hostname, port: Number(url.port) });
+    let packets = [];
+    let pending = new Map();
     let buffer = Buffer.alloc(0);
     let sequence = 0;
     socket.on('data', (data) => {
@@ -646,28 +646,28 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
           if (buffer.length < 4 || buffer.length < 4 + buffer.readUInt16BE(2)) {
             return;
           }
-          const length = buffer.readUInt16BE(2);
+          let length = buffer.readUInt16BE(2);
           packets.push({ channel: buffer[1], data: Buffer.from(buffer.subarray(4, 4 + length)) });
           buffer = buffer.subarray(4 + length);
           continue;
         }
-        const end = buffer.indexOf('\r\n\r\n');
+        let end = buffer.indexOf('\r\n\r\n');
         if (end === -1) {
           return;
         }
-        const lines = buffer.subarray(0, end).toString().split('\r\n');
-        const status = Number(lines.shift().split(' ')[1]);
-        const headers = new Map(
+        let lines = buffer.subarray(0, end).toString().split('\r\n');
+        let status = Number(lines.shift().split(' ')[1]);
+        let headers = new Map(
           lines.map((line) => {
-            const colon = line.indexOf(':');
+            let colon = line.indexOf(':');
             return [line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim()];
           }),
         );
-        const length = Number(headers.get('content-length'));
+        let length = Number(headers.get('content-length'));
         if (buffer.length < end + 4 + length) {
           return;
         }
-        const body = buffer.subarray(end + 4, end + 4 + length).toString();
+        let body = buffer.subarray(end + 4, end + 4 + length).toString();
         buffer = buffer.subarray(end + 4 + length);
         pending.get(headers.get('cseq'))?.({ status, headers, body });
         pending.delete(headers.get('cseq'));
@@ -682,8 +682,8 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       socket,
       packets,
       request(method, path = output.input.url, headers = []) {
-        const cseq = String(++sequence);
-        const response = new Promise((resolve) => pending.set(cseq, resolve));
+        let cseq = String(++sequence);
+        let response = new Promise((resolve) => pending.set(cseq, resolve));
         socket.write([method + ' ' + path + ' RTSP/1.0', 'CSeq: ' + cseq, ...headers, '', ''].join('\r\n'));
         return response;
       },
@@ -705,7 +705,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   }
 
   async function waitFor(predicate) {
-    const deadline = Date.now() + 2000;
+    let deadline = Date.now() + 2000;
     while (predicate() !== true) {
       assert.equal(Date.now() < deadline, true, 'loopback delivery did not make progress');
       await delay(5);
@@ -713,12 +713,12 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   }
 
   test('SDP describes actual audio, and PLAY gates RTP delivery on the owned listener', { timeout: 5000 }, async (context) => {
-    const output = new RTPMuxer({ audio: { codec: 'opus', sampleRate: 48000, channels: 2 } });
-    const client = await connect(context, output);
+    let output = new RTPMuxer({ audio: { codec: 'opus', sampleRate: 48000, channels: 2 } });
+    let client = await connect(context, output);
     assert.equal(output.blocked('video'), true);
     assert.throws(() => output.writeVideo(Buffer.from([0x65, 1]), 0), /PLAY/);
     assert.equal((await client.request('OPTIONS', '*')).status, 200);
-    const description = await client.request('DESCRIBE');
+    let description = await client.request('DESCRIBE');
     assert.match(description.body, /H264\/90000/);
     assert.match(description.body, /opus\/48000\/2/);
     assert.equal((await client.request('PLAY')).status, 455);
@@ -737,7 +737,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       [7, 8, 5],
     );
     assert.deepEqual(client.packets.find((packet) => packet.channel === 6).data.subarray(12), Buffer.from([0xf8, 0xff, 0xfe]));
-    const session = (await client.request('GET_PARAMETER')).headers.get('session');
+    let session = (await client.request('GET_PARAMETER')).headers.get('session');
     assert.equal((await client.request('GET_PARAMETER', output.input.url, ['Session: ' + session])).status, 200);
   });
 
@@ -815,9 +815,9 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   }
 
   test('independent outputs bind distinct ports and reject foreign paths, sessions and transports', { timeout: 5000 }, async (context) => {
-    const first = new RTPMuxer();
-    const second = new RTPMuxer();
-    const client = await connect(context, first);
+    let first = new RTPMuxer();
+    let second = new RTPMuxer();
+    let client = await connect(context, first);
     await second.prepare();
     context.after(() => second.close());
     assert.notEqual(new URL(first.input.url).port, new URL(second.input.url).port);
@@ -836,33 +836,33 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('close during pending listen leaves no bound endpoint and is idempotent', { timeout: 5000 }, async () => {
-    const output = new RTPMuxer();
-    const preparing = output.prepare();
-    const closing = output.close();
+    let output = new RTPMuxer();
+    let preparing = output.prepare();
+    let closing = output.close();
     assert.equal(output.close(), closing);
     await preparing;
     await closing;
     assert.equal(output.blocked('video'), true);
     await assert.rejects(output.prepare(), /closed/);
-    const url = new URL(output.input.url);
-    const probe = net.connect({ host: url.hostname, port: Number(url.port) });
-    const [error] = await once(probe, 'error');
+    let url = new URL(output.input.url);
+    let probe = net.connect({ host: url.hostname, port: Number(url.port) });
+    let [error] = await once(probe, 'error');
     assert.equal(error.code, 'ECONNREFUSED');
   });
 
   test('large access units are bounded before delivery, and a slow receiver drains safely', { timeout: 5000 }, async (context) => {
-    const output = new RTPMuxer();
-    const client = await connect(context, output);
+    let output = new RTPMuxer();
+    let client = await connect(context, output);
     await play(client, output);
     assert.throws(() => output.writeVideo(Buffer.alloc(4 * 1024 * 1024 + 1, 0x65), 0), /pending-delivery limit/);
     assert.equal(client.packets.length, 0);
     client.socket.pause();
-    const frame = Buffer.alloc(4 * 1024 * 1024 - 1, 0x33);
+    let frame = Buffer.alloc(4 * 1024 * 1024 - 1, 0x33);
     frame[0] = 0x65;
     output.writeVideo(frame, 0);
     assert.equal(output.queuedBytes() <= 8 * 1024 * 1024, true);
     if (output.blocked('video') === true) {
-      const queued = output.queuedBytes();
+      let queued = output.queuedBytes();
       assert.throws(() => output.writeVideo(Buffer.from([0x61, 1]), 100), /drain/);
       assert.equal(output.queuedBytes(), queued);
     }
@@ -871,18 +871,18 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
   });
 
   test('malformed oversized control input closes the endpoint with an actionable failure', { timeout: 5000 }, async (context) => {
-    const output = new RTPMuxer();
-    const client = await connect(context, output);
+    let output = new RTPMuxer();
+    let client = await connect(context, output);
     assert.equal((await client.request('OPTIONS')).status, 200);
     client.socket.on('error', (error) => assert.equal(error.code, 'ECONNRESET'));
-    const closed = new Promise((resolve) => client.socket.once('close', resolve));
+    let closed = new Promise((resolve) => client.socket.once('close', resolve));
     client.socket.write(Buffer.alloc(200 * 1024, 0x41));
     await closed;
     assert.equal(output.blocked('video'), true);
     assert.throws(() => output.tick(), /control buffer/);
   });
 
-  for (const reset of [false, true]) {
+  for (let reset of [false, true]) {
     test(
       'closing the second RTP viewer preserves the first viewer and shared source: reset=' + reset,
       { timeout: 8000 },
@@ -902,9 +902,9 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
 
           async shutdown() {}
         }
-        const transport = new Transport();
+        let transport = new Transport();
         transport.video.codec = 'h264';
-        const backends = new Map();
+        let backends = new Map();
         let prepared = [];
         let prepare = RTPMuxer.prototype.prepare;
         context.mock.method(RTPMuxer.prototype, 'prepare', function () {
@@ -913,8 +913,8 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
           }
           return prepare.call(this);
         });
-        const failures = [];
-        const streamer = new Streamer(
+        let failures = [];
+        let streamer = new Streamer(
           'concurrent-rtsp-' + reset,
           { online: true, streaming_enabled: true, audio_enabled: false, nest_google_device_uuid: 'camera' },
           {
@@ -923,15 +923,15 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
           },
         );
         context.after(() => streamer.stopEverything());
-        for (const sessionID of ['first', 'second']) {
+        for (let sessionID of ['first', 'second']) {
           await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID });
           backends.set(sessionID, prepared.at(-1));
         }
-        const first = await connect(context, backends.get('first'));
-        const second = await connect(context, backends.get('second'));
+        let first = await connect(context, backends.get('first'));
+        let second = await connect(context, backends.get('second'));
         await play(first, backends.get('first'));
         await play(second, backends.get('second'));
-        const started = Date.now();
+        let started = Date.now();
         transport.emitMedia({
           type: 'video',
           codec: 'h264',
@@ -954,7 +954,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
         assert.equal(backends.get('first').closed, false);
         assert.equal(closes, 0);
         assert.deepEqual(failures, []);
-        const before = first.packets.filter((packet) => packet.channel === 4).length;
+        let before = first.packets.filter((packet) => packet.channel === 4).length;
         transport.emitMedia({ type: 'video', codec: 'h264', timestamp: Date.now(), data: Buffer.from([0, 0, 0, 1, 0x61, 2]) });
         await waitFor(() => first.packets.filter((packet) => packet.channel === 4).length > before);
         await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'second' });

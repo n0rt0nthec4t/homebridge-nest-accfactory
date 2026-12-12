@@ -53,7 +53,7 @@ import { DATA_SOURCE } from '../src/consts.js';
       },
     ],
   };
-  const settle = async () => {
+  let settle = async () => {
     for (let n = 0; n < 5; n++) {
       await setImmediate();
     }
@@ -793,8 +793,8 @@ import { DATA_SOURCE } from '../src/consts.js';
   checkinBytes.writeBigUInt64LE(18446744073709551614n, 1);
   checkinBytes[9] = 65;
   checkinBytes.writeBigUInt64LE(18446744073709551613n, 10);
-  const checkin = { androidId: '18446744073709551614', securityToken: '18446744073709551613' };
-  const install = { refreshToken: 'fixture-fis-refresh', authToken: { token: 'fixture-fis-token', expiresIn: '3600s' } };
+  let checkin = { androidId: '18446744073709551614', securityToken: '18446744073709551613' };
+  let install = { refreshToken: 'fixture-fis-refresh', authToken: { token: 'fixture-fis-token', expiresIn: '3600s' } };
 
   async function setup(t) {
     let account = { name: 'Fixture', refreshToken: 'fixture-sso-secret', authorised: true, oauth2: 'fixture-oauth' };
@@ -1143,7 +1143,7 @@ import { DATA_SOURCE } from '../src/consts.js';
   });
 
   test('temporary discovery mode reaches both account-owned clients without changing source selection', (context) => {
-    const manager = Accounts.fromConfig(
+    let manager = Accounts.fromConfig(
       {
         accounts: [
           { name: 'Home', type: 'googlehome', refreshToken: 'fabricated-refresh', useHomeGraph: true },
@@ -1153,11 +1153,11 @@ import { DATA_SOURCE } from '../src/consts.js';
       { discoveryOnly: true },
     );
     context.after(() => manager.shutdown());
-    const entries = [...manager.entries()].map(([, account]) => account);
+    let entries = [...manager.entries()].map(([, account]) => account);
     assert.equal(entries[0].primarySource, DATA_SOURCE.HOMEGRAPH);
     assert.equal(entries[1].primarySource, DATA_SOURCE.PROTOBUF);
-    for (const account of entries) {
-      for (const source of account.sources.values()) {
+    for (let account of entries) {
+      for (let source of account.sources.values()) {
         assert.equal(source.api.options.discoveryOnly, true);
       }
     }

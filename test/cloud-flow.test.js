@@ -402,6 +402,50 @@ test('HomeGraph wireless Heat Link follows status snapshots and routes boost wri
   await assert.rejects(control.handleSetRequest(true));
   assert.equal(await control.handleGetRequest(), false, 'rejected writes retain the last accepted state');
 });
+for (let [setpointType, mode, restored] of [
+  [0, 4, 'off'],
+  [1, 1, 'heat'],
+  [2, 2, 'cool'],
+  [3, 3, 'heatcool'],
+]) {
+  test('HomeGraph Eco characteristic exits Eco and reconciles the restored mode: ' + restored, async (context) => {
+    let flow = await setup(context, {}, true);
+    await setImmediate();
+    let device = flow.device;
+    let C = hap.Characteristic;
+    let control = device.thermostatService.getCharacteristic(C.EcoMode);
+    let identity = [device.accessory.UUID, device.thermostatService.UUID, device.thermostatService.subtype];
+    let status = {
+      deviceId: 'thermostat',
+      mode: 5,
+      availableModes: [1, 2, 3, 4, 5],
+      targetTemperatureSetPointType: setpointType,
+      ecoSetpoints: {},
+    };
+    await flow.send({ thermostatStatus: status });
+    assert.equal(
+      flow.connection.homegraphAPI.resources.get('thermostat').value.thermostatStatus.targetTemperatureSetPointType,
+      setpointType,
+    );
+    assert.equal(control.value, true, 'Eco is active even when both Eco temperature limits are disabled');
+    assert.equal(await control.handleGetRequest(), true);
+    let offset = flow.commands.length;
+    await control.handleSetRequest(false);
+    assert.deepEqual(flow.commands.slice(offset).map((args) => args[2]), ['UpdateTraits']);
+    assert.deepEqual(flow.commands.at(-1)[3].request[0].categories[0].traits, [{ name: 'mode', value: { text: restored } }]);
+    assert.equal(await control.handleGetRequest(), false);
+    await flow.send({ thermostatStatus: { ...status, mode, heatSetpointC: { value: 20 }, coolSetpointC: { value: 24 } } });
+    assert.equal(device.deviceData.eco_mode, 'off');
+    assert.equal(device.deviceData.hvac_mode, restored === 'heatcool' ? 'range' : restored);
+    assert.equal(control.value, false);
+    assert.deepEqual([device.accessory.UUID, device.thermostatService.UUID, device.thermostatService.subtype], identity);
+    await flow.send({ thermostatStatus: status });
+    flow.connection.grpcTransport.command = async () => ({ status: 7, data: [] });
+    await assert.rejects(control.handleSetRequest(false));
+    assert.equal(await control.handleGetRequest(), true, 'Rejected writes preserve the reported Eco state');
+  });
+}
+
 test('HomeGraph typed snapshots follow API cache, System and real HAP while preserving thermostat identity', async (context) => {
   let flow = await setup(context, {}, true);
   await setImmediate();
@@ -450,14 +494,14 @@ test('HomeGraph typed snapshots follow API cache, System and real HAP while pres
 });
 
 test('thermostat event logs distinguish HomeKit requests and cloud reports without repeating matching command echoes', async (context) => {
-  const flow = await setup(context, { devices: [{ serialNumber: 'LOGGING-ECHO-TEST', logThermostatEvents: true }] });
+  let flow = await setup(context, { devices: [{ serialNumber: 'LOGGING-ECHO-TEST', logThermostatEvents: true }] });
   flow.values.device_identity.serialNumber = 'LOGGING-ECHO-TEST';
   await flow.send(Object.entries(flow.values).map(([label, value]) => trait('DEVICE_THERMOSTAT', label, value)));
-  const entries = [];
+  let entries = [];
   flow.device.log = { info: (...args) => entries.push(args), debug() {}, warn() {} };
   const C = hap.Characteristic;
-  const service = flow.device.thermostatService;
-  const settings = structuredClone(flow.values.target_temperature_settings);
+  let service = flow.device.thermostatService;
+  let settings = structuredClone(flow.values.target_temperature_settings);
   await service.getCharacteristic(C.TargetHeatingCoolingState).handleSetRequest(C.TargetHeatingCoolingState.COOL);
   assert.equal(entries.length, 1);
   assert.deepEqual(entries[0], ['HomeKit requested "%s" mode on "%s"', 'Cool', flow.device.deviceData.description]);

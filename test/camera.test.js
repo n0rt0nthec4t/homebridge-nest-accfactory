@@ -151,7 +151,7 @@ test('Protobuf cameras default to two live viewers and forward configured counts
     let config = processConfig({ devices: [{ serialNumber: 'CAMERA', motionCooldown }] }, log, {});
     assert.equal(processRawData(log, raw, config, undefined, changed).CAMERA.data.motionCooldown, expected);
   }
-  for (const [maxStreams, expected] of [
+  for (let [maxStreams, expected] of [
     [1, 1],
     [2, 2],
     [3, 3],
@@ -166,10 +166,10 @@ test('Protobuf cameras default to two live viewers and forward configured counts
     [null, 3],
     [{}, 3],
   ]) {
-    const config = processConfig({ options: { maxStreams: 3 }, devices: [{ serialNumber: 'CAMERA', maxStreams }] }, log, {});
-    const result = processRawData(log, raw, config, undefined, changed).CAMERA;
+    let config = processConfig({ options: { maxStreams: 3 }, devices: [{ serialNumber: 'CAMERA', maxStreams }] }, log, {});
+    let result = processRawData(log, raw, config, undefined, changed).CAMERA;
     assert.equal(result.data.maxStreams, expected);
-    const camera = new Camera(undefined, { hap }, result.data);
+    let camera = new Camera(undefined, { hap }, result.data);
     assert.equal(camera.generateControllerOptions().cameraStreamCount, expected);
   }
   // Protobuf ratios must not invent a value when metadata is absent or invalid.
@@ -937,7 +937,7 @@ for (let sourceCodec of ['opus', 'aac']) {
       }));
       await camera.prepareStream(prepare, () => {});
       await camera.handleStreamRequest(start, () => {});
-      const args = processes[0].args;
+      let args = processes[0].args;
       assert.equal(args[args.indexOf('-fflags') + 1], sourceCodec === 'aac' ? '+discardcorrupt+genpts' : '+discardcorrupt+genpts+nofillin');
       assert.equal(args.includes('-copyts'), true);
       assert.equal(args.includes('-analyzeduration'), sourceCodec === 'opus');
@@ -964,7 +964,7 @@ for (let sourceCodec of ['opus', 'aac']) {
 
 for (let sourceCodec of ['opus', 'aac']) {
   test('HKSV ' + sourceCodec + ' source uses RTP input and preserves recording transcoding', async (context) => {
-    const { camera, processes } = setup(context);
+    let { camera, processes } = setup(context);
     camera.deviceData.audio_enabled = true;
     camera.streamer.codecs = { audio: sourceCodec };
     camera.hap.Characteristic.RecordingAudioActive = { ENABLE: 1 };
@@ -974,10 +974,10 @@ for (let sourceCodec of ['opus', 'aac']) {
     camera.updateRecordingConfiguration({
       videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
     });
-    const recording = camera.handleRecordingStreamRequest('native-audio');
-    const waiting = recording.next();
+    let recording = camera.handleRecordingStreamRequest('native-audio');
+    let waiting = recording.next();
     await setImmediate();
-    const args = processes[0].args;
+    let args = processes[0].args;
     assert.equal(args[args.indexOf('-rtsp_transport') + 1], 'tcp');
     assert.equal(args.includes('s16le'), false);
     assert.equal(args.includes('pipe:3'), false);

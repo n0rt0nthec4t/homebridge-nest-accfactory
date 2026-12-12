@@ -5,7 +5,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { getProtoRoot, getProtoType, getProtoTypes, clearProtoCache } from '../src/protobuf.js';
+import { getProtoRoot, getProtoType, getProtoTypes } from '../src/protobuf.js';
 import { fileURLToPath } from 'node:url';
 
 // protobuf fixtures and contracts.
@@ -18,7 +18,6 @@ import { fileURLToPath } from 'node:url';
   ) {
     let directory = await mkdtemp(path.join(tmpdir(), 'nest-protobuf-'));
     context.after(() => rm(directory, { recursive: true, force: true }));
-    context.after(() => clearProtoCache());
     let file = path.join(directory, 'fixture.proto');
     await writeFile(file, contents);
     let warnings = [];
@@ -31,7 +30,7 @@ import { fileURLToPath } from 'node:url';
       assert.deepEqual(getProtoTypes(invalid), []);
     });
   }
-  test('protobuf caches root, named and nested type identity until explicitly cleared', async (context) => {
+  test('protobuf caches root, named and nested type identity by schema path', async (context) => {
     let { file, log, warnings } = await fixture(context);
     let root = getProtoRoot(file, log);
     assert.equal(getProtoRoot(file, log), root);
@@ -44,9 +43,6 @@ import { fileURLToPath } from 'node:url';
     );
     assert.equal(getProtoTypes(file, log), types);
     assert.equal(type.decode(type.encode({ label: 'round trip' }).finish()).label, 'round trip');
-    clearProtoCache();
-    assert.notEqual(getProtoRoot(file, log), root);
-    assert.notEqual(getProtoType(file, 'fixture.Sample', log), type);
     assert.deepEqual(warnings, []);
   });
   test('protobuf missing and malformed files do not poison later successful loads', async (context) => {
@@ -137,6 +133,10 @@ import { fileURLToPath } from 'node:url';
     assert.equal(event.thermostatState.deviceId, 'x');
     assert.equal(event.deviceState, null);
     let status = getProtoType(schema, prefix + 'ThermostatStatus');
+    // Field 33 is a setpoint-type enum, not ThermostatMode: zero means Off.
+    for (let normalMode of [0, 1, 2, 3]) {
+      assert.equal(status.decode(Buffer.from([0x88, 0x02, normalMode])).toJSON().targetTemperatureSetPointType ?? 0, normalMode);
+    }
     assert.equal(status.decode(Buffer.from('2063', 'hex')).toJSON().mode, 99);
     assert.deepEqual(status.decode(Buffer.from('0a00', 'hex')).toJSON().ambientTemperatureC, {});
     assert.deepEqual(
@@ -260,7 +260,7 @@ import { fileURLToPath } from 'node:url';
     let type = getProtoType(schema, 'google.internal.home.foyer.v1.GetUserPreferencesResponse');
     let payload = Buffer.from('0a1f321d0a0310ee011a04496e666f221053657269616c206e6f2e3a2046414b45', 'hex');
     assert.deepEqual(type.decode(payload).toJSON(), {
-      item: { subitems: [{ itemRef: { id: 238 }, name: 'Info', subtitle: 'Serial no.: FAKE' }] },
+      item: [{ subitems: [{ itemRef: { id: 238 }, name: 'Info', subtitle: 'Serial no.: FAKE' }] }],
     });
     // Unknown future response fields must not prevent existing pages from decoding.
     let extended = Buffer.concat([payload, Buffer.from('980601', 'hex')]);
@@ -272,8 +272,24 @@ import { fileURLToPath } from 'node:url';
     let type = getProtoType(schema, 'google.internal.home.foyer.v1.GetUserPreferencesResponse');
     for (let state of [1, 2]) {
       let bytes = Buffer.from('0a090a0310b5101202080' + state, 'hex');
-      assert.deepEqual(type.decode(bytes).toJSON(), { item: { itemRef: { id: 2101 }, selected: { state } } });
+      assert.deepEqual(type.decode(bytes).toJSON(), { item: [{ itemRef: { id: 2101 }, selected: { state } }] });
     }
+  });
+
+  test('Foyer preferences retain multiple pages and explicit numeric selections', () => {
+    let type = getProtoType(schema, 'google.internal.home.foyer.v1.GetUserPreferencesResponse');
+    let technical = Buffer.from('0a1f321d0a0310ee011a04496e666f221053657269616c206e6f2e3a2046414b45', 'hex');
+    let volume = Buffer.from('0a090a0310930712021004', 'hex');
+    assert.deepEqual(type.decode(Buffer.concat([technical, volume])).toJSON().item, [
+      { subitems: [{ itemRef: { id: 238 }, name: 'Info', subtitle: 'Serial no.: FAKE' }] },
+      { itemRef: { id: 915 }, selected: { number: 4 } },
+    ]);
+    assert.deepEqual(type.decode(Buffer.from('0a090a0310930712021000', 'hex')).toJSON().item[0].selected, { number: 0 });
+    assert.deepEqual(type.decode(Buffer.from('0a070a031093071200', 'hex')).toJSON().item[0].selected, {});
+    let selected = getProtoType(schema, 'google.internal.home.foyer.v1.GetUserPreferencesResponse.PrefsItemSelected');
+    assert.match(selected.verify({ state: 1, number: 4 }), /multiple values/);
+    assert.deepEqual(selected.decode(Buffer.from('1a0178', 'hex')).toJSON(), { text: 'x' });
+    assert.deepEqual(selected.decode(Buffer.from('2200', 'hex')).toJSON(), { field4Proto: '' });
   });
 
   test('Foyer preference writes encode the APK page, device, item and selected-state fields', () => {
@@ -464,7 +480,7 @@ import { fileURLToPath } from 'node:url';
   test('preferences decode the thermostat settings app link at field 15', () => {
     let type = getProtoType(schema, 'google.internal.home.foyer.v1.GetUserPreferencesResponse');
     assert.deepEqual(type.decode(Buffer.from('0a080a0310b9037a0178', 'hex')).toJSON(), {
-      item: { itemRef: { id: 441 }, appLink: 'x' },
+      item: [{ itemRef: { id: 441 }, appLink: 'x' }],
     });
   });
 

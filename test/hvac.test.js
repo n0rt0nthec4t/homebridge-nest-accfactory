@@ -428,13 +428,13 @@ import hap from './helpers/homebridge-hap.js';
     assert.equal(result.data.source, undefined);
     assert.equal(result.data.googleHome, undefined);
     assert.equal(result.data.logThermostatEvents, false);
-    for (const [global, override, expected] of [
+    for (let [global, override, expected] of [
       [false, undefined, false],
       [true, undefined, true],
       [true, false, false],
       [false, true, true],
     ]) {
-      const mapped = processRawData(undefined, raw, {
+      let mapped = processRawData(undefined, raw, {
         options: { logThermostatEvents: global },
         devices: override === undefined ? [] : [{ serialNumber: 'thermostat', logThermostatEvents: override }],
       });
@@ -600,9 +600,9 @@ import hap from './helpers/homebridge-hap.js';
   let parent = 'data:text/javascript,' + encodeURIComponent('export default class { static makeValidHKName(name) { return name; } }');
   let source = (await readFile(location, 'utf8')).replace('from \'../HomeKitDevice.js\'', 'from ' + JSON.stringify(parent));
   let { default: NestTemperatureSensor, processRawData } = await importSource(location, source);
-  const sensorId = getResourceKey('account', 'HomeGraph', 'sensor');
-  const parentId = getResourceKey('account', 'HomeGraph', 'parent');
-  const homeId = getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE');
+  let sensorId = getResourceKey('account', 'HomeGraph', 'sensor');
+  let parentId = getResourceKey('account', 'HomeGraph', 'parent');
+  let homeId = getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE');
   function fixture() {
     return {
       [homeId]: {
@@ -881,6 +881,52 @@ import hap from './helpers/homebridge-hap.js';
     );
   });
 
+  test('Heat Link retains independent protobuf hot-water settings through trait-only updates', () => {
+    let raw = rawData();
+    let value = raw.DEVICE_THERMOSTAT.value;
+    value.hot_water_trait.controlActive = true;
+    value.hot_water_settings.mode = 'HOT_WATER_MODE_SCHEDULE';
+    value.hot_water_settings.boostTimerEnd = { seconds: '12345' };
+    let data = heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data;
+    assert.equal(data.hot_water_control_active, true);
+    assert.equal(data.hot_water_active, false, 'control activity does not establish boiler activity');
+    assert.equal(data.hot_water_mode, 'schedule');
+    assert.equal(data.hot_water_boost_active, true);
+
+    // Default false scalars and zero seconds are omitted by protobuf JSON.
+    delete value.hot_water_trait.controlActive;
+    value.hot_water_settings.mode = 'HOT_WATER_MODE_OFF';
+    value.hot_water_settings.boostTimerEnd = {};
+    data = heatlink(undefined, raw, { options: {} }, undefined,
+      new Map([['DEVICE_THERMOSTAT', { fields: new Set(['hot_water_settings', 'hot_water_trait']) }]]),
+    ).HEATLINK_SERIAL.data;
+    assert.equal(data.hot_water_control_active, false);
+    assert.equal(data.hot_water_mode, 'off');
+    assert.equal(data.hot_water_boost_active, false);
+  });
+
+  test('Heat Link does not invent missing or invalid protobuf hot-water status', () => {
+    let raw = rawData();
+    let value = raw.DEVICE_THERMOSTAT.value;
+    for (let mode of [undefined, 'HOT_WATER_MODE_UNSPECIFIED', 'HOT_WATER_MODE_FUTURE', '__proto__']) {
+      value.hot_water_settings.mode = mode;
+      assert.equal(heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data.hot_water_mode, undefined);
+    }
+    for (let seconds of [-1, 'invalid', '', null]) {
+      value.hot_water_settings.boostTimerEnd = { seconds };
+      assert.equal(heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data.hot_water_boost_active, false);
+    }
+    value.hot_water_trait.controlActive = 'true';
+    let data = heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data;
+    assert.equal(data.hot_water_control_active, undefined);
+    delete value.hot_water_trait;
+    delete value.hot_water_settings;
+    data = heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data;
+    assert.equal(data.hot_water_control_active, undefined);
+    assert.equal(data.hot_water_mode, undefined);
+    assert.equal(data.hot_water_boost_active, undefined);
+  });
+
   test('temperature sensors use protobuf identities and react to parent-only selection and sensor-only temperature changes', () => {
     let raw = rawData();
     let result = tempsensor(
@@ -1067,9 +1113,9 @@ import hap from './helpers/homebridge-hap.js';
   }
 
   test('thermostat, sensor and Heat Link reject complete retired REST resources', () => {
-    const raw = nestData();
-    const before = structuredClone(raw);
-    for (const mapper of [thermostat, tempsensor, heatlink]) {
+    let raw = nestData();
+    let before = structuredClone(raw);
+    for (let mapper of [thermostat, tempsensor, heatlink]) {
       assert.deepEqual(mapper(undefined, raw, { options: {} }), {});
     }
     assert.deepEqual(raw, before);
@@ -1530,6 +1576,9 @@ import hap from './helpers/homebridge-hap.js';
     test('paired HomeGraph Heat Link metadata deduplicates against protobuf and retains command routing: reverse=' + reverse, () => {
       let cloud = thermostatPairedHeatlink();
       let raw = { ...rawData(), ...cloud.raw };
+      raw.DEVICE_THERMOSTAT.value.hot_water_trait.controlActive = true;
+      raw.DEVICE_THERMOSTAT.value.hot_water_settings.mode = 'HOT_WATER_MODE_SCHEDULE';
+      raw.DEVICE_THERMOSTAT.value.hot_water_settings.boostTimerEnd = { seconds: '12345' };
       if (reverse === true) {
         raw = Object.fromEntries(Object.entries(raw).reverse());
       }
@@ -1542,6 +1591,9 @@ import hap from './helpers/homebridge-hap.js';
       assert.equal(result.HEATLINK_SERIAL.data.model, 'Heat Link for Learning Thermostat (3rd gen, EU/UK)');
       assert.equal(result.HEATLINK_SERIAL.data.softwareVersion, '2.1.2');
       assert.equal(result.HEATLINK_SERIAL.data.hot_water_temperature, 55);
+      assert.equal(result.HEATLINK_SERIAL.data.hot_water_control_active, true);
+      assert.equal(result.HEATLINK_SERIAL.data.hot_water_mode, 'schedule');
+      assert.equal(result.HEATLINK_SERIAL.data.hot_water_boost_active, true);
       delete raw[cloud.parent].value.heatLinkInformation.softwareVersion;
       assert.equal(heatlink(undefined, raw, { options: {} }, undefined, changed).HEATLINK_SERIAL.data.softwareVersion, '1.2.3');
     });

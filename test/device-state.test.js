@@ -642,12 +642,12 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
   });
 
   test('Home/Away event logging defaults on and can be disabled without changing occupancy or service identity', async (context) => {
-    for (const enabled of [undefined, false, true]) {
-      const flow = await setup(context, 'homeaway', enabled === undefined ? {} : { logHomeAwayEvents: enabled });
-      const entries = [];
+    for (let enabled of [undefined, false, true]) {
+      let flow = await setup(context, 'homeaway', enabled === undefined ? {} : { logHomeAwayEvents: enabled });
+      let entries = [];
       flow.device.log = { info: (...args) => entries.push(args) };
-      const service = flow.device.occupancyService;
-      for (const occupied of [true, true, false]) {
+      let service = flow.device.occupancyService;
+      for (let occupied of [true, true, false]) {
         await flow.device.update({ occupancy: occupied });
         assert.equal(value(service, C.OccupancyDetected), occupied === true ? 1 : 0);
         assert.equal(flow.device.occupancyService, service);
@@ -1778,10 +1778,10 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
   }
 
   test('thermostat event logging is opt-in for HomeKit requests and cloud reports at normal and debug levels', async (context) => {
-    for (const enabled of [undefined, false, true]) {
-      const flow = await setup(context, 'thermostat', enabled === undefined ? {} : { logThermostatEvents: enabled });
-      const info = [];
-      const debug = [];
+    for (let enabled of [undefined, false, true]) {
+      let flow = await setup(context, 'thermostat', enabled === undefined ? {} : { logThermostatEvents: enabled });
+      let info = [];
+      let debug = [];
       flow.device.log = { info: (...args) => info.push(args), debug: (...args) => debug.push(args) };
       await flow.device.thermostatService.getCharacteristic(C.TargetHeatingCoolingState).handleSetRequest(C.TargetHeatingCoolingState.HEAT);
       await flow.device.thermostatService.getCharacteristic(C.TargetTemperature).handleSetRequest(23);

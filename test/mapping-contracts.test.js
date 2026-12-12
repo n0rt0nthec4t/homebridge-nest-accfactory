@@ -82,9 +82,9 @@ import { importSource } from './helpers/import-source.js';
 
   let thermostat = fixtures.find((fixture) => fixture.name === 'thermostat');
   test('protobuf thermostat event logging defaults off and respects its device override', () => {
-    const flow = setup(thermostat);
+    let flow = setup(thermostat);
     assert.equal(Object.values(flow.run())[0].data.logThermostatEvents, false);
-    for (const [global, override, expected] of [
+    for (let [global, override, expected] of [
       [false, undefined, false],
       [true, undefined, true],
       [true, false, false],
@@ -343,15 +343,15 @@ import { importSource } from './helpers/import-source.js';
   });
 
   test('Protect ignores retired Nest REST data without changing it', () => {
-    const flow = setup(retiredProtect);
-    const before = structuredClone(flow.raw);
+    let flow = setup(retiredProtect);
+    let before = structuredClone(flow.raw);
     assert.deepEqual(flow.run(), {});
     assert.deepEqual(flow.raw, before);
   });
 
   // Legacy Quartz models expose NexusTalk host information without deviceReady.
   // Exercise discovery only: no camera session or media process starts in these tests.
-  for (const typeName of [
+  for (let typeName of [
     'nest.resource.NestCamIndoorResource',
     'nest.resource.NestCamOutdoorResource',
     'nest.resource.NestCamIQResource',
@@ -359,11 +359,11 @@ import { importSource } from './helpers/import-source.js';
     'nest.resource.NestHelloResource',
     'google.resource.GoogleNewmanResource',
   ]) {
-    for (const readiness of [undefined, {}, { deviceReady: true }]) {
+    for (let readiness of [undefined, {}, { deviceReady: true }]) {
       test('legacy Quartz protobuf discovery: ' + typeName + ', readiness=' + JSON.stringify(readiness), () => {
-        const doorbell = typeName === 'nest.resource.NestHelloResource';
-        const fixture = fixtures.find((entry) => entry.name === (doorbell === true ? 'doorbell' : 'camera'));
-        const flow = setup(fixture, {
+        let doorbell = typeName === 'nest.resource.NestHelloResource';
+        let fixture = fixtures.find((entry) => entry.name === (doorbell === true ? 'doorbell' : 'camera'));
+        let flow = setup(fixture, {
           device_info: { ...fixture.value.device_info, typeName, className: 'rquartz' },
           configuration_done: readiness,
           streaming_protocol: {
@@ -371,8 +371,8 @@ import { importSource } from './helpers/import-source.js';
             directHost: { value: 'camera.invalid' },
           },
         });
-        const before = structuredClone(flow.raw);
-        const result = Object.values(flow.run())[0];
+        let before = structuredClone(flow.raw);
+        let result = Object.values(flow.run())[0];
         assert.equal(result.full, true);
         assert.equal(result.data.type, doorbell === true ? DEVICE_TYPE.DOORBELL : DEVICE_TYPE.CAMERA);
         assert.equal(result.data.nexustalk_host, 'camera.invalid');
@@ -382,8 +382,8 @@ import { importSource } from './helpers/import-source.js';
       });
     }
   }
-  const legacyCamera = fixtures.find((entry) => entry.name === 'camera');
-  for (const [label, overrides] of [
+  let legacyCamera = fixtures.find((entry) => entry.name === 'camera');
+  for (let [label, overrides] of [
     ['explicitly unready', { configuration_done: { deviceReady: false } }],
     ['invalid readiness', { configuration_done: { deviceReady: null } }],
     ['missing host', { streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'] } }],
@@ -397,7 +397,7 @@ import { importSource } from './helpers/import-source.js';
     ['unknown camera type', { device_info: { ...legacyCamera.value.device_info, typeName: 'unknown.resource.Camera' } }],
   ]) {
     test('legacy readiness exception rejects ' + label, () => {
-      const flow = setup(legacyCamera, {
+      let flow = setup(legacyCamera, {
         device_info: { ...legacyCamera.value.device_info, typeName: 'nest.resource.NestCamIndoorResource' },
         configuration_done: {},
         streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], directHost: { value: 'camera.invalid' } },
@@ -407,7 +407,7 @@ import { importSource } from './helpers/import-source.js';
     });
   }
   test('legacy Quartz discovery waits for required identity and parent but permits an offline camera', () => {
-    const flow = setup(legacyCamera, {
+    let flow = setup(legacyCamera, {
       device_info: { ...legacyCamera.value.device_info, typeName: 'nest.resource.NestCamIndoorResource' },
       configuration_done: {},
       streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], directHost: { value: 'camera.invalid' } },

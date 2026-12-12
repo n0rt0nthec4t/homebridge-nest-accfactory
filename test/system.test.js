@@ -411,7 +411,7 @@ import { importSource } from './helpers/import-source.js';
   });
 
   test('identity-only protobuf ingestion skips weather enrichment', async (context) => {
-    const flow = await platformHarness(context, { discoveryOnly: true });
+    let flow = await platformHarness(context, { discoveryOnly: true });
     await flow.send('STRUCTURE_HOME', {
       structure_location: {
         postalCode: { value: '2000' },
@@ -429,10 +429,10 @@ import { importSource } from './helpers/import-source.js';
   let { processRawData: mapLock } = await importSource(new URL('../src/plugins/lock.js', import.meta.url));
 
   test('startup enforces the complete minimum Node.js version', async (context) => {
-    const { default: Platform } = await importSource(new URL('../src/system.js', import.meta.url));
-    const original = Object.getOwnPropertyDescriptor(process.versions, 'node');
+    let { default: Platform } = await importSource(new URL('../src/system.js', import.meta.url));
+    let original = Object.getOwnPropertyDescriptor(process.versions, 'node');
     context.after(() => Object.defineProperty(process.versions, 'node', original));
-    for (const [version, supported] of [
+    for (let [version, supported] of [
       ['20.99.0', false],
       ['22.12.99', false],
       ['22.13.0', true],
@@ -442,8 +442,8 @@ import { importSource } from './helpers/import-source.js';
       ['26.0.0', true],
     ]) {
       Object.defineProperty(process.versions, 'node', { ...original, value: version });
-      const errors = [];
-      const events = [];
+      let errors = [];
+      let events = [];
       new Platform({ error: (...args) => errors.push(args) }, {}, { on: (event) => events.push(event) });
       assert.equal(events.includes('didFinishLaunching'), supported, version);
       assert.equal(errors.length, supported === true ? 0 : 1, version);

@@ -833,6 +833,21 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       }
     });
   }
+  for (let microphone of [true, false, undefined]) {
+    test('speaker volume remains a reading with microphone enabled=' + microphone, async (context) => {
+      let flow = await setup(context, 'camera', { audio_enabled: microphone });
+      await flow.device.update({ speaker_volume: 80 });
+      let service = flow.device.controller.speakerService;
+      assert.equal(service.getCharacteristic(C.Volume).value, 80);
+      assert.equal(service.getCharacteristic(C.Mute).value, microphone === false);
+      for (let invalid of [null, '60', -1, 101, NaN, Infinity]) {
+        await flow.device.update({ speaker_volume: invalid });
+        assert.equal(service.getCharacteristic(C.Volume).value, 80);
+      }
+      assert.deepEqual(flow.writes, []);
+    });
+  }
+
   test('HKSV active changes start and stop the real retained buffer without recreating its controller', async (context) => {
     let flow = await setup(context);
     let controller = flow.device.controller;
@@ -1012,10 +1027,10 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 
   // Real ADD must link Eve history after camera/controller setup, including cached
   // services; source selection must not change the motion service's UUID/subtype.
-  for (const cached of [false, true]) {
+  for (let cached of [false, true]) {
     test('HomeGraph camera keeps Eve motion history through the full ADD lifecycle: cached=' + cached, async (context) => {
-      const previousHistory = HomeKitDevice.EVEHOME;
-      const previousPlatform = HomeKitDevice.PLATFORM_NAME;
+      let previousHistory = HomeKitDevice.EVEHOME;
+      let previousPlatform = HomeKitDevice.PLATFORM_NAME;
       HomeKitDevice.EVEHOME = HomeKitHistory;
       HomeKitDevice.PLATFORM_NAME = 'camera-hap-test';
       context.after(() => {
@@ -1023,7 +1038,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         HomeKitDevice.PLATFORM_NAME = previousPlatform;
       });
       let existing = undefined;
-      const { device } = await setup(
+      let { device } = await setup(
         context,
         'camera',
         { eveHistory: true, apiAccess: { resourceId: 'google-camera' } },
@@ -1057,13 +1072,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let event = { id: 'fixture-motion', start_time: 1700000000000, end_time: 1700000002000, types: ['motion', 'person'] };
     await device.update({ events: [event] });
     assert.equal(debug.mock.callCount(), 0);
-    assert.deepEqual(info.mock.calls[0].arguments, ['Motion detected in "%s"', device.deviceData.description]);
+    assert.deepEqual(info.mock.calls[0].arguments, ['Motion detected at "%s"', device.deviceData.description]);
     await device.update({ events: [event] });
     assert.equal(debug.mock.callCount(), 0);
     event = { ...event, end_time: event.end_time + 1000 };
     await device.update({ events: [event] });
     assert.equal(debug.mock.callCount(), 1);
-    assert.deepEqual(debug.mock.calls[0].arguments, ['Continued motion detected in "%s"', device.deviceData.description]);
+    assert.deepEqual(debug.mock.calls[0].arguments, ['Continued motion detected at "%s"', device.deviceData.description]);
     assert.equal(info.mock.callCount(), 1);
     await device.update({ events: [event] });
     assert.equal(debug.mock.callCount(), 1);
@@ -1505,6 +1520,20 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     return processRawData(undefined, raw, config, type, changed)?.CAMERA;
   }
 
+  test('HomeGraph speaker volume maps validated percentages and partial updates', () => {
+    let raw = fixture();
+    let id = getResourceKey('account', 'HomeGraph', 'camera');
+    assert.equal(map(raw).data.speaker_volume, undefined);
+    raw[id].value.cameraSettings = { speakerVolume: 80 };
+    assert.equal(map(raw).data.speaker_volume, 80);
+    raw[id].value.cameraSettings.speakerVolume = 60;
+    assert.equal(map(raw, new Map([[id, { fields: new Set(['cameraSettings']) }]])).data.speaker_volume, 60);
+    for (let invalid of [undefined, null, '80', -1, 101, NaN, Infinity]) {
+      raw[id].value.cameraSettings.speakerVolume = invalid;
+      assert.equal(map(raw).data.speaker_volume, undefined);
+    }
+  });
+
   test('HomeGraph cameras do not substitute the plugin version for missing firmware', () => {
     let raw = fixture();
     for (let value of [undefined, '', '   ']) {
@@ -1903,6 +1932,8 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value),
       };
       raw.DEVICE_PROTO.value.device_identity.serialNumber = 'CAMERA';
+      raw.DEVICE_PROTO.value.speaker_volume = { volume: 40 };
+      raw[id].value.cameraSettings = { speakerVolume: 80 };
       raw.STRUCTURE_HOME = { value: {} };
       if (reverse === true) {
         raw = Object.fromEntries(Object.entries(raw).reverse());
@@ -1916,10 +1947,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         assert.equal(result.data.streaming_enabled, false);
         assert.equal(result.data.battery_level, 0);
         assert.equal(result.data.audio_enabled, true, 'missing preferred field uses the translator fallback');
+        assert.equal(result.data.speaker_volume, 80);
         assert.equal(result.data.nest_google_device_uuid, id);
         assert.equal(result.data.nest_google_home_uuid, getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE'));
       }
       assert.deepEqual(raw, before);
+      delete raw[id].value.cameraSettings;
+      assert.equal(map(raw, new Map([['DEVICE_PROTO', {}]])).data.speaker_volume, 40);
       delete raw[id].value['deviceStatus.online'];
       assert.equal(map(raw, new Map([['DEVICE_PROTO', {}]])).data.online, true);
       delete raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE')];
@@ -1951,13 +1985,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   // A source may classify this serial differently. Keep its operational fallback
   // until field-map preference has selected the combined device's final type.
   test('doorbell identification retains protobuf camera fallback before combined classification', () => {
-    const raw = fixture(true);
-    const key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera');
+    let raw = fixture(true);
+    let key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera');
     raw.STRUCTURE_HOME = { source: DATA_SOURCE.PROTOBUF, value: {} };
     raw.DEVICE_PROTO = { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value) };
     raw.DEVICE_PROTO.value.device_identity.serialNumber = 'CAMERA';
     delete raw[key].value['attributes.cameraStream.cameraStreamSupportedProtocols'];
-    const result = doorbell.processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL).CAMERA;
+    let result = doorbell.processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL).CAMERA;
     assert.equal(result.full, true);
     assert.equal(result.data.type, DEVICE_TYPE.DOORBELL);
     assert.equal(result.data.serialNumber, 'CAMERA');
@@ -1991,10 +2025,10 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   });
 
   test('HomeGraph cameras and doorbells honour the device live-view limit with global fallback', () => {
-    for (const legacy of [false, true]) {
-      const raw = fixture(legacy);
+    for (let legacy of [false, true]) {
+      let raw = fixture(legacy);
       raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value['audioSettings.microphoneEnabled'] = { boolean: true };
-      const settings = { options: { ffmpeg: {}, maxStreams: 3 }, devices: [{ serialNumber: 'camera', maxStreams: 1 }] };
+      let settings = { options: { ffmpeg: {}, maxStreams: 3 }, devices: [{ serialNumber: 'camera', maxStreams: 1 }] };
       assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 1);
       settings.devices[0].maxStreams = 4;
       assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 4);

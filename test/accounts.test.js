@@ -85,18 +85,16 @@ function setup(t, accounts = [account], options = {}, runtimeOptions = {}) {
   return { manager, uuid, connection };
 }
 
-test('Account startup leaves HomeGraph discovery and preferences on demand', async (context) => {
+test('Account startup leaves HomeGraph discovery on demand', async (context) => {
   let { manager, uuid, connection } = setup(context, [
     { name: 'Google', type: ACCOUNT_TYPE.GOOGLE, issueToken: 'https://accounts.google.com/token', cookie: 'fixture-cookie' },
   ]);
   let protobuf = context.mock.method(connection.googleProtobufAPI, 'connect', async () => undefined);
   let discovery = context.mock.method(connection.homegraphAPI, 'get');
-  let preferences = context.mock.method(connection.homegraphAPI, 'getUserPreferences');
   assert.equal(manager.start(uuid), true);
   await setImmediate();
   assert.equal(protobuf.mock.callCount(), 1);
   assert.equal(discovery.mock.callCount(), 0);
-  assert.equal(preferences.mock.callCount(), 0);
 });
 
 // Startup is the registry's only connection entry point. Tests explicitly await

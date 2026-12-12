@@ -13,14 +13,14 @@ const workflow = readFileSync(new URL('../.github/workflows/npm-publish.yml', im
 // Release-note extraction, including simulated Windows checkouts.
 function extract(context, content, version, prerelease = true, workflowText = workflow) {
   // Git checkouts can use CRLF on Windows; normalise before locating the workflow heredoc.
-  const normalised = workflowText.replace(/\r\n/g, '\n');
-  const extraction = normalised.slice(normalised.indexOf('      - name: Extract release notes'));
-  const script = /          node <<'NODE'\n([\s\S]*?)\n          NODE/.exec(extraction)?.[1].replace(/^ {10}/gm, '');
+  let normalised = workflowText.replace(/\r\n/g, '\n');
+  let extraction = normalised.slice(normalised.indexOf('      - name: Extract release notes'));
+  let script = /          node <<'NODE'\n([\s\S]*?)\n          NODE/.exec(extraction)?.[1].replace(/^ {10}/gm, '');
   assert.equal(typeof script, 'string');
-  const directory = mkdtempSync(path.join(os.tmpdir(), 'nest-release-notes-'));
+  let directory = mkdtempSync(path.join(os.tmpdir(), 'nest-release-notes-'));
   context.after(() => rmSync(directory, { recursive: true, force: true }));
   writeFileSync(path.join(directory, prerelease === true ? 'PRERELEASE_NOTES.md' : 'CHANGELOG.md'), content);
-  const result = spawnSync(process.execPath, ['-e', script], {
+  let result = spawnSync(process.execPath, ['-e', script], {
     cwd: directory,
     env: { ...process.env, VERSION: version, IS_PRERELEASE: String(prerelease) },
     encoding: 'utf8',
@@ -28,26 +28,26 @@ function extract(context, content, version, prerelease = true, workflowText = wo
   });
   return { ...result, read: () => readFileSync(path.join(directory, 'RELEASE_NOTES.md'), 'utf8') };
 }
-for (const [label, newline] of [
+for (let [label, newline] of [
   ['LF', '\n'],
   ['CRLF', '\r\n'],
 ]) {
   test('release extraction handles ' + label + ' workflow and changelog line endings', (context) => {
-    const content = ['## [1.2.3-beta.1] - 2026-11-23', '', '### Fixed', '', '- Intended change', ''].join(newline);
-    const result = extract(context, content, '1.2.3-beta.1', true, workflow.replace(/\r?\n/g, newline));
+    let content = ['## [1.2.3-beta.1] - 2026-11-23', '', '### Fixed', '', '- Intended change', ''].join(newline);
+    let result = extract(context, content, '1.2.3-beta.1', true, workflow.replace(/\r?\n/g, newline));
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.read(), '### Fixed\n\n- Intended change\n');
   });
 }
 
-for (const heading of [
+for (let heading of [
   '## [1.2.3-beta.1] - 2026-11-23',
   '## v1.2.3-beta.1 (2026/11/23)',
   '## [1.2.3-beta.1]',
   '## [1.2.3-beta.1] - 2026-11-23 [YANKED]',
 ]) {
   test('release extraction accepts ' + heading, (context) => {
-    const result = extract(
+    let result = extract(
       context,
       '## [Unreleased]\n\n### Added\n\n- Future change\n\n' +
         heading +
@@ -58,9 +58,9 @@ for (const heading of [
     assert.equal(result.read(), '### Fixed\n\n- Intended change\n');
   });
 }
-for (const heading of ['## v1.2.3 (2026/11/23)', '## [1.2.3] - 2026-11-23']) {
+for (let heading of ['## v1.2.3 (2026/11/23)', '## [1.2.3] - 2026-11-23']) {
   test('stable release extraction retains only global known issues: ' + heading, (context) => {
-    const result = extract(
+    let result = extract(
       context,
       '# Changelog\n\n### Known Issues\n\n- Current limitation\n\n' +
         heading +
@@ -73,7 +73,7 @@ for (const heading of ['## v1.2.3 (2026/11/23)', '## [1.2.3] - 2026-11-23']) {
   });
 }
 test('version references at the end of the last release are excluded from generated notes', (context) => {
-  const result = extract(
+  let result = extract(
     context,
     '## [1.2.3-beta.1] - 2026-11-23\n\n### Changed\n\n- Last release\n\n' +
       '[Unreleased]: https://example.invalid/compare\n[1.2.3-beta.1]: https://example.invalid/tag\n',
@@ -82,21 +82,21 @@ test('version references at the end of the last release are excluded from genera
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.read(), '### Changed\n\n- Last release\n');
 });
-for (const content of ['## [1.2.3-beta.10] - 2026-11-23\n\n- Different version\n', '## [1.2.3-beta.1] - 2026-11-23\n']) {
+for (let content of ['## [1.2.3-beta.10] - 2026-11-23\n\n- Different version\n', '## [1.2.3-beta.1] - 2026-11-23\n']) {
   test('release extraction rejects missing or empty exact-version notes: ' + content.trim(), (context) => {
-    const result = extract(context, content, '1.2.3-beta.1');
+    let result = extract(context, content, '1.2.3-beta.1');
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Missing release notes section|Empty release notes section/);
   });
 }
 const notes = readFileSync(new URL('../PRERELEASE_NOTES.md', import.meta.url), 'utf8');
-for (const match of notes.matchAll(/^## \[([^\]]+)\]/gm)) {
-  const version = match[1];
+for (let match of notes.matchAll(/^## \[([^\]]+)\]/gm)) {
+  let version = match[1];
   if (version === 'Unreleased') {
     continue;
   }
   test('publish workflow extracts the recorded pre-release ' + version, (context) => {
-    const result = extract(context, notes, version);
+    let result = extract(context, notes, version);
     assert.equal(result.status, 0, result.stderr);
     assert.doesNotMatch(result.read(), /^## |^\[(?:Unreleased|\d)/m);
   });
@@ -109,7 +109,7 @@ const startsWith = (value, prefix) =>
     .toLowerCase()
     .startsWith(prefix.toLowerCase());
 
-for (const [label, event, expected] of [
+for (let [label, event, expected] of [
   ['plugin prerelease push', { event_name: 'push' }, true],
   ['stable plugin release', { event_name: 'release', event: { release: { tag_name: 'v1.2.3', prerelease: false } } }, true],
   ['plugin prerelease event', { event_name: 'release', event: { release: { tag_name: 'v1.2.3-beta.1', prerelease: true } } }, false],
@@ -120,9 +120,9 @@ for (const [label, event, expected] of [
 ]) {
   test('npm jobs route ' + label, () => {
     assert.equal(jobs.length, 3);
-    for (const [index, job] of jobs.entries()) {
-      const section = workflow.slice(job.index, jobs[index + 1]?.index ?? workflow.length);
-      const condition = /^    if: (.+)$/m.exec(section)?.[1];
+    for (let [index, job] of jobs.entries()) {
+      let section = workflow.slice(job.index, jobs[index + 1]?.index ?? workflow.length);
+      let condition = /^    if: (.+)$/m.exec(section)?.[1];
       assert.equal(typeof condition, 'string', job[1] + ' must guard release ownership');
       assert.equal(vm.runInNewContext(condition, { github: event, startsWith }, { timeout: 1000 }), expected, job[1]);
     }
@@ -130,9 +130,9 @@ for (const [label, event, expected] of [
 }
 
 test('helper releases cannot enter the plugin publishing concurrency queue', () => {
-  const group = /^  group: (.+)$/m.exec(workflow)?.[1];
+  let group = /^  group: (.+)$/m.exec(workflow)?.[1];
   assert.equal(typeof group, 'string');
-  const key = (event_name, tag_name) =>
+  let key = (event_name, tag_name) =>
     group.replace(/\$\{\{ (.*?) \}\}/g, (_match, expression) =>
       vm.runInNewContext(
         expression,
@@ -149,7 +149,7 @@ test('helper releases cannot enter the plugin publishing concurrency queue', () 
 });
 
 test('npm push publishing watches plugin release files rather than helper files', () => {
-  const paths = workflow.split('    paths:\n')[1]?.split('  release:')[0];
+  let paths = workflow.split('    paths:\n')[1]?.split('  release:')[0];
   assert.equal(typeof paths, 'string');
   assert.deepEqual(
     [...paths.matchAll(/^      - (.+)$/gm)].map((entry) => entry[1]),

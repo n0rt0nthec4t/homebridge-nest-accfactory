@@ -686,12 +686,12 @@ test('WebRTC health suppresses unstable deltas and restores them after an accept
   assert.equal(flow.media.at(-1).keyFrame, false);
 });
 test('WebRTC preserves native ordered Opus payloads and source timing', async (context) => {
-  const flow = setup(context);
+  let flow = setup(context);
   await flow.transport.open();
-  const track = { codec: { payloadType: 111 }, onReceiveRtp: event() };
+  let track = { codec: { payloadType: 111 }, onReceiveRtp: event() };
   flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(track);
-  const payload = Buffer.from([0xf8, 0xff, 0xfe]);
-  const send = (sequenceNumber, timestamp) =>
+  let payload = Buffer.from([0xf8, 0xff, 0xfe]);
+  let send = (sequenceNumber, timestamp) =>
     track.onReceiveRtp.emit({
       header: { sequenceNumber, timestamp, payloadType: 111, ssrc: 7 },
       payload,
@@ -706,7 +706,7 @@ test('WebRTC preserves native ordered Opus payloads and source timing', async (c
   assert.equal(flow.transport.audio.sampleRate, 48000);
   assert.equal(flow.transport.audio.channels, 2);
   assert.equal(flow.media.length, 2);
-  for (const item of flow.media) {
+  for (let item of flow.media) {
     assert.equal(item.codec, 'opus');
     assert.deepEqual(Object.keys(item).sort(), ['bytes', 'codec', 'data', 'keyFrame', 'timestamp', 'type']);
     assert.deepEqual(item.data, payload);

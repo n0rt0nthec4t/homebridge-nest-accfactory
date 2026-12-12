@@ -1247,7 +1247,7 @@ function videoFrames(markers = false, markerFrame = 60) {
   if (cached !== undefined) {
     return cached;
   }
-  const encoded = spawnSync(
+  let encoded = spawnSync(
     binary,
     [
       '-hide_banner',
@@ -1278,7 +1278,7 @@ function videoFrames(markers = false, markerFrame = 60) {
   assert.equal(encoded.status, 0, encoded.stderr?.toString());
   let units = [];
   let parts = [];
-  for (const nal of H264.getNALUnits(encoded.stdout)) {
+  for (let nal of H264.getNALUnits(encoded.stdout)) {
     if (nal.type === 9 && parts.length > 0) {
       units.push(Buffer.concat(parts));
       parts = [];
@@ -1619,9 +1619,9 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
       (commonOffset > 0 ? ' with a ' + commonOffset + ' ms shared startup offset' : ''),
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false, timeout: 20000 },
     async (context) => {
-      const video = reordered === true ? bFrameVideo().units : videoFrames(commonOffset > 0);
+      let video = reordered === true ? bFrameVideo().units : videoFrames(commonOffset > 0);
       let encodedAAC = audioCodec === 'aac' ? aacFrames(audioGap === 'repeated' || commonOffset > 0) : undefined;
-      const output = new RTPMuxer({ audio: { codec: audioCodec, sampleRate: 48000, channels: encodedAAC === undefined ? 2 : 1 } });
+      let output = new RTPMuxer({ audio: { codec: audioCodec, sampleRate: 48000, channels: encodedAAC === undefined ? 2 : 1 } });
       if (encodedAAC !== undefined) {
         output.configureAudio(encodedAAC[0]);
       }
@@ -1647,7 +1647,7 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
           bitRate: 200,
         },
       });
-      const child =
+      let child =
         managed === undefined
           ? spawn(binary, [
               '-hide_banner',
@@ -1709,7 +1709,7 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
           stderr += data.toString();
         });
       }
-      const finished = (
+      let finished = (
         managed === undefined
           ? once(child, 'close').then(([code]) => code)
           : managed.finished.then((result) => {
@@ -1721,13 +1721,13 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
         return code;
       });
 
-      const deadline = performance.now() + 5000;
+      let deadline = performance.now() + 5000;
       while (output.blocked('video') === true && stopped !== true && performance.now() < deadline) {
         await delay(5);
       }
       assert.equal(output.blocked('video'), false, 'FFmpeg never completed PLAY: ' + stderr);
 
-      const events = video.map((data, index) => ({
+      let events = video.map((data, index) => ({
         type: 'video',
         data,
         timestamp:
@@ -1772,9 +1772,9 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
         event.deliverAt = deliveryTime[event.type] + (event.type === lateTrack ? 120 : 0);
       }
       events.sort((left, right) => left.deliverAt - right.deliverAt || (left.type === right.type ? 0 : left.type === 'video' ? -1 : 1));
-      const started = performance.now();
-      for (const event of events) {
-        const due = started + event.deliverAt / rate;
+      let started = performance.now();
+      for (let event of events) {
+        let due = started + event.deliverAt / rate;
         if (due > performance.now()) {
           await delay(Math.max(1, due - performance.now()));
         }
@@ -1796,7 +1796,7 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
       }
       await delay(50);
       await output.close();
-      const code = await finished;
+      let code = await finished;
       await fragments;
       assert.equal(code, 0, stderr);
       assert.doesNotMatch(stderr, /non.monoton|Invalid data|corrupt/i);
@@ -1897,14 +1897,14 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
         }
       }
 
-      const bases = new Map();
-      const decoded = [[], []];
-      for (const line of stdout.split('\n')) {
-        const base = /^#tb (\d+): (\d+)\/(\d+)$/.exec(line);
+      let bases = new Map();
+      let decoded = [[], []];
+      for (let line of stdout.split('\n')) {
+        let base = /^#tb (\d+): (\d+)\/(\d+)$/.exec(line);
         if (base !== null) {
           bases.set(Number(base[1]), Number(base[2]) / Number(base[3]));
         } else if (/^\d+,/.test(line) === true) {
-          const fields = line.split(',').map((field) => field.trim());
+          let fields = line.split(',').map((field) => field.trim());
           decoded[Number(fields[0])].push(Number(fields[2]) * bases.get(Number(fields[0])));
         }
       }
@@ -2006,8 +2006,8 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
           assert.equal(Math.abs(decoded[0][index] - videoStart - sourceVideo[index].timestamp / 1000) < 0.003, true);
         }
       }
-      const deltas = decoded[0].slice(1).map((time, index) => time - decoded[0][index]);
-      for (const duration of reordered === true ? [1 / 15] : [0.05, 0.1]) {
+      let deltas = decoded[0].slice(1).map((time, index) => time - decoded[0][index]);
+      for (let duration of reordered === true ? [1 / 15] : [0.05, 0.1]) {
         assert.equal(
           deltas.some((delta) => Math.abs(delta - duration) < 0.002),
           true,

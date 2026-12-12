@@ -263,16 +263,16 @@ for (let readings of [
 }
 
 test('HomeGraph weather prefers city and state with home-name fallback and stable serial identity', () => {
-  const id = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE');
-  const raw = {
+  let id = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE');
+  let raw = {
     [id]: {
       source: DATA_SOURCE.HOMEGRAPH,
       connection: 'account',
       value: { home: { uuid: 'home', name: 'Lawson', weather: { current_temperature: 20 } } },
     },
   };
-  const configuration = { options: {}, homes: [{ homegraph_home_uuid: id, weather: true }] };
-  for (const [addressComponents, expected] of [
+  let configuration = { options: {}, homes: [{ homegraph_home_uuid: id, weather: true }] };
+  for (let [addressComponents, expected] of [
     [{ city: ' Lawson ', state: ' ACT ' }, 'Lawson - ACT'],
     [{ city: 'Lawson' }, 'Lawson'],
     [{ city: ' ', state: 'ACT' }, 'Lawson'],
@@ -280,7 +280,7 @@ test('HomeGraph weather prefers city and state with home-name fallback and stabl
     [undefined, 'Lawson'],
   ]) {
     raw[id].value.home.address = { addressComponents };
-    const result = Object.values(processRawData(undefined, raw, configuration))[0];
+    let result = Object.values(processRawData(undefined, raw, configuration))[0];
     assert.equal(result.full, true);
     assert.equal(result.data.description, expected);
     assert.equal(result.data.serialNumber, NESTLABS_MAC_PREFIX + crc24('WEATHER:HOME').toUpperCase());
