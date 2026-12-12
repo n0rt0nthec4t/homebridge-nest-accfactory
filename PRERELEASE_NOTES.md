@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Shared bundled camera fallback snapshot images across camera and doorbell instances to avoid repeated file reads.
+
 ## [1.0.0-beta.16] - 2026-12-11
 
 ### Fixed
