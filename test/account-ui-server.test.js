@@ -10,10 +10,10 @@ import { Worker } from 'node:worker_threads';
 {
   // Settings checks share bounded discovery at startup and use authentication-only checks on demand.
 
-  const boundary = new URL('./helpers/ui-server-boundary.js', import.meta.url).href;
-  const fake = await import(boundary);
-  const location = new URL('../homebridge-ui/server.js', import.meta.url);
-  const source = (await readFile(location, 'utf8'))
+  let boundary = new URL('./helpers/ui-server-boundary.js', import.meta.url).href;
+  let fake = await import(boundary);
+  let location = new URL('../homebridge-ui/server.js', import.meta.url);
+  let source = (await readFile(location, 'utf8'))
     .replace('\'@homebridge/plugin-ui-utils\'', JSON.stringify(boundary))
     .replace('\'node:timers\'', JSON.stringify(boundary))
     .replace('\'node:worker_threads\'', JSON.stringify(boundary))
@@ -26,7 +26,7 @@ import { Worker } from 'node:worker_threads';
     .replace('\'../dist/devices.js\'', JSON.stringify(boundary))
     .replace('\'../dist/utils.js\'', JSON.stringify(new URL('../src/utils.js', import.meta.url).href));
   await importSource(location, source);
-  const check = fake.server.routes.get('/accounts/test');
+  let check = fake.server.routes.get('/accounts/test');
   function setup() {
     fake.runtime.calls.length = 0;
     fake.runtime.fail = false;
@@ -75,13 +75,13 @@ import { Worker } from 'node:worker_threads';
     assert.deepEqual(await check({ type: 'nest', access_token: 'private-token' }), { status: 'success' });
   });
 
-  const discover = fake.server.routes.get('/devices/discover');
+  let discover = fake.server.routes.get('/devices/discover');
   function discoveryFixture(context, count = 1) {
     let closed = 0;
     let stopped = 0;
-    const entries = new Map(
+    let entries = new Map(
       Array.from({ length: count }, (_, index) => {
-        const uuid = 'account-' + index;
+        let uuid = 'account-' + index;
         return [
           uuid,
           {
@@ -111,9 +111,9 @@ import { Worker } from 'node:worker_threads';
         ];
       }),
     );
-    const shutdown = context.mock.fn();
+    let shutdown = context.mock.fn();
     fake.runtime.manager = { size: entries.size, entries: () => entries.entries(), get: (uuid) => entries.get(uuid), shutdown };
-    const send = (uuid, changes, complete = false, isCurrent = () => true, source = 'Fixture') =>
+    let send = (uuid, changes, complete = false, isCurrent = () => true, source = 'Fixture') =>
       fake.runtime.options.onData(uuid, { source, changes, discoveryComplete: complete, isCurrent });
     return {
       entries,
@@ -127,31 +127,31 @@ import { Worker } from 'node:worker_threads';
       },
     };
   }
-  const identityChange = (serial = 'SERIAL', name = 'Camera') => ({
+  let identityChange = (serial = 'SERIAL', name = 'Camera') => ({
     resourceId: 'device',
     kind: 'DEVICE',
     value: { identity: { serialNumber: serial, name, type: 'Camera' }, secret: 'private-token' },
   });
 
-  for (const complete of [true, false]) {
+  for (let complete of [true, false]) {
     test('discovery merges identities, projects private data and closes sessions: complete=' + complete, async (context) => {
       context.mock.timers.enable({ apis: ['setTimeout'] });
-      const fixture = discoveryFixture(context, 2);
+      let fixture = discoveryFixture(context, 2);
       fixture.entries.get('account-1').sources.get('Fixture').priority = 1;
       fake.runtime.start = async (uuid) => {
-        const change = identityChange('SERIAL', uuid);
+        let change = identityChange('SERIAL', uuid);
         change.value.identity.model = 'Cam (1st gen, indoor)';
         change.value.identity.softwareVersion = '1.2.3';
         fixture.send(uuid, [change], complete);
         fixture.send(uuid, [identityChange('FOREIGN')], complete, () => true, 'OtherSource');
         fixture.send(uuid, [identityChange('STALE')], complete, () => false);
       };
-      const deviceOverrides = [{ serialNumber: 'PARENT123', heatLinkSerialNumber: 'LINK123', heatLinkSoftwareVersion: '2.1.2' }];
-      const result = discover({ accounts: [{ name: 'First' }, { name: 'Second' }], deviceOverrides });
+      let deviceOverrides = [{ serialNumber: 'PARENT123', heatLinkSerialNumber: 'LINK123', heatLinkSoftwareVersion: '2.1.2' }];
+      let result = discover({ accounts: [{ name: 'First' }, { name: 'Second' }], deviceOverrides });
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(fake.runtime.options.discoveryOnly, true);
       context.mock.timers.tick(complete === true ? 0 : 3000);
-      const reply = await result;
+      let reply = await result;
       assert.equal(reply.status, complete === true ? 'success' : 'partial');
       assert.deepEqual(fake.runtime.identityConfig.devices, deviceOverrides);
       assert.deepEqual(reply.devices, [
@@ -173,9 +173,9 @@ import { Worker } from 'node:worker_threads';
 
   test('discovery deadline releases the lock and closes a silent account', async (context) => {
     context.mock.timers.enable({ apis: ['setTimeout'] });
-    const fixture = discoveryFixture(context);
+    let fixture = discoveryFixture(context);
     fake.runtime.start = undefined;
-    const pending = discover({ accounts: [] });
+    let pending = discover({ accounts: [] });
     await new Promise((resolve) => setImmediate(resolve));
     await assert.rejects(discover({ accounts: [] }), /already in progress/);
     context.mock.timers.tick(20000);
@@ -188,22 +188,22 @@ import { Worker } from 'node:worker_threads';
   });
 
   test('discovery failures and invalid inputs never expose credentials', async (context) => {
-    const fixture = discoveryFixture(context);
+    let fixture = discoveryFixture(context);
     fake.runtime.start = async () => {
       throw new Error('private-token');
     };
     assert.deepEqual(await discover({ accounts: [] }), { status: 'failed', devices: [], homes: [] });
     assert.equal(fixture.closed, 1);
-    for (const payload of [undefined, {}, { accounts: Array(21).fill({}) }]) {
+    for (let payload of [undefined, {}, { accounts: Array(21).fill({}) }]) {
       assert.deepEqual(await discover(payload), { status: 'failed', devices: [], homes: [] });
     }
   });
 
   test('empty streamed discovery is partial rather than an authentication failure', async (context) => {
     context.mock.timers.enable({ apis: ['setTimeout'] });
-    const fixture = discoveryFixture(context);
+    let fixture = discoveryFixture(context);
     fake.runtime.start = async (uuid) => fixture.send(uuid, []);
-    const result = discover({ accounts: [] });
+    let result = discover({ accounts: [] });
     await new Promise((resolve) => setImmediate(resolve));
     context.mock.timers.tick(3000);
     assert.deepEqual(await result, { status: 'partial', devices: [], homes: [] });
@@ -211,8 +211,8 @@ import { Worker } from 'node:worker_threads';
 
   test('shared discovery projects home names, merges matching names and honours removal and stale batches', async (context) => {
     context.mock.timers.enable({ apis: ['setTimeout'] });
-    const fixture = discoveryFixture(context, 2);
-    const home = (resourceId, name) => ({
+    let fixture = discoveryFixture(context, 2);
+    let home = (resourceId, name) => ({
       resourceId,
       kind: 'STRUCTURE',
       value: { secret: 'private-token', address: 'private-address' },
@@ -224,21 +224,21 @@ import { Worker } from 'node:worker_threads';
       fixture.send(uuid, [home('stale', 'Stale')], true, () => false);
       fixture.send(uuid, [{ resourceId: 'home', kind: 'STRUCTURE', value: { extra: true } }], true);
     };
-    const pending = discover({ accounts: [] });
+    let pending = discover({ accounts: [] });
     await new Promise((resolve) => setImmediate(resolve));
     context.mock.timers.tick(0);
     assert.deepEqual(await pending, { status: 'success', devices: [], homes: [{ name: 'Lawson' }] });
     assert.equal(fixture.closed, 2);
   });
 
-  for (const outcome of ['empty', 'devices', 'partial', 'inventory-failure', 'timeout', 'auth-failure']) {
+  for (let outcome of ['empty', 'devices', 'partial', 'inventory-failure', 'timeout', 'auth-failure']) {
     test('startup shares one session for verification and discovery: ' + outcome, async (context) => {
       setup();
       context.mock.timers.enable({ apis: ['setTimeout'] });
-      const fixture = discoveryFixture(context);
-      const account = fixture.entries.get('account-0');
+      let fixture = discoveryFixture(context);
+      let account = fixture.entries.get('account-0');
       account.sources.get('Fixture').priority = 1;
-      const disconnect = account.session.disconnect;
+      let disconnect = account.session.disconnect;
       account.session.disconnect = () => {
         account.authorised = false;
         disconnect();
@@ -252,10 +252,10 @@ import { Worker } from 'node:worker_threads';
           fixture.send(uuid, outcome === 'empty' ? [] : [identityChange()], outcome !== 'partial');
         }
       };
-      const pending = check({ discover: true, name: 'Startup', type: 'nest', access_token: 'private-token' });
+      let pending = check({ discover: true, name: 'Startup', type: 'nest', access_token: 'private-token' });
       await new Promise((resolve) => setImmediate(resolve));
       context.mock.timers.tick(outcome === 'timeout' ? 45000 : outcome === 'partial' ? 3000 : 0);
-      const reply = await pending;
+      let reply = await pending;
       assert.equal(reply.status, outcome === 'timeout' ? 'timeout' : outcome === 'auth-failure' ? 'failed' : 'success');
       assert.equal(
         reply.discoveryStatus,
@@ -278,18 +278,18 @@ import { Worker } from 'node:worker_threads';
     });
   }
 
-  for (const empty of [false, true]) {
+  for (let empty of [false, true]) {
     test('empty discovery heartbeats do not extend the three-second partial snapshot wait: initialEmpty=' + empty, async (context) => {
       context.mock.timers.enable({ apis: ['setTimeout'] });
-      const fixture = discoveryFixture(context);
+      let fixture = discoveryFixture(context);
       fake.runtime.start = async (uuid) => fixture.send(uuid, empty === true ? [] : [identityChange()]);
-      const pending = discover({ accounts: [] });
+      let pending = discover({ accounts: [] });
       await new Promise((resolve) => setImmediate(resolve));
       for (let elapsed = 0; elapsed < 3; elapsed += 1) {
         context.mock.timers.tick(1000);
         fixture.send('account-0', []);
       }
-      const reply = await pending;
+      let reply = await pending;
       assert.equal(reply.status, 'partial');
       assert.equal(reply.devices.length, empty === true ? 0 : 1);
       assert.equal(fixture.closed, 1);
@@ -299,10 +299,10 @@ import { Worker } from 'node:worker_threads';
 
   test('new discovery identities still extend the quiet interval and are retained', async (context) => {
     context.mock.timers.enable({ apis: ['setTimeout'] });
-    const fixture = discoveryFixture(context);
+    let fixture = discoveryFixture(context);
     fake.runtime.start = async (uuid) => fixture.send(uuid, [identityChange('FIRST')]);
     let finished = false;
-    const pending = discover({ accounts: [] }).then((reply) => {
+    let pending = discover({ accounts: [] }).then((reply) => {
       finished = true;
       return reply;
     });
@@ -323,11 +323,11 @@ import { Worker } from 'node:worker_threads';
   test('parallel startup checks are capped, return fast accounts independently and retire only their own sessions', async (context) => {
     setup();
     context.mock.timers.enable({ apis: ['setTimeout'] });
-    const runs = new Map();
+    let runs = new Map();
     fake.runtime.createManager = (config, options) => {
-      const name = config.accounts[0].name;
-      const run = { closed: 0, stopped: 0, shutdown: 0, options };
-      const account = {
+      let name = config.accounts[0].name;
+      let run = { closed: 0, stopped: 0, shutdown: 0, options };
+      let account = {
         authorised: true,
         primarySource: 'Fixture',
         session: {
@@ -364,16 +364,16 @@ import { Worker } from 'node:worker_threads';
     context.after(() => {
       fake.runtime.createManager = undefined;
     });
-    const payload = (name) => ({ name, type: 'nest', access_token: 'fabricated-' + name, discover: true });
-    const slow = check(payload('Slow'));
-    const fast = check(payload('Fast'));
-    const silent = check(payload('Silent'));
+    let payload = (name) => ({ name, type: 'nest', access_token: 'fabricated-' + name, discover: true });
+    let slow = check(payload('Slow'));
+    let fast = check(payload('Fast'));
+    let silent = check(payload('Silent'));
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(runs.size, 3);
     await assert.rejects(check(payload('Excess')), /already in progress/);
     await assert.rejects(check({ type: 'nest', access_token: 'fabricated-manual' }), /already in progress/);
     await assert.rejects(discover({ accounts: [] }), /already in progress/);
-    const send = (name, changes) =>
+    let send = (name, changes) =>
       runs.get(name).options.onData(name, {
         source: 'Fixture',
         changes,
@@ -387,7 +387,7 @@ import { Worker } from 'node:worker_threads';
       ['FAST'],
     );
     assert.equal(runs.get('Slow').closed, 0, 'fast completion leaves the slow account connected');
-    const replacement = check(payload('Replacement'));
+    let replacement = check(payload('Replacement'));
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(runs.size, 4, 'completed checks release a slot');
     send('Replacement', [identityChange('REPLACEMENT')]);
@@ -398,7 +398,7 @@ import { Worker } from 'node:worker_threads';
     );
     context.mock.timers.tick(45000);
     await Promise.all([slow, silent]);
-    for (const run of runs.values()) {
+    for (let run of runs.values()) {
       assert.equal(run.closed, 1);
       assert.equal(run.stopped, 1);
       assert.equal(run.shutdown, 1);
@@ -407,10 +407,10 @@ import { Worker } from 'node:worker_threads';
     assert.deepEqual(await check({ type: 'nest', access_token: 'fabricated-manual' }), { status: 'success' });
   });
 
-  for (const repeated of ['activity', 'same-identity', 'home-metadata']) {
+  for (let repeated of ['activity', 'same-identity', 'home-metadata']) {
     test('operational updates do not restart discovery after identity settles: ' + repeated, async (context) => {
       context.mock.timers.enable({ apis: ['setTimeout'] });
-      const fixture = discoveryFixture(context);
+      let fixture = discoveryFixture(context);
       fake.runtime.start = async (uuid) => {
         fixture.send(uuid, [
           identityChange(),
@@ -422,7 +422,7 @@ import { Worker } from 'node:worker_threads';
           },
         ]);
       };
-      const pending = discover({ accounts: [] });
+      let pending = discover({ accounts: [] });
       await new Promise((resolve) => setImmediate(resolve));
       for (let elapsed = 0; elapsed < 2; elapsed += 1) {
         context.mock.timers.tick(1000);
@@ -440,7 +440,7 @@ import { Worker } from 'node:worker_threads';
         ]);
       }
       context.mock.timers.tick(1000);
-      const result = await pending;
+      let result = await pending;
       assert.equal(result.status, 'partial');
       assert.deepEqual(result.devices, [{ serialNumber: 'SERIAL', name: 'Camera', type: 'Camera' }]);
       assert.deepEqual(result.homes, [{ name: 'Lawson' }]);
@@ -449,13 +449,13 @@ import { Worker } from 'node:worker_threads';
     });
   }
 
-  for (const change of ['rename', 'remove', 'new-resource', 'home-name', 'home-association']) {
+  for (let change of ['rename', 'remove', 'new-resource', 'home-name', 'home-association']) {
     test('inventory changes keep discovery open for late identity data: ' + change, async (context) => {
       context.mock.timers.enable({ apis: ['setTimeout'] });
-      const fixture = discoveryFixture(context);
+      let fixture = discoveryFixture(context);
       fake.runtime.start = async (uuid) => fixture.send(uuid, [identityChange()]);
       let finished = false;
-      const pending = discover({ accounts: [] }).then((reply) => {
+      let pending = discover({ accounts: [] }).then((reply) => {
         finished = true;
         return reply;
       });
@@ -482,7 +482,7 @@ import { Worker } from 'node:worker_threads';
         fixture.send('account-0', [{ ...identityChange('LATE', 'Late device'), resourceId: 'late' }]);
       }
       context.mock.timers.tick(3000);
-      const result = await pending;
+      let result = await pending;
       assert.equal(result.status, 'partial');
       if (change === 'rename') {
         assert.equal(result.devices[0].name, 'Renamed');
@@ -507,14 +507,14 @@ import { Worker } from 'node:worker_threads';
 
   test('scoped refresh results keep input indexes, source preference and a three-session bound', async (context) => {
     context.mock.timers.enable({ apis: ['setTimeout'] });
-    const gate = Promise.withResolvers();
-    const runs = new Map();
+    let gate = Promise.withResolvers();
+    let runs = new Map();
     let active = 0;
     let maximum = 0;
     fake.runtime.createManager = (config, options) => {
-      const input = config.accounts[0];
-      const name = input.name;
-      const run = { closed: 0, stopped: 0, shutdown: 0, send: undefined };
+      let input = config.accounts[0];
+      let name = input.name;
+      let run = { closed: 0, stopped: 0, shutdown: 0, send: undefined };
       runs.set(name, run);
       if (name === 'Invalid') {
         return {
@@ -526,7 +526,7 @@ import { Worker } from 'node:worker_threads';
       }
       active += 1;
       maximum = Math.max(maximum, active);
-      const account = {
+      let account = {
         authorised: true,
         primarySource: 'Fixture',
         session: {
@@ -571,7 +571,7 @@ import { Worker } from 'node:worker_threads';
     context.after(() => {
       fake.runtime.createManager = undefined;
     });
-    const pending = discover({
+    let pending = discover({
       accountResults: true,
       accounts: ['Invalid', 'First', 'Preferred', 'Last', 'Failed'].map((name) => ({
         name,
@@ -588,7 +588,7 @@ import { Worker } from 'node:worker_threads';
     context.mock.timers.tick(0);
     await new Promise((resolve) => setImmediate(resolve));
     context.mock.timers.tick(0);
-    const reply = await pending;
+    let reply = await pending;
     assert.equal(reply.status, 'partial');
     assert.deepEqual(reply.devices, [{ serialNumber: 'SHARED', name: 'Preferred', type: 'Camera' }]);
     assert.deepEqual(
@@ -604,7 +604,7 @@ import { Worker } from 'node:worker_threads';
     assert.equal(reply.accounts[2].priority, 1);
     assert.equal(maximum, 3);
     assert.equal(active, 0);
-    for (const [name, run] of runs) {
+    for (let [name, run] of runs) {
       assert.equal(run.shutdown, 1);
       assert.equal(run.closed, name === 'Invalid' ? 0 : 1);
       assert.equal(run.stopped, name === 'Invalid' ? 0 : 1);
@@ -614,7 +614,7 @@ import { Worker } from 'node:worker_threads';
     assert.deepEqual(await discover({ accountResults: true, accounts: [] }), { status: 'failed', devices: [], homes: [], accounts: [] });
   });
 
-  const ffmpegCheck = fake.server.routes.get('/ffmpeg/check');
+  let ffmpegCheck = fake.server.routes.get('/ffmpeg/check');
   function ffmpegSetup() {
     fake.runtime.workers = [];
     fake.runtime.workerPending = false;
@@ -625,7 +625,7 @@ import { Worker } from 'node:worker_threads';
 
   test('FFmpeg check validates path input before starting a worker', async () => {
     ffmpegSetup();
-    for (const payload of [
+    for (let payload of [
       undefined,
       null,
       [],
@@ -645,9 +645,9 @@ import { Worker } from 'node:worker_threads';
   test('FFmpeg checks pass paths as data and coalesce only the active matching request', async () => {
     ffmpegSetup();
     fake.runtime.workerPending = true;
-    const path = '/fixture; do-not-execute/ffmpeg';
-    const first = ffmpegCheck({ path: ' ' + path + ' ' });
-    const second = ffmpegCheck({ path });
+    let path = '/fixture; do-not-execute/ffmpeg';
+    let first = ffmpegCheck({ path: ' ' + path + ' ' });
+    let second = ffmpegCheck({ path });
     assert.equal(fake.runtime.workers.length, 1);
     assert.equal(fake.runtime.workers[0].options.workerData.path, path);
     await assert.rejects(ffmpegCheck({ path: '/different/ffmpeg' }), /already in progress/);
@@ -660,12 +660,12 @@ import { Worker } from 'node:worker_threads';
     assert.equal(fake.runtime.workers.length, 2, 'an explicit retry rechecks current executable and hardware availability');
   });
 
-  for (const event of ['error', 'exit', 'timeout']) {
+  for (let event of ['error', 'exit', 'timeout']) {
     test('FFmpeg check cleans up after ' + event + ' and permits retry without exposing errors', async () => {
       ffmpegSetup();
       fake.runtime.workerPending = true;
       fake.runtime.workerTimeout = event === 'timeout';
-      const pending = ffmpegCheck({ path: '' });
+      let pending = ffmpegCheck({ path: '' });
       if (event !== 'timeout') {
         fake.runtime.workers[0].emit(event, event === 'error' ? new Error('private-process-stderr') : 1);
       }

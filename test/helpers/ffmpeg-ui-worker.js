@@ -35,7 +35,7 @@ childProcess.spawnSync = (command, args, options) => {
       stdout: workerData.scenario === 'hardware-failure' ? Buffer.alloc(0) : Buffer.from('encoded'),
     };
   }
-  const outputs = {
+  let outputs = {
     '-version': 'ffmpeg version ' + (workerData.scenario === 'old' ? '7.1' : '8.0') + ' fixture',
     '-encoders': ' V..... libx264\n A..... libopus\n' +
       (workerData.scenario === 'missing' ? '' : ' A..... libfdk_aac\n') + ' V..... h264_videotoolbox\n',
@@ -49,9 +49,9 @@ childProcess.spawnSync = (command, args, options) => {
 // Exercise Windows path resolution on every host without changing path handling
 // for the loader or the server's other dependencies. Hardware probes stay fabricated.
 if (workerData.pathStyle === 'win32') {
-  const ffmpegLocation = new URL('../../src/plugins/camera/ffmpeg.js', import.meta.url);
-  const pathModule = 'data:text/javascript,' + encodeURIComponent('import path from "node:path"; export default path.win32;');
-  const ffmpegSource = fs.readFileSync(ffmpegLocation, 'utf8').replace('from \'node:path\'', 'from ' + JSON.stringify(pathModule));
+  let ffmpegLocation = new URL('../../src/plugins/camera/ffmpeg.js', import.meta.url);
+  let pathModule = 'data:text/javascript,' + encodeURIComponent('import path from "node:path"; export default path.win32;');
+  let ffmpegSource = fs.readFileSync(ffmpegLocation, 'utf8').replace('from \'node:path\'', 'from ' + JSON.stringify(pathModule));
   await importSource(ffmpegLocation, ffmpegSource);
 }
 const location = new URL('../../homebridge-ui/server.js', import.meta.url);

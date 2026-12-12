@@ -10,7 +10,7 @@
 // resolveDeviceOptions() reads matching device/home overrides and their common
 // history/exclusion policy after identity is known; it performs no probes or mutations.
 //
-// Code version 2026.12.10
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -207,19 +207,37 @@ function processConfig(config, log) {
   // A home override is usable only when it identifies a home by name.
   config.homes = config.homes.filter((home) => typeof home?.name === 'string' && home.name.trim() !== '');
 
+  // Keep legacy first-match resolution. Warn once per affected list without
+  // logging home names, serial numbers or other configuration values.
+  for (let [entries, key, label] of [
+    [config.devices, 'serialNumber', 'device serial numbers'],
+    [config.homes, 'name', 'home names'],
+  ]) {
+    let identities = new Set(entries.map((entry) => entry[key].trim().toUpperCase()));
+    if (identities.size < entries.length) {
+      log?.warn?.('Duplicate %s in settings. Only the first override for each is used. Review overrides in the Homebridge UI.', label);
+    }
+  }
+
   return config;
 }
 
 // Resolve common mapper policy once; device-specific settings remain with each plugin.
 function resolveDeviceOptions(config, deviceData) {
-  let deviceOptions = config?.devices?.find(
-    (device) => device?.serialNumber?.toUpperCase?.() === deviceData?.serialNumber?.toUpperCase?.(),
+  // Match existing overrides using the same serial comparison as the settings UI.
+  let serial = deviceData?.serialNumber?.trim?.().toUpperCase();
+  let deviceOptions = serial === undefined || serial === '' ? undefined : config?.devices?.find(
+    (device) => device?.serialNumber?.trim?.().toUpperCase() === serial,
   );
-  let homeOptions = config?.homes?.find(
-    (home) =>
-      home?.protobuf_home_uuid?.toUpperCase?.() === deviceData?.nest_google_home_uuid?.toUpperCase?.() ||
-      home?.homegraph_home_uuid?.toUpperCase?.() === deviceData?.nest_google_home_uuid?.toUpperCase?.(),
-  );
+  // A missing device home ID must never match an unset ID from the other API.
+  let homeId = deviceData?.nest_google_home_uuid;
+  let homeOptions = undefined;
+  if (typeof homeId === 'string' && homeId.trim() !== '') {
+    homeId = homeId.toUpperCase();
+    homeOptions = config?.homes?.find(
+      (home) => home?.protobuf_home_uuid?.toUpperCase?.() === homeId || home?.homegraph_home_uuid?.toUpperCase?.() === homeId,
+    );
+  }
 
   // Explicit inclusion must override an excluded home or plugin default.
   // Non-boolean exclusions inherit, matching the existing mapper behavior.

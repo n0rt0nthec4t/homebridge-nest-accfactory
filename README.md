@@ -208,7 +208,7 @@ To update an existing account, select **Edit**, replace or update its credential
 
 You can verify an existing account at any time by selecting **Check connection**. The connection status reflects the most recent check.
 
-Select **Discover homes and devices** to find homes and devices associated with your enabled accounts. These will become available for selection under **Home Settings** and **Device Settings**, making it easier to customise individual homes and devices.
+Select **Refresh homes and devices** to update the **Homes** and **Devices** tabs for your enabled accounts.
 
 You can also add homes and devices manually before running discovery or if discovery is unsuccessful.
 
@@ -365,11 +365,17 @@ Use `supportDump` when requested for troubleshooting. These dumps hide sign in d
 
 Device overrides allow you to customise settings for individual devices rather than applying the same settings to every device.
 
-In **Accounts**, select **Discover homes and devices** to find homes and devices associated with your enabled accounts, including virtual Weather and Home/Away devices. Under **Device Settings → Device Overrides**, select a discovered device to customise its settings. The available options will depend on the type of device selected.
+Select **Refresh homes and devices** to update discovery for enabled accounts, including while editing an account. Under **Devices**, select a tile to open a discovered device, including virtual Weather and Home/Away devices. Opening an editor leaves your configuration unchanged. Editing a setting creates or updates an override.
 
-When no devices have been discovered, you can manually add a device using its serial number. Once devices are discovered, use their tiles or the separate **Add a discovered device** picker. Serial numbers are not case sensitive.
+When no devices have been discovered, you can manually add a device using its serial number. Serial numbers are not case sensitive.
+
+If invalid input prevents saving, select **Review setting** to open the affected editor and focus the field. If a device is no longer available, refresh discovery or use **Discard invalid input** to clear unfinished values.
+
+Use one override per device serial number and one per home name. Matching ignores case and surrounding whitespace. The settings UI flags duplicates and requires you to correct or remove them before saving. If duplicates exist in `config.json`, the plugin logs a warning at startup and uses the first matching entry.
 
 By default, devices inherit applicable home and global settings. Motion, thermostat and hot water event logging use the corresponding global default unless explicitly set for a device. A subtle outline marks controls with an explicit device override, even when the value matches the default. Changing a setting creates an override for that device.
+
+Hover over a setting to see whether it uses a home setting, a global default, a built-in default or an explicit override.
 
 Some device specific options include:
 
@@ -377,7 +383,7 @@ Some device specific options include:
 - **Thermostats:** Fan duration can be selected from supported Nest presets or left at the device default. **Log events** follows the global thermostat event logging setting, which defaults to off. Enable it to log HomeKit requests and mode or target temperature updates reported by Nest/Google. HomeKit requests include commands from Apple Home and the Homebridge Accessories menu. When disabled, these routine messages are suppressed at both normal and debug levels. Errors and warnings remain visible.
 - **Heat Links:** Hot water boost duration offers 30 minutes, 1 hour or 2 hours. Temperature limits use Celsius in half degree steps. Leave overrides blank to use the defaults: 30 minutes and 30–70°C. Temperature control requires a compatible Heat Link. **Log events** follows the global hot water logging setting, which defaults to off. Enable it to log HomeKit requests and reported changes to boost, water heating activity and supported target temperatures. Set this override on the Heat Link itself.
 
-Most device overrides take priority over global settings. However, camera debugging, hardware acceleration and transcoding remain enabled for all cameras when enabled globally. To enable these features for selected cameras only, leave them disabled globally and enable them individually.
+An explicit device setting takes priority over its global default, including when set to off. For device inclusion, the plugin checks the device first, then its home, then the global setting. A weather station also requires Weather to be enabled for its home.
 
 Device discovery may take a few moments, and some devices may not appear immediately. Existing overrides are retained even if a device is temporarily unavailable. Discovering devices does not change your saved configuration.
 
@@ -389,9 +395,9 @@ Device names shown in the settings are provided by Nest or Google. You can also 
 | eveHistory           | Provide Eve history where supported                                                            | Inherits global setting      |
 | exclude              | Exclude this device; explicit `false` can include it despite a home/global exclusion           | Inherits home/global setting |
 | fanDuration          | Thermostat fan runtime, rounded to a supported Nest preset                                     | Reported by device     |
-| ffmpegDebug          | Collect camera troubleshooting details; also enable global `debug` to see the logs            | Inherits global setting; global enable takes priority |
-| ffmpegHWAccel        | Enable video hardware acceleration for camera(s) and doorbell(s) where supported               | Inherits global setting; global enable takes priority |
-| ffmpegTranscode      | Encode live camera video again for compatibility; uses more CPU                                   | Inherits global setting; global enable takes priority |
+| ffmpegDebug          | Collect camera troubleshooting details; also enable global `debug` to see the logs            | Inherits global setting unless explicitly set |
+| ffmpegHWAccel        | Enable video hardware acceleration for camera(s) and doorbell(s) where supported               | Inherits global setting unless explicitly set |
+| ffmpegTranscode      | Encode live camera video again for compatibility; uses more CPU                                   | Inherits global setting unless explicitly set |
 | heatLinkSerialNumber | Physical Heat Link serial to use when missing; set on the parent thermostat entry in JSON       | Reported by device           |
 | heatLinkSoftwareVersion | Heat Link firmware version to use when missing; set on the parent thermostat entry in JSON  | Reported by device           |
 | hotwaterBoostTime    | Heat Link hot water boost duration, rounded to 30, 60 or 120 minutes                           | `30m`                        |
@@ -410,7 +416,7 @@ Duration options accept strings such as `"60s"`, `"30m"` or `"1h"`. Plain numeri
 
 ### Home Settings
 
-Use **Home Settings** in the Homebridge UI to enable weather information, configure Home/Away logging or exclude devices in a particular home. After discovery from **Accounts**, choose a home from the picker. Before discovery, or if discovery fails, you can enter its name manually. Homes with the same name share these settings, including across accounts. If editing `config.json`, add an entry to `"homes"` using the home's name from Nest or Google Home. Capitalisation and spaces at the start or end of the name are ignored.
+Under **Homes**, select a home tile to enable weather information, configure Home/Away logging or exclude devices in that home. Opening a tile leaves your configuration unchanged. If discovery finds no homes or fails, select **Add home** and enter the name manually. Homes with the same name share these settings, including across accounts. If editing `config.json`, add an entry to `"homes"` using the home's name from Nest or Google Home. Capitalisation and spaces at the start or end of the name are ignored.
 
 | Name                 | Description                                                                                    | Default                 |
 | -------------------- | ---------------------------------------------------------------------------------------------- | ----------------------- |

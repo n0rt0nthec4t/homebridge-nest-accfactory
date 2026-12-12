@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.10
+// Code version 2026.12.12
 // Mark Hulskamp
 
 // Define our modules
@@ -21,6 +21,7 @@ import {
   HOTWATER_MIN_TEMPERATURE,
   HOTWATER_MAX_TEMPERATURE,
 } from './constants.js';
+import { createAccountSession, fingerprint, overrideKey } from './accounts.js';
 import { startSetup, setConnectionButtonState } from './main.js';
 import { accountCredentials } from './credentials.js';
 import { parseDurationToSeconds } from './duration.js';
@@ -30,14 +31,14 @@ import { parseDurationToSeconds } from './duration.js';
 function brandDialogHeader(document, appearance) {
   let restore = () => {};
   try {
-    const source = document.getElementById('project-header');
-    const logo = source?.querySelector('.project-logo');
-    const heading = source?.querySelector('h1');
-    const website = source?.querySelector('.project-website');
-    const frame = document.defaultView?.frameElement;
-    const modal = frame?.closest('.modal-content');
-    const header = modal?.querySelector('.modal-header');
-    const title = header?.querySelector('.modal-title');
+    let source = document.getElementById('project-header');
+    let logo = source?.querySelector('.project-logo');
+    let heading = source?.querySelector('h1');
+    let website = source?.querySelector('.project-website');
+    let frame = document.defaultView?.frameElement;
+    let modal = frame?.closest('.modal-content');
+    let header = modal?.querySelector('.modal-header');
+    let title = header?.querySelector('.modal-title');
     if (
       logo === null ||
       heading === null ||
@@ -50,22 +51,22 @@ function brandDialogHeader(document, appearance) {
     ) {
       return restore;
     }
-    const host = title.ownerDocument;
-    const original = [...title.childNodes];
-    const brand = host.createElement('span');
+    let host = title.ownerDocument;
+    let original = [...title.childNodes];
+    let brand = host.createElement('span');
     brand.className = 'nest-dialog-brand';
     brand.setAttribute('data-appearance', appearance);
-    const image = host.createElement('img');
+    let image = host.createElement('img');
     image.src = new URL(logo.src, document.baseURI).href;
     image.alt = '';
     image.width = 48;
     image.height = 48;
-    const text = host.createElement('span');
+    let text = host.createElement('span');
     text.className = 'nest-dialog-brand-text';
-    const name = host.createElement('span');
+    let name = host.createElement('span');
     name.className = 'nest-dialog-brand-name';
     name.textContent = heading.textContent;
-    const tagline = host.createElement('a');
+    let tagline = host.createElement('a');
     tagline.className = 'nest-dialog-brand-tagline';
     tagline.textContent = website.textContent;
     tagline.href = website.href;
@@ -74,10 +75,10 @@ function brandDialogHeader(document, appearance) {
     tagline.setAttribute('aria-label', website.getAttribute('aria-label') ?? website.textContent);
     text.append(name, tagline);
     brand.append(image, text);
-    const stylesheet = host.createElement('link');
+    let stylesheet = host.createElement('link');
     stylesheet.rel = 'stylesheet';
     stylesheet.href = new URL('./header.css', import.meta.url).href;
-    const wasHidden = source.hidden;
+    let wasHidden = source.hidden;
     let active = true;
     restore = () => {
       if (active !== true) {
@@ -106,453 +107,33 @@ function brandDialogHeader(document, appearance) {
   }
 }
 
-// Identify the credentials checked. Cache keys are private comparisons only, never
-// displayed or logged; changing credentials immediately invalidates old results.
-const fingerprint = (account) =>
-  JSON.stringify([
-    account?.type,
-    account?.issueToken,
-    account?.cookie,
-    account?.access_token,
-    account?.refreshToken,
-    account?.deviceId,
-    account?.useHomeGraph === true,
-    account?.fieldTest === true,
-  ]);
-
-// One owner accepts account responses and publishes temporary inventory. The UI
-// receives status and identity rows, never request tokens or credential cache keys.
-function createAccountSession({ request, accounts, deviceOverrides, onChange }) {
-  const connectionStates = new Map();
-  const discoveryInventories = new Map();
-  let connectionChecks = 0;
-  let discoveredHomes = new Map();
-  let discoveredDevices = new Map();
-  let discoveryAccounts = undefined;
-  let discoveryAvailable = false;
-  let discoveryRequest = 0;
-  let discovering = false;
-  let closed = false;
-  let outcome = undefined;
-  let inventoryVersion = 0;
-  let accountCount = accounts().length;
-  let accountSnapshot = JSON.stringify(accounts());
-  let setupVerification = undefined;
-
-  function snapshot() {
-    return {
-      busy: connectionChecks > 0 || discovering === true,
-      discovering,
-      available: discoveryAvailable,
-      homes: discoveredHomes,
-      devices: discoveredDevices,
-      verification: new Map(
-        accounts().map((account, index) => {
-          const checked = connectionStates.get(index);
-          return [index, checked?.fingerprint === fingerprint(account) ? checked.state : undefined];
-        }),
-      ),
-      outcome,
-      inventoryVersion,
-    };
-  }
-
-  // Every publisher uses the same snapshot. Rendering cannot settle requests or
-  // change the source precedence used by another account's inventory.
-  const notify = () => {
-    if (closed === false) {
-      onChange(snapshot());
-    }
-  };
-
-  function discoveryIsCurrent() {
-    if (discoveryAccounts === undefined) {
-      return false;
-    }
-    // Additions do not retire another account's inventory. Suppliers must retain
-    // their credentials, enabled state and relative configuration order.
-    const expected = new Set(discoveryAccounts);
-    const current = [
-      ...new Set(
-        accounts()
-          .filter((account) => account.exclude !== true)
-          .map(fingerprint)
-          .filter((key) => expected.has(key)),
-      ),
-    ];
-    return current.length === discoveryAccounts.length && current.every((key, index) => key === discoveryAccounts[index]);
-  }
-
-  function reconcile() {
-    if (closed === true) {
-      return;
-    }
-    const current = JSON.stringify(accounts());
-    if (current === accountSnapshot) {
-      return;
-    }
-    accountSnapshot = current;
-    // Removing an account shifts indexes. Credential edits retire only that
-    // account's result; toggling Enabled retires its pending operation.
-    if (accounts().length < accountCount) {
-      connectionStates.clear();
-    }
-    accountCount = accounts().length;
-    for (const [index, checked] of connectionStates) {
-      const account = accounts()[index];
-      if (
-        checked.fingerprint !== fingerprint(account) ||
-        (checked.state === 'pending' && checked.excluded !== (account?.exclude === true))
-      ) {
-        connectionStates.delete(index);
-      }
-    }
-    if (discoveryAccounts !== undefined && discoveryIsCurrent() === false) {
-      if (discoveredHomes.size > 0 || discoveredDevices.size > 0) {
-        outcome = 'changed';
-      }
-      discoveryAvailable = false;
-      discoveredHomes = new Map();
-      discoveredDevices = new Map();
-      discoveryAccounts = undefined;
-      discoveryInventories.clear();
-    }
-    notify();
-  }
-
-  // Cache inventory by the saved credential identity. A successful account
-  // check replaces only that account's inventory, leaving other accounts intact.
-  function acceptAccountInventory(account, result) {
-    const status = result?.discoveryStatus ?? result?.status;
-    const key = fingerprint(account);
-    const previous = discoveryInventories.get(key);
-    if (Array.isArray(result?.devices) !== true || ['success', 'partial'].includes(status) === false) {
-      // A failed refresh also cannot prove removal or confirm completeness.
-      if (previous !== undefined) {
-        previous.status = 'partial';
-      }
-      return false;
-    }
-    const devices = result.devices
-      .filter(
-        (device) =>
-          typeof device?.serialNumber === 'string' &&
-          device.serialNumber.trim() !== '' &&
-          typeof device.name === 'string' &&
-          device.name.trim() !== '' &&
-          Object.values(DEVICE_TYPE).includes(device.type) === true,
-      )
-      .map((device) => ({
-        serialNumber: device.serialNumber.trim().toUpperCase(),
-        name: device.name,
-        type: device.type,
-        ...(typeof device.model === 'string' && device.model.trim() !== '' ? { model: device.model.trim() } : {}),
-        ...(typeof device.softwareVersion === 'string' && device.softwareVersion.trim() !== ''
-          ? { softwareVersion: device.softwareVersion.trim() }
-          : {}),
-        ...(typeof device.homeName === 'string' && device.homeName.trim() !== '' ? { homeName: device.homeName.trim() } : {}),
-      }));
-    const homes = (Array.isArray(result.homes) === true ? result.homes : [])
-      .filter((home) => typeof home?.name === 'string' && home.name.trim() !== '')
-      .map((home) => ({ name: home.name.trim() }));
-    // A partial read supplies no evidence that missing identities were removed.
-    // Keep last-known entries from this account while accepting its new values.
-    discoveryInventories.set(key, {
-      devices:
-        status === 'partial' && previous !== undefined
-          ? [...new Map([...previous.devices, ...devices].map((device) => [device.serialNumber, device])).values()]
-          : devices,
-      homes:
-        status === 'partial' && previous !== undefined
-          ? [...new Map([...previous.homes, ...homes].map((home) => [home.name.toUpperCase(), home])).values()]
-          : homes,
-      priority: Number.isFinite(result.priority) === true ? result.priority : 0,
-      status,
-    });
-    return true;
-  }
-
-  function publishAccountInventories() {
-    const devices = new Map();
-    const homes = new Map();
-    const suppliers = [];
-    let complete = true;
-    // Config order breaks equal source priorities, independently of which
-    // account's network reply arrived first or was most recently checked.
-    for (const account of accounts()) {
-      if (account.exclude === true) {
-        continue;
-      }
-      const inventory = discoveryInventories.get(fingerprint(account));
-      complete = complete === true && inventory?.status === 'success';
-      if (inventory === undefined) {
-        continue;
-      }
-      suppliers.push(account);
-      for (const device of inventory.devices) {
-        const serial = device.serialNumber;
-        if (devices.has(serial) === false || inventory.priority > devices.get(serial).priority) {
-          devices.set(serial, { device, priority: inventory.priority });
-        }
-      }
-      for (const home of inventory.homes) {
-        if (homes.has(home.name.toUpperCase()) === false) {
-          homes.set(home.name.toUpperCase(), home);
-        }
-      }
-    }
-    const result = {
-      devices: [...devices.values()].map((entry) => entry.device),
-      homes: [...homes.values()],
-      status: suppliers.length === 0 ? 'failed' : complete === true ? 'success' : 'partial',
-    };
-    if (suppliers.length === 0) {
-      return result;
-    }
-    discoveredDevices = new Map(result.devices.map((device) => [device.serialNumber, device]));
-    discoveredHomes = new Map(result.homes.map((home) => [home.name.toUpperCase(), home]));
-    // Sort the deduplicated inventory once per discovery. Gallery rows and
-    // pickers share this order without changing saved overrides or identities.
-    const collator = new Intl.Collator(undefined, {
-      sensitivity: 'base',
-      numeric: true,
-    });
-    discoveredHomes = new Map([...discoveredHomes].sort(([, left], [, right]) => collator.compare(left.name, right.name)));
-    discoveredDevices = new Map(
-      [...discoveredDevices].sort(([, left], [, right]) => {
-        if ((left.homeName === undefined) !== (right.homeName === undefined)) {
-          return left.homeName === undefined ? 1 : -1;
-        }
-        return (
-          collator.compare(left.homeName ?? '', right.homeName ?? '') ||
-          collator.compare(left.name, right.name) ||
-          collator.compare(left.serialNumber, right.serialNumber)
-        );
-      }),
-    );
-    discoveryAccounts = [...new Set(suppliers.map(fingerprint))];
-    discoveryAvailable = true;
-    inventoryVersion += 1;
-    return result;
-  }
-
-  // A discovery run scopes both worker admission and result publication. Its
-  // snapshot also detects changes to accounts that have not supplied inventory yet.
-  const currentRun = (run) => closed === false && run.id === discoveryRequest && run.accounts === JSON.stringify(accounts());
-
-  async function verify(accountIndex, candidate, run) {
-    if (closed === true || (run === undefined && (connectionChecks > 0 || discovering === true))) {
-      return;
-    }
-    const account = candidate ?? accounts()[accountIndex];
-    if ([ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST, ACCOUNT_TYPE.GOOGLE_HOME].includes(account?.type) === false) {
-      return;
-    }
-    const expected = fingerprint(account);
-    const source = fingerprint(accounts()[accountIndex]);
-    const configured = candidate === undefined || expected === source;
-    const generation = discoveryRequest;
-    const excluded = accounts()[accountIndex]?.exclude === true;
-    const extendInventory = run === undefined && configured === true && excluded === false;
-    const progress = { fingerprint: expected, state: 'pending', excluded };
-    const current = () =>
-      closed === false &&
-      fingerprint(accounts()[accountIndex]) === source &&
-      (accounts()[accountIndex]?.exclude === true) === excluded &&
-      (configured === false || connectionStates.get(accountIndex) === progress) &&
-      (run === undefined || currentRun(run) === true);
-    let state = undefined;
-    connectionChecks += 1;
-    if (configured === true) {
-      connectionStates.set(accountIndex, progress);
-    }
-    notify();
-    try {
-      const result = await request({
-        type: account.type,
-        ...(run !== undefined || extendInventory === true
-          ? {
-              discover: true,
-              name: accounts()[accountIndex]?.name ?? account.name,
-              deviceOverrides: deviceOverrides(),
-            }
-          : {}),
-        ...(account.type === ACCOUNT_TYPE.GOOGLE_HOME
-          ? {
-              refreshToken: account.refreshToken,
-              deviceId: account.deviceId,
-              useHomeGraph: account.useHomeGraph === true,
-            }
-          : account.type === ACCOUNT_TYPE.GOOGLE
-            ? { issueToken: account.issueToken, cookie: account.cookie }
-            : { access_token: account.access_token }),
-        fieldTest: account.fieldTest === true,
-      });
-      // Check ownership once, before either a badge or inventory can accept the
-      // reply. An obsolete check cannot erase its replacement in finally.
-      if (current() !== true) {
-        return;
-      }
-      if (run !== undefined || (extendInventory === true && generation === discoveryRequest && result.status === 'success')) {
-        const available = acceptAccountInventory(accounts()[accountIndex], result);
-        if (run !== undefined) {
-          run.complete = run.complete === true && available === true && result.discoveryStatus === 'success';
-          run.timedOut ||= result.discoveryStatus === 'timeout';
-          run.received ||= available;
-        }
-        if (available === true) {
-          const merged = publishAccountInventories();
-          outcome = merged.status === 'partial' ? 'partial' : undefined;
-        } else if (run === undefined) {
-          outcome = 'unavailable';
-        }
-      }
-      state = result.status === 'success' ? 'success' : result.status === 'timeout' ? 'timeout' : 'failed';
-    } catch {
-      if (current() === true) {
-        state = 'failed';
-      }
-    } finally {
-      if (configured === true && connectionStates.get(accountIndex) === progress) {
-        if (current() === true && state !== undefined) {
-          connectionStates.set(accountIndex, { fingerprint: expected, state });
-        } else {
-          connectionStates.delete(accountIndex);
-        }
-      }
-      connectionChecks -= 1;
-      notify();
-    }
-    return state;
-  }
-
-  async function discover(automatic = false) {
-    if (closed === true || discovering === true || connectionChecks > 0) {
-      return;
-    }
-    const pending = [...accounts().entries()].filter(([, account]) => account.exclude !== true);
-    if (pending.length === 0) {
-      if (automatic === false) {
-        outcome = 'no-accounts';
-        notify();
-      }
-      return;
-    }
-    const run = {
-      id: ++discoveryRequest,
-      accounts: JSON.stringify(accounts()),
-      complete: true,
-      received: false,
-      timedOut: false,
-    };
-    discovering = true;
-    discoveryAvailable = false;
-    outcome = undefined;
-    notify();
-    let next = 0;
-    try {
-      // Three workers share this run. Fast accounts publish immediately without
-      // allowing edits, closure or late results to transfer request ownership.
-      await Promise.all(
-        Array.from({ length: Math.min(3, pending.length) }, async () => {
-          while (next < pending.length && currentRun(run) === true) {
-            const [index] = pending[next++];
-            const state = await verify(index, undefined, run);
-            run.complete = run.complete === true && state === 'success';
-            run.timedOut ||= state === 'timeout';
-          }
-        }),
-      );
-      outcome =
-        currentRun(run) === false
-          ? 'changed'
-          : run.received === true
-            ? run.complete === false
-              ? 'partial'
-              : discoveredDevices.size === 0 && discoveredHomes.size === 0
-                ? 'empty'
-                : undefined
-            : run.timedOut === true
-              ? 'timeout'
-              : 'failed';
-    } catch {
-      outcome = 'failed';
-    } finally {
-      discovering = false;
-      notify();
-    }
-  }
-
-  return {
-    get snapshot() {
-      return snapshot();
-    },
-    verify,
-    discover,
-    reconcile,
-    // The wizard owns its form and staging rollback. Retain only the successful
-    // credential identity until it confirms that Homebridge accepted the draft.
-    async checkSetup(payload) {
-      const check = { fingerprint: fingerprint(payload), state: 'pending' };
-      setupVerification = check;
-      const result = await request(payload);
-      if (closed === false && setupVerification === check) {
-        check.state = result.status;
-      }
-      return result;
-    },
-    acceptSetup() {
-      const checked = setupVerification;
-      const index = accounts().findIndex((account) => fingerprint(account) === checked?.fingerprint);
-      if (closed === false && checked?.state === 'success' && index >= 0) {
-        connectionStates.set(index, { fingerprint: checked.fingerprint, state: 'success' });
-      }
-      setupVerification = undefined;
-      notify();
-    },
-    discardSetup() {
-      setupVerification = undefined;
-    },
-    close() {
-      closed = true;
-      discoveryRequest += 1;
-      connectionStates.clear();
-      discoveryInventories.clear();
-      setupVerification = undefined;
-      discovering = false;
-      // Publish cleanup once at close; subsequent request settlements stay silent.
-      onChange(snapshot());
-    },
-  };
-}
-
 export async function startSettings(homebridge, document) {
   // Keep the host's Save unavailable until the draft and validation are ready.
   homebridge.disableSaveButton?.();
   // Homebridge injects these body classes before ready. They describe the
   // visible host theme, including an explicit choice that differs from macOS.
-  const classes = document.body?.classList;
-  const hostAppearance =
+  let classes = document.body?.classList;
+  let hostAppearance =
     classes?.contains('dark-mode') === true
       ? 'dark'
       : [...(classes ?? [])].some((name) => name.startsWith('config-ui-x-')) === true
           ? 'light'
           : undefined;
-  const systemAppearance = document.defaultView?.matchMedia?.('(prefers-color-scheme: dark)')?.matches === true ? 'dark' : 'light';
-  const appearance =
+  let systemAppearance = document.defaultView?.matchMedia?.('(prefers-color-scheme: dark)')?.matches === true ? 'dark' : 'light';
+  let appearance =
     hostAppearance ??
     (await Promise.resolve()
       .then(() => homebridge.userCurrentLightingMode?.())
       .catch(() => systemAppearance));
-  const lightingMode = ['light', 'dark'].includes(appearance) === true ? appearance : systemAppearance;
+  let lightingMode = ['light', 'dark'].includes(appearance) === true ? appearance : systemAppearance;
   document.documentElement?.setAttribute('data-appearance', lightingMode);
   // Define DOM helpers. Labels use textContent so account/configuration text is
   // never interpreted as HTML inside the settings iframe.
-  const get = (id) => document.getElementById(id);
-  const discoveryAction = get('discover-devices');
-
-  const node = (tag, className, text) => {
-    const item = document.createElement(tag);
+  let get = (id) => document.getElementById(id);
+  let discoveryAction = get('discover-devices');
+  let reducedMotion = document.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)');
+  let node = (tag, className, text) => {
+    let item = document.createElement(tag);
 
     if (className !== undefined) {
       item.className = className;
@@ -578,66 +159,156 @@ export async function startSettings(homebridge, document) {
     configs.push({ platform: 'NestAccfactory', name: 'NestAccfactory' });
   }
 
-  const block = () => configs[index];
+  let block = () => configs[index];
 
-  const accounts = () => block().accounts ?? [];
+  let accounts = () => block().accounts ?? [];
 
   // Compare only this plugin's draft. Missing and false account exclusion both mean enabled.
-  const settingsSnapshot = () =>
+  let settingsSnapshot = () =>
     JSON.stringify({ ...block(), accounts: accounts().map(({ exclude, ...account }) => ({ ...account, exclude: exclude === true })) });
-  const savedSnapshot = settingsSnapshot();
-  // Numeric input can be invalid without having a configuration value. Keep it
-  // by editor identity across redraws, independently of the host's valid draft.
-  const invalidFields = new Map();
-  let pendingWrites = 0;
-  // Native Save must never bypass unfinished forms or an unstaged edit. Keep
-  // invalid text in its control and explain the blocker inside this iframe.
-  const updateSaveState = () => {
-    const invalid = [...get('settings-form').querySelectorAll('input,select')].find((input) => input.validity?.valid === false);
+  let savedSnapshot = settingsSnapshot();
+  let draftSnapshot = savedSnapshot;
+  // Track both sides of each conflict. Discovery may collapse matching identities
+  // into one tile, but each saved row must remain individually editable.
+  let duplicateKeys = (entries, field) => {
+    let seen = new Set();
+    let duplicates = new Set();
+    for (let entry of entries ?? []) {
+      let key = overrideKey(entry[field]);
+      if (key !== undefined && key !== '') {
+        if (seen.has(key) === true) {
+          duplicates.add(key);
+        }
+        seen.add(key);
+      }
+    }
+    return duplicates;
+  };
+  let duplicateHomes = duplicateKeys(block().homes, 'name');
+  let duplicateDevices = duplicateKeys(block().devices, 'serialNumber');
+  let hasDuplicates = () => duplicateHomes.size > 0 || duplicateDevices.size > 0;
+  let showConflict = (row, input, field) => {
+    let warning = node('p', 'override-conflict text-danger',
+      field === 'name' ? 'Duplicate home name. Rename or remove this entry.' : 'Duplicate serial number. Correct or remove this entry.');
+    warning.id = input.id + '-conflict';
+    input.setAttribute('aria-errormessage', warning.id);
+    row.append(warning);
+    row.updateConflict = () => {
+      let duplicates = field === 'name' ? duplicateHomes : duplicateDevices;
+      let conflict = duplicates.has(overrideKey(input.value));
+      warning.hidden = conflict === false;
+      input.setAttribute('aria-invalid', String(conflict));
+    };
+    row.updateConflict();
+  };
+  // Names and serials can change or collide. Keep unfinished input with
+  // its draft object so editing one row never moves another row's errors.
+  let invalidFields = new Map();
+
+  // A discovered tile has no stored entry until the first valid edit. Reuse
+  // its temporary draft when reopening an editor with unfinished input.
+  function tileDraft(tab, field, value) {
+    for (let [entry, fields] of invalidFields) {
+      if (fields.values().next().value.tab === tab && overrideKey(entry[field]) === overrideKey(value)) {
+        return entry;
+      }
+    }
+    return { [field]: value };
+  }
+
+  let writing = false;
+  let reviewSetting = undefined;
+  get('review-setting').addEventListener('click', () => reviewSetting?.());
+
+  // Keep credential validation in the shared parser. Only the field to focus
+  // leaves this check, never a submitted value or backend error.
+  function invalidAccountField(account) {
+    if ([ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST, ACCOUNT_TYPE.GOOGLE_HOME].includes(account.type) === false) {
+      return;
+    }
+    if (typeof account.name !== 'string' || account.name.trim() === '') {
+      return 'name';
+    }
+    try {
+      accountCredentials(account.type, account);
+    } catch (error) {
+      if (account.type === ACCOUNT_TYPE.NEST) {
+        return 'access_token';
+      }
+      if (account.type === ACCOUNT_TYPE.GOOGLE) {
+        let url = account.issueToken?.trim?.() ?? '';
+        return error.code === 'ERR_INVALID_URL' || url === '' || /[\r\n]/u.test(url) === true ? 'issueToken' : 'cookie';
+      }
+      try {
+        accountCredentials(account.type, { refreshToken: account.refreshToken });
+        return 'deviceId';
+      } catch {
+        return 'refreshToken';
+      }
+    }
+  }
+
+  let firstInvalidAccount = () => accounts().findIndex((account) => invalidAccountField(account) !== undefined);
+  let invalidAccountIndex = firstInvalidAccount();
+
+  // Save can be blocked by an editor that has since been closed. Resolve the
+  // target again on click so navigation always uses the current inventory.
+  let updateSaveState = () => {
+    let invalid = [...get('settings-form').querySelectorAll('input,select')].find((input) => input.validity?.valid === false);
     let problem = '';
+    reviewSetting = undefined;
     if (get('settings-form').hidden === true) {
       problem = 'Add the account or cancel setup to enable Save.';
-    } else if (
-      accounts().some((account) => {
-        if ([ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST, ACCOUNT_TYPE.GOOGLE_HOME].includes(account.type) !== true) {
-          return false;
-        }
-        try {
-          if (typeof account.name !== 'string' || account.name.trim() === '') {
-            return true;
-          }
-          accountCredentials(account.type, account);
-          return false;
-        } catch {
-          return true;
-        }
-      })
-    ) {
+    } else if (invalidAccountIndex >= 0) {
       problem = 'Complete the account name and valid sign-in fields before saving.';
+      reviewSetting = () => reviewAccount(invalidAccountIndex);
+    } else if (hasDuplicates() === true) {
+      problem = [
+        duplicateHomes.size > 0 ? 'Duplicate home names in Homes.' : '',
+        duplicateDevices.size > 0 ? 'Duplicate device serial numbers in Devices.' : '',
+        'Correct or remove the duplicate entries before saving.',
+      ].filter((message) => message !== '').join(' ');
+      reviewSetting = () => reviewIdentity(duplicateHomes.size > 0 ? 'homes' : 'devices', true);
     } else if ((block().homes ?? []).some((home) => typeof home.name !== 'string' || home.name.trim() === '')) {
       problem = 'Complete the home names before saving.';
+      reviewSetting = () => reviewIdentity('homes', false);
     } else if ((block().devices ?? []).some((device) => typeof device.serialNumber !== 'string' || device.serialNumber.trim() === '')) {
       problem = 'Complete the device serial numbers before saving.';
-    } else if (invalid !== undefined || invalidFields.size > 0) {
+      reviewSetting = () => reviewIdentity('devices', false);
+    } else if (invalidFields.size > 0) {
+      let [scope, fields] = invalidFields.entries().next().value;
+      let [key, { label, tab }] = fields.entries().next().value;
+      let id = overrideKey(tab === 'devices' ? scope.serialNumber : scope.name);
+      let device = accountState.devices.get(id);
+      let location = tab === 'devices' ? device?.name ?? 'Devices' : tab === 'options' ? 'Options' : accountState.homes.get(id)?.name ?? id;
+      problem = 'Check “' + label + '” in ' + (location || 'Homes') + ' before saving.';
+      let homeAvailable = accountState.homes.has(id) || scope === manualHomeDraft || block().homes?.includes(scope) === true;
+      if (tab === 'options' || (tab === 'devices' ? device !== undefined : homeAvailable)) {
+        reviewSetting = () => reviewField(tab, id, key, scope);
+      } else {
+        problem += ' Refresh discovery or discard invalid input.';
+      }
+    } else if (invalid !== undefined) {
       problem = 'Correct invalid settings before saving.';
+      reviewSetting = () => focusProblem(invalid);
     } else if (writeFailed === true) {
       problem = 'Unable to stage settings. Retry your changes before saving.';
     }
     get('save-status').textContent = problem;
+    get('review-setting').hidden = reviewSetting === undefined;
     get('discard-invalid-settings').hidden = invalidFields.size === 0;
     get('retry-settings').hidden = writeFailed !== true;
-    get('retry-settings').disabled = pendingWrites > 0;
-    if (settingsClosed === false && pendingWrites === 0 && problem === '' && settingsSnapshot() !== savedSnapshot) {
+    get('retry-settings').disabled = writing === true;
+    if (settingsClosed === false && writing === false && problem === '' && draftSnapshot !== savedSnapshot) {
       homebridge.enableSaveButton?.();
     } else {
       homebridge.disableSaveButton?.();
     }
   };
 
-  // Connection status belongs to this settings session, never the saved configuration.
+  // Coalesce edits while the host stages the previous draft.
   let writes = Promise.resolve(true);
   let queuedDraft = undefined;
-  let draftSnapshot = JSON.stringify(configs);
   let writeFailed = false;
   let fieldNumber = 0;
   let settingsClosed = false;
@@ -645,14 +316,14 @@ export async function startSettings(homebridge, document) {
   let ffmpegChecking = false;
   let ffmpegRequest = 0;
   let ffmpegControls = undefined;
-  const accountSession = createAccountSession({
+  let accountSession = createAccountSession({
     request: (payload) => homebridge.request('/accounts/test', payload),
     accounts,
     deviceOverrides: () => block().devices ?? [],
     onChange: renderAccountSession,
   });
   let accountState = accountSession.snapshot;
-  const connectionClasses = {
+  let connectionClasses = {
     success: 'account-status account-verified text-success',
     failed: 'account-status account-error text-danger',
     timeout: 'account-status account-warning',
@@ -661,23 +332,23 @@ export async function startSettings(homebridge, document) {
   let selectedHome = undefined;
   let manualHomeDraft = undefined;
   let homeInventory = undefined;
-  const homeTiles = new Map();
+  let homeTiles = new Map();
   let selectedDevice = undefined;
   let selectedOverride = undefined;
   let manualDeviceDraft = undefined;
   let unmatchedInventory = [];
   let unmatchedDiscovery = undefined;
-  const unmatchedTiles = new Map();
+  let unmatchedTiles = new Map();
   let galleryInventory = undefined;
-  const galleryTiles = new Map();
+  let galleryTiles = new Map();
   // Keep all three breakpoints aligned with the card grid in style.css.
-  const deviceLayout = document.defaultView?.matchMedia?.('(max-width: 700px)');
-  const wideLayout = document.defaultView?.matchMedia?.('(min-width: 900px)');
+  let deviceLayout = document.defaultView?.matchMedia?.('(max-width: 700px)');
+  let wideLayout = document.defaultView?.matchMedia?.('(min-width: 900px)');
   wideLayout?.addEventListener('change', positionEditors);
-  const singleColumnLayout = document.defaultView?.matchMedia?.('(max-width: 420px)');
+  let singleColumnLayout = document.defaultView?.matchMedia?.('(max-width: 420px)');
   singleColumnLayout?.addEventListener('change', positionEditors);
   deviceLayout?.addEventListener('change', positionEditors);
-  const restoreHeader = brandDialogHeader(document, lightingMode);
+  let restoreHeader = brandDialogHeader(document, lightingMode);
   document.defaultView?.addEventListener?.(
     'pagehide',
     () => {
@@ -691,19 +362,19 @@ export async function startSettings(homebridge, document) {
     },
     { once: true },
   );
-  const accountEditor = get('manual-account-editor');
-  const accountEditorHost = accountEditor.parentElement ?? get('accounts-settings');
+  let accountEditor = get('manual-account-editor');
+  let accountEditorHost = accountEditor.parentElement ?? get('accounts-settings');
   let editingAccount = undefined;
   let selectedAccount = undefined;
   let accountInventory = [];
-  const accountTiles = new Map();
+  let accountTiles = new Map();
   let closeAccountEditor = undefined;
 
   // Tabs only change presentation; they never stage configuration edits. Keep
   // native buttons and roving focus for keyboard and screen-reader navigation.
-  const tabs = ['accounts', 'homes', 'devices', 'options'];
+  let tabs = ['accounts', 'homes', 'devices', 'options'];
   let activeTab = 'accounts';
-  const selectTab = (key, userNavigation = false) => {
+  let selectTab = (key, userNavigation = false) => {
     // Navigation closes the transient home/device selection, preserving every
     // staged override.
     if (
@@ -714,22 +385,22 @@ export async function startSettings(homebridge, document) {
       selectedHome = undefined;
       selectedDevice = undefined;
       selectedOverride = undefined;
-      renderDevices();
+      renderInventory();
     }
     activeTab = key;
-    for (const tab of tabs) {
-      const selected = tab === key;
+    for (let tab of tabs) {
+      let selected = tab === key;
       get('tab-' + tab).setAttribute('aria-selected', String(selected));
       get('tab-' + tab).tabIndex = selected === true ? 0 : -1;
       get(tab + '-settings').hidden = selected === false;
     }
     homebridge.fixScrollHeight?.();
   };
-  for (const [index, key] of tabs.entries()) {
-    const tab = get('tab-' + key);
+  for (let [index, key] of tabs.entries()) {
+    let tab = get('tab-' + key);
     tab.addEventListener('click', () => selectTab(key, true));
     tab.addEventListener('keydown', (event) => {
-      const next = {
+      let next = {
         ArrowRight: (index + 1) % tabs.length,
         ArrowLeft: (index + tabs.length - 1) % tabs.length,
         Home: 0,
@@ -743,18 +414,103 @@ export async function startSettings(homebridge, document) {
     });
   }
 
+  function focusProblem(input) {
+    if (input === undefined || input === null) {
+      return;
+    }
+    for (let tab of tabs) {
+      if (tab !== activeTab && get(tab + '-settings').contains(input) === true) {
+        selectTab(tab);
+        break;
+      }
+    }
+    for (let parent = input.parentElement; parent !== null && parent !== undefined; parent = parent.parentElement) {
+      if (parent.tagName === 'DETAILS') {
+        parent.open = true;
+      }
+    }
+    input.focus({ preventScroll: true });
+    input.scrollIntoView({ behavior: reducedMotion?.matches === true ? 'instant' : 'smooth', block: 'center' });
+  }
+
+  function reviewAccount(index) {
+    selectTab('accounts');
+    if (editingAccount !== index) {
+      selectAccount(index);
+    }
+    let key = invalidAccountField(accounts()[index]);
+    let field = [...accountEditor.querySelectorAll('.field')].find((entry) => entry.getAttribute('data-option') === key);
+    focusProblem(field?.querySelector('input'));
+  }
+
+  function reviewIdentity(tab, duplicate) {
+    selectTab(tab);
+    if (tab === 'homes') {
+      selectedHome = undefined;
+      renderHomes();
+    } else {
+      selectedDevice = undefined;
+      selectedOverride = undefined;
+      renderDevices();
+    }
+    let key = tab === 'homes' ? 'name' : 'serialNumber';
+    let fields = [...get(tab + '-list').querySelectorAll('.field')];
+    let input = fields.filter((entry) => entry.getAttribute('data-option') === key)
+      .map((entry) => entry.querySelector('input'))
+      .find((item) => duplicate === true ? item.getAttribute('aria-invalid') === 'true' : item.value.trim() === '');
+    focusProblem(input);
+  }
+
+  function reviewField(tab, id, key, scope) {
+    selectTab(tab);
+    let root = get('options-fields');
+    if (tab !== 'options') {
+      if (tab === 'homes') {
+        selectedHome = accountState.homes.has(id) === true ? id : undefined;
+        renderHomes();
+      } else {
+        selectedDevice = id;
+        selectedOverride = undefined;
+        // A validation error may belong to a device in a collapsed home.
+        let group = galleryTiles.get(id)?.grid.parentElement;
+        if (group !== undefined) {
+          group.open = true;
+        }
+        renderDevices();
+      }
+      root = [...get(tab + '-list').children].find((row) => row.settingScope === scope);
+    }
+    let field = [...(root?.querySelectorAll('.field') ?? [])].find((entry) => entry.getAttribute('data-option') === key);
+    focusProblem(field?.querySelector('input,select'));
+  }
+
   // Keep one active write and the latest waiting draft. Homebridge owns Save.
-  const changed = () => {
-    accountSession.reconcile();
-    const snapshot = JSON.stringify(configs);
+  let changed = (identityEdited = false) => {
+    // Discovered tiles already enforce uniqueness. Recheck manual edits and removals
+    // without scanning all overrides when typing unrelated settings.
+    if (identityEdited === true || hasDuplicates() === true) {
+      duplicateHomes = duplicateKeys(block().homes, 'name');
+      duplicateDevices = duplicateKeys(block().devices, 'serialNumber');
+      for (let list of [get('homes-list'), get('devices-list')]) {
+        for (let row of list.children) {
+          row.updateConflict?.();
+        }
+      }
+    }
+    get('open-connection').disabled = accountState.busy === true || hasDuplicates() === true;
+    if (hasDuplicates() === true) {
+      updateSaveState();
+      return Promise.resolve(false);
+    }
+    let snapshot = settingsSnapshot();
     if (snapshot !== draftSnapshot || writeFailed === true) {
       draftSnapshot = snapshot;
       queuedDraft = structuredClone(configs);
-      if (pendingWrites === 0) {
-        pendingWrites = 1;
+      if (writing === false) {
+        writing = true;
         writes = Promise.resolve().then(async () => {
           while (queuedDraft !== undefined) {
-            const next = queuedDraft;
+            let next = queuedDraft;
             queuedDraft = undefined;
             try {
               await homebridge.updatePluginConfig(next);
@@ -763,7 +519,7 @@ export async function startSettings(homebridge, document) {
               writeFailed = true;
             }
           }
-          pendingWrites = 0;
+          writing = false;
           updateSaveState();
           return writeFailed !== true;
         });
@@ -773,9 +529,17 @@ export async function startSettings(homebridge, document) {
     return writes;
   };
 
+  // Only account edits can invalidate verification or discovery. A field edit
+  // identifies the existing row; additions, removals and toggles rebuild it.
+  function accountChanged(editedIndex) {
+    invalidAccountIndex = firstInvalidAccount();
+    accountSession.reconcile(editedIndex);
+    return changed();
+  }
+
   // Generated JSON descriptions distinguish virtual accessories and shared names.
   // Keep this formatting separate from the name reported by the device itself.
-  const deviceDescription = (identity) =>
+  let deviceDescription = (identity) =>
     identity.name +
     ' — ' +
     ({
@@ -786,8 +550,8 @@ export async function startSettings(homebridge, document) {
     }[identity.type] ?? identity.type);
 
   // Define form controls. Buttons do not submit the surrounding Homebridge form.
-  const button = (label, handler, primary = false) => {
-    const item = node('button', primary === true ? 'btn btn-primary' : 'btn btn-secondary', label);
+  let button = (label, handler, primary = false) => {
+    let item = node('button', primary === true ? 'btn btn-primary' : 'btn btn-secondary', label);
 
     item.type = 'button';
 
@@ -796,30 +560,38 @@ export async function startSettings(homebridge, document) {
     return item;
   };
 
+  // Reserve × for closing an editor. Removal keeps its own accessible
+  // label and the same action whether shown on a tile or a manual row.
+  let removeButton = (handler) => {
+    let remove = button('', handler);
+    remove.className = 'icon-button remove-action';
+    return remove;
+  };
+
   // All galleries use the same accessible tile and sibling removal control.
   // Callers retain selection, removal and identity rules; returned nodes stay
   // stable while status and configuration changes update their presentation.
-  const tileCard = (grid, tile, artwork, remove, removeClass, removeLabel) => {
-    const card = node('div', 'device-tile-card');
-    const icon = node('img', 'device-art');
-    icon.src = 'icons/' + artwork + '.png';
+  let tileCard = (grid, tile, artwork, remove, removeClass, removeLabel) => {
+    let card = node('div', 'device-tile-card');
+    let icon = node('img', 'device-art');
+    icon.src = artwork === 'account' ? 'icons/account.svg' : 'icons/' + artwork + '.png';
     icon.setAttribute('data-artwork', artwork);
     icon.alt = '';
     icon.width = 80;
     icon.height = 80;
-    const name = node('span', 'device-tile-name');
+    let name = node('span', 'device-tile-name');
     tile.append(icon, name);
-    remove.className += ' icon-button ' + removeClass;
+    remove.className += ' ' + removeClass;
     remove.setAttribute('aria-label', removeLabel);
     remove.title = removeLabel;
     card.append(tile, remove);
-    const index = grid.children.length;
+    let index = grid.children.length;
     grid.append(card);
     return { tile, card, grid, index, icon, name, remove };
   };
 
-  const option = (select, value, label) => {
-    const item = node('option', undefined, label);
+  let option = (select, value, label) => {
+    let item = node('option', undefined, label);
 
     item.value = value;
     select.append(item);
@@ -827,29 +599,48 @@ export async function startSettings(homebridge, document) {
     return item;
   };
 
+  // An explicit value stays an override even when it matches today's default.
+  let overrideSource = (wrapper, input, kind, source, inherited) => {
+    let classes = wrapper.className;
+    let showSource = (usingDefault) => {
+      wrapper.className = classes + (usingDefault === true ? ' inherited-setting' : ' overridden-setting');
+      wrapper.title = usingDefault === true ? 'Using ' + source : kind === 'home' ? 'Home override' : 'Device override';
+      input.setAttribute('aria-description', wrapper.title);
+    };
+    showSource(inherited);
+    return showSource;
+  };
+
+  let isExcluded = (excluded, homeExclude) => (excluded ?? homeExclude ?? block().options?.exclude) === true;
+
+  function updateTileInclusion(tile, excluded, homeExclude) {
+    let disabled = isExcluded(excluded, homeExclude);
+    tile.title = disabled === true ? 'Disabled' : 'Enabled';
+    tile.setAttribute('aria-description', tile.title);
+    tile.setAttribute('data-excluded', String(disabled));
+  }
+
   // Header switches present the positive inclusion state while configuration
   // retains its existing exclude key. Merely displaying inheritance never writes it.
-  const inclusionControl = (kind, name, excluded, inherited, update) => {
-    const control = node('div', 'editor-inclusion' + (inherited === true ? ' inherited-setting' : ' overridden-setting'));
+  let inclusionControl = (kind, name, excluded, homeExclude, update) => {
+    let control = node('div', 'editor-inclusion');
+    let source =
+      homeExclude !== undefined ? 'home setting' : block().options?.exclude !== undefined ? 'global default' : 'built-in default';
     control.setAttribute('data-option', 'exclude');
-    const caption = node('label', 'editor-enabled');
-    const input = node('input');
-    const id = 'inclusion-' + ++fieldNumber;
+    let caption = node('label', 'editor-enabled');
+    let input = node('input');
+    let id = 'inclusion-' + ++fieldNumber;
     input.id = id;
     input.type = 'checkbox';
-    input.checked = excluded !== true;
+    input.checked = isExcluded(excluded, homeExclude) === false;
     input.setAttribute('role', 'switch');
     input.setAttribute('aria-label', 'Enable ' + kind + (typeof name === 'string' && name.trim() !== '' ? ' ' + name : ''));
-    input.setAttribute(
-      'aria-description',
-      inherited === true ? 'Using default setting' : kind === 'home' ? 'Home override' : 'Device override',
-    );
-    control.title = inherited === true ? 'Using default setting' : kind === 'home' ? 'Home override' : 'Device override';
     caption.htmlFor = id;
-    const status = node('span', undefined, input.checked === true ? 'Enabled' : 'Disabled');
+    let status = node('span', undefined, input.checked === true ? 'Enabled' : 'Disabled');
     caption.append(input, status);
     control.append(caption);
-    const help = node(
+    let showSource = overrideSource(control, input, kind, source, excluded === undefined);
+    let help = node(
       'p',
       'editor-inclusion-help',
       schema.schema.properties[kind === 'home' ? 'homes' : 'devices'].items.properties.exclude.description,
@@ -858,9 +649,7 @@ export async function startSettings(homebridge, document) {
     input.setAttribute('aria-describedby', help.id);
     input.addEventListener('change', () => {
       status.textContent = input.checked === true ? 'Enabled' : 'Disabled';
-      control.className = 'editor-inclusion overridden-setting';
-      control.title = kind === 'home' ? 'Home override' : 'Device override';
-      input.setAttribute('aria-description', kind === 'home' ? 'Home override' : 'Device override');
+      showSource(false);
       update(input.checked !== true);
     });
     return { control, help };
@@ -868,15 +657,16 @@ export async function startSettings(homebridge, document) {
 
   // Shared rendering follows schema types, limits and defaults. Rendering a
   // default does not write it into the draft; changes store an explicit value.
-  const field = (parent, key, label, definition, value, set) => {
-    const fieldClasses =
+  let field = (parent, key, label, definition, value, set) => {
+    let fieldClasses =
       'field setting-row' + (definition.type === 'string' && Array.isArray(definition.enum) !== true ? ' setting-row-wide' : '');
-    const wrapper = node('div', fieldClasses);
+    let wrapper = node('div', fieldClasses);
     wrapper.setAttribute('data-option', key);
-    const id = 'setting-' + ++fieldNumber;
-    const scope = parent.closest('.override-row')?.settingScope ?? 'options';
-    const overrideLabel = scope.startsWith('home:') === true ? 'Home override' : 'Device override';
-    const caption = node('label', 'setting-label', label);
+    let id = 'setting-' + ++fieldNumber;
+    let row = parent.closest('.override-row');
+    let scope = row?.settingScope ?? 'options';
+    let tab = row?.settingTab ?? 'options';
+    let caption = node('label', 'setting-label', label);
     caption.htmlFor = id;
     let input = undefined;
 
@@ -889,7 +679,7 @@ export async function startSettings(homebridge, document) {
     } else {
       if (Array.isArray(definition.enum) === true) {
         input = node('select');
-        for (const [index, entry] of definition.enum.entries()) {
+        for (let [index, entry] of definition.enum.entries()) {
           option(
             input,
             entry,
@@ -935,29 +725,29 @@ export async function startSettings(homebridge, document) {
     }
 
     input.id = id;
-    const unfinished = invalidFields.get(scope)?.get(key);
+    let unfinished = invalidFields.get(scope)?.get(key);
     if (unfinished !== undefined) {
       input.value = unfinished.value;
       input.setCustomValidity(unfinished.message);
     }
-    const details = node('div', 'setting-description');
+    let details = node('div', 'setting-description');
     details.append(caption);
     if (typeof definition.description === 'string' && definition.description !== '') {
-      const help = node('p', 'form-text', definition.description);
+      let help = node('p', 'form-text', definition.description);
       help.id = id + '-description';
       input.setAttribute('aria-describedby', help.id);
       details.append(help);
     }
     wrapper.append(details, input);
+    let showSource = undefined;
     if (definition.inherited !== undefined) {
-      // Inheritance changes presentation only; the control keeps its effective
-      // value and remains editable. The description also exposes it without colour.
-      wrapper.className = fieldClasses + (definition.inherited === true ? ' inherited-setting' : ' overridden-setting');
-      wrapper.title = definition.inherited === true ? 'Using default setting' : overrideLabel;
-      input.setAttribute('aria-description', definition.inherited === true ? 'Using default setting' : overrideLabel);
+      let kind = tab === 'homes' ? 'home' : 'device';
+      let global = kind === 'device' && optionDefinitions[key] !== undefined ? block().options?.[key] : undefined;
+      let source = global !== undefined ? 'global default' : 'built-in default';
+      showSource = overrideSource(wrapper, input, kind, source, definition.inherited);
     }
 
-    const updateField = () => {
+    let updateField = () => {
       if (input.disabled === true) {
         return;
       }
@@ -970,7 +760,9 @@ export async function startSettings(homebridge, document) {
           if (invalidFields.has(scope) === false) {
             invalidFields.set(scope, new Map());
           }
-          invalidFields.get(scope).set(key, { value: input.value, message: input.validationMessage || 'Enter a valid number.' });
+          invalidFields.get(scope).set(key, {
+            tab, label, value: input.value, message: input.validationMessage || 'Enter a valid number.',
+          });
           updateSaveState();
           return;
         }
@@ -990,11 +782,7 @@ export async function startSettings(homebridge, document) {
                 : input.value;
 
       set(next);
-      if (definition.inherited !== undefined) {
-        wrapper.className = fieldClasses + (next === undefined ? ' inherited-setting' : ' overridden-setting');
-        wrapper.title = next === undefined ? 'Using default setting' : overrideLabel;
-        input.setAttribute('aria-description', next === undefined ? 'Using default setting' : overrideLabel);
-      }
+      showSource?.(next === undefined);
     };
     input.addEventListener('change', updateField);
     // Text and number edits update the draft while typing, so Save need not wait for blur.
@@ -1010,7 +798,7 @@ export async function startSettings(homebridge, document) {
     return input;
   };
 
-  const setValue = (object, key, value) => {
+  let setValue = (object, key, value) => {
     // Deleting an unset override preserves inheritance and existing runtime defaults.
     if (value === undefined) {
       delete object[key];
@@ -1019,11 +807,15 @@ export async function startSettings(homebridge, document) {
     }
   };
 
-  const writeOption = (key, value) => {
+  let writeOption = (key, value) => {
     block().options ??= {};
     setValue(block().options, key, value);
     changed();
-    if (['eveHistory', 'exclude', 'logMotionEvents', 'logThermostatEvents', 'logHotWaterEvents'].includes(key) === true) {
+    if (['eveHistory', 'exclude', 'logMotionEvents', 'logThermostatEvents', 'logHotWaterEvents',
+      'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode', 'maxStreams'].includes(key) === true) {
+      if (key === 'exclude') {
+        renderHomes();
+      }
       renderDevices();
     }
     if (key === 'ffmpegPath') {
@@ -1036,14 +828,14 @@ export async function startSettings(homebridge, document) {
   };
 
   // Define the option schema shared by global device settings and plugin options.
-  const optionDefinitions = schema.schema.properties.options.properties;
+  let optionDefinitions = schema.schema.properties.options.properties;
   // Video and diagnostic labels are shared with device overrides; event logging has device-specific copy.
-  const optionEntries = new Map(
+  let optionEntries = new Map(
     schema.layout.find((section) => section.title === 'Options').items.map((entry) => [entry.key.slice(8), entry]),
   );
 
   function applyHardwareAvailability(row) {
-    const unavailable = ffmpegResult?.status === 'ready' && ffmpegResult.hardware === false;
+    let unavailable = ffmpegResult?.status === 'ready' && ffmpegResult.hardware === false;
     row.querySelector('input').disabled = unavailable;
     row.querySelector('.form-text').textContent = unavailable === true
       ? 'Hardware encoding is not available on this system'
@@ -1052,7 +844,7 @@ export async function startSettings(homebridge, document) {
 
   function updateFFmpegStatus() {
     if (ffmpegControls !== undefined) {
-      const { check, message } = ffmpegControls;
+      let { check, message } = ffmpegControls;
       check.disabled = ffmpegChecking === true;
       // Reuse the account-check button styling for progress and outcome glyphs.
       check.setAttribute('data-connection-state', ffmpegChecking === true ? 'pending'
@@ -1065,7 +857,7 @@ export async function startSettings(homebridge, document) {
       if (ffmpegChecking === true) {
         message.textContent = 'Checking FFmpeg on your Homebridge host…';
       } else if (ffmpegResult !== undefined) {
-        const version = ffmpegResult.version;
+        let version = ffmpegResult.version;
         message.className += ffmpegResult.status === 'ready' ? ' ffmpeg-check-ready' : ' ffmpeg-check-error';
         if (ffmpegResult.status === 'ready') {
           message.textContent = 'FFmpeg ' + version + ' is ready';
@@ -1086,8 +878,8 @@ export async function startSettings(homebridge, document) {
     }
     // Update both global and open camera controls without recreating their
     // editors, changing saved values or disturbing focus.
-    for (const host of [get('options-fields'), get('devices-list')]) {
-      for (const row of host.querySelectorAll('.setting-row')) {
+    for (let host of [get('options-fields'), get('devices-list')]) {
+      for (let row of host.querySelectorAll('.setting-row')) {
         if (row.getAttribute('data-option') === 'ffmpegHWAccel') {
           applyHardwareAvailability(row);
         }
@@ -1099,13 +891,13 @@ export async function startSettings(homebridge, document) {
     if (ffmpegChecking === true) {
       return;
     }
-    const path = block().options?.ffmpegPath?.trim() ?? '';
-    const request = ++ffmpegRequest;
+    let path = block().options?.ffmpegPath?.trim() ?? '';
+    let request = ++ffmpegRequest;
     ffmpegChecking = true;
     ffmpegResult = undefined;
     updateFFmpegStatus();
     try {
-      const result = await homebridge.request('/ffmpeg/check', { path });
+      let result = await homebridge.request('/ffmpeg/check', { path });
       if (settingsClosed === false && request === ffmpegRequest) {
         ffmpegResult = result;
       }
@@ -1126,24 +918,24 @@ export async function startSettings(homebridge, document) {
     // defaults into the saved configuration.
     get('global-device-settings').replaceChildren();
     get('options-fields').replaceChildren();
-    const deviceSettings = schema.layout.find((section) => section.title === 'Device Settings');
-    for (const group of deviceSettings.items) {
-      const entries = (group.type === 'fieldset' ? group.items : [group]).filter((entry) => entry.key?.startsWith('options.') === true);
+    let deviceSettings = schema.layout.find((section) => section.title === 'Device Settings');
+    for (let group of deviceSettings.items) {
+      let entries = (group.type === 'fieldset' ? group.items : [group]).filter((entry) => entry.key?.startsWith('options.') === true);
       if (entries.length === 0) {
         continue;
       }
       let parent = get('global-device-settings');
       if (group.type === 'fieldset') {
-        const section = node('section', 'global-settings-group');
-        const heading = node('h4', undefined, group.title);
+        let section = node('section', 'global-settings-group');
+        let heading = node('h4', undefined, group.title);
         heading.id = 'global-defaults-' + group.title.toLowerCase().replaceAll(' ', '-');
         section.setAttribute('aria-labelledby', heading.id);
         section.append(heading);
         parent.append(section);
         parent = section;
       }
-      for (const entry of entries) {
-        const key = entry.key.slice(8);
+      for (let entry of entries) {
+        let key = entry.key.slice(8);
         field(
           parent, key, entry.title, { ...optionDefinitions[key], description: entry.description ?? optionDefinitions[key].description },
           block().options?.[key], (value) => writeOption(key, value),
@@ -1152,31 +944,31 @@ export async function startSettings(homebridge, document) {
     }
 
     // Schema definitions retain limits, defaults and presentation across editors.
-    for (const [title, icon, keys] of [
+    for (let [title, icon, keys] of [
       ['Video Processing and Streaming', 'streaming', ['ffmpegPath', 'maxStreams', 'ffmpegHWAccel', 'ffmpegTranscode']],
       ['Diagnostics and Troubleshooting', 'logging', ['debug', 'ffmpegDebug', 'supportDump']],
     ]) {
-      const section = node('section', 'options-group options-group-' + icon);
-      const heading = node('h3', 'options-group-heading', title);
+      let section = node('section', 'options-group options-group-' + icon);
+      let heading = node('h3', 'options-group-heading', title);
       heading.id = 'options-' + icon + '-heading';
       section.setAttribute('aria-labelledby', heading.id);
-      const card = node('div', 'options-card');
+      let card = node('div', 'options-card');
       section.append(heading);
       section.append(card);
       get('options-fields').append(section);
-      for (const key of keys) {
-        const entry = optionEntries.get(key);
-        const input = field(
+      for (let key of keys) {
+        let entry = optionEntries.get(key);
+        let input = field(
           card, key, entry.title, { ...optionDefinitions[key], description: entry.description },
           block().options?.[key], (value) => writeOption(key, value),
         );
         if (key === 'ffmpegPath') {
-          const row = input.parentElement;
-          const controls = node('div', 'ffmpeg-check-controls');
-          const check = button('Check FFmpeg', checkFFmpeg);
+          let row = input.parentElement;
+          let controls = node('div', 'ffmpeg-check-controls');
+          let check = button('Check FFmpeg', checkFFmpeg);
           check.className = 'btn btn-secondary';
           controls.append(input, check);
-          const message = node('p', 'ffmpeg-check-status');
+          let message = node('p', 'ffmpeg-check-status');
           message.setAttribute('role', 'status');
           message.setAttribute('aria-live', 'polite');
           row.append(controls, message);
@@ -1187,93 +979,103 @@ export async function startSettings(homebridge, document) {
     updateFFmpegStatus();
   }
 
+  // Use the first matching override, just as the runtime does. Keep duplicate
+  // rows in the editor so both entries can still be corrected.
+  function firstOverrides(entries, field) {
+    let overrides = new Map();
+    for (let entry of entries ?? []) {
+      let key = overrideKey(entry[field]);
+      if (key !== undefined && key !== '' && overrides.has(key) === false) {
+        overrides.set(key, entry);
+      }
+    }
+    return overrides;
+  }
+
+  function updateOverrideTiles(tiles, entries, field, selected, duplicates, homes) {
+    let overrides = firstOverrides(entries, field);
+    for (let [key, { tile, state, remove }] of tiles) {
+      let entry = overrides.get(key);
+      let home = homes?.get(overrideKey(accountState.devices.get(key)?.homeName));
+      updateTileInclusion(tile, entry?.exclude, home?.exclude);
+      let custom = entry !== undefined && Object.keys(entry).some((name) => name !== field && name !== 'name');
+      tile.className = 'device-tile' + (custom === true ? ' custom-settings' : '');
+      tile.setAttribute('aria-pressed', String(selected === key));
+      tile.setAttribute('aria-expanded', String(selected === key));
+      state.textContent = custom === true ? 'Custom settings' : 'Default settings';
+      remove.hidden = entry === undefined || selected === key || duplicates.has(key);
+    }
+    return overrides;
+  }
+
   function renderHomeGallery() {
-    const gallery = get('home-gallery');
+    let gallery = get('home-gallery');
     if (homeInventory !== accountState.homes || homeTiles.size !== accountState.homes.size) {
       homeInventory = accountState.homes;
       get('home-list-host').append(get('homes-list'));
       gallery.replaceChildren();
       homeTiles.clear();
-      for (const [key, home] of accountState.homes) {
-        const tile = button('', () => {
+      for (let [key, home] of accountState.homes) {
+        let tile = button('', () => {
           selectedHome = selectedHome === key ? undefined : key;
           renderHomes();
         });
         tile.setAttribute('aria-controls', 'homes-list');
-        const remove = button('×', () => {
-          const index = block().homes?.findIndex((entry) => entry.name?.trim?.().toUpperCase() === key);
+        let remove = removeButton(() => {
+          let index = block().homes?.findIndex((entry) => overrideKey(entry.name) === key);
           if (index === undefined || index < 0) {
             return;
           }
-          invalidFields.delete('home:' + key);
+          invalidFields.delete(block().homes[index]);
           block().homes.splice(index, 1);
           changed();
-          renderDevices();
+          renderInventory();
           tile.focus({ preventScroll: true });
         });
-        const record = tileCard(gallery, tile, 'home', remove, 'remove-home-tile-override', 'Remove override for home ' + home.name);
+        let record = tileCard(gallery, tile, 'home', remove, 'remove-home-tile-override', 'Remove override for home ' + home.name);
         record.name.textContent = home.name;
-        const state = node('span', 'device-tile-state');
+        let state = node('span', 'device-tile-state');
         tile.append(state);
         homeTiles.set(key, { ...record, state });
       }
     }
-    for (const [key, { tile, state, remove }] of homeTiles) {
-      const home = block().homes?.find((entry) => entry.name?.trim?.().toUpperCase() === key);
-      const custom = home !== undefined && Object.keys(home).some((key) => key !== 'name');
-      tile.className = 'device-tile' + (custom === true ? ' custom-settings' : '');
-      tile.setAttribute('aria-pressed', String(selectedHome === key));
-      tile.setAttribute('aria-expanded', String(selectedHome === key));
-      state.textContent = custom === true ? 'Custom settings' : 'Default settings';
-      remove.hidden = home === undefined || selectedHome === key;
-    }
+    return updateOverrideTiles(homeTiles, block().homes, 'name', selectedHome, duplicateHomes);
   }
 
   function renderHomes() {
     if (accountState.homes.has(selectedHome) === false) {
       selectedHome = undefined;
     }
-    renderHomeGallery();
-    const picker = get('home-picker');
-    picker.replaceChildren();
-    option(picker, '', 'Select a home');
-    for (const [key, home] of accountState.homes) {
-      if (block().homes?.some((entry) => entry.name?.trim?.().toUpperCase() === key) !== true) {
-        option(picker, key, home.name);
-      }
-    }
-    picker.value = '';
-    picker.disabled = accountState.discovering === true || picker.children.length <= 1;
-    get('home-picker-field').hidden = picker.children.length <= 1;
-    get('home-tools').hidden = picker.children.length <= 1;
-    // Home additions use the picker after discovery; account changes or failed
-    // discovery restore manual home entry without removing overrides.
-    get('add-home').hidden = accountState.available === true;
-    // A known device inventory uses tiles and the picker; manual entry is only a fallback when it is empty.
+    let overrides = renderHomeGallery();
+    get('add-home').hidden = accountState.available === true && accountState.homes.size > 0;
+    // A known device inventory uses tiles; manual entry is only a fallback when it is empty.
     get('add-device').hidden = accountState.devices.size > 0;
-    const list = get('homes-list');
+    let list = get('homes-list');
 
     list.replaceChildren();
-    const entries = [...(block().homes ?? [])];
+    let entries = [...(block().homes ?? [])];
     if (manualHomeDraft !== undefined) {
       entries.push(manualHomeDraft);
     }
-    if (selectedHome !== undefined && entries.some((home) => home.name?.trim?.().toUpperCase() === selectedHome) === false) {
-      entries.push({ name: accountState.homes.get(selectedHome).name });
+    if (selectedHome !== undefined && overrides.has(selectedHome) === false) {
+      entries.push(tileDraft('homes', 'name', accountState.homes.get(selectedHome).name));
     }
-    for (const [homeIndex, home] of entries.entries()) {
-      const key = home.name?.trim?.().toUpperCase();
-      const selected = selectedHome !== undefined && selectedHome === key;
-      const row = node('article', 'override-row' + (selected === true ? ' selected-home' : ''));
-      row.setAttribute('aria-label', 'Home settings');
-      row.settingScope = 'home:' + key;
-      // Match devices: avoid flashing saved fallback forms while discovery is
-      // still resolving homes. Blank manual entries remain editable.
-      const hasName = typeof home.name === 'string' && home.name.trim() !== '';
-      row.hidden = selectedHome !== undefined
+    for (let [homeIndex, home] of entries.entries()) {
+      let key = overrideKey(home.name);
+      let duplicate = duplicateHomes.has(key);
+      let selected = selectedHome !== undefined && selectedHome === key;
+      // Keep conflicts editable even when discovery groups both entries under one tile.
+      let hidden = selectedHome !== undefined
         ? selected === false
-        : accountState.homes.has(key) || (accountState.discovering === true && hasName);
-      const updateHome = (key, value) => {
+        : accountState.homes.has(key) || (accountState.discovering === true && Boolean(key));
+      if (hidden === true && duplicate === false) {
+        continue;
+      }
+      let row = node('article', 'override-row' + (selected === true ? ' selected-home' : ''));
+      row.setAttribute('aria-label', 'Home settings');
+      row.settingTab = 'homes';
+      row.settingScope = home;
+      let updateHome = (key, value) => {
         if (block().homes?.includes(home) !== true) {
           block().homes ??= [];
           block().homes.push(home);
@@ -1282,11 +1084,11 @@ export async function startSettings(homebridge, document) {
           }
         }
         setValue(home, key, value);
-        changed();
+        changed(key === 'name');
         renderHomeGallery();
       };
-      const actions = node('div', 'override-actions');
-      const remove = button('×', () => {
+      let actions = node('div', 'override-actions');
+      let remove = removeButton(() => {
         invalidFields.delete(row.settingScope);
         if (manualHomeDraft === home) {
           manualHomeDraft = undefined;
@@ -1294,31 +1096,31 @@ export async function startSettings(homebridge, document) {
           block().homes.splice(homeIndex, 1);
         }
         changed();
-        renderDevices();
+        renderInventory();
       });
 
       remove.setAttribute('aria-label', 'Remove home override');
       remove.title = 'Remove home override';
-      remove.hidden = selected === true || (homeIndex >= (block().homes?.length ?? 0) && manualHomeDraft !== home);
+      remove.hidden = duplicate === false && (selected === true || (homeIndex >= (block().homes?.length ?? 0) && manualHomeDraft !== home));
       actions.append(remove);
       row.append(actions);
 
-      const discovered = accountState.homes.has(key);
-      const inclusion = inclusionControl(
+      let discovered = accountState.homes.has(key) && duplicate === false;
+      let inclusion = inclusionControl(
         'home',
         home.name,
-        home.exclude ?? block().options?.exclude ?? false,
-        home.exclude === undefined,
+        home.exclude,
+        undefined,
         (excluded) => {
           updateHome('exclude', excluded);
-          renderDevices(false);
+          renderDevices();
         },
       );
-      const heading = node('header', 'device-identity editor-heading');
+      let heading = node('header', 'device-identity editor-heading');
       heading.append(node('h3', 'editor-title', discovered === true ? home.name : 'Home settings'), inclusion.control);
       if (selected === true) {
-        const close = button('×', () => {
-          const tile = homeTiles.get(selectedHome)?.tile;
+        let close = button('×', () => {
+          let tile = homeTiles.get(selectedHome)?.tile;
           selectedHome = undefined;
           renderHomes();
           tile?.focus({ preventScroll: true });
@@ -1330,31 +1132,30 @@ export async function startSettings(homebridge, document) {
       }
       row.append(heading, inclusion.help);
       if (discovered === false) {
-        const name = field(row, 'name', 'Home name', schema.schema.properties.homes.items.properties.name, home.name, (value) => {
+        let name = field(row, 'name', 'Home name', schema.schema.properties.homes.items.properties.name, home.name, (value) => {
           updateHome('name', value ?? '');
         });
         name.required = manualHomeDraft !== home;
-        name.addEventListener('blur', () => {
-          const nextScope = 'home:' + home.name.trim().toUpperCase();
-          if (nextScope !== row.settingScope && invalidFields.has(row.settingScope) === true) {
-            invalidFields.set(nextScope, invalidFields.get(row.settingScope));
-            invalidFields.delete(row.settingScope);
-          }
-          renderDevices();
-        });
+        showConflict(row, name, 'name');
+        name.addEventListener('blur', renderInventory);
       }
-      const grid = node('div', 'field-grid home-override-fields');
+      let grid = node('div', 'field-grid home-override-fields');
       row.append(grid);
-      field(grid, 'weather', 'Weather station', schema.schema.properties.homes.items.properties.weather, home.weather, (value) => {
-        updateHome('weather', value);
-      });
+      field(
+        grid,
+        'weather',
+        'Weather station',
+        { ...schema.schema.properties.homes.items.properties.weather, inherited: home.weather === undefined },
+        home.weather,
+        (value) => updateHome('weather', value),
+      );
       // Allow elevation to be configured before enabling weather. An explicit
       // step keeps the native number arrows usable instead of step="any".
       field(
         grid,
         'elevation',
         'Elevation',
-        { ...schema.schema.properties.homes.items.properties.elevation, multipleOf: 1 },
+        { ...schema.schema.properties.homes.items.properties.elevation, multipleOf: 1, inherited: home.elevation === undefined },
         home.elevation,
         (value) => {
           updateHome('elevation', value);
@@ -1374,50 +1175,51 @@ export async function startSettings(homebridge, document) {
     }
 
     positionEditors();
+    updateSaveState();
     if (entries.length === 0 && accountState.homes.size === 0) {
       list.append(node('p', 'section-description', 'No home overrides. Add a home to configure its settings'));
     }
   }
 
-  function renderGallery() {
-    const gallery = get('device-gallery');
+  function renderGallery(homes) {
+    let gallery = get('device-gallery');
     // Discovery replaces the inventory map; selection and setting edits do not.
     // Retain button and home disclosure nodes so browser focus stays on its owner.
     if (galleryInventory !== accountState.devices || galleryTiles.size !== accountState.devices.size) {
       galleryInventory = accountState.devices;
       galleryTiles.clear();
-      const openHomes = new Map(
+      let openHomes = new Map(
         [...gallery.querySelectorAll('.device-home')].map((home) => [home.querySelector('h3').textContent, home.open !== false]),
       );
       // The editor may be inside a grid that discovery is about to replace.
       // Return it to its permanent host before removing those grid nodes.
       get('device-list-host').append(get('devices-list'));
       gallery.replaceChildren();
-      const groups = new Map();
-      for (const identity of accountState.devices.values()) {
-        const home = identity.homeName ?? 'Other devices';
+      let groups = new Map();
+      for (let identity of accountState.devices.values()) {
+        let home = identity.homeName ?? 'Other devices';
         if (groups.has(home) === false) {
-          const section = node('details', 'device-home');
+          let section = node('details', 'device-home');
           section.open = openHomes.get(home) ?? true;
-          const heading = node('summary');
-          const homeIcon = node('img');
+          let heading = node('summary');
+          let homeIcon = node('img');
           homeIcon.src = 'icons/homes.png';
           homeIcon.alt = '';
           homeIcon.width = 22;
           homeIcon.height = 22;
           heading.append(homeIcon, node('h3', 'device-home-name', home));
-          const grid = node('div', 'device-grid');
+          let grid = node('div', 'device-grid');
           section.append(heading, grid);
           gallery.append(section);
           groups.set(home, grid);
         }
-        const tile = button('', () => {
+        let tile = button('', () => {
           selectedDevice = selectedDevice === identity.serialNumber ? undefined : identity.serialNumber;
           selectedOverride = undefined;
           renderDevices();
         });
         tile.setAttribute('aria-controls', 'devices-list');
-        const artwork = {
+        let artwork = {
           [DEVICE_TYPE.THERMOSTAT]: 'thermostat',
           [DEVICE_TYPE.CAMERA]: 'camera',
           [DEVICE_TYPE.DOORBELL]: 'doorbell',
@@ -1430,18 +1232,18 @@ export async function startSettings(homebridge, document) {
           [DEVICE_TYPE.HOMEAWAY]: 'homeaway',
           [DEVICE_TYPE.ALARM]: 'alarm',
         };
-        const remove = button('×', () => {
-          const index = block().devices?.findIndex((entry) => entry.serialNumber?.trim?.().toUpperCase() === identity.serialNumber);
+        let remove = removeButton(() => {
+          let index = block().devices?.findIndex((entry) => overrideKey(entry.serialNumber) === identity.serialNumber);
           if (index === undefined || index < 0) {
             return;
           }
-          invalidFields.delete('device:' + identity.serialNumber);
+          invalidFields.delete(block().devices[index]);
           block().devices.splice(index, 1);
           changed();
           renderDevices();
           tile.focus({ preventScroll: true });
         });
-        const record = tileCard(
+        let record = tileCard(
           groups.get(home),
           tile,
           artwork[identity.type],
@@ -1450,32 +1252,24 @@ export async function startSettings(homebridge, document) {
           'Remove configuration override for ' + identity.name,
         );
         record.name.textContent = identity.name;
-        const state = node('span', 'device-tile-state');
-        const details = node('span', 'device-tile-details');
+        let state = node('span', 'device-tile-state');
+        let details = node('span', 'device-tile-details');
         details.append(record.name, node('span', 'device-meta', deviceDescription(identity).slice(identity.name.length + 3)));
         tile.append(details, state);
         galleryTiles.set(identity.serialNumber, { ...record, state });
       }
     }
-    for (const [serialNumber, { tile, state, remove }] of galleryTiles) {
-      const device = block().devices?.find((entry) => entry.serialNumber?.trim?.().toUpperCase() === serialNumber);
-      const custom = device !== undefined && Object.keys(device).some((key) => ['serialNumber', 'name'].includes(key) === false);
-      tile.className = 'device-tile' + (custom === true ? ' custom-settings' : '');
-      tile.setAttribute('aria-pressed', String(selectedDevice === serialNumber));
-      tile.setAttribute('aria-expanded', String(selectedDevice === serialNumber));
-      state.textContent = custom === true ? 'Custom settings' : 'Default settings';
-      remove.hidden = device === undefined || selectedDevice === serialNumber;
-    }
+    return updateOverrideTiles(galleryTiles, block().devices, 'serialNumber', selectedDevice, duplicateDevices, homes);
   }
 
   function renderUnmatchedGallery() {
-    const gallery = get('unmatched-gallery');
+    let gallery = get('unmatched-gallery');
     // Absence from a partial discovery is not proof that a device was removed.
     // Preserve every saved override and offer only common, manual controls.
-    const entries =
+    let entries =
       accountState.available === true
         ? (block().devices ?? []).filter((device) => {
-            const serial = device.serialNumber?.trim?.().toUpperCase();
+            let serial = overrideKey(device.serialNumber);
             return device === selectedOverride ||
               (typeof serial === 'string' && serial !== '' && accountState.devices.has(serial) === false);
           })
@@ -1493,8 +1287,8 @@ export async function startSettings(homebridge, document) {
       }
       gallery.replaceChildren();
       unmatchedTiles.clear();
-      const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-      const ordered = entries
+      let collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+      let ordered = entries
         .map((device) => ({
           device,
           name: typeof device.name === 'string' && device.name.trim() !== '' ? device.name.trim() : device.serialNumber,
@@ -1502,20 +1296,20 @@ export async function startSettings(homebridge, document) {
         .sort(
           (left, right) => collator.compare(left.name, right.name) || collator.compare(left.device.serialNumber, right.device.serialNumber),
         );
-      for (const { device } of ordered) {
-        const tile = button('', () => {
+      for (let { device } of ordered) {
+        let tile = button('', () => {
           selectedDevice = undefined;
           selectedOverride = selectedOverride === device ? undefined : device;
           renderDevices();
         });
         tile.className = 'device-tile custom-settings';
         tile.setAttribute('aria-controls', 'devices-list');
-        const remove = button('×', () => {
-          const index = block().devices?.indexOf(device);
+        let remove = removeButton(() => {
+          let index = block().devices?.indexOf(device);
           if (index === undefined || index < 0) {
             return;
           }
-          invalidFields.delete('device:' + device.serialNumber?.trim?.().toUpperCase());
+          invalidFields.delete(device);
           block().devices.splice(index, 1);
           if (selectedOverride === device) {
             selectedOverride = undefined;
@@ -1526,15 +1320,16 @@ export async function startSettings(homebridge, document) {
             preventScroll: true,
           });
         });
-        const record = tileCard(gallery, tile, 'devices', remove, 'remove-tile-override', 'Remove configuration override');
-        const serial = node('span', 'device-meta');
+        let record = tileCard(gallery, tile, 'devices', remove, 'remove-tile-override', 'Remove configuration override');
+        let serial = node('span', 'device-meta');
         tile.append(serial, node('span', 'device-tile-state', 'Not found in this discovery'));
         unmatchedTiles.set(device, { ...record, serial });
       }
     }
-    for (const [device, { tile, name, serial, remove }] of unmatchedTiles) {
+    for (let [device, { tile, name, serial, remove }] of unmatchedTiles) {
       name.textContent = typeof device.name === 'string' && device.name.trim() !== '' ? device.name : 'Device override';
       serial.textContent = device.serialNumber;
+      updateTileInclusion(tile, device.exclude);
       remove.hidden = selectedOverride === device;
       remove.title = 'Remove configuration override for ' + name.textContent + ' (' + device.serialNumber + ')';
       remove.setAttribute('aria-label', remove.title);
@@ -1544,7 +1339,7 @@ export async function startSettings(homebridge, document) {
   }
 
   function positionEditors() {
-    for (const [list, host, selected, records] of [
+    for (let [list, host, selected, records] of [
       [get('accounts-list'), get('account-list-host'), accountTiles.get(selectedAccount), accountTiles],
       [get('homes-list'), get('home-list-host'), homeTiles.get(selectedHome), homeTiles],
       [
@@ -1560,16 +1355,16 @@ export async function startSettings(homebridge, document) {
           host.append(list);
         }
       } else {
-        const columns =
+        let columns =
           singleColumnLayout?.matches === true ? 1 : deviceLayout?.matches === true ? 2 : wideLayout?.matches === true ? 4 : 3;
-        const tiles = [...records.values()].filter((entry) => entry.grid === selected.grid);
-        const end = Math.min((Math.floor(selected.index / columns) + 1) * columns, tiles.length) - 1;
+        let tiles = [...records.values()].filter((entry) => entry.grid === selected.grid);
+        let end = Math.min((Math.floor(selected.index / columns) + 1) * columns, tiles.length) - 1;
         list.className = 'inline-device-settings';
         if (list.previousElementSibling !== tiles[end].card) {
           // Moving a focused form during a responsive layout change can blur its
           // control. Restore that control locally without scrolling the page.
-          const active = document.activeElement;
-          const restoreFocus = active !== null && active !== undefined && list.contains(active) === true;
+          let active = document.activeElement;
+          let restoreFocus = active !== null && active !== undefined && list.contains(active) === true;
           tiles[end].card.after(list);
           if (restoreFocus === true) {
             active.focus({ preventScroll: true });
@@ -1578,69 +1373,59 @@ export async function startSettings(homebridge, document) {
       }
     }
     homebridge.fixScrollHeight?.();
-    updateSaveState();
   }
 
-  function renderDevices(updateHomes = true) {
-    if (updateHomes === true) {
-      renderHomes();
-    }
+  function renderInventory() {
+    renderHomes();
+    renderDevices();
+  }
+
+  function renderDevices() {
     if (selectedOverride !== undefined && (accountState.available === false || block().devices?.includes(selectedOverride) !== true)) {
       selectedOverride = undefined;
     }
-    if (selectedOverride !== undefined && accountState.devices.has(selectedOverride.serialNumber?.trim?.().toUpperCase()) === true) {
-      selectedDevice = selectedOverride.serialNumber.trim().toUpperCase();
+    let serial = overrideKey(selectedOverride?.serialNumber);
+    if (accountState.devices.has(serial) === true) {
+      selectedDevice = serial;
       selectedOverride = undefined;
     }
     if (accountState.devices.has(selectedDevice) === false) {
       selectedDevice = undefined;
     }
-    renderGallery();
+    let homes = firstOverrides(block().homes, 'name');
+    let overrides = renderGallery(homes);
     renderUnmatchedGallery();
 
-    const picker = get('device-picker');
-    picker.replaceChildren();
-    option(picker, '', 'Select a device');
-    for (const device of accountState.devices.values()) {
-      if (block().devices?.some((entry) => entry.serialNumber?.trim?.().toUpperCase() === device.serialNumber) !== true) {
-        option(picker, device.serialNumber, device.name + ' — ' + device.type + ' (' + device.serialNumber + ')');
-      }
-    }
-    picker.value = '';
-    picker.disabled = accountState.discovering === true || picker.children.length <= 1;
-    get('device-picker-field').hidden = picker.children.length <= 1;
-    const list = get('devices-list');
+    let list = get('devices-list');
 
     list.replaceChildren();
 
-    const entries = [...(block().devices ?? [])];
+    let entries = [...(block().devices ?? [])];
     if (manualDeviceDraft !== undefined) {
       entries.push(manualDeviceDraft);
     }
     // Viewing an inventory tile does not create an override. Only the first
     // actual edit promotes its temporary form into the configuration draft.
-    if (
-      selectedDevice !== undefined &&
-      entries.some((device) => device.serialNumber?.trim?.().toUpperCase() === selectedDevice) === false
-    ) {
-      entries.push({ serialNumber: selectedDevice });
+    if (selectedDevice !== undefined && overrides.has(selectedDevice) === false) {
+      entries.push(tileDraft('devices', 'serialNumber', selectedDevice));
     }
-    for (const [deviceIndex, device] of entries.entries()) {
-      const selected =
-        selectedOverride === device || (selectedDevice !== undefined && device.serialNumber?.trim?.().toUpperCase() === selectedDevice);
-      const row = node('article', 'override-row' + (selected === true ? ' selected-device' : ''));
+    for (let [deviceIndex, device] of entries.entries()) {
+      let key = overrideKey(device.serialNumber);
+      let selected = selectedOverride === device || (selectedDevice !== undefined && key === selectedDevice);
+      let duplicate = duplicateDevices.has(key);
+      let hidden = selectedDevice !== undefined || selectedOverride !== undefined
+        ? selected === false
+        : (accountState.available === true || accountState.discovering === true) && Boolean(key);
+      if (hidden === true && duplicate === false) {
+        continue;
+      }
+      let row = node('article', 'override-row' + (selected === true ? ' selected-device' : ''));
       row.tabIndex = -1;
       row.setAttribute('aria-label', 'Device settings');
-      row.settingScope = 'device:' + device.serialNumber?.trim?.().toUpperCase();
-      // Tile selection reveals one editor. Incomplete entries and the manual
-      // fallback remain editable without classifying them as discovered devices.
-      const hasSerial = typeof device.serialNumber === 'string' && device.serialNumber.trim() !== '';
-      row.hidden =
-        selectedDevice !== undefined || selectedOverride !== undefined
-          ? selected === false
-          : (accountState.available === true || accountState.discovering === true) && hasSerial;
-      const actions = node('div', 'override-actions');
-      const remove = button('×', () => {
+      row.settingTab = 'devices';
+      row.settingScope = device;
+      let actions = node('div', 'override-actions');
+      let remove = removeButton(() => {
         invalidFields.delete(row.settingScope);
         if (manualDeviceDraft === device) {
           manualDeviceDraft = undefined;
@@ -1654,12 +1439,13 @@ export async function startSettings(homebridge, document) {
 
       remove.setAttribute('aria-label', 'Remove device override');
       remove.title = 'Remove device override';
-      remove.className += ' icon-button remove-device-override';
-      remove.hidden = selected === true || (deviceIndex >= (block().devices?.length ?? 0) && manualDeviceDraft !== device);
+      remove.className += ' remove-device-override';
+      remove.hidden = duplicate === false &&
+        (selected === true || (deviceIndex >= (block().devices?.length ?? 0) && manualDeviceDraft !== device));
       actions.append(remove);
       row.append(actions);
-      const identity = accountState.devices.get(device.serialNumber?.trim?.().toUpperCase());
-      const updateDevice = (key, value) => {
+      let identity = accountState.devices.get(key);
+      let updateDevice = (key, value) => {
         if (block().devices?.includes(device) !== true) {
           block().devices ??= [];
           block().devices.push(device);
@@ -1671,17 +1457,17 @@ export async function startSettings(homebridge, document) {
         setValue(device, key, value);
         // A discovered name makes edited JSON entries recognisable, but never
         // replaces a description supplied by the user or renames the accessory.
-        if (identity !== undefined && (typeof device.name !== 'string' || device.name.trim() === '')) {
+        if (value !== undefined && identity !== undefined && (typeof device.name !== 'string' || device.name.trim() === '')) {
           device.name = deviceDescription(identity);
         }
-        changed();
-        renderGallery();
+        changed(key === 'serialNumber');
+        renderGallery(homes);
         renderUnmatchedGallery();
         positionEditors();
       };
       if (selected === true) {
-        const close = button('×', () => {
-          const tile = selectedOverride === undefined ? galleryTiles.get(selectedDevice)?.tile : unmatchedTiles.get(selectedOverride)?.tile;
+        let close = button('×', () => {
+          let tile = selectedOverride === undefined ? galleryTiles.get(selectedDevice)?.tile : unmatchedTiles.get(selectedOverride)?.tile;
           selectedDevice = undefined;
           selectedOverride = undefined;
           renderDevices();
@@ -1693,18 +1479,16 @@ export async function startSettings(homebridge, document) {
         row.append(close);
       }
       // Match existing precedence without creating a device override on opening.
-      const homeOptions = block().homes?.find(
-        (home) => typeof identity?.homeName === 'string' && home.name?.trim?.().toUpperCase() === identity.homeName.toUpperCase(),
-      );
-      const inclusion = inclusionControl(
+      let homeOptions = homes.get(overrideKey(identity?.homeName));
+      let inclusion = inclusionControl(
         'device',
         identity?.name ?? device.name ?? device.serialNumber,
-        device.exclude ?? homeOptions?.exclude ?? block().options?.exclude ?? false,
-        device.exclude === undefined,
+        device.exclude,
+        homeOptions?.exclude,
         (excluded) => updateDevice('exclude', excluded),
       );
-      const heading = node('header', 'device-identity editor-heading');
-      const title = node('div', 'editor-title');
+      let heading = node('header', 'device-identity editor-heading');
+      let title = node('div', 'editor-title');
       title.append(node('h4', undefined, identity?.name ?? 'Device settings'));
       if (identity !== undefined) {
         // Keep discovered identity read-only; the type remains useful when a model is unavailable.
@@ -1715,28 +1499,30 @@ export async function startSettings(homebridge, document) {
       }
       heading.append(title, inclusion.control);
       row.append(heading, inclusion.help);
-      if (identity === undefined) {
-        const serial = field(
+      if (identity === undefined || duplicate === true) {
+        let serial = field(
           row,
           'serialNumber',
           'Serial number',
           schema.schema.properties.devices.items.properties.serialNumber,
           device.serialNumber,
           (value) => {
-            updateDevice('serialNumber', value ?? '');
+            updateDevice('serialNumber', value?.trim() ?? '');
           },
         );
         serial.required = manualDeviceDraft !== device;
+        showConflict(row, serial, 'serialNumber');
         serial.addEventListener('blur', () => {
-          if (accountState.devices.has(device.serialNumber?.trim?.().toUpperCase()) === true) {
+          if (duplicate === true || duplicateDevices.size > 0 ||
+            accountState.devices.has(overrideKey(device.serialNumber)) === true) {
             renderDevices();
           }
         });
       }
 
-      const grid = node('div', 'field-grid device-override-fields' + (identity === undefined ? ' manual-device-fields' : ''));
+      let grid = node('div', 'field-grid device-override-fields' + (identity === undefined ? ' manual-device-fields' : ''));
       row.append(grid);
-      const definitions = schema.schema.properties.devices.items.properties;
+      let definitions = schema.schema.properties.devices.items.properties;
 
       if (identity === undefined) {
         field(grid, 'name', 'Configuration description (optional)', definitions.name, device.name, (value) => {
@@ -1762,8 +1548,8 @@ export async function startSettings(homebridge, document) {
 
       // Only expose options implemented by the identified plugin. Undiscovered
       // serials retain the common controls and all existing unknown overrides.
-      const camera = [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(identity?.type);
-      const keys =
+      let camera = [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(identity?.type);
+      let keys =
         camera === true
           ? ['motionCooldown', 'maxStreams', 'logMotionEvents', 'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']
           : identity?.type === DEVICE_TYPE.THERMOSTAT
@@ -1777,8 +1563,8 @@ export async function startSettings(homebridge, document) {
         keys.unshift('doorbellCooldown');
       }
       // Device-specific options continue the same setting rows as common controls.
-      for (const key of keys) {
-        const labels = {
+      for (let key of keys) {
+        let labels = {
           motionCooldown: 'Motion cooldown',
           doorbellCooldown: 'Doorbell cooldown',
           humiditySensor: 'Humidity sensor',
@@ -1790,11 +1576,11 @@ export async function startSettings(homebridge, document) {
           hotwaterMinTemp: 'Minimum hot water temperature',
           hotwaterMaxTemp: 'Maximum hot water temperature',
         };
-        const eventLogging = ['logMotionEvents', 'logThermostatEvents', 'logHotWaterEvents'].includes(key);
-        const cooldown = ['motionCooldown', 'doorbellCooldown'].includes(key);
-        const presets = key === 'fanDuration' ? FAN_DURATION_TIMES : key === 'hotwaterBoostTime' ? HOTWATER_BOOST_TIMES : undefined;
-        const temperature = ['hotwaterMinTemp', 'hotwaterMaxTemp'].includes(key);
-        const definition =
+        let eventLogging = ['logMotionEvents', 'logThermostatEvents', 'logHotWaterEvents'].includes(key);
+        let cooldown = ['motionCooldown', 'doorbellCooldown'].includes(key);
+        let presets = key === 'fanDuration' ? FAN_DURATION_TIMES : key === 'hotwaterBoostTime' ? HOTWATER_BOOST_TIMES : undefined;
+        let temperature = ['hotwaterMinTemp', 'hotwaterMaxTemp'].includes(key);
+        let definition =
           cooldown === true
             ? { ...definitions[key], type: 'integer', minimum: 0, maximum: 300, placeholder: key === 'motionCooldown' ? '30' : '60' }
             : presets !== undefined
@@ -1822,17 +1608,17 @@ export async function startSettings(homebridge, document) {
                 : key === 'maxStreams'
                   ? { ...definitions[key], placeholder: String(block().options?.maxStreams ?? optionDefinitions.maxStreams.default) }
                   : definitions[key];
-        const value = key === 'maxStreams' ? device[key] : (device[key] ?? block().options?.[key] ?? optionDefinitions[key]?.default);
+        let value = key === 'maxStreams' ? device[key] : (device[key] ?? block().options?.[key] ?? optionDefinitions[key]?.default);
         // Display legacy durations as their effective preset without rewriting
         // stored configuration until the user chooses a different duration.
         let displayValue = value;
         if (presets !== undefined && value !== undefined) {
-          const seconds = parseDurationToSeconds(value, { defaultValue: presets[0], min: presets[0], max: presets[presets.length - 1] });
+          let seconds = parseDurationToSeconds(value, { defaultValue: presets[0], min: presets[0], max: presets[presets.length - 1] });
           displayValue = String(presets.reduce((a, b) => (Math.abs(seconds - a) < Math.abs(seconds - b) ? a : b)) / 60);
         } else if (cooldown === true && value !== undefined) {
           displayValue = parseDurationToSeconds(value, { defaultValue: key === 'motionCooldown' ? 30 : 60, min: 0, max: 300 });
         }
-        const sharedOption = optionEntries.get(key);
+        let sharedOption = optionEntries.get(key);
         field(
           grid,
           key,
@@ -1858,16 +1644,17 @@ export async function startSettings(homebridge, document) {
       list.append(row);
     }
     positionEditors();
+    updateSaveState();
   }
 
   function editAccount(accountIndex, row) {
     // Account fields share the surrounding draft with homes and devices. Closing
     // an editor changes presentation only; native Save owns persistence.
-    const panel = accountEditor;
-    const account = accounts()[accountIndex];
-    const initialName = account.name;
+    let panel = accountEditor;
+    let account = accounts()[accountIndex];
+    let initialName = account.name;
     let open = true;
-    const closeEditor = (restoreFocus = true) => {
+    let closeEditor = (restoreFocus = true) => {
       open = false;
       panel.hidden = true;
       panel.replaceChildren();
@@ -1888,12 +1675,12 @@ export async function startSettings(homebridge, document) {
     editingAccount = accountIndex;
     closeAccountEditor = closeEditor;
     selectedAccount = accountIndex;
-    for (const entry of get('accounts-list').querySelectorAll('.account-entry')) {
+    for (let entry of get('accounts-list').querySelectorAll('.account-entry')) {
       entry.hidden = entry !== row.parentElement;
     }
     renderAccountGallery();
     positionEditors();
-    for (const row of get('accounts-list').querySelectorAll('.account-row')) {
+    for (let row of get('accounts-list').querySelectorAll('.account-row')) {
       row.inert = true;
     }
     row.inert = false;
@@ -1901,24 +1688,22 @@ export async function startSettings(homebridge, document) {
     get('connection-toolbar').inert = true;
     panel.replaceChildren();
     panel.hidden = false;
-    const definitions = schema.schema.properties.accounts.items.properties;
-    const usingSso = account.type === ACCOUNT_TYPE.GOOGLE_HOME;
-    const updateAccount = (key, value) => {
+    let definitions = schema.schema.properties.accounts.items.properties;
+    let usingSso = account.type === ACCOUNT_TYPE.GOOGLE_HOME;
+    let updateAccount = (key, value) => {
       if (accounts()[accountIndex] !== account) {
         return;
       }
-      const next = typeof value === 'string' ? value.trim() : value;
+      let next = typeof value === 'string' ? value.trim() : value;
       setValue(account, key, next === '' ? undefined : next);
       if (key !== 'name') {
         feedback.textContent = '';
         feedback.className = 'account-status';
         setConnectionButtonState(check);
       }
-      changed();
-      renderAccounts();
-      renderDevices();
+      accountChanged(accountIndex);
     };
-    for (const key of [
+    for (let key of [
       'name',
       ...(usingSso === true
         ? ['refreshToken', 'deviceId']
@@ -1942,7 +1727,7 @@ export async function startSettings(homebridge, document) {
         (value) => updateAccount(key, value),
       );
       if (key === 'name') {
-        const instructions = node('a', undefined, 'Sign-in instructions');
+        let instructions = node('a', undefined, 'Sign-in instructions');
         instructions.href =
           'https://github.com/n0rt0nthec4t/homebridge-nest-accfactory#' +
           {
@@ -1952,7 +1737,7 @@ export async function startSettings(homebridge, document) {
           }[account.type];
         instructions.target = '_blank';
         instructions.rel = 'noopener noreferrer';
-        const guidance = node('p');
+        let guidance = node('p');
         guidance.append(instructions);
         panel.append(guidance);
       }
@@ -1964,11 +1749,11 @@ export async function startSettings(homebridge, document) {
         updateAccount('useHomeGraph', value),
       );
     }
-    const feedback = node('p', 'account-status');
+    let feedback = node('p', 'account-status');
     feedback.setAttribute('role', 'status');
     feedback.setAttribute('aria-live', 'polite');
     panel.append(feedback);
-    const check = button('Check connection', async () => {
+    let check = button('Check connection', async () => {
       if (accountState.busy === true) {
         return;
       }
@@ -1982,12 +1767,12 @@ export async function startSettings(homebridge, document) {
       }
       // A changed credential or a collapsed editor retires local feedback. The
       // shared checker separately protects the account badge and inventory.
-      const expected = fingerprint(account);
+      let expected = fingerprint(account);
       check.disabled = true;
       setConnectionButtonState(check, 'pending');
       feedback.className = 'account-status connection-feedback';
       feedback.textContent = 'Checking…';
-      const state = await accountSession.verify(accountIndex, candidate);
+      let state = await accountSession.verify(accountIndex, candidate);
       if (settingsClosed === true || open !== true || fingerprint(account) !== expected || state === undefined) {
         return;
       }
@@ -2004,15 +1789,25 @@ export async function startSettings(homebridge, document) {
     setConnectionButtonState(check, accountState.verification.get(accountIndex));
     check.className += ' account-check';
     check.disabled = accountState.busy;
-    const actions = node('div', 'button-row');
+    let actions = node('div', 'button-row');
     actions.append(check);
     panel.append(actions);
     updateSaveState();
     homebridge.fixScrollHeight?.();
   }
 
+  function selectAccount(index) {
+    closeAccountEditor?.(false);
+    selectedAccount = index;
+    renderAccounts();
+    if (index !== undefined) {
+      let row = [...get('accounts-list').querySelectorAll('.account-row')].find((row) => row.id === 'account-' + index);
+      editAccount(index, row);
+    }
+  }
+
   function renderAccountGallery() {
-    const gallery = get('account-gallery');
+    let gallery = get('account-gallery');
     if (accounts().length !== accountInventory.length || accounts().some((account, index) => account !== accountInventory[index])) {
       accountInventory = [...accounts()];
       get('account-list-host').append(get('accounts-list'));
@@ -2020,28 +1815,17 @@ export async function startSettings(homebridge, document) {
       accountTiles.clear();
       // Account order controls runtime preference, so sort only presentation
       // records and keep every action/status keyed to its original config index.
-      const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-      const ordered = accounts()
+      let collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+      let ordered = accounts()
         .map((account, index) => ({ account, index }))
         .sort(
           (left, right) =>
             collator.compare(left.account.name ?? 'Unnamed account', right.account.name ?? 'Unnamed account') || left.index - right.index,
         );
-      for (const [position, { index, account }] of ordered.entries()) {
-        const tile = button('', () => {
-          const next = selectedAccount === index ? undefined : index;
-          // Closing or switching tiles retains staged edits and retires only
-          // local feedback belonging to the previous editor.
-          closeAccountEditor?.(false);
-          selectedAccount = next;
-          renderAccounts();
-          if (next !== undefined) {
-            const row = [...get('accounts-list').querySelectorAll('.account-row')].find((row) => row.id === 'account-' + next);
-            editAccount(next, row);
-          }
-        });
+      for (let [position, { index, account }] of ordered.entries()) {
+        let tile = button('', () => selectAccount(selectedAccount === index ? undefined : index));
         tile.setAttribute('aria-controls', 'accounts-list');
-        const provider = node(
+        let provider = node(
           'span',
           'device-meta',
           {
@@ -2050,80 +1834,124 @@ export async function startSettings(homebridge, document) {
             [ACCOUNT_TYPE.NEST]: 'Nest',
           }[account.type] ?? 'Account',
         );
-        const remove = button('×', () => {
+        let remove = removeButton(() => {
           closeAccountEditor?.(false);
           selectedAccount = index;
           renderAccounts();
           accountTiles.get(index)?.requestRemoval?.();
         });
-        const record = tileCard(
+        let record = tileCard(
           gallery,
           tile,
-          'account-unchecked',
+          'account',
           remove,
           'remove-account-tile',
           'Remove account ' + (account.name ?? 'Unnamed account'),
         );
-        const state = node('span', 'account-tile-status');
+        let state = node('span', 'account-tile-status');
         tile.append(provider, state);
         accountTiles.set(index, { ...record, index: position, state });
       }
     }
-    for (const [index, { tile, name, state, icon, remove }] of accountTiles) {
-      const account = accounts()[index];
-      const status = accountState.verification.get(index);
-      const label =
-        { success: 'Connection verified', pending: 'Checking…', timeout: 'Connection timed out', failed: 'Connection failed' }[status] ??
-        'Not checked';
-      name.textContent = account.name ?? 'Unnamed account';
-      // PNG badges carry both colour and a symbol. Retain the full status for
-      // screen readers and hover feedback without exposing credentials.
-      state.textContent = (account.exclude === true ? 'Disabled' : 'Enabled') + ' · ' + label;
-      const checkedAppearance = { success: 'verified', pending: 'pending', failed: 'failed', timeout: 'timeout' }[status];
-      const appearance =
-        account.exclude === true
-          ? checkedAppearance === undefined
-            ? 'disabled'
-            : 'disabled-' + checkedAppearance
-          : (checkedAppearance ?? 'unchecked');
-      icon.src = 'icons/account-' + appearance + '.png';
-      icon.title = state.textContent;
-      tile.title = state.textContent;
-      tile.className = 'device-tile' + (account.exclude === true ? ' account-tile-excluded' : '');
-      tile.setAttribute('aria-pressed', String(selectedAccount === index));
-      tile.setAttribute('aria-expanded', String(selectedAccount === index));
-      tile.setAttribute('aria-busy', String(status === 'pending'));
-      remove.hidden = selectedAccount === index;
+    for (let [index, record] of accountTiles) {
+      updateAccountTile(index, record);
     }
+  }
+
+  function updateAccountTile(index, { tile, name, state, icon, remove }) {
+    let account = accounts()[index];
+    let status = accountState.verification.get(index);
+    let label =
+      { success: 'Connection verified', pending: 'Checking…', timeout: 'Connection timed out', failed: 'Connection failed' }[status] ??
+      'Not checked';
+    let displayName = account.name ?? 'Unnamed account';
+    if (name.textContent !== displayName) {
+      name.textContent = displayName;
+      remove.title = 'Remove account ' + displayName;
+      remove.setAttribute('aria-label', remove.title);
+    }
+    // PNG badges carry both colour and a symbol. Retain the full status for
+    // screen readers and hover feedback without exposing credentials.
+    state.textContent = (account.exclude === true ? 'Disabled' : 'Enabled') + ' · ' + label;
+    let checkedAppearance = { success: 'verified', pending: 'pending', failed: 'failed', timeout: 'timeout' }[status];
+    icon.src = checkedAppearance === undefined
+      ? 'icons/account.svg'
+      : 'icons/account-' + (account.exclude === true ? 'disabled-' : '') + checkedAppearance + '.png';
+    icon.title = state.textContent;
+    tile.title = state.textContent;
+    tile.className = 'device-tile';
+    tile.setAttribute('data-excluded', String(account.exclude === true));
+    tile.setAttribute('aria-pressed', String(selectedAccount === index));
+    tile.setAttribute('aria-expanded', String(selectedAccount === index));
+    tile.setAttribute('aria-busy', String(status === 'pending'));
+    remove.hidden = selectedAccount === index;
+  }
+
+  function updateAccountStatus(status, state) {
+    let statusLabel =
+      state === 'success'
+        ? 'Connection checked successfully'
+        : state === 'pending'
+          ? 'Checking connection'
+          : state === 'timeout'
+            ? 'Connection timed out'
+            : state === 'failed'
+              ? 'Connection failed. Check the sign-in fields.'
+              : 'Not checked';
+    status.className = (connectionClasses[state] ?? 'account-status') + ' account-header-status';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    status.setAttribute('aria-label', statusLabel);
+    status.title = statusLabel;
+  }
+
+  // Leave the active input attached so typing preserves the caret and focus.
+  // Account names are re-sorted when the editor closes.
+  function updateAccountRow(index) {
+    let account = accounts()[index];
+    let row = accountEditor.parentElement;
+    let name = row.querySelector('.account-name');
+    let status = name.querySelector('.account-header-status');
+    let label = account.name ?? 'Unnamed account';
+    if (name.textContent !== label) {
+      name.textContent = label;
+      name.append(status);
+      row.querySelector('.account-enabled').querySelector('input').setAttribute('aria-label', 'Enable account ' + label);
+      if (account.exclude === true) {
+        row.setAttribute('aria-label', label + ' (excluded)');
+      }
+    }
+    updateAccountStatus(status, accountState.verification.get(index));
+    updateAccountTile(index, accountTiles.get(index));
   }
 
   function renderAccounts() {
     // Enable/disable edits the unsaved configuration; connection status independently
     // reports what this settings session has verified and never changes exclusion.
-    const list = get('accounts-list');
-    const active = document.activeElement;
-    const restoreFocus = editingAccount !== undefined && active !== undefined && active !== null && accountEditor.contains(active) === true;
+    let list = get('accounts-list');
+    let active = document.activeElement;
+    let restoreFocus = editingAccount !== undefined && active !== undefined && active !== null && accountEditor.contains(active) === true;
     if (selectedAccount !== undefined && accounts()[selectedAccount] === undefined) {
       selectedAccount = undefined;
     }
     renderAccountGallery();
-    get('open-connection').disabled = accountState.busy === true;
+    get('open-connection').disabled = accountState.busy === true || hasDuplicates() === true;
     discoveryAction.disabled = accountState.busy;
     list.replaceChildren();
 
-    for (const [accountIndex, account] of accounts().entries()) {
-      const row = node('article', account.exclude === true ? 'account-row account-excluded' : 'account-row');
+    for (let [accountIndex, account] of accounts().entries()) {
+      let row = node('article', account.exclude === true ? 'account-row account-excluded' : 'account-row');
 
       row.id = 'account-' + accountIndex;
       if (account.exclude === true) {
         row.setAttribute('aria-label', (account.name ?? 'Unnamed account') + ' (excluded)');
       }
 
-      const info = node('div', 'account-info');
+      let info = node('div', 'account-info');
 
-      const heading = node('div', 'account-heading');
-      const enabledLabel = node('label', 'account-enabled');
-      const enabled = node('input');
+      let heading = node('div', 'account-heading');
+      let enabledLabel = node('label', 'account-enabled');
+      let enabled = node('input');
       enabled.id = 'enabled-account-' + accountIndex;
       enabled.type = 'checkbox';
       enabled.checked = account.exclude !== true;
@@ -2134,42 +1962,26 @@ export async function startSettings(homebridge, document) {
       enabled.addEventListener('change', () => {
         // Preserve the existing configuration key; the control presents its inverse.
         account.exclude = enabled.checked !== true;
-        changed();
-        renderAccounts();
-        renderDevices();
+        accountChanged();
         get(enabled.id).focus();
       });
       heading.append(node('div', 'account-name', account.name ?? 'Unnamed account'), enabledLabel);
       info.append(heading);
-      const state = accountState.verification.get(accountIndex);
+      let state = accountState.verification.get(accountIndex);
 
       // The tile badge owns the visible status. Retain a nonvisual live region
       // here so explicit connection checks still announce their result.
-      const status = node('span', connectionClasses[state] ?? 'account-status');
-      const statusLabel =
-        state === 'success'
-          ? 'Connection checked successfully'
-          : state === 'pending'
-            ? 'Checking connection'
-            : state === 'timeout'
-              ? 'Connection timed out'
-              : state === 'failed'
-                ? 'Connection failed. Check the sign-in fields.'
-                : 'Not checked';
-      status.className += ' account-header-status';
-      status.setAttribute('role', 'status');
-      status.setAttribute('aria-live', 'polite');
-      status.setAttribute('aria-label', statusLabel);
-      status.title = statusLabel;
+      let status = node('span');
+      updateAccountStatus(status, state);
       heading.querySelector('.account-name').append(status);
 
-      const actionGroups = node('div', 'account-actions');
+      let actionGroups = node('div', 'account-actions');
 
       // Removal confirmation stays separate from the editable account fields.
       // Confirmation only stages removal; Save commits the configuration.
-      const confirmation = node('section', 'editor-panel account-removal-panel');
+      let confirmation = node('section', 'editor-panel account-removal-panel');
       confirmation.hidden = true;
-      const question = node('p');
+      let question = node('p');
       question.append(
         node('span', undefined, 'Remove '),
         node('strong', undefined, '“' + (account.name ?? 'Unnamed account') + '”'),
@@ -2177,19 +1989,19 @@ export async function startSettings(homebridge, document) {
       );
       question.id = 'remove-account-question-' + accountIndex;
       confirmation.setAttribute('aria-labelledby', question.id);
-      const requestRemoval = () => {
+      let requestRemoval = () => {
         confirmation.hidden = false;
         confirmation.scrollIntoView({ block: 'nearest', behavior: 'instant' });
         cancel.focus({ preventScroll: true });
       };
       accountTiles.get(accountIndex).requestRemoval = requestRemoval;
-      const cancel = button('Cancel', () => {
+      let cancel = button('Cancel', () => {
         confirmation.hidden = true;
         selectedAccount = undefined;
         renderAccounts();
         accountTiles.get(accountIndex)?.tile.focus({ preventScroll: true });
       });
-      const choices = node('div', 'button-row');
+      let choices = node('div', 'button-row');
       choices.append(
         cancel,
         button(
@@ -2197,8 +2009,7 @@ export async function startSettings(homebridge, document) {
           () => {
             block().accounts.splice(accountIndex, 1);
             selectedAccount = undefined;
-            changed();
-            renderAll();
+            accountChanged();
             get('open-connection').focus({ preventScroll: true });
           },
           true,
@@ -2206,8 +2017,8 @@ export async function startSettings(homebridge, document) {
       );
       confirmation.append(question, choices);
       if ([ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST, ACCOUNT_TYPE.GOOGLE_HOME].includes(account.type) === true) {
-        const connection = node('div', 'account-connection');
-        const check = button(state === 'pending' ? 'Checking…' : 'Check connection', () => accountSession.verify(accountIndex));
+        let connection = node('div', 'account-connection');
+        let check = button(state === 'pending' ? 'Checking…' : 'Check connection', () => accountSession.verify(accountIndex));
         setConnectionButtonState(check, state);
         check.disabled = accountState.busy;
         connection.append(check);
@@ -2216,12 +2027,12 @@ export async function startSettings(homebridge, document) {
 
       row.inert = editingAccount !== undefined && editingAccount !== accountIndex;
       row.append(info, actionGroups);
-      const entry = node('div', 'account-entry');
+      let entry = node('div', 'account-entry');
       entry.hidden = selectedAccount !== accountIndex;
       if (selectedAccount === accountIndex) {
         row.className += ' selected-account';
       }
-      const close = button('×', () => {
+      let close = button('×', () => {
         closeAccountEditor?.(false);
         selectedAccount = undefined;
         renderAccounts();
@@ -2237,7 +2048,7 @@ export async function startSettings(homebridge, document) {
       // Keep an open editor with its account when a pending check redraws the cards.
       if (editingAccount === accountIndex) {
         row.replaceChildren(info, accountEditor);
-        const check = accountEditor.querySelector('.account-check');
+        let check = accountEditor.querySelector('.account-check');
         if (check !== null) {
           setConnectionButtonState(check, state);
           check.disabled = accountState.busy;
@@ -2262,8 +2073,7 @@ export async function startSettings(homebridge, document) {
     // Rebuild from the same local draft without reloading or saving the settings page.
     renderAccounts();
     renderOptions();
-    renderHomes();
-    renderDevices();
+    renderInventory();
   }
 
   get('add-home').addEventListener('click', () => {
@@ -2273,10 +2083,10 @@ export async function startSettings(homebridge, document) {
     renderHomes();
   });
 
-  function renderAccountSession(next) {
-    const published = next.inventoryVersion !== accountState.inventoryVersion;
-    const starting = next.discovering === true && accountState.discovering === false;
-    const inventoryChanged =
+  function renderAccountSession(next, editedIndex) {
+    let published = next.inventoryVersion !== accountState.inventoryVersion;
+    let starting = next.discovering === true && accountState.discovering === false;
+    let inventoryChanged =
       next.homes !== accountState.homes || next.devices !== accountState.devices ||
       next.available !== accountState.available || next.discovering !== accountState.discovering;
     accountState = next;
@@ -2287,26 +2097,30 @@ export async function startSettings(homebridge, document) {
       // New inventory retires untouched manual forms. Keep invalid elevation
       // input visible so its unfinished value can still be corrected/discarded.
       manualDeviceDraft = undefined;
-      if (invalidFields.has('home:') === false) {
+      if (invalidFields.has(manualHomeDraft) === false) {
         manualHomeDraft = undefined;
       }
     }
     get('device-discovery-status').textContent = {
-      changed: 'Accounts changed. Discover homes and devices again.',
-      partial: 'Discovery may be incomplete.',
-      unavailable: 'Connection verified, but discovery is unavailable. Use Discover to retry.',
-      'no-accounts': 'Enable an account before discovering homes and devices.',
-      timeout: 'Discovery timed out. Try again or add a home or device manually.',
-      failed: 'Unable to discover homes and devices. Check account connections or add a home or device manually.',
+      changed: 'Accounts changed. Refresh homes and devices.',
+      partial: 'Some homes or devices may be missing.',
+      unavailable: 'Connection verified. Refresh to retry loading homes and devices.',
+      'no-accounts': 'Enable an account before refreshing homes and devices.',
+      timeout: 'Refresh timed out. Try again or add a home or device manually.',
+      failed: 'Unable to refresh homes and devices. Check account connections or add a home or device manually.',
       empty: 'No homes or devices found.',
     }[next.outcome] ?? '';
     discoveryAction.setAttribute('aria-busy', String(next.discovering));
     discoveryAction.setAttribute('aria-label', next.discovering === true ? 'Refreshing homes and devices' : 'Refresh homes and devices');
     get('home-discovery-progress').hidden = next.discovering === false;
     get('device-discovery-progress').hidden = next.discovering === false;
-    renderAccounts();
+    if (editedIndex !== undefined && editingAccount === editedIndex) {
+      updateAccountRow(editedIndex);
+    } else {
+      renderAccounts();
+    }
     if (inventoryChanged === true) {
-      renderDevices();
+      renderInventory();
     }
   }
 
@@ -2314,45 +2128,12 @@ export async function startSettings(homebridge, document) {
   discoveryAction.addEventListener('click', async (event) => {
     event?.preventDefault();
     event?.stopPropagation();
-    if (editingAccount === undefined) {
-      await accountSession.discover();
-    }
-  });
-
-  get('home-picker').addEventListener('change', () => {
-    const home = accountState.homes.get(get('home-picker').value);
-    if (home === undefined || accountState.available === false) {
+    let invalid = accounts().findIndex((account) => account.exclude !== true && invalidAccountField(account) !== undefined);
+    if (invalid >= 0) {
+      reviewAccount(invalid);
       return;
     }
-    block().homes ??= [];
-    if (block().homes.some((entry) => entry.name?.trim?.().toUpperCase() === home.name.toUpperCase()) !== true) {
-      block().homes.push({ name: home.name });
-      selectedHome = home.name.toUpperCase();
-      changed();
-      renderDevices();
-      const rows = get('homes-list').children;
-      rows[rows.length - 1].scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  });
-
-  get('device-picker').addEventListener('change', () => {
-    const identity = accountState.devices.get(get('device-picker').value);
-    if (identity === undefined || accountState.available === false) {
-      return;
-    }
-    block().devices ??= [];
-    if (block().devices.some((device) => device.serialNumber?.trim?.().toUpperCase() === identity.serialNumber) !== true) {
-      block().devices.push({ serialNumber: identity.serialNumber, name: deviceDescription(identity) });
-      selectedDevice = identity.serialNumber;
-      selectedOverride = undefined;
-      changed();
-      renderDevices();
-      // Reveal only a newly added override. Leave its controls unfocused so
-      // scrolling to the card does not appear to activate a setting.
-      const rows = get('devices-list').children;
-      const added = rows[rows.length - 1];
-      added.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    await accountSession.discover();
   });
 
   get('add-device').addEventListener('click', () => {
@@ -2374,24 +2155,30 @@ export async function startSettings(homebridge, document) {
     get('tab-' + activeTab).focus({ preventScroll: true });
   });
 
-  const guide = {
+  let guide = {
     // Give the connection wizard this UI's draft, rather than a separate host
     // snapshot. Retain only the successful check status after staging credentials.
     getPluginConfig: async () => structuredClone(configs),
     updatePluginConfig: async (next) => {
       // Roll back the local reference if Homebridge rejects staging, leaving the
       // form open with its input rather than claiming the account was applied.
-      const previous = configs;
+      let previous = configs;
+      let previousCount = accounts().length;
 
-      configs = next;
-      if ((await changed()) !== true) {
+      // The wizard changes accounts only. Preserve the override objects that
+      // own unfinished edits while the wizard stages its cloned account list.
+      configs = [...previous];
+      configs[index] = { ...previous[index], accounts: next[index].accounts };
+      if ((await accountChanged()) !== true) {
         configs = previous;
+        draftSnapshot = settingsSnapshot();
+        invalidAccountIndex = firstInvalidAccount();
         accountSession.reconcile();
         updateSaveState();
         throw new Error('Unable to stage account');
       }
 
-      accountSession.acceptSetup();
+      accountSession.acceptSetup(accounts().length > previousCount ? previousCount : undefined);
     },
     request: (route, payload) => route === '/accounts/test' ? accountSession.checkSetup(payload) : homebridge.request(route, payload),
     hideSchemaForm: () => {
@@ -2409,10 +2196,10 @@ export async function startSettings(homebridge, document) {
 
   homebridge.hideSchemaForm();
 
-  const setup = await startSetup(guide, document);
+  let setup = await startSetup(guide, document);
   // First-time settings open directly in the existing account form. Do this only
   // at startup so cancelling or removing the last account still leaves settings usable.
-  if (accounts().length === 0) {
+  if (accounts().length === 0 && hasDuplicates() === false) {
     await setup.open();
   }
   updateSaveState();

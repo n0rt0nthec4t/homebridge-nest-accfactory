@@ -6,7 +6,7 @@
 // Errors contain fixed messages/codes only; validation does not establish that
 // Google or Nest accepts the credential. Request owners still reject redirects.
 //
-// Code version 2026.11.30
+// Code version 2026.12.12
 // Mark Hulskamp
 
 // Define constants
@@ -18,7 +18,7 @@ import { ACCOUNT_TYPE } from './consts.js';
 export function accountCredentials(type, value) {
   // Select persistent credentials for this login flow. Optional device context
   // is validated separately; unrelated account settings must not be returned.
-  const fields =
+  let fields =
     type === ACCOUNT_TYPE.GOOGLE
       ? ['issueToken', 'cookie']
       : type === ACCOUNT_TYPE.NEST
@@ -29,7 +29,7 @@ export function accountCredentials(type, value) {
 
   // Fixed errors are safe for UI feedback and runtime failure classification.
   // Never include supplied fields or their values in a validation error.
-  const failure = () =>
+  let failure = () =>
     Object.assign(new Error(type === ACCOUNT_TYPE.GOOGLE_HOME ? 'Invalid Google Home sign-in result' : 'Invalid account sign-in fields'), {
       code: 401,
     });
@@ -47,12 +47,12 @@ export function accountCredentials(type, value) {
     throw failure();
   }
 
-  const credentials = Object.fromEntries(fields.map((field) => [field, value[field].trim()]));
+  let credentials = Object.fromEntries(fields.map((field) => [field, value[field].trim()]));
 
   // Cookies may only accompany an HTTPS Google Accounts request. User-info URLs
   // are rejected even when their host is allowed; request owners block redirects.
   if (type === ACCOUNT_TYPE.GOOGLE) {
-    const url = URL.parse(credentials.issueToken);
+    let url = URL.parse(credentials.issueToken);
     if (url?.origin !== 'https://accounts.google.com' || url.username !== '' || url.password !== '') {
       throw Object.assign(new Error('Invalid Google sign-in URL'), { code: 'ERR_INVALID_URL' });
     }

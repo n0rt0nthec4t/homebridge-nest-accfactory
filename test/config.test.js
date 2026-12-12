@@ -193,6 +193,20 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
       false,
     );
   });
+  test('duplicate overrides warn once per list without logging identities or merging entries', (context) => {
+    context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
+    let warnings = [];
+    let devices = [{ serialNumber: 'Private123', exclude: true }, { serialNumber: ' private123 ', exclude: false },
+      { serialNumber: 'PRIVATE123', custom: 'keep' }];
+    let homes = [{ name: 'Private Home', weather: true }, { name: ' PRIVATE HOME ', weather: false }];
+    let result = processConfig(structuredClone({ devices, homes }), { warn: (...args) => warnings.push(args), info() {} });
+    assert.deepEqual(result.devices, devices);
+    assert.deepEqual(result.homes, homes);
+    assert.equal(resolveDeviceOptions(result, { serialNumber: 'private123' }).excluded, true);
+    assert.equal(warnings.filter(([message]) => message.includes('Duplicate')).length, 2);
+    assert.doesNotMatch(JSON.stringify(warnings), /private123|private home/i);
+  });
+
   test('current arrays retain credentials and overrides while discarding placeholder rows', (context) => {
     context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
     let accounts = [
@@ -480,18 +494,18 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
 
   // Credential rules use fabricated values and run identically in browser and Node callers.
 
-  const google = { issueToken: 'https://accounts.google.com/o/oauth2/iframerpc?action=issueToken', cookie: 'SIDCC=fixture-cookie' };
-  const nest = { access_token: 'fixture-nest' };
-  const home = { refreshToken: 'fixture-refresh', deviceId: '11111111-2222-3333-4444-555555555555' };
+  let google = { issueToken: 'https://accounts.google.com/o/oauth2/iframerpc?action=issueToken', cookie: 'SIDCC=fixture-cookie' };
+  let nest = { access_token: 'fixture-nest' };
+  let home = { refreshToken: 'fixture-refresh', deviceId: '11111111-2222-3333-4444-555555555555' };
 
-  for (const [environment, accountCredentials] of Object.entries({ runtime: runtimeCredentials, browser: browserCredentials })) {
-    for (const [type, fields] of [
+  for (let [environment, accountCredentials] of Object.entries({ runtime: runtimeCredentials, browser: browserCredentials })) {
+    for (let [type, fields] of [
       [ACCOUNT_TYPE.GOOGLE, google],
       [ACCOUNT_TYPE.NEST, nest],
       [ACCOUNT_TYPE.GOOGLE_HOME, home],
     ]) {
       test(environment + ': credential validation trims and selects only ' + type + ' fields without mutating input', () => {
-        const input = {
+        let input = {
           type,
           ...Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, '  ' + value + '  '])),
           name: 'Fixture',
@@ -500,17 +514,17 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
           accessToken: 'fixture-transient',
           masterToken: 'fixture-unused',
         };
-        const before = structuredClone(input);
+        let before = structuredClone(input);
         assert.deepEqual(accountCredentials(type, input), fields);
         assert.deepEqual(input, before);
       });
-      for (const value of [undefined, null, [], {}, { ...fields, type: 'other' }]) {
+      for (let value of [undefined, null, [], {}, { ...fields, type: 'other' }]) {
         test(environment + ': credential validation rejects malformed ' + type + ' input: ' + JSON.stringify(value), () => {
           assert.throws(() => accountCredentials(type, value), { code: 401 });
         });
       }
-      for (const field of Object.keys(fields).filter((key) => key !== 'deviceId')) {
-        for (const value of ['', '  ', 123, null, 'fixture\r\nprivate']) {
+      for (let field of Object.keys(fields).filter((key) => key !== 'deviceId')) {
+        for (let value of ['', '  ', 123, null, 'fixture\r\nprivate']) {
           test(environment + ': credential validation rejects invalid ' + type + ' ' + field + ': ' + JSON.stringify(value), () => {
             assert.throws(() => accountCredentials(type, { ...fields, [field]: value }), { code: 401 });
           });
@@ -518,7 +532,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
       }
     }
 
-    for (const url of [
+    for (let url of [
       'not a URL',
       'http://accounts.google.com/token',
       'https://untrusted.invalid/token',
@@ -530,7 +544,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
         assert.throws(() => accountCredentials(ACCOUNT_TYPE.GOOGLE, { ...google, issueToken: url }), { code: 'ERR_INVALID_URL' });
       });
     }
-    for (const deviceId of [null, '', 123, '------------------------------------', 'bad-device', '111111112222333344445555555555555555']) {
+    for (let deviceId of [null, '', 123, '------------------------------------', 'bad-device', '111111112222333344445555555555555555']) {
       test(environment + ': Google Home rejects malformed device ID: ' + JSON.stringify(deviceId), () => {
         assert.throws(() => accountCredentials(ACCOUNT_TYPE.GOOGLE_HOME, { ...home, deviceId }), { code: 401 });
       });
@@ -541,7 +555,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
         refreshToken: home.refreshToken,
       });
       assert.equal(accountCredentials(ACCOUNT_TYPE.GOOGLE_HOME, { refreshToken: 'x'.repeat(8192) }).refreshToken.length, 8192);
-      for (const refreshToken of ['x'.repeat(8193), 'fixture private', 'fixture\tprivate']) {
+      for (let refreshToken of ['x'.repeat(8193), 'fixture private', 'fixture\tprivate']) {
         assert.throws(() => accountCredentials(ACCOUNT_TYPE.GOOGLE_HOME, { refreshToken }), { code: 401 });
       }
     });
@@ -565,7 +579,7 @@ test('device option resolution matches both home ID forms and preserves first-ma
     throw new Error('Unexpected probe');
   });
   for (let homeKey of ['protobuf_home_uuid', 'homegraph_home_uuid']) {
-    let first = Object.freeze({ serialNumber: 'device', eveHistory: false, custom: 'first' });
+    let first = Object.freeze({ serialNumber: '  device ', eveHistory: false, custom: 'first' });
     let home = Object.freeze({ [homeKey]: 'home', exclude: true, elevation: 100 });
     let configuration = Object.freeze({
       devices: Object.freeze([first, Object.freeze({ serialNumber: 'DEVICE', custom: 'second' })]),
@@ -585,6 +599,30 @@ test('device option resolution matches both home ID forms and preserves first-ma
     eveHistory: false,
     excluded: false,
   });
+});
+
+test('missing home identity skips unrelated home settings and preserves device and global exclusions', () => {
+  for (let key of ['protobuf_home_uuid', 'homegraph_home_uuid']) {
+    let config = {
+      homes: [{ [key]: 'OTHER', exclude: false, weather: true }, { [key]: '' }, { [key]: '   ' }],
+      options: { exclude: true },
+      devices: [{ serialNumber: 'INCLUDED', exclude: false }],
+    };
+    for (let id of [undefined, null, '', '   ', 123, 'UNKNOWN']) {
+      let result = resolveDeviceOptions(config, { serialNumber: 'DEFAULT', nest_google_home_uuid: id });
+      assert.equal(result.homeOptions, undefined);
+      assert.equal(result.excluded, true);
+      assert.equal(resolveDeviceOptions(config, { serialNumber: 'INCLUDED', nest_google_home_uuid: id }).excluded, false);
+    }
+  }
+});
+
+test('device override matching ignores surrounding whitespace but rejects blank or different serials', () => {
+  let config = { devices: [{ serialNumber: ' ', exclude: true }, { serialNumber: ' AbC ', exclude: true }] };
+  assert.equal(resolveDeviceOptions(config, { serialNumber: ' ABC ' }).excluded, true);
+  for (let serialNumber of [undefined, '', ' ', 'A BC', 'ABCD']) {
+    assert.equal(resolveDeviceOptions(config, { serialNumber }).excluded, false);
+  }
 });
 
 for (let [plugin, home, device, expected] of [

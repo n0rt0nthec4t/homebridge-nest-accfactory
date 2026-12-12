@@ -1964,6 +1964,32 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.deepEqual(result.data.streaming_protocols, ['PROTOCOL_WEBRTC']);
   });
 
+  test('camera FFmpeg overrides take precedence independently and respect encoder availability', () => {
+    for (let legacy of [false, true]) {
+      let raw = fixture(legacy);
+      raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value['audioSettings.microphoneEnabled'] = { boolean: true };
+      let options = { ffmpeg: { valid: true, hwaccel: true, debug: true }, ffmpegHWAccel: true, ffmpegTranscode: true };
+      let device = { serialNumber: 'camera' };
+      let read = () => processRawData(undefined, raw, { options, devices: [device] }).CAMERA.data.ffmpeg;
+      assert.deepEqual(read(), { binary: undefined, valid: true, debug: true, hwaccel: true, transcode: true });
+      device.ffmpegTranscode = false;
+      assert.deepEqual(read(), { binary: undefined, valid: true, debug: true, hwaccel: true, transcode: false });
+      device.ffmpegHWAccel = false;
+      device.ffmpegDebug = false;
+      assert.deepEqual(read(), { binary: undefined, valid: true, debug: false, hwaccel: false, transcode: false });
+      options.ffmpeg.debug = options.ffmpegHWAccel = options.ffmpegTranscode = false;
+      device.ffmpegDebug = device.ffmpegHWAccel = device.ffmpegTranscode = true;
+      assert.deepEqual(read(), { binary: undefined, valid: true, debug: true, hwaccel: true, transcode: true });
+      options.ffmpeg.hwaccel = false;
+      assert.equal(read().hwaccel, false);
+      assert.equal(read().transcode, true);
+      options.ffmpeg.valid = false;
+      options.ffmpeg.hwaccel = true;
+      assert.equal(read().hwaccel, false);
+      assert.equal(read().transcode, false);
+    }
+  });
+
   test('HomeGraph cameras and doorbells honour the device live-view limit with global fallback', () => {
     for (const legacy of [false, true]) {
       const raw = fixture(legacy);

@@ -1856,16 +1856,17 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         tempDevice.eveHistory = eveHistory;
         tempDevice.doorbellCooldown = parseDurationToSeconds(deviceOptions?.doorbellCooldown, { defaultValue: 60, min: 0, max: 300 });
         tempDevice.motionCooldown = parseDurationToSeconds(deviceOptions?.motionCooldown, { defaultValue: 30, min: 0, max: 300 });
+        // Explicit camera settings override global preferences. Encoder availability
+        // still limits what can be enabled for live view and recording.
+        let hardware = typeof deviceOptions?.ffmpegHWAccel === 'boolean' ? deviceOptions.ffmpegHWAccel : config.options.ffmpegHWAccel;
+        let transcode =
+          typeof deviceOptions?.ffmpegTranscode === 'boolean' ? deviceOptions.ffmpegTranscode : config.options.ffmpegTranscode;
         tempDevice.ffmpeg = {
           binary: config.options.ffmpeg.binary,
           valid: config.options.ffmpeg.valid === true,
-          debug: deviceOptions?.ffmpegDebug === true || config.options?.ffmpeg.debug === true,
-          hwaccel:
-            (deviceOptions?.ffmpegHWAccel === true || config.options?.ffmpegHWAccel === true) &&
-            config.options.ffmpeg.valid === true &&
-            config.options.ffmpeg.hwaccel === true,
-          transcode:
-            (deviceOptions?.ffmpegTranscode === true || config.options?.ffmpegTranscode === true) && config.options.ffmpeg.valid === true,
+          debug: typeof deviceOptions?.ffmpegDebug === 'boolean' ? deviceOptions.ffmpegDebug : config.options.ffmpeg.debug === true,
+          hwaccel: hardware === true && config.options.ffmpeg.valid === true && config.options.ffmpeg.hwaccel === true,
+          transcode: transcode === true && config.options.ffmpeg.valid === true,
         };
         // A device may override the global live-view capacity. Invalid overrides
         // inherit the global limit; HKSV recording uses its separate session.

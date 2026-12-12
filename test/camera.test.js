@@ -124,6 +124,14 @@ test('Protobuf cameras default to two live viewers and forward configured counts
   };
   let raw = { [resource]: { source, value }, STRUCTURE_HOME: { value: {} } };
   let changed = new Map([[resource, { fields: new Set(Object.keys(value)) }]]);
+  let settings = {
+    options: { ffmpeg: { valid: true, hwaccel: true, debug: true }, ffmpegHWAccel: true, ffmpegTranscode: true },
+    devices: [{ serialNumber: 'CAMERA', ffmpegDebug: false, ffmpegHWAccel: false, ffmpegTranscode: false }],
+  };
+  let video = processRawData(log, raw, settings, undefined, changed).CAMERA.data.ffmpeg;
+  assert.equal(video.debug, false);
+  assert.equal(video.hwaccel, false);
+  assert.equal(video.transcode, false);
   for (let maxStreams of [undefined, 1, 2, 3, 4]) {
     for (let hksv of [false, true]) {
       let config = processConfig({ options: { maxStreams, hksv }, devices: [{ serialNumber: 'CAMERA', hksv }] }, log, {});

@@ -149,7 +149,6 @@ body { margin: 0; }
 
 .override-row { position: relative; }
 .override-actions { position: absolute; top: 8px; right: 10px; }
-.nest-ui .override-actions .btn { border: 0; background: transparent; color: var(--muted); font-size: 23px; padding: 0 7px; }
 
 
 
@@ -314,6 +313,13 @@ html, body { height: auto !important; min-height: 0 !important; }
 .nest-ui .device-home-name { padding: 0; margin: 0; font-weight: 500; }
 .device-tools { margin: 20px 0; color: var(--muted); }
 .device-tools > summary { cursor: pointer; padding: 10px 0; }
+#device-tools { margin: 0 0 10px; }
+.device-intro { float: left; margin: 10px 0; }
+#global-defaults-heading { width: fit-content; margin-left: auto; }
+@media (max-width: 600px) {
+  .device-intro { display: none; }
+  #global-defaults-heading { margin-left: 0; }
+}
 .nest-ui .device-identity { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 @media (max-width: 420px) { .nest-ui .device-identity { align-items: flex-start; flex-direction: column; } }
 
@@ -331,14 +337,16 @@ html, body { height: auto !important; min-height: 0 !important; }
 .device-tile-card > .device-tile { width: 100%; padding-right: 36px; }
 .nest-ui .icon-button { display: inline-flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; padding: 0; border: 0; font-size: 24px; line-height: 1; color: var(--muted); }
-.remove-tile-override { position: absolute; top: 8px; right: 8px; }
-.nest-ui .override-actions .remove-device-override { font-size: 24px; padding: 0; }
+.device-tile-card > .remove-action { position: absolute; top: 8px; right: 8px; }
+.nest-ui .remove-action { background: transparent; border-radius: 8px; cursor: pointer; }
+.nest-ui .remove-action::before { content: ''; width: 18px; height: 18px; background: currentColor;
+  mask: url('icons/trash.svg') center / contain no-repeat; }
+.nest-ui .remove-action:is(:hover, :focus-visible) { color: var(--danger); }
 
 #home-gallery { margin-bottom: 20px; }
 #home-gallery:empty { display: none; }
 .nest-ui .selected-home { background: var(--selected); border: 1px solid var(--accent); }
 .selected-home .device-identity h3 { margin: 0; font-size: 24px; }
-.remove-home-tile-override { position: absolute; top: 8px; right: 8px; }
 
 .nest-ui .close-device-settings, .nest-ui .close-home-settings { position: absolute; top: 8px; right: 10px; }
 
@@ -350,9 +358,6 @@ html, body { height: auto !important; min-height: 0 !important; }
 /* Status is visible through the avatar badge and remains available to assistive technology. */
 .nest-ui .account-tile-status, .nest-ui .account-header-status { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-/* Keep the hit target while de-emphasising the destructive action's glyph. */
-.nest-ui .remove-account-tile { position: absolute; top: 8px; right: 8px; font-size: 20px; opacity: .65; }
-.nest-ui .remove-account-tile:is(:hover, :focus-visible) { opacity: 1; color: var(--text); }
 /* Tighten the account workflow without changing the segmented control itself. */
 #accounts-settings #connection-toolbar { margin-top: -3px; }
 .nest-ui #open-connection { background: var(--selected); border-color: var(--accent); color: var(--text); }
@@ -362,10 +367,13 @@ html, body { height: auto !important; min-height: 0 !important; }
 
 .nest-ui .account-header-status::before { display: none; }
 
-/* Emphasise the open settings context without disabling neighbouring tiles. */
-.settings-panel:has(.device-tile[aria-expanded=true]) .device-tile[aria-expanded=false] .device-art { opacity: .65; }
-.settings-panel:has(.device-tile[aria-expanded=true]) .device-tile[aria-expanded=false]:is(:hover, :focus-visible) .device-art,
-.settings-panel:has(.device-tile[aria-expanded=true]) .device-tile-card:focus-within > .device-tile[aria-expanded=false] .device-art { opacity: 1; }
+/* Only exclusion dims artwork. The tile itself stays editable and selection keeps its border. */
+.device-tile[data-excluded=true] .device-art { filter: grayscale(1); opacity: .45; }
+/* The muted account PNGs include a full-colour connection badge centred at (204,204) on a 256px canvas. */
+#account-gallery [data-excluded=true] .device-art[src$=".png"] {
+  filter: none; opacity: 1;
+  mask-image: radial-gradient(circle at 80% 80%, black 16%, rgb(0 0 0 / 45%) 16.5%);
+}
 @media (prefers-reduced-motion: reduce) { .nest-ui .device-art { transition: none; } }
 
 
@@ -412,12 +420,12 @@ html, body { height: auto !important; min-height: 0 !important; }
 #device-gallery .device-meta { line-height: 1.5; }
 #device-gallery .device-tile-state { padding-top: 8px; }
 #device-gallery .device-tile[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--accent); }
-.nest-ui #device-gallery .device-art { width: 84px; height: 84px; max-width: 84px; padding: 6px; margin-bottom: 4px; opacity: 1; }
+.nest-ui #device-gallery .device-art { width: 84px; height: 84px; max-width: 84px; padding: 6px; margin-bottom: 4px; }
 /* The doorbell's narrow silhouette needs more height within the same icon slot. */
 .nest-ui #device-gallery .device-art[data-artwork=doorbell] { padding: 0; }
 /* One faint alpha edge keeps home and device artwork consistent without a halo. */
-:root[data-appearance=light] #device-gallery .device-art,
-:root[data-appearance=light] #home-gallery .device-art {
+:root[data-appearance=light] #device-gallery [data-excluded=false] .device-art,
+:root[data-appearance=light] #home-gallery [data-excluded=false] .device-art {
   filter: drop-shadow(0 0 .35px rgb(92 84 101 / 30%));
 }
 

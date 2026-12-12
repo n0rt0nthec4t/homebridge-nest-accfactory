@@ -32,15 +32,20 @@
           <p class="section-description">Manage device inclusion and weather settings for each home</p>
           <p id="home-discovery-progress" class="section-description" role="status" hidden>Loading homes…</p>
           <div id="home-gallery" class="device-grid"></div>
-          <details id="home-tools" class="device-tools"><summary>More home settings</summary>
-          <div id="home-picker-field" class="field" hidden><label for="home-picker">Add a discovered home</label><select id="home-picker" class="form-control" disabled><option value="">Select a home</option></select></div>
-          </details>
           <div id="home-list-host"><div id="homes-list"></div></div>
           <div class="section-actions"><button id="add-home" type="button" class="btn btn-secondary"><svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg><span>Add home</span></button></div>
         </div>
       </section>
       <section id="devices-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-devices" hidden>
-        <p class="section-description">Manage discovered devices and overrides</p>
+        <p class="section-description device-intro">Manage discovered devices and overrides</p>
+        <details id="device-tools" class="device-tools">
+          <summary id="global-defaults-heading">Global defaults</summary>
+          <section class="global-defaults" aria-labelledby="global-defaults-heading">
+            <p class="section-description">Applies unless overridden for a home or device</p>
+            <div id="global-device-settings" class="field-grid"></div>
+          </section>
+          <p class="section-description">To override these defaults, select a device below.</p>
+        </details>
         <p id="device-discovery-progress" class="section-description" role="status" hidden>Loading devices…</p>
         <div id="device-gallery"></div>
         <details id="unmatched-overrides" class="device-tools" hidden>
@@ -50,14 +55,6 @@
         </details>
         <div class="card-content">
           <div id="device-list-host"><div id="devices-list"></div></div>
-          <details id="device-tools" class="device-tools"><summary id="global-defaults-heading">Global defaults</summary>
-          <section class="global-defaults" aria-labelledby="global-defaults-heading">
-            <p class="section-description">Applies unless overridden for a home or device</p>
-            <div id="global-device-settings" class="field-grid"></div>
-          </section>
-          <p class="section-description">To override these defaults for an individual device, select its tile above</p>
-          </details>
-          <div id="device-picker-field" class="field" hidden><label for="device-picker">Add a discovered device</label><select id="device-picker" class="form-control" disabled><option value="">Select a device</option></select></div>
           <div class="section-actions"><button id="add-device" type="button" class="btn btn-secondary"><svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg><span>Add device manually</span></button></div>
         </div>
       </section>
@@ -142,6 +139,7 @@
     </div>
   </section>
   <p id="save-status" class="section-description" role="status" aria-live="polite"></p>
+  <button id="review-setting" type="button" class="btn btn-secondary" hidden>Review setting</button>
   <button id="retry-settings" type="button" class="btn btn-secondary" hidden>Retry changes</button>
   <button id="discard-invalid-settings" type="button" class="btn btn-secondary" hidden>Discard invalid input</button>
 </main>

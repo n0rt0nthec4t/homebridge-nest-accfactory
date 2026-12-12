@@ -102,7 +102,7 @@ async function ui(request, initial = configs, stage) {
       return request?.(route, payload) ?? { status: 'success' };
     },
   };
-  const controls = await startSetup(homebridge, document);
+  let controls = await startSetup(homebridge, document);
   await controls.open('google');
   return { get: document.getElementById, updates, calls, controls };
 }
@@ -155,6 +155,8 @@ test('guided cancellation ignores late success without staging credentials', asy
 // The settings host uses the real schema and the same wizard; these elements
 // exercise its draft/discovery wiring without requiring a browser or live login.
 class SettingsElement extends Element {
+  hidden = false;
+
   getAttribute(name) {
     return this[name] ?? null;
   }
@@ -176,7 +178,7 @@ class SettingsElement extends Element {
   }
 
   append(...children) {
-    for (const child of children) {
+    for (let child of children) {
       if (child.parentElement !== undefined) {
         child.parentElement.children = child.parentElement.children.filter((item) => item !== child);
       }
@@ -186,7 +188,7 @@ class SettingsElement extends Element {
   }
 
   get previousElementSibling() {
-    const siblings = this.parentElement?.children ?? [];
+    let siblings = this.parentElement?.children ?? [];
     return siblings[siblings.indexOf(this) - 1] ?? null;
   }
 
@@ -194,7 +196,7 @@ class SettingsElement extends Element {
     if (child.parentElement !== undefined) {
       child.parentElement.children = child.parentElement.children.filter((item) => item !== child);
     }
-    const siblings = this.parentElement.children;
+    let siblings = this.parentElement.children;
     child.parentElement = this.parentElement;
     siblings.splice(siblings.indexOf(this) + 1, 0, child);
   }
@@ -233,7 +235,7 @@ class SettingsElement extends Element {
   }
 
   querySelectorAll(selector) {
-    const matches = (item) =>
+    let matches = (item) =>
       selector.split(',').includes(item.tag) === true ||
       (selector.startsWith('.') === true && item.className?.split(' ').includes(selector.slice(1)) === true);
     return this.children.flatMap((child) => [...(matches(child) === true ? [child] : []), ...child.querySelectorAll(selector)]);
@@ -242,10 +244,10 @@ class SettingsElement extends Element {
 // Model Homebridge's footer outside the plugin document. SDK calls only gate
 // its Save; the host alone persists, closes and handles failed saves.
 function nativeFooter(document, persist) {
-  const save = new SettingsElement();
+  let save = new SettingsElement();
   save.disabled = true;
-  const close = new SettingsElement();
-  const events = new Map();
+  let close = new SettingsElement();
+  let events = new Map();
   document.defaultView ??= {};
   document.defaultView.addEventListener = (type, handler) => events.set(type, handler);
   document.defaultView.removeEventListener = (type) => events.delete(type);
@@ -277,30 +279,32 @@ function nativeFooter(document, persist) {
 
 // Collapse the selected editor through its normal ×; account edits remain staged.
 async function collapseAccount(get) {
-  const entry = [...get('accounts-list').children].find((entry) => entry.hidden === false);
+  let entry = [...get('accounts-list').children].find((entry) => entry.hidden === false);
   await entry.querySelector('.close-account-settings').emit();
   await setImmediate();
 }
 
 // Tile order is visual; locate a saved account through its current display name.
 function accountTile(get, index) {
-  const row = [...get('accounts-list').querySelectorAll('.account-row')].find((row) => row.id === 'account-' + index);
+  let row = [...get('accounts-list').querySelectorAll('.account-row')].find((row) => row.id === 'account-' + index);
   return [...get('account-gallery').querySelectorAll('.device-tile')].find(
     (tile) => tile.querySelector('.device-tile-name').textContent === row.querySelector('.account-name').textContent,
   );
 }
 
 test('settings host checks both account types and edits Nest credentials using the release schema', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const { startSettings } = await import('../homebridge-ui/public/app.js');
-  const schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
+  let { readFile } = await import('node:fs/promises');
+  let { startSettings } = await import('../homebridge-ui/public/app.js');
+  let schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
   assert.equal(schema.customUi, true, 'Homebridge must be instructed to load the custom settings UI');
-  const markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
-  const markupIds = new Set([...markup.matchAll(/id="([^"]+)"/g)].map((match) => match[1]));
-  const defaults = markup.match(/<details id="device-tools"[\s\S]*?<\/details>/)?.[0];
+  let markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
+  let markupIds = new Set([...markup.matchAll(/id="([^"]+)"/g)].map((match) => match[1]));
+  let defaults = markup.match(/<details id="device-tools"[\s\S]*?<\/details>/)?.[0];
   assert.match(defaults, /<summary id="global-defaults-heading">Global defaults<\/summary>/);
   assert.doesNotMatch(defaults, /id="device-picker-field"|id="add-device"|More device settings/);
-  assert.match(markup, /<\/details>\s*<div id="device-picker-field"/);
+  assert.doesNotMatch(markup, /id="(?:(?:home|device)-picker(?:-field)?|home-tools)"/);
+  assert.equal(markupIds.has('device-gallery'), true);
+  assert.ok(markup.indexOf(defaults) < markup.indexOf('id="device-gallery"'));
   assert.equal(markupIds.has('connection-review'), false);
   assert.ok(markup.indexOf('id="account-name"') < markup.indexOf('id="google-home-refresh"'));
   assert.ok(markup.indexOf('id="access-token"') < markup.indexOf('id="field-test"'));
@@ -309,7 +313,7 @@ test('settings host checks both account types and edits Nest credentials using t
   let document = {
     getElementById: (id) => {
       if (elements.has(id) !== true) {
-        const dynamic = [...elements.values()]
+        let dynamic = [...elements.values()]
           .flatMap((root) => root.querySelectorAll('button,input,select'))
           .find((item) => item.id === id);
         if (dynamic !== undefined) {
@@ -329,11 +333,11 @@ test('settings host checks both account types and edits Nest credentials using t
     },
     defaultView: { requestAnimationFrame: (callback) => callback() },
   };
-  const footer = nativeFooter(document, async () => {
+  let footer = nativeFooter(document, async () => {
     await bridge.savePluginConfig();
     bridge.closeSettings();
   });
-  const get = footer.get;
+  let get = footer.get;
   get('manual-account-editor').hidden = true;
   let requests = [];
   let saves = 0;
@@ -384,17 +388,17 @@ test('settings host checks both account types and edits Nest credentials using t
     },
   };
   // Find cards by their configured identity regardless of grouping/order.
-  const cards = () => {
-    const rows = get('accounts-list').querySelectorAll('.account-row');
+  let cards = () => {
+    let rows = get('accounts-list').querySelectorAll('.account-row');
     return current[0].accounts.map((account, index) => rows.find((row) => row.id === 'account-' + index));
   };
   await startSettings(bridge, document);
   // Editing each supported account type keeps its credential form and saved type.
   for (let index = 0; index < current[0].accounts.length; index++) {
-    const before = structuredClone(current[0].accounts[index]);
-    const edit = accountTile(get, index);
+    let before = structuredClone(current[0].accounts[index]);
+    let edit = accountTile(get, index);
     await edit.handlers.get('click')({ currentTarget: edit });
-    const editor = get('manual-account-editor');
+    let editor = get('manual-account-editor');
     assert.equal(editor.parentElement, cards()[index], 'editor opens inside the account card');
     assert.equal(editor.scrollCalls ?? 0, 0);
     assert.equal(editor.querySelector('input').focusOptions, undefined, 'opening a tile does not take keyboard focus');
@@ -408,7 +412,7 @@ test('settings host checks both account types and edits Nest credentials using t
     assert.equal(get('accounts-list').inert === true, false, 'editor must remain interactive');
     assert.equal(cards()[index].inert, false);
     assert.equal(editor.querySelectorAll('select').length, 0);
-    const instructions = editor.querySelector('a');
+    let instructions = editor.querySelector('a');
     assert.equal(
       instructions.href.split('#')[1],
       { google: 'google-account', nest: 'nest-account', googlehome: 'google-home-account' }[before.type],
@@ -418,7 +422,7 @@ test('settings host checks both account types and edits Nest credentials using t
       editor.querySelectorAll('label').some((entry) => entry.textContent === 'Account type'),
       false,
     );
-    const credentialLabel = { google: 'Cookie', nest: 'Access Token', googlehome: 'Refresh token' }[before.type];
+    let credentialLabel = { google: 'Cookie', nest: 'Access Token', googlehome: 'Refresh token' }[before.type];
     assert.equal(
       editor.querySelectorAll('input').some((input) => input.type === 'password'),
       false,
@@ -429,26 +433,26 @@ test('settings host checks both account types and edits Nest credentials using t
     );
     await collapseAccount(get);
     assert.equal(current[0].accounts[index].type, before.type);
-    const restoredEdit = accountTile(get, index);
+    let restoredEdit = accountTile(get, index);
     assert.equal(restoredEdit.scrollCalls ?? 0, 0);
     assert.deepEqual(restoredEdit.focusOptions, { preventScroll: true });
     assert.equal(cards()[index].querySelector('.account-name').textContent, before.name);
 
-    const reopen = accountTile(get, index);
+    let reopen = accountTile(get, index);
     await reopen.handlers.get('click')({ currentTarget: reopen });
-    const name = editor.querySelectorAll('input')[0];
+    let name = editor.querySelectorAll('input')[0];
     name.value = before.name + ' renamed';
     await name.handlers.get('change')();
     await collapseAccount(get);
     assert.equal(current[0].accounts[index].name, before.name + ' renamed');
     await accountTile(get, index).emit();
-    const restoreName = editor.querySelector('input');
+    let restoreName = editor.querySelector('input');
     restoreName.value = before.name;
     await restoreName.emit('input');
     await collapseAccount(get);
     assert.equal(cards()[index].querySelector('.account-name').textContent, before.name);
     assert.equal(editor.scrollCalls ?? 0, 0);
-    const cancelledEdit = accountTile(get, index);
+    let cancelledEdit = accountTile(get, index);
     assert.equal(cancelledEdit.scrollCalls ?? 0, 0);
     assert.deepEqual(cancelledEdit.focusOptions, { preventScroll: true });
   }
@@ -474,7 +478,7 @@ test('settings host checks both account types and edits Nest credentials using t
     true,
   );
   assert.equal(cards().length, 3);
-  for (const card of cards()) {
+  for (let card of cards()) {
     assert.deepEqual(
       card.querySelectorAll('button').map((button) => button.textContent),
       ['Check connection'],
@@ -488,7 +492,7 @@ test('settings host checks both account types and edits Nest credentials using t
 
   assert.equal(cards()[2].querySelector('.account-status').title, 'Not checked');
   for (let card of cards().slice(0, 2)) {
-    const status = card.querySelector('.account-status');
+    let status = card.querySelector('.account-status');
     assert.equal(status.textContent, '');
     assert.equal(status.className.includes('account-verified'), true);
     assert.equal(card.querySelector('.account-name').querySelector('.account-verified'), status);
@@ -503,7 +507,7 @@ test('settings host checks both account types and edits Nest credentials using t
   // result and must never enable the account or persist the check status.
   for (let result of ['failed', 'timeout', 'success']) {
     checkedStatus = result;
-    const check = cards()[2]
+    let check = cards()[2]
       .querySelectorAll('button')
       .find((button) => button.textContent === 'Check connection');
     await check.handlers.get('click')();
@@ -514,7 +518,7 @@ test('settings host checks both account types and edits Nest credentials using t
       deviceId: '11111111-2222-3333-4444-555555555555',
       fieldTest: false,
     });
-    const status = cards()[2].querySelector('.account-status');
+    let status = cards()[2].querySelector('.account-status');
     assert.equal(
       status.className.includes({ success: 'account-verified', failed: 'account-error', timeout: 'account-warning' }[result]),
       true,
@@ -538,8 +542,8 @@ test('settings host checks both account types and edits Nest credentials using t
   }
   assert.equal(get('native-save').disabled, true, 'Connection checks do not change configuration');
   // Card toggles stage only exclude, preserving credentials and checked status.
-  const beforeToggle = structuredClone(current[0].accounts[2]);
-  const requestCount = requests.length;
+  let beforeToggle = structuredClone(current[0].accounts[2]);
+  let requestCount = requests.length;
   let enabled = cards()[2].querySelector('input');
   enabled.checked = true;
   await enabled.handlers.get('change')();
@@ -578,20 +582,20 @@ test('settings host checks both account types and edits Nest credentials using t
 
   for (let status of ['failed', 'timeout']) {
     checkedStatus = status;
-    const check = cards()[1]
+    let check = cards()[1]
       .querySelectorAll('button')
       .find((button) => button.textContent === 'Check connection');
     await check.handlers.get('click')();
-    const text = cards()[1].querySelector('.account-status');
+    let text = cards()[1].querySelector('.account-status');
     assert.equal(text.className.includes(status === 'timeout' ? 'account-warning' : 'account-error'), true);
     assert.equal(text.className.includes('text-success'), false);
   }
-  const pending = Promise.withResolvers();
+  let pending = Promise.withResolvers();
   deferredCheck = pending.promise;
-  const check = cards()[1]
+  let check = cards()[1]
     .querySelectorAll('button')
     .find((button) => button.textContent === 'Check connection');
-  const checking = check.handlers.get('click')();
+  let checking = check.handlers.get('click')();
   let nestCard = cards()[1];
   assert.equal(nestCard.querySelector('.account-status').title, 'Checking connection');
   assert.equal(nestCard.querySelector('.account-name').querySelector('.account-status'), nestCard.querySelector('.account-status'));
@@ -607,19 +611,19 @@ test('settings host checks both account types and edits Nest credentials using t
   assert.equal(current[0].accounts[1].access_token, 'fabricated-nest-token');
   // A pending check may finish while the card is expanded. Its redraw must
   // retain the current edit, and Apply must invalidate the old credential check.
-  const excludedBeforeEdit = current[0].accounts[1].exclude;
+  let excludedBeforeEdit = current[0].accounts[1].exclude;
   pending.resolve({ status: 'success' });
   await checking;
-  const editor = get('manual-account-editor');
+  let editor = get('manual-account-editor');
   assert.equal(editor.parentElement, cards()[1], 'redrawing preserves the open editor inside the card');
-  const label = editor.querySelectorAll('label').find((entry) => entry.textContent === 'Access Token');
-  const input = editor.querySelectorAll('input').find((entry) => entry.id === label.htmlFor);
+  let label = editor.querySelectorAll('label').find((entry) => entry.textContent === 'Access Token');
+  let input = editor.querySelectorAll('input').find((entry) => entry.id === label.htmlFor);
   input.value = 'replacement-nest-token';
   await input.handlers.get('change')();
   await collapseAccount(get);
   pending.resolve({ status: 'success' });
   await checking;
-  const status = cards()[1].querySelector('.account-status');
+  let status = cards()[1].querySelector('.account-status');
   assert.equal(status.title, 'Not checked');
   assert.equal(status.className.includes('text-success'), false);
   assert.equal(current[0].accounts[1].access_token, 'replacement-nest-token');
@@ -666,7 +670,7 @@ test('settings host checks both account types and edits Nest credentials using t
   assert.equal(get('native-save').disabled, false, 'removal still uses the normal Save flow');
   while (get('accounts-list').querySelector('.account-row') !== null) {
     await get('account-gallery').querySelectorAll('.remove-account-tile')[0].emit();
-    const card = get('accounts-list').querySelectorAll('.account-entry')[0];
+    let card = get('accounts-list').querySelectorAll('.account-entry')[0];
     await card
       .querySelectorAll('button')
       .find((button) => button.textContent === 'Remove account')
@@ -679,14 +683,14 @@ test('settings host checks both account types and edits Nest credentials using t
   assert.equal(get('open-connection').disabled, false, 'Nest setup remains available with no configured accounts');
 });
 
-for (const changedField of ['refreshToken', 'deviceId', undefined]) {
+for (let changedField of ['refreshToken', 'deviceId', undefined]) {
   test('removed account checks cannot attach to a replacement: ' + (changedField ?? 'same credentials'), async () => {
-    const { readFile } = await import('node:fs/promises');
-    const { startSettings } = await import('../homebridge-ui/public/app.js');
-    const schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
-    const elements = new Map();
-    const get = (id) => {
-      const dynamic = [...elements.values()].flatMap((root) => root.querySelectorAll('button,input,select')).find((item) => item.id === id);
+    let { readFile } = await import('node:fs/promises');
+    let { startSettings } = await import('../homebridge-ui/public/app.js');
+    let schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
+    let elements = new Map();
+    let get = (id) => {
+      let dynamic = [...elements.values()].flatMap((root) => root.querySelectorAll('button,input,select')).find((item) => item.id === id);
       if (dynamic !== undefined) {
         return dynamic;
       }
@@ -695,14 +699,14 @@ for (const changedField of ['refreshToken', 'deviceId', undefined]) {
       }
       return elements.get(id);
     };
-    const document = {
+    let document = {
       getElementById: get,
       createElement: (tag) => Object.assign(new SettingsElement(), { tag }),
       defaultView: { requestAnimationFrame: (callback) => callback() },
     };
     get('manual-account-editor').hidden = true;
-    const first = { name: 'A', type: 'googlehome', refreshToken: 'fabricated-refresh', deviceId: 'fixture-device', exclude: true };
-    const second = { ...first, name: 'B', ...(changedField !== undefined ? { [changedField]: 'fabricated-replacement' } : {}) };
+    let first = { name: 'A', type: 'googlehome', refreshToken: 'fabricated-refresh', deviceId: 'fixture-device', exclude: true };
+    let second = { ...first, name: 'B', ...(changedField !== undefined ? { [changedField]: 'fabricated-replacement' } : {}) };
     let draft = [{ platform: 'NestAccfactory', accounts: [first, second] }];
     let finishCheck = undefined;
     let requests = 0;
@@ -724,9 +728,9 @@ for (const changedField of ['refreshToken', 'deviceId', undefined]) {
       },
       document,
     );
-    const entries = () => get('accounts-list').querySelectorAll('.account-entry');
-    const button = (entry, label) => entry.querySelectorAll('button').find((item) => item.textContent === label);
-    const pending = button(entries()[0], 'Check connection').handlers.get('click')();
+    let entries = () => get('accounts-list').querySelectorAll('.account-entry');
+    let button = (entry, label) => entry.querySelectorAll('button').find((item) => item.textContent === label);
+    let pending = button(entries()[0], 'Check connection').handlers.get('click')();
     await get('account-gallery').querySelectorAll('.remove-account-tile')[0].emit();
     await button(entries()[0], 'Remove account').handlers.get('click')();
     await setImmediate();
@@ -742,7 +746,7 @@ for (const changedField of ['refreshToken', 'deviceId', undefined]) {
 
 for (let status of ['failed', 'timeout', 'unexpected']) {
   test('guided connection never stages failed or unknown check status: ' + status, async () => {
-    const flow = await ui(async () => ({ status }));
+    let flow = await ui(async () => ({ status }));
     flow.get('issue-token').value = credentials.issueToken;
     flow.get('account-cookie').value = credentials.cookie;
     await flow.get('connect').emit();
@@ -763,10 +767,10 @@ test('browser account type constants match runtime values and reject non-SSO cre
 const homeCredentials = { refreshToken: 'fabricated-home-refresh', deviceId: '11111111-2222-3333-4444-555555555555' };
 
 test('Connect Account always opens add mode without an account-target dropdown', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
+  let { readFile } = await import('node:fs/promises');
+  let markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
   assert.equal(markup.includes('id="account-target"'), false);
-  const flow = await ui();
+  let flow = await ui();
   await flow.controls.open('google', 0);
   assert.equal(flow.get('connection-heading').textContent, 'Reconnect account');
   await flow.get('cancel-connection').emit();
@@ -784,7 +788,7 @@ test('Connect Account always opens add mode without an account-target dropdown',
 });
 
 test('Reconnect opens the named card directly and updates only that target', async () => {
-  const flow = await ui();
+  let flow = await ui();
   await flow.controls.open('google', 0);
   assert.equal(flow.get('connection-heading').textContent, 'Reconnect account');
   assert.equal(flow.get('account-name').value, account.name);
@@ -810,7 +814,7 @@ test('Google Home imports only validated persistent fields and rejects master-to
     }),
     homeCredentials,
   );
-  for (const value of [
+  for (let value of [
     null,
     [],
     {},
@@ -825,9 +829,9 @@ test('Google Home imports only validated persistent fields and rejects master-to
 });
 
 test('Google Home reconnect stages new credentials without changing unrelated fields or inheriting a stale device ID', () => {
-  const original = { name: 'Home', type: 'googlehome', ...homeCredentials, exclude: true, advanced: 1, useHomeGraph: true };
-  const before = [{ platform: 'NestAccfactory', accounts: [original], options: { debug: true } }];
-  const next = stageAccount(before, {
+  let original = { name: 'Home', type: 'googlehome', ...homeCredentials, exclude: true, advanced: 1, useHomeGraph: true };
+  let before = [{ platform: 'NestAccfactory', accounts: [original], options: { debug: true } }];
+  let next = stageAccount(before, {
     name: 'Updated',
     type: 'googlehome',
     credentials: { refreshToken: 'new-fake-refresh' },
@@ -850,7 +854,7 @@ test('Google Home reconnect stages new credentials without changing unrelated fi
 });
 
 test('Google Home setup checks pasted fields and adds from the same form', async () => {
-  const flow = await ui();
+  let flow = await ui();
   await flow.get('open-connection').emit();
   assert.equal(flow.get('connection-heading').textContent, 'Add Google Home account');
   assert.equal(flow.get('account-type-field').hidden, false);
@@ -868,12 +872,12 @@ test('Google Home setup checks pasted fields and adds from the same form', async
 });
 
 test('Google Home cancellation rejects a late check without adding or exposing the imported credential', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await ui(() => pending.promise);
+  let pending = Promise.withResolvers();
+  let flow = await ui(() => pending.promise);
   await flow.get('open-connection').emit();
   flow.get('google-home-refresh').value = homeCredentials.refreshToken;
   flow.get('google-home-device').value = homeCredentials.deviceId;
-  const checking = flow.get('connect').emit();
+  let checking = flow.get('connect').emit();
   await flow.get('cancel-connection').emit();
   pending.resolve({ status: 'success' });
   await checking;
@@ -883,12 +887,12 @@ test('Google Home cancellation rejects a late check without adding or exposing t
 });
 
 test('one Connect Account selector switches every supported type and rejects unknown types', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
+  let { readFile } = await import('node:fs/promises');
+  let markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
   assert.equal(markup.includes('Manual setup'), false);
   assert.equal(markup.includes('open-google-home'), false);
   assert.equal([...markup.matchAll(/id="open-connection"/g)].length, 1);
-  const flow = await ui();
+  let flow = await ui();
   await flow.get('open-connection').emit();
   assert.deepEqual(
     flow.get('account-type').children.map((option) => option.value),
@@ -897,7 +901,7 @@ test('one Connect Account selector switches every supported type and rejects unk
   assert.equal(flow.get('account-type').disabled, false);
   assert.equal(flow.get('account-type').value, 'googlehome');
   assert.equal(flow.get('account-name').value, 'Google Home');
-  for (const type of ['google', 'nest', 'googlehome']) {
+  for (let type of ['google', 'nest', 'googlehome']) {
     flow.get('google-home-refresh').value = 'fabricated-previous-type';
     flow.get('account-type').value = type;
     flow.get('account-type').emit('change');
@@ -920,7 +924,7 @@ test('one Connect Account selector switches every supported type and rejects unk
 });
 
 test('Google Nest shows and submits only website credentials, including after switching from Google Home', async () => {
-  const flow = await ui();
+  let flow = await ui();
   assert.equal(flow.get('google-home-fields').hidden, true);
   assert.equal(flow.get('google-fields').hidden, false);
   await flow.get('open-connection').emit();
@@ -941,8 +945,8 @@ test('Google Nest shows and submits only website credentials, including after sw
 
 for (let useHomeGraph of [true, false]) {
   test('Google Home reconnect checks and retains its selected backend: ' + useHomeGraph, async () => {
-    const original = { name: 'Home', type: 'googlehome', ...homeCredentials, useHomeGraph };
-    const flow = await ui(undefined, [{ platform: 'NestAccfactory', accounts: [original] }]);
+    let original = { name: 'Home', type: 'googlehome', ...homeCredentials, useHomeGraph };
+    let flow = await ui(undefined, [{ platform: 'NestAccfactory', accounts: [original] }]);
     await flow.controls.open('googlehome', 0);
     flow.get('google-home-refresh').value = 'replacement-fabricated-refresh';
     await flow.get('connect').emit();
@@ -956,18 +960,18 @@ for (let useHomeGraph of [true, false]) {
   });
 }
 
-for (const [type, field, initial] of [
+for (let [type, field, initial] of [
   ['google', 'cookie', { issueToken: 'https://accounts.google.com/token', cookie: 'fabricated-cookie' }],
   ['nest', 'access_token', { access_token: 'fabricated-nest' }],
   ['googlehome', 'refreshToken', { refreshToken: 'fabricated-home', useHomeGraph: true }],
 ]) {
   test('inline ' + type + ' checks staged credentials and rejects superseded verification', async () => {
-    const { readFile } = await import('node:fs/promises');
-    const { startSettings } = await import('../homebridge-ui/public/app.js');
-    const schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
-    const elements = new Map();
-    const get = (id) => {
-      const dynamic = [...elements.values()].flatMap((root) => root.querySelectorAll('button,input,select')).find((item) => item.id === id);
+    let { readFile } = await import('node:fs/promises');
+    let { startSettings } = await import('../homebridge-ui/public/app.js');
+    let schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
+    let elements = new Map();
+    let get = (id) => {
+      let dynamic = [...elements.values()].flatMap((root) => root.querySelectorAll('button,input,select')).find((item) => item.id === id);
       if (dynamic !== undefined) {
         return dynamic;
       }
@@ -976,7 +980,7 @@ for (const [type, field, initial] of [
       }
       return elements.get(id);
     };
-    const document = {
+    let document = {
       getElementById: get,
       createElement: (tag) => Object.assign(new SettingsElement(), { tag }),
       defaultView: { requestAnimationFrame: (callback) => callback() },
@@ -1035,15 +1039,15 @@ for (const [type, field, initial] of [
     editor = get('manual-account-editor');
     token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-edited');
     check = editor.querySelector('.account-check');
-    for (const status of ['failed', 'timeout']) {
+    for (let status of ['failed', 'timeout']) {
       reply = { status };
       await check.handlers.get('click')();
       assert.equal(check['data-connection-state'], status);
-      const feedback = editor.querySelector('.account-status');
+      let feedback = editor.querySelector('.account-status');
       assert.equal(feedback.className.includes(status === 'timeout' ? 'account-warning' : 'account-error'), true);
       assert.equal(feedback.className.includes('text-danger'), status === 'failed');
     }
-    const pending = Promise.withResolvers();
+    let pending = Promise.withResolvers();
     reply = pending.promise;
     let checking = check.handlers.get('click')();
     assert.equal(check['data-connection-state'], 'pending');
@@ -1058,7 +1062,7 @@ for (const [type, field, initial] of [
     assert.equal(editor.querySelector('.account-verified'), null);
     assert.equal(check.disabled, false);
 
-    const cancelled = Promise.withResolvers();
+    let cancelled = Promise.withResolvers();
     reply = cancelled.promise;
     checking = check.handlers.get('click')();
     await collapseAccount(get);
@@ -1073,10 +1077,10 @@ for (const [type, field, initial] of [
   });
 }
 
-for (const changed of ['google-home-refresh', 'google-home-device', 'field-test', 'use-homegraph']) {
+for (let changed of ['google-home-refresh', 'google-home-device', 'field-test', 'use-homegraph']) {
   test('Add invalidates the connection check when changing ' + changed, async () => {
     let deferred = undefined;
-    const flow = await ui(() => deferred?.promise ?? { status: 'success' });
+    let flow = await ui(() => deferred?.promise ?? { status: 'success' });
     await flow.get('open-connection').emit();
     assert.equal(flow.get('use-account').disabled, true);
     flow.get('google-home-refresh').value = homeCredentials.refreshToken;
@@ -1097,7 +1101,7 @@ for (const changed of ['google-home-refresh', 'google-home-device', 'field-test'
     assert.equal(flow.updates.length, 0);
 
     deferred = Promise.withResolvers();
-    const checking = flow.get('connect').emit();
+    let checking = flow.get('connect').emit();
     flow.get(changed).emit('change');
     deferred.resolve({ status: 'success' });
     await checking;
@@ -1109,7 +1113,7 @@ for (const changed of ['google-home-refresh', 'google-home-device', 'field-test'
 }
 
 test('Add rechecks the displayed credential snapshot before staging', async () => {
-  const flow = await ui();
+  let flow = await ui();
   flow.get('issue-token').value = credentials.issueToken;
   flow.get('account-cookie').value = credentials.cookie;
   await flow.get('connect').emit();
@@ -1121,10 +1125,10 @@ test('Add rechecks the displayed credential snapshot before staging', async () =
 });
 
 test('Add uses ordinary text fields without credential masking or autofill', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
-  for (const id of ['issue-token', 'account-cookie', 'access-token', 'google-home-refresh']) {
-    const input = markup.match(new RegExp('<input id="' + id + '"[^>]*>'))?.[0];
+  let { readFile } = await import('node:fs/promises');
+  let markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
+  for (let id of ['issue-token', 'account-cookie', 'access-token', 'google-home-refresh']) {
+    let input = markup.match(new RegExp('<input id="' + id + '"[^>]*>'))?.[0];
     assert.match(input, /type="text"/);
     assert.match(input, /autocomplete="off"/);
     assert.match(input, /spellcheck="false"/);
@@ -1132,7 +1136,7 @@ test('Add uses ordinary text fields without credential masking or autofill', asy
 });
 
 test('Connect Account opens from the disclosure heading without toggling it', async () => {
-  const flow = await ui();
+  let flow = await ui();
   let prevented = false;
   let stopped = false;
   await flow.get('open-connection').handlers.get('click')({
@@ -1151,20 +1155,20 @@ test('Connect Account opens from the disclosure heading without toggling it', as
 // Discovery is user-triggered and returns identity-only rows. Existing overrides
 // remain the source of configuration; inventory supplies labels and field selection.
 async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', custom: 'preserved' }], request, startup = {}) {
-  const { readFile } = await import('node:fs/promises');
-  const { startSettings } = await import('../homebridge-ui/public/app.js');
-  const schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
-  const layout = {
+  let { readFile } = await import('node:fs/promises');
+  let { startSettings } = await import('../homebridge-ui/public/app.js');
+  let schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
+  let layout = {
     matches: false,
     addEventListener(type, handler) {
       this.changed = handler;
     },
     removeEventListener() {},
   };
-  const singleColumn = { ...layout };
-  const wideLayout = { ...layout };
-  const elements = new Map();
-  const document = {
+  let singleColumn = { ...layout };
+  let wideLayout = { ...layout };
+  let elements = new Map();
+  let document = {
     body: {
       classList: {
         contains: (name) => startup.bodyClasses?.includes(name) === true,
@@ -1176,22 +1180,28 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
     documentElement: new SettingsElement(),
     getElementById: (id) => {
       if (elements.has(id) !== true) {
-        const element = new SettingsElement();
+        let element = new SettingsElement();
         element.id = id;
         elements.set(id, element);
       }
       return elements.get(id);
     },
     createElement: (tag) => {
-      const element = new SettingsElement();
+      let element = new SettingsElement();
       element.tag = tag;
       return element;
     },
     defaultView: {
       requestAnimationFrame: (callback) => callback(),
-      matchMedia: (query) => (query === '(max-width: 420px)' ? singleColumn : query === '(min-width: 900px)' ? wideLayout : layout),
+      matchMedia: (query) => {
+        if (query === '(prefers-reduced-motion: reduce)') {
+          return { matches: startup.reducedMotion === true };
+        }
+        return query === '(max-width: 420px)' ? singleColumn : query === '(min-width: 900px)' ? wideLayout : layout;
+      },
     },
   };
+  document.getElementById('connection-panel').hidden = true;
   document.getElementById('manual-account-editor').hidden = true;
   let config = [
     {
@@ -1207,14 +1217,14 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
       devices: structuredClone(devices),
     },
   ];
-  const requests = [];
+  let requests = [];
   let persisted = undefined;
-  const footer = nativeFooter(document, async () => {
+  let footer = nativeFooter(document, async () => {
     persisted = structuredClone(config[0]);
   });
-  const headerFixture = startup.header?.(document, footer);
+  let headerFixture = startup.header?.(document, footer);
   let opening = true;
-  const ready = startSettings(
+  let ready = startSettings(
     {
       userCurrentLightingMode: async () => {
         if (startup.appearanceError === true) {
@@ -1232,13 +1242,13 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
       },
       request: async (route, payload) => {
         requests.push({ route, payload });
-        const checked = (await request?.(route, payload)) ?? { status: 'success' };
+        let checked = (await request?.(route, payload)) ?? { status: 'success' };
         if (
           payload.discover === true &&
           checked.discoveryStatus === undefined &&
           (opening === true || footer.get('discover-devices')['aria-busy'] === 'true')
         ) {
-          const inventory =
+          let inventory =
             opening === true
               ? checked.status === 'success'
                 ? ((await startup.discover?.({ accounts: [payload] })) ?? { status: 'failed', devices: [] })
@@ -1270,7 +1280,7 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
     },
     document,
   );
-  const opened = ready.then(async () => {
+  let opened = ready.then(async () => {
     await setImmediate();
     opening = false;
   });
@@ -1296,9 +1306,139 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
   };
 }
 
+async function openDevice(flow, name) {
+  let tile = flow.get('device-gallery').querySelectorAll('.device-tile')
+    .find((entry) => name === undefined || entry.querySelector('.device-tile-name').textContent === name);
+  if (tile['aria-expanded'] !== 'true') {
+    await tile.emit();
+  }
+  return flow.get('devices-list').querySelector('.selected-device');
+}
+
+for (let [kind, field, original] of [['device', 'serialNumber', 'ABC123'], ['home', 'name', 'Main Home']]) {
+  test('manual ' + kind + ' duplicates stay local until corrected', async () => {
+    let saved = [{ [field]: original, custom: 'preserved' }];
+    let flow = await deviceSettings(undefined, kind === 'device' ? saved : [], undefined, kind === 'home' ? { homes: saved } : {});
+    await flow.get('add-' + kind).emit();
+    let rows = flow.get(kind + 's-list').children;
+    let input = rows.at(-1).querySelectorAll('.field').find((row) => row['data-option'] === field).querySelector('input');
+    input.value = '  ' + original.toLowerCase() + ' ';
+    await input.emit('input');
+    await setImmediate();
+    assert.equal(flow.get('native-save').disabled, true);
+    assert.match(flow.get('save-status').textContent, /Duplicate/);
+    assert.equal(input['aria-invalid'], 'true');
+    assert.equal(rows[0].querySelector('.override-conflict').hidden, false);
+    assert.deepEqual(flow.config[kind + 's'], saved);
+    input.value = 'Different';
+    await input.emit('input');
+    await setImmediate();
+    assert.equal(flow.get('native-save').disabled, false);
+    assert.equal(input['aria-invalid'], 'false');
+    assert.deepEqual(flow.config[kind + 's'], [...saved, { [field]: 'Different' }]);
+  });
+}
+
+test('discovery keeps both conflicting home and device rows accessible until individually resolved', async () => {
+  let devices = [{ serialNumber: 'AB12', custom: 'keep' }, { serialNumber: ' ab12 ', exclude: true }];
+  let homes = [{ name: 'Home', weather: true }, { name: ' HOME ', weather: false }];
+  let flow = await deviceSettings(undefined, devices, undefined, {
+    homes,
+    discover: async () => ({
+      status: 'success', homes: [{ name: 'Home' }], devices: [{ serialNumber: 'AB12', name: 'Entry', type: 'Camera' }],
+    }),
+  });
+  for (let kind of ['home', 'device']) {
+    await flow.get('review-setting').emit();
+    assert.equal(flow.get(kind + 's-settings').hidden, false);
+    let rows = flow.get(kind + 's-list').children;
+    let conflict = rows[0].querySelectorAll('input').find((input) => input['aria-invalid'] === 'true');
+    assert.deepEqual(conflict.focusOptions, { preventScroll: true });
+    assert.equal(rows.length, 2);
+    for (let row of rows) {
+      assert.equal(row.hidden, false);
+      assert.equal(row.querySelector('.override-conflict').hidden, false);
+      let remove = row.querySelector('.override-actions').querySelector('.remove-action');
+      assert.equal(remove.hidden, false);
+      assert.equal(remove.textContent, '');
+      assert.equal(remove['aria-label'], 'Remove ' + kind + ' override');
+    }
+    assert.equal(flow.get('native-save').disabled, true);
+    await rows[1].querySelector('.override-actions').querySelector('button').emit();
+    await setImmediate();
+  }
+  assert.equal(flow.get('native-save').disabled, false);
+  assert.deepEqual(flow.config.devices, [devices[0]]);
+  assert.deepEqual(flow.config.homes, [homes[0]]);
+});
+
+for (let action of ['rename', 'remove']) {
+  test('unfinished elevation stays on the original home when resolving a duplicate by ' + action, async () => {
+    let homes = [{ name: 'Main', elevation: 23 }, { name: ' MAIN ', elevation: 78 }];
+    let flow = await deviceSettings(undefined, [], undefined, { homes });
+    let rows = () => flow.get('homes-list').children;
+    let field = (index, key) => rows()[index].querySelectorAll('.field').find((row) => row['data-option'] === key).querySelector('input');
+    let elevation = field(0, 'elevation');
+    elevation.value = '1.5';
+    elevation.validity = { valid: false };
+    await elevation.emit('input');
+    if (action === 'rename') {
+      let name = field(1, 'name');
+      name.value = 'Other';
+      await name.emit('input');
+      await name.emit('blur');
+      assert.equal(field(1, 'elevation').value, 78);
+    } else {
+      await rows()[1].querySelector('.remove-action').emit();
+    }
+    await setImmediate();
+    assert.equal(flow.get('native-save').disabled, true);
+    assert.match(flow.get('save-status').textContent, /Elevation.*Main/i);
+    await flow.get('review-setting').emit();
+    let restored = field(0, 'elevation');
+    assert.deepEqual(restored.focusOptions, { preventScroll: true });
+    assert.equal(restored.value, '1.5');
+    restored.value = '42';
+    await restored.emit('input');
+    await setImmediate();
+    assert.equal(flow.get('native-save').disabled, false);
+    assert.deepEqual(flow.config.homes[0], { name: 'Main', elevation: 42 });
+    if (action === 'rename') {
+      assert.deepEqual(flow.config.homes[1], { name: 'Other', elevation: 78 });
+    } else {
+      assert.equal(flow.config.homes.length, 1);
+    }
+  });
+}
+
+test('discovery and saved overrides match trimmed identities without rewriting their spelling', async () => {
+  let devices = [{ serialNumber: ' CaM1 ', maxStreams: 3 }];
+  let homes = [{ name: ' My Home ', exclude: true }];
+  let flow = await deviceSettings(undefined, devices, undefined, {
+    homes,
+    discover: async () => ({
+      status: 'success',
+      homes: [{ name: 'my HOME' }],
+      devices: [{ serialNumber: ' cam1 ', name: 'Entry', type: 'Camera', homeName: ' MY HOME ' }],
+    }),
+  });
+  assert.equal(flow.get('home-gallery').querySelectorAll('.device-tile').length, 1);
+  assert.equal(flow.get('unmatched-overrides').hidden, true);
+  let editor = await openDevice(flow, 'Entry');
+  assert.equal(editor.querySelector('.editor-inclusion').title, 'Using home setting');
+  assert.equal(editor.querySelector('.editor-inclusion').querySelector('input').checked, false);
+  let limit = editor.querySelectorAll('.field').find((field) => field['data-option'] === 'maxStreams').querySelector('input');
+  assert.equal(limit.value, 3);
+  limit.value = '4';
+  await limit.emit('input');
+  await setImmediate();
+  assert.deepEqual(flow.config.devices, [{ serialNumber: ' CaM1 ', name: 'Entry — Camera', maxStreams: 4 }]);
+  assert.deepEqual(flow.config.homes, homes);
+});
+
 test('settings with no accounts open account setup without staging changes and allow cancellation', async () => {
   let stages = 0;
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     accounts: [],
     stage: async () => {
       stages += 1;
@@ -1334,8 +1474,57 @@ test('settings with no accounts open account setup without staging changes and a
   assert.deepEqual(flow.persisted.accounts, flow.config.accounts);
 });
 
+test('adding the first account loads homes and devices in the background before Save', async () => {
+  let inventory = Promise.withResolvers();
+  let flow = await deviceSettings(() => inventory.promise, [], undefined, { accounts: [] });
+  flow.get('google-home-refresh').value = 'fabricated-first-account-refresh';
+  await flow.get('connect').emit();
+  assert.equal(flow.requests.length, 1);
+  assert.equal(flow.requests[0].payload.discover, undefined);
+  await flow.get('use-account').emit();
+  assert.equal(flow.get('connection-panel').hidden, true);
+  assert.equal(flow.get('home-discovery-progress').hidden, false);
+  assert.equal(flow.get('device-discovery-progress').hidden, false);
+  assert.equal(flow.get('discover-devices').disabled, true);
+  inventory.resolve({
+    status: 'success',
+    homes: [{ name: 'Family home' }],
+    devices: [{ serialNumber: 'THERM', name: 'Kitchen', type: 'Thermostat', homeName: 'Family home' }],
+  });
+  await setImmediate();
+  assert.equal(flow.get('discover-devices').disabled, false);
+  await flow.get('tab-homes').emit();
+  assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'Family home');
+  await flow.get('tab-devices').emit();
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile-name').textContent, 'Kitchen');
+  assert.equal(flow.persisted, undefined);
+});
+
+test('discovery timeout after Add keeps the account and allows a manual refresh', async () => {
+  let attempts = 0;
+  let flow = await deviceSettings(
+    async () => ++attempts === 1
+      ? { verification: 'success', status: 'timeout', devices: [] }
+      : { status: 'success', homes: [{ name: 'Family home' }], devices: [] },
+    [],
+    undefined,
+    { accounts: [] },
+  );
+  flow.get('google-home-refresh').value = 'fabricated-first-account-refresh';
+  await flow.get('connect').emit();
+  await flow.get('use-account').emit();
+  await setImmediate();
+  assert.equal(flow.config.accounts.length, 1);
+  assert.match(flow.get('device-discovery-status').textContent, /Refresh timed out/);
+  assert.equal(flow.get('discover-devices').disabled, false);
+  await flow.get('discover-devices').emit();
+  await flow.get('tab-homes').emit();
+  assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'Family home');
+  assert.equal(flow.get('device-discovery-status').textContent, '');
+});
+
 test('settings with an existing disabled account keep the normal settings view', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     accounts: [{ name: 'Disabled', type: 'nest', access_token: 'fabricated-disabled-token', exclude: true }],
   });
   assert.equal(flow.get('settings-form').hidden, false);
@@ -1344,8 +1533,158 @@ test('settings with an existing disabled account keep the normal settings view',
   assert.equal(flow.config.accounts.length, 1);
 });
 
-test('device picker preserves serial identity and descriptive names and exposes fields for the discovered type', async () => {
-  const flow = await deviceSettings(async () => ({
+test('account name edits preserve open editors and device selection only builds the requested form', async () => {
+  let devices = Array.from({ length: 10 }, (_, index) => ({ serialNumber: 'CAM' + index, name: 'Camera ' + index, type: 'Camera' }));
+  let flow = await deviceSettings(undefined, devices.map(({ serialNumber }) => ({ serialNumber })), undefined, {
+    homes: [{ name: 'Home' }],
+    discover: async () => ({ status: 'success', homes: [{ name: 'Home' }], devices }),
+  });
+  let homes = flow.get('homes-list');
+  let editors = flow.get('devices-list');
+  assert.equal(homes.children.length, 0);
+  assert.equal(editors.children.length, 0);
+  await flow.get('home-gallery').querySelector('.device-tile').emit();
+  let home = homes.querySelector('.selected-home');
+  let camera = await openDevice(flow, 'Camera 3');
+  assert.equal(editors.children.length, 1);
+  assert.equal(homes.querySelector('.selected-home'), home);
+  await accountTile(flow.get, 0).emit();
+  let name = flow.get('manual-account-editor').querySelector('input');
+  name.value = 'Updated';
+  await name.emit('input');
+  await setImmediate();
+  assert.equal(flow.config.accounts[0].name, 'Updated');
+  assert.equal(homes.querySelector('.selected-home'), home);
+  assert.equal(editors.querySelector('.selected-device'), camera);
+  await openDevice(flow, 'Camera 7');
+  assert.equal(editors.children.length, 1);
+  assert.equal(editors.querySelector('.device-meta').textContent, 'Serial CAM7');
+});
+
+test('typing keeps account rows attached and clears verification only for edited credentials', async () => {
+  let flow = await deviceSettings(undefined, []);
+  let tile = accountTile(flow.get, 0);
+  await tile.emit();
+  let list = flow.get('accounts-list');
+  let rows = list.querySelectorAll('.account-row');
+  let editor = flow.get('manual-account-editor');
+  let name = editor.querySelector('input');
+  let token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-refresh');
+  let status = rows[0].querySelector('.account-header-status');
+  let created = 0;
+  let create = flow.document.createElement;
+  flow.document.createElement = (tag) => {
+    created += 1;
+    return create(tag);
+  };
+  name.value = 'Updated home';
+  await name.emit('input');
+  assert.equal(tile.querySelector('.device-tile-name').textContent, name.value);
+  assert.equal(rows[0].querySelector('.account-name').textContent, name.value);
+  assert.equal(rows[0].querySelector('.account-enabled').querySelector('input')['aria-label'], 'Enable account Updated home');
+  assert.equal(status.classList.contains('account-verified'), true);
+  token.value = 'fabricated-changed';
+  await token.emit('input');
+  await setImmediate();
+  assert.equal(created, 0);
+  assert.equal(status.classList.contains('account-verified'), false);
+  assert.equal(rows[0].querySelector('.account-header-status'), status);
+  assert.equal(editor.parentElement, rows[0]);
+  assert.equal(list.querySelectorAll('.account-row')[0], rows[0]);
+  assert.equal(list.querySelectorAll('.account-row')[1], rows[1]);
+  assert.equal(editor.querySelector('input'), name);
+  assert.equal(flow.get('native-save').disabled, false);
+  name.value = 'Home';
+  await name.emit('input');
+  token.value = 'fabricated-refresh';
+  await token.emit('input');
+  await setImmediate();
+  assert.equal(flow.get('native-save').disabled, true, 'restoring the original draft clears the dirty state');
+});
+
+test('responsive editor positioning skips form validation and does not stage a draft', async () => {
+  let stages = 0;
+  let flow = await deviceSettings(undefined, [], undefined, {
+    stage: () => {
+      stages += 1;
+    },
+  });
+  await accountTile(flow.get, 0).emit();
+  let form = flow.get('settings-form');
+  let scans = 0;
+  let query = form.querySelectorAll.bind(form);
+  form.querySelectorAll = (selector) => {
+    scans += 1;
+    return query(selector);
+  };
+  for (let layout of [flow.wideLayout, flow.layout, flow.singleColumn]) {
+    layout.matches = true;
+    layout.changed();
+  }
+  await setImmediate();
+  assert.equal(scans, 0);
+  assert.equal(stages, 0);
+  assert.equal(flow.get('native-save').disabled, true);
+});
+
+test('refresh uses the open account draft from another tab and directs incomplete credentials back to the editor', async () => {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  await accountTile(flow.get, 0).emit();
+  let editor = flow.get('manual-account-editor');
+  let token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-refresh');
+  token.value = 'fabricated-new';
+  await token.emit('input');
+  await flow.get('tab-devices').emit();
+  let count = flow.requests.length;
+  await flow.get('discover-devices').emit();
+  assert.equal(flow.requests.length, count + 1);
+  assert.equal(flow.requests.at(-1).payload.refreshToken, 'fabricated-new');
+  assert.equal(flow.get('devices-settings').hidden, false);
+  assert.equal(editor.hidden, false);
+  token.value = '';
+  await token.emit('input');
+  await flow.get('discover-devices').emit();
+  assert.equal(flow.requests.length, count + 1);
+  assert.equal(flow.get('accounts-settings').hidden, false);
+  assert.deepEqual(token.focusOptions, { preventScroll: true });
+});
+
+test('reduced motion applies to home and device navigation, including existing device overrides', async () => {
+  let flow = await deviceSettings(async () => ({
+    status: 'success',
+    homes: [{ name: 'Main' }],
+    devices: [{ serialNumber: 'CAM', type: 'Camera', name: 'Entry', homeName: 'Main' }],
+  }), [{ serialNumber: 'CAM', maxStreams: 3 }], undefined, { reducedMotion: true });
+  await flow.get('discover-devices').emit();
+  await flow.get('home-gallery').querySelector('.device-tile').emit();
+  let elevation = flow.get('homes-list').querySelectorAll('.field').find((field) => field['data-option'] === 'elevation');
+  let input = elevation.querySelector('input');
+  input.value = '1.5';
+  input.validity = { valid: false };
+  await input.emit('input');
+  await flow.get('homes-list').querySelector('.close-home-settings').emit();
+  await flow.get('review-setting').emit();
+  elevation = flow.get('homes-list').querySelectorAll('.field').find((field) => field['data-option'] === 'elevation');
+  assert.equal(elevation.querySelector('input').scrollOptions.behavior, 'instant');
+  assert.equal(flow.config.homes, undefined);
+  await flow.get('discard-invalid-settings').emit();
+  let editor = await openDevice(flow, 'Entry');
+  let limit = editor.querySelectorAll('.field').find((field) => field['data-option'] === 'maxStreams').querySelector('input');
+  limit.value = '99';
+  limit.validity = { valid: false };
+  await limit.emit('input');
+  await editor.querySelector('.close-device-settings').emit();
+  let group = flow.get('device-gallery').querySelector('.device-home');
+  group.open = false;
+  await flow.get('review-setting').emit();
+  assert.equal(group.open, true);
+  let restored = flow.get('devices-list').querySelectorAll('.field').find((field) => field['data-option'] === 'maxStreams');
+  assert.equal(restored.querySelector('input').scrollOptions.behavior, 'instant');
+  assert.deepEqual(flow.config.devices, [{ serialNumber: 'CAM', maxStreams: 3 }]);
+});
+
+test('device gallery preserves serial identity and descriptive names and exposes fields for the discovered type', async () => {
+  let flow = await deviceSettings(async () => ({
     status: 'partial',
     devices: [
       {
@@ -1361,7 +1700,7 @@ test('device picker preserves serial identity and descriptive names and exposes 
     flow.requests.some((request) => request.route === '/accounts/test' && request.payload.discover === true),
     true,
   );
-  assert.equal(flow.get('device-picker-field').hidden, true);
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile'), null);
   let prevented = 0;
   let stopped = 0;
   await flow.get('discover-devices').handlers.get('click')({
@@ -1377,38 +1716,27 @@ test('device picker preserves serial identity and descriptive names and exposes 
   assert.equal(flow.requests.length, 2, 'startup and refresh each query only the enabled account');
   assert.equal(flow.requests.at(-1).payload.name, 'Home');
   assert.equal(flow.requests.at(-1).payload.discover, true);
-  assert.equal(flow.get('device-discovery-status').textContent, 'Discovery may be incomplete.');
-  assert.equal(flow.get('device-picker').children.length, 4);
-  assert.equal(flow.get('device-picker-field').hidden, false);
-  flow.get('device-picker').value = 'CAMERA';
-  await flow.get('device-picker').emit('change');
-  assert.deepEqual(flow.config.devices, [
-    { serialNumber: 'MANUAL', custom: 'preserved' },
-    { serialNumber: 'CAMERA', name: 'Front door — Doorbell' },
-  ]);
-  const rows = flow.get('devices-list').children;
-  assert.equal(rows[1].querySelector('.device-model').textContent, 'Doorbell (1st gen, wired)');
-  assert.equal(rows[1].querySelector('.device-meta').textContent, 'Serial CAMERA');
-  assert.doesNotMatch(rows[1].querySelector('.editor-title').textContent, /1\.2\.3|Software/);
-  assert.equal(rows[1].scrollCalls, 1);
-  assert.deepEqual(rows[1].scrollOptions, { behavior: 'smooth', block: 'start' });
-  assert.equal(
-    rows[1].querySelectorAll('input,select').some((input) => input.focusOptions !== undefined),
-    false,
-  );
+  assert.equal(flow.get('device-discovery-status').textContent, 'Some homes or devices may be missing.');
+  assert.equal(flow.get('device-gallery').querySelectorAll('.device-tile').length, 3);
+  await openDevice(flow, 'Front door');
+  assert.deepEqual(flow.config.devices, [{ serialNumber: 'MANUAL', custom: 'preserved' }], 'opening a tile does not stage an override');
+  let rows = flow.get('devices-list').children;
+  assert.equal(rows[0].querySelector('.device-model').textContent, 'Doorbell (1st gen, wired)');
+  assert.equal(rows[0].querySelector('.device-meta').textContent, 'Serial CAMERA');
+  assert.doesNotMatch(rows[0].querySelector('.editor-title').textContent, /1\.2\.3|Software/);
   assert.equal(rows[0].scrollCalls ?? 0, 0);
-  const labels = (row) => row.querySelectorAll('label').map((label) => label.textContent);
-  assert.equal(labels(rows[0]).includes('Doorbell cooldown'), false);
-  assert.equal(labels(rows[1]).includes('Doorbell cooldown'), true);
-  assert.equal(labels(rows[1]).includes('Motion cooldown'), true);
-  assert.equal(labels(rows[1]).includes('Fan duration'), false);
   assert.equal(
-    flow.get('device-picker').children.some((option) => option.value === 'CAMERA'),
+    rows[0].querySelectorAll('input,select').some((input) => input.focusOptions !== undefined),
     false,
   );
-  const cooldown = rows[1]
+  assert.equal(rows.length, 1);
+  let labels = (row) => row.querySelectorAll('label').map((label) => label.textContent);
+  assert.equal(labels(rows[0]).includes('Doorbell cooldown'), true);
+  assert.equal(labels(rows[0]).includes('Motion cooldown'), true);
+  assert.equal(labels(rows[0]).includes('Fan duration'), false);
+  let cooldown = rows[0]
     .querySelectorAll('input')
-    .find((input) => input.id === rows[1].querySelectorAll('label').find((label) => label.textContent === 'Doorbell cooldown').htmlFor);
+    .find((input) => input.id === rows[0].querySelectorAll('label').find((label) => label.textContent === 'Doorbell cooldown').htmlFor);
   assert.equal(cooldown.type, 'number');
   assert.equal(cooldown.min, 0);
   assert.equal(cooldown.max, 300);
@@ -1416,20 +1744,20 @@ test('device picker preserves serial identity and descriptive names and exposes 
   cooldown.value = '30';
   await cooldown.emit('input');
   await setImmediate();
-  assert.equal(flow.config.devices[1].doorbellCooldown, '30');
-  flow.get('device-picker').value = 'THERMOSTAT';
-  await flow.get('device-picker').emit('change');
-  assert.equal(labels(flow.get('devices-list').children[2]).includes('Fan duration'), true);
-  flow.get('device-picker').value = 'WEATHER';
-  await flow.get('device-picker').emit('change');
-  assert.equal(labels(flow.get('devices-list').children[3]).includes('Motion cooldown'), false);
-  assert.equal(flow.get('device-picker-field').hidden, true, 'no choices remain after all discovered devices have overrides');
+  assert.deepEqual(flow.config.devices[1], { serialNumber: 'CAMERA', name: 'Front door — Doorbell', doorbellCooldown: '30' });
+  await openDevice(flow, 'Kitchen');
+  assert.equal(labels(flow.get('devices-list').children[0]).includes('Fan duration'), true);
+  await openDevice(flow, 'Weather');
+  assert.equal(labels(flow.get('devices-list').children[0]).includes('Motion cooldown'), false);
+  await openDevice(flow, 'Front door');
+  assert.equal(flow.get('devices-list').querySelector('.device-meta').textContent, 'Serial CAMERA');
+  assert.equal(flow.config.devices.length, 2);
   assert.equal(flow.config.devices[0].custom, 'preserved');
 });
 
 test('discovery failure preserves manual overrides and permits a later retry', async () => {
   let fail = true;
-  const flow = await deviceSettings(async () => {
+  let flow = await deviceSettings(async () => {
     if (fail === true) {
       throw new Error('private-token');
     }
@@ -1438,59 +1766,60 @@ test('discovery failure preserves manual overrides and permits a later retry', a
   await flow.get('discover-devices').emit();
   assert.equal(flow.get('discover-devices').disabled, false);
   assert.doesNotMatch(flow.get('device-discovery-status').textContent, /private-token/);
-  assert.equal(flow.get('device-picker').disabled, true);
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile'), null);
   assert.deepEqual(flow.config.devices, [{ serialNumber: 'MANUAL', custom: 'preserved' }]);
   fail = false;
   await flow.get('discover-devices').emit();
   assert.equal(flow.get('device-discovery-status').textContent, 'No homes or devices found.');
   await flow.get('add-device').emit();
   assert.equal(flow.config.devices.length, 1, 'opening a manual editor does not create a blank override');
-  const serial = flow.get('devices-list').children.at(-1).querySelectorAll('.field')
+  let serial = flow.get('devices-list').children.at(-1).querySelectorAll('.field')
     .find((field) => field['data-option'] === 'serialNumber').querySelector('input');
-  serial.value = 'ADDED';
+  serial.value = '  Added  ';
   await serial.emit('input');
   await setImmediate();
   assert.equal(flow.config.devices.length, 2, 'entering a serial number creates the manual override');
+  assert.equal(flow.config.devices[1].serialNumber, 'Added');
 });
 
 test('account edits retire a pending device inventory rather than applying stale results', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(() => pending.promise);
-  const result = flow.get('discover-devices').emit();
-  const row = flow.get('accounts-list').querySelectorAll('.account-row')[0];
-  const edit = accountTile(flow.get, Number(row.id.slice('account-'.length)));
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(() => pending.promise);
+  let result = flow.get('discover-devices').emit();
+  let row = flow.get('accounts-list').querySelectorAll('.account-row')[0];
+  let edit = accountTile(flow.get, Number(row.id.slice('account-'.length)));
   await edit.handlers.get('click')({ currentTarget: edit });
-  const editor = flow.get('manual-account-editor');
-  const token = editor.querySelectorAll('input')[1];
+  let editor = flow.get('manual-account-editor');
+  let token = editor.querySelectorAll('input')[1];
   token.value = 'different-refresh';
   await token.emit('input');
   await collapseAccount(flow.get);
   pending.resolve({ status: 'success', devices: [{ serialNumber: 'OLD', name: 'Old', type: 'Camera' }], homes: [{ name: 'Old home' }] });
   await result;
-  assert.equal(flow.get('device-discovery-status').textContent, 'Accounts changed. Discover homes and devices again.');
-  assert.equal(flow.get('device-picker').disabled, true);
-  assert.equal(flow.get('home-picker-field').hidden, true);
+  assert.equal(flow.get('device-discovery-status').textContent, 'Accounts changed. Refresh homes and devices.');
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile'), null);
+  assert.equal(flow.get('home-gallery').querySelector('.device-tile'), null);
   assert.equal(flow.config.devices.length, 1);
 });
 
 test('matched device cards replace manual identity fields without rewriting configuration descriptions', async () => {
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     devices: [{ serialNumber: 'MANUAL', name: 'Front Door', type: 'Doorbell' }],
   }));
-  const manual = flow.get('devices-list').children[0];
-  const caption = manual.querySelectorAll('label').find((label) => label.textContent === 'Configuration description (optional)');
-  const description = manual.querySelectorAll('input').find((input) => input.id === caption.htmlFor);
+  let manual = flow.get('devices-list').children[0];
+  let caption = manual.querySelectorAll('label').find((label) => label.textContent === 'Configuration description (optional)');
+  let description = manual.querySelectorAll('input').find((input) => input.id === caption.htmlFor);
   description.value = 'Front door camera';
   await description.emit('input');
   await setImmediate();
-  const before = structuredClone(flow.config.devices);
+  let before = structuredClone(flow.config.devices);
   await flow.get('discover-devices').emit();
-  const matched = flow.get('devices-list').children[0];
+  let matched = await openDevice(flow);
   assert.equal(matched.querySelector('h4').textContent, 'Front Door');
   assert.equal(matched.querySelector('.device-model').textContent, 'Doorbell', 'missing model falls back to device type');
   assert.equal(matched.querySelector('.device-meta').textContent, 'Serial MANUAL');
-  const labels = matched.querySelectorAll('label').map((label) => label.textContent);
+  let labels = matched.querySelectorAll('label').map((label) => label.textContent);
   assert.equal(labels.includes('Serial number'), false);
   assert.equal(labels.includes('Name override'), false);
   assert.equal(labels.includes('Configuration description (optional)'), false);
@@ -1499,7 +1828,7 @@ test('matched device cards replace manual identity fields without rewriting conf
 });
 
 test('cooldown rows preserve legacy durations and reject invalid edits alongside accessible switches', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       devices: [
@@ -1513,17 +1842,18 @@ test('cooldown rows preserve legacy durations and reject invalid edits alongside
     ],
   );
   await flow.get('discover-devices').emit();
-  const rows = flow.get('devices-list').children;
-  for (const row of rows) {
-    for (const setting of row.querySelectorAll('.setting-row')) {
+  let other = await openDevice(flow, 'Front Door');
+  let rows = [await openDevice(flow, 'Back door'), other];
+  for (let row of rows) {
+    for (let setting of row.querySelectorAll('.setting-row')) {
       assert.equal(setting.querySelectorAll('input').length, 1);
-      const input = setting.querySelector('input');
+      let input = setting.querySelector('input');
       if (input.type === 'checkbox') {
         assert.equal(input.role, 'switch');
       }
     }
   }
-  const cooldown = rows[0]
+  let cooldown = rows[0]
     .querySelectorAll('.setting-row')
     .find((setting) => setting['data-option'] === 'motionCooldown')
     .querySelector('input');
@@ -1554,16 +1884,16 @@ test('cooldown rows preserve legacy durations and reject invalid edits alongside
 });
 
 test('browser duration parsing matches the runtime across legacy formats and invalid values', async () => {
-  const { parseDurationToSeconds: browser } = await import('../homebridge-ui/public/duration.js');
-  const { parseDurationToSeconds: runtime } = await import('../src/utils.js');
-  for (const value of ['1m30s', '2 minutes', '30', 0, '1hr', '1w2d3h4m5s', '-1', '1.5', '', undefined, 'invalid']) {
-    const options = { defaultValue: 30, min: 0, max: 300 };
+  let { parseDurationToSeconds: browser } = await import('../homebridge-ui/public/duration.js');
+  let { parseDurationToSeconds: runtime } = await import('../src/utils.js');
+  for (let value of ['1m30s', '2 minutes', '30', 0, '1hr', '1w2d3h4m5s', '-1', '1.5', '', undefined, 'invalid']) {
+    let options = { defaultValue: 30, min: 0, max: 300 };
     assert.equal(browser(value, options), runtime(value, options));
   }
 });
 
 test('camera live-view override is an optional bounded number and stores a numeric limit', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       devices: [
@@ -1574,9 +1904,10 @@ test('camera live-view override is an optional bounded number and stores a numer
     [{ serialNumber: 'CAMERA' }, { serialNumber: 'THERMOSTAT' }],
   );
   await flow.get('discover-devices').emit();
-  const rows = flow.get('devices-list').children;
-  const caption = rows[0].querySelectorAll('label').find((label) => label.textContent === 'Maximum simultaneous viewers');
-  const limit = rows[0].querySelectorAll('input').find((input) => input.id === caption.htmlFor);
+  let other = await openDevice(flow, 'Kitchen');
+  let rows = [await openDevice(flow, 'Camera'), other];
+  let caption = rows[0].querySelectorAll('label').find((label) => label.textContent === 'Maximum simultaneous viewers');
+  let limit = rows[0].querySelectorAll('input').find((input) => input.id === caption.htmlFor);
   assert.equal(limit.type, 'number');
   assert.equal(limit.min, 1);
   assert.equal(limit.max, 4);
@@ -1598,19 +1929,19 @@ test('camera live-view override is an optional bounded number and stores a numer
 });
 
 test('thermostat fan duration selects supported presets while external module configuration stays hidden and intact', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'THERMOSTAT', name: 'Kitchen', type: 'Thermostat' }] }),
     [{ serialNumber: 'THERMOSTAT', fanDuration: '1h', external: '/private/thermostat-module.js' }],
   );
   await flow.get('discover-devices').emit();
-  const row = flow.get('devices-list').children[0];
-  const labels = row.querySelectorAll('label');
+  let row = await openDevice(flow);
+  let labels = row.querySelectorAll('label');
   assert.equal(
     labels.some((label) => label.textContent === 'External module'),
     false,
   );
-  const caption = labels.find((label) => label.textContent === 'Fan duration');
-  const fan = row.querySelectorAll('select').find((input) => input.id === caption.htmlFor);
+  let caption = labels.find((label) => label.textContent === 'Fan duration');
+  let fan = row.querySelectorAll('select').find((input) => input.id === caption.htmlFor);
   assert.equal(fan.tag, 'select');
   assert.equal(fan.children[0].textContent, 'Device default');
   assert.deepEqual(
@@ -1638,15 +1969,16 @@ test('thermostat fan duration selects supported presets while external module co
 });
 
 test('editing a discovered override fills a missing description without changing an existing one', async () => {
-  for (const name of [undefined, '', '   ', 'My custom description']) {
-    const original = { serialNumber: 'MANUAL', custom: 'preserved', ...(name === undefined ? {} : { name }) };
-    const flow = await deviceSettings(
+  for (let name of [undefined, '', '   ', 'My custom description']) {
+    let original = { serialNumber: 'MANUAL', custom: 'preserved', ...(name === undefined ? {} : { name }) };
+    let flow = await deviceSettings(
       async () => ({ status: 'success', devices: [{ serialNumber: 'MANUAL', name: 'Front Door', type: 'Doorbell' }] }),
       [original],
     );
     await flow.get('discover-devices').emit();
     assert.deepEqual(flow.config.devices, [original], 'discovery alone must not change the configuration');
-    const exclude = flow
+    await openDevice(flow);
+    let exclude = flow
       .get('devices-list')
       .children[0].querySelectorAll('input')
       .find((input) => input.type === 'checkbox');
@@ -1661,36 +1993,36 @@ test('editing a discovered override fills a missing description without changing
   }
 });
 
-test('successful discovery shows the picker without a device-count message', async () => {
-  const flow = await deviceSettings(async () => ({
+test('successful discovery shows tiles without a device-count message', async () => {
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     devices: [{ serialNumber: 'NEW', name: 'Camera', type: 'Camera' }],
   }));
-  assert.equal(flow.get('device-picker-field').hidden, true);
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile'), null);
   await flow.get('discover-devices').emit();
-  assert.equal(flow.get('device-picker-field').hidden, false);
-  assert.equal(flow.get('device-picker').disabled, false);
+  assert.notEqual(flow.get('device-gallery').querySelector('.device-tile'), null);
   assert.equal(flow.get('add-device').hidden, true);
   assert.equal(flow.get('device-discovery-status').textContent, '');
 });
 
 test('fan picker shows the effective supported preset without rewriting legacy configuration', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'THERMOSTAT', name: 'Kitchen', type: 'Thermostat' }] }),
     [{ serialNumber: 'THERMOSTAT', fanDuration: '17m' }],
   );
   await flow.get('discover-devices').emit();
-  const fan = flow.get('devices-list').children[0].querySelectorAll('select').at(-1);
+  await openDevice(flow);
+  let fan = flow.get('devices-list').children[0].querySelectorAll('select').at(-1);
   assert.equal(fan.value, '15');
   assert.equal(flow.config.devices[0].fanDuration, '17m');
 });
 
 test('discovery progress stays in the button and busy state clears after completion or failure', async () => {
-  for (const failed of [false, true]) {
-    const pending = Promise.withResolvers();
-    const flow = await deviceSettings(() => pending.promise);
-    const action = flow.get('discover-devices');
-    const run = action.emit();
+  for (let failed of [false, true]) {
+    let pending = Promise.withResolvers();
+    let flow = await deviceSettings(() => pending.promise);
+    let action = flow.get('discover-devices');
+    let run = action.emit();
     assert.equal(action.disabled, true);
     assert.equal(action['aria-busy'], 'true');
     assert.equal(action['aria-label'], 'Refreshing homes and devices');
@@ -1706,21 +2038,21 @@ test('discovery progress stays in the button and busy state clears after complet
     assert.equal(action['aria-label'], 'Refresh homes and devices');
     assert.equal(
       flow.get('device-discovery-status').textContent,
-      failed === true ? 'Unable to discover homes and devices. Check account connections or add a home or device manually.' : '',
+      failed === true ? 'Unable to refresh homes and devices. Check account connections or add a home or device manually.' : '',
     );
   }
 });
 
 test('global menu refresh updates both inventories without changing panels or duplicating discovery', async () => {
-  for (const tab of ['homes', 'devices']) {
-    const pending = Promise.withResolvers();
-    const flow = await deviceSettings(() => pending.promise);
+  for (let tab of ['homes', 'devices']) {
+    let pending = Promise.withResolvers();
+    let flow = await deviceSettings(() => pending.promise);
     await flow.get('tab-' + tab).emit();
-    const before = structuredClone(flow.config);
-    const requests = flow.requests.length;
-    const run = flow.get('discover-devices').emit();
+    let before = structuredClone(flow.config);
+    let requests = flow.requests.length;
+    let run = flow.get('discover-devices').emit();
     await setImmediate();
-    const action = flow.get('discover-devices');
+    let action = flow.get('discover-devices');
     assert.equal(action.disabled, true);
     assert.equal(action['aria-busy'], 'true');
     assert.equal(action['aria-label'], 'Refreshing homes and devices');
@@ -1746,7 +2078,7 @@ test('global menu refresh updates both inventories without changing panels or du
 });
 
 test('virtual overrides save typed descriptions while defaults remain inherited', async () => {
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     devices: [
       { serialNumber: 'HOME', name: 'Lawson - ACT', type: 'HomeAway' },
@@ -1754,41 +2086,36 @@ test('virtual overrides save typed descriptions while defaults remain inherited'
     ],
   }));
   // Global settings are edited through the same controls as the real UI.
-  const options = flow.get('global-device-settings').querySelectorAll('input');
-  const excludeGlobal = options[0];
+  let options = flow.get('global-device-settings').querySelectorAll('input');
+  let excludeGlobal = options[0];
   excludeGlobal.checked = true;
   await excludeGlobal.emit('change');
   await setImmediate();
   await flow.get('discover-devices').emit();
-  for (const serial of ['HOME', 'WEATHER']) {
-    flow.get('device-picker').value = serial;
-    await flow.get('device-picker').emit('change');
-    await setImmediate();
-  }
-  assert.deepEqual(flow.config.devices.slice(1), [
-    { serialNumber: 'HOME', name: 'Lawson - ACT — Home/Away' },
-    { serialNumber: 'WEATHER', name: 'Lawson — Weather' },
-  ]);
-  const row = flow.get('devices-list').children[1];
-  const checkboxes = row.querySelectorAll('input');
+  await openDevice(flow, 'Lawson - ACT');
+  await openDevice(flow, 'Lawson');
+  assert.deepEqual(flow.config.devices.slice(1), [], 'browsing virtual devices does not create overrides');
+  let weather = flow.get('devices-list').querySelector('.selected-device');
+  let row = await openDevice(flow, 'Lawson - ACT');
+  let checkboxes = row.querySelectorAll('input');
   assert.equal(checkboxes[0].type, 'checkbox');
   assert.equal(checkboxes.length, 1, 'Home/Away exposes inclusion; logging is configured on its home');
   assert.equal(row.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'eveHistory'), false);
   assert.equal(
-    flow.get('devices-list').children[2].querySelectorAll('.setting-row').some((field) => field['data-option'] === 'eveHistory'),
+    weather.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'eveHistory'),
     true,
     'weather retains supported history',
   );
   assert.equal(checkboxes[0].checked, false);
-  const inherited = row.querySelectorAll('.inherited-setting');
+  let inherited = row.querySelectorAll('.inherited-setting');
   assert.equal(inherited.length, 1);
   assert.equal(row.querySelectorAll('.field-inheritance').length, 0);
   assert.equal(
-    inherited.every((field) => field.title === 'Using default setting'),
+    inherited.every((field) => field.title === 'Using global default'),
     true,
   );
   assert.equal(
-    checkboxes.every((input) => input['aria-description'] === 'Using default setting'),
+    checkboxes.every((input) => input['aria-description'] === 'Using global default'),
     true,
   );
   assert.equal(
@@ -1798,7 +2125,7 @@ test('virtual overrides save typed descriptions while defaults remain inherited'
   checkboxes[0].checked = true;
   await checkboxes[0].emit('change');
   await setImmediate();
-  assert.equal(flow.config.devices[1].exclude, false);
+  assert.deepEqual(flow.config.devices[1], { serialNumber: 'HOME', name: 'Lawson - ACT — Home/Away', exclude: false });
   assert.equal(Object.hasOwn(flow.config.devices[1], 'eveHistory'), false);
   assert.equal(inherited[0].className, 'editor-inclusion overridden-setting');
   assert.equal(inherited[0].title, 'Device override');
@@ -1816,21 +2143,21 @@ test('virtual overrides save typed descriptions while defaults remain inherited'
 });
 
 test('Home/Away logging is configured once per home, defaults on and never creates device or global overrides', async () => {
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     homes: [{ name: 'Lawson' }, { name: 'Other home' }],
     devices: [{ serialNumber: 'HOME', name: 'Lawson', type: 'HomeAway', homeName: 'Lawson' }],
   }), [{ serialNumber: 'HOME' }]);
   await flow.get('discover-devices').emit();
-  const before = structuredClone(flow.config);
-  const tiles = flow.get('home-gallery').querySelectorAll('.device-tile');
+  let before = structuredClone(flow.config);
+  let tiles = flow.get('home-gallery').querySelectorAll('.device-tile');
   await tiles[0].emit();
   assert.deepEqual(flow.config, before, 'opening home settings does not save default logging');
-  const editor = flow.get('homes-list').querySelector('.selected-home');
-  const row = editor.querySelectorAll('.setting-row').find((field) => field['data-option'] === 'logHomeAwayEvents');
+  let editor = flow.get('homes-list').querySelector('.selected-home');
+  let row = editor.querySelectorAll('.setting-row').find((field) => field['data-option'] === 'logHomeAwayEvents');
   assert.equal(row.querySelector('label').textContent, 'Home/Away change logging');
   assert.equal(row.querySelector('.form-text').textContent, 'Write changes between Home and Away to the Homebridge log');
-  const input = row.querySelector('input');
+  let input = row.querySelector('input');
   assert.equal(input.checked, true);
   input.checked = false;
   await input.emit('change');
@@ -1838,7 +2165,7 @@ test('Home/Away logging is configured once per home, defaults on and never creat
   assert.equal(row.classList.contains('overridden-setting'), true);
   assert.deepEqual(flow.config.homes, [{ name: 'Lawson', logHomeAwayEvents: false }]);
   await tiles[1].emit();
-  const other = flow.get('homes-list').querySelector('.selected-home').querySelectorAll('.setting-row')
+  let other = flow.get('homes-list').querySelector('.selected-home').querySelectorAll('.setting-row')
     .find((field) => field['data-option'] === 'logHomeAwayEvents');
   assert.equal(other.querySelector('input').checked, true, 'another home retains the default');
   assert.deepEqual(flow.config.devices, before.devices);
@@ -1849,30 +2176,27 @@ test('Home/Away logging is configured once per home, defaults on and never creat
   assert.deepEqual(flow.persisted.homes, [{ name: 'Lawson', logHomeAwayEvents: false }]);
 });
 
-test('one discovery populates both pickers and adds homes without changing name matching or defaults', async () => {
-  const flow = await deviceSettings(async () => ({
+test('discovery deduplicates home tiles and opening a tile preserves defaults', async () => {
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     homes: [{ name: ' Lawson ' }, { name: 'lawson' }, { name: '' }, { name: 123 }],
     devices: [{ serialNumber: 'CAMERA', name: 'Front door', type: 'Doorbell' }],
   }));
-  assert.equal(flow.get('home-picker-field').hidden, true);
+  assert.equal(flow.get('home-gallery').querySelector('.device-tile'), null);
   await flow.get('discover-devices').emit();
-  assert.equal(flow.get('home-picker-field').hidden, false);
-  assert.equal(flow.get('device-picker-field').hidden, false);
-  assert.equal(flow.get('home-picker').children.length, 2);
+  assert.notEqual(flow.get('device-gallery').querySelector('.device-tile'), null);
+  assert.equal(flow.get('home-gallery').querySelectorAll('.device-tile').length, 1);
   assert.equal(flow.requests.filter((request) => request.payload.discover === true).length, 2);
   assert.equal(flow.config.homes, undefined, 'discovery must not create configuration');
-  flow.get('home-picker').value = 'LAWSON';
-  await flow.get('home-picker').emit('change');
+  await flow.get('home-gallery').querySelector('.device-tile').emit();
   await setImmediate();
-  assert.deepEqual(flow.config.homes, [{ name: 'Lawson' }]);
-  assert.equal(flow.get('home-picker-field').hidden, true);
-  const row = flow.get('homes-list').children[0];
+  assert.equal(flow.config.homes, undefined);
+  let row = flow.get('homes-list').children[0];
   assert.equal(
     row.querySelectorAll('input').some((input) => input.type === 'text'),
     false,
   );
-  assert.equal(row.scrollCalls, 1);
+  assert.equal(row.scrollCalls ?? 0, 0);
   assert.equal(
     row.querySelectorAll('input').some((input) => input.focusOptions !== undefined),
     false,
@@ -1880,24 +2204,26 @@ test('one discovery populates both pickers and adds homes without changing name 
 });
 
 test('disabling an account retires both inventories while preserving configured home settings', async () => {
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     devices: [{ serialNumber: 'CAMERA', name: 'Front door', type: 'Doorbell' }],
     homes: [{ name: 'Lawson' }, { name: 'Other' }],
   }));
   await flow.get('discover-devices').emit();
-  flow.get('home-picker').value = 'LAWSON';
-  await flow.get('home-picker').emit('change');
+  await flow.get('home-gallery').querySelector('.device-tile').emit();
+  let weather = flow.get('homes-list').querySelectorAll('input')[1];
+  weather.checked = true;
+  await weather.emit('change');
   await setImmediate();
-  const configured = structuredClone(flow.config.homes);
-  const toggle = flow
+  let configured = structuredClone(flow.config.homes);
+  let toggle = flow
     .get('accounts-list')
     .querySelectorAll('input')
     .find((input) => input.id === 'enabled-account-0');
   toggle.checked = false;
   await toggle.emit('change');
-  assert.equal(flow.get('home-picker-field').hidden, true);
-  assert.equal(flow.get('device-picker-field').hidden, true);
+  assert.equal(flow.get('home-gallery').querySelector('.device-tile'), null);
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile'), null);
   assert.equal(flow.get('add-home').hidden, false);
   assert.equal(flow.get('add-device').hidden, false);
   assert.match(flow.get('device-discovery-status').textContent, /Accounts changed/);
@@ -1905,30 +2231,29 @@ test('disabling an account retires both inventories while preserving configured 
   assert.deepEqual(flow.config.homes, configured);
 });
 
-test('discovered homes and devices replace manual add buttons with their pickers', async () => {
-  for (const status of ['success', 'partial']) {
-    const flow = await deviceSettings(async () => ({
+test('discovered homes and devices replace manual add buttons with tiles', async () => {
+  for (let status of ['success', 'partial']) {
+    let flow = await deviceSettings(async () => ({
       status, devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }], homes: [{ name: 'Lawson' }],
     }));
     assert.equal(flow.get('add-home').hidden === true, false);
     await flow.get('discover-devices').emit();
     assert.equal(flow.get('add-home').hidden, true);
     assert.equal(flow.get('add-device').hidden, true);
-    flow.get('home-picker').value = 'LAWSON';
-    await flow.get('home-picker').emit('change');
+    let tile = flow.get('home-gallery').querySelector('.device-tile');
+    await tile.emit();
     assert.equal(flow.get('add-home').hidden, true);
-    await flow.get('homes-list').children[0].querySelector('button').emit();
+    await tile.emit();
     assert.equal(flow.get('add-home').hidden, true);
     assert.equal(flow.get('add-device').hidden, true);
-    assert.equal(flow.get('home-picker-field').hidden, false);
+    assert.equal(flow.config.homes, undefined);
   }
 });
 
 test('new discovered homes allow numeric elevation entry before weather is enabled and retain it when toggled', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [], homes: [{ name: 'Lawson' }] }));
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [], homes: [{ name: 'Lawson' }] }));
   await flow.get('discover-devices').emit();
-  flow.get('home-picker').value = 'LAWSON';
-  await flow.get('home-picker').emit('change');
+  await flow.get('home-gallery').querySelector('.device-tile').emit();
   let inputs = flow.get('homes-list').children[0].querySelectorAll('input');
   assert.equal(inputs[2].type, 'number');
   assert.equal(inputs[2].step, 1);
@@ -1952,16 +2277,22 @@ test('new discovered homes allow numeric elevation entry before weather is enabl
   assert.deepEqual(flow.config.homes, [{ name: 'Lawson', weather: false, elevation: 605 }]);
 });
 
-test('empty discovery retains manual device entry and failed discovery also restores manual home entry', async () => {
+test('empty and failed discovery retain manual home and device entry', async () => {
   let failed = false;
   let found = false;
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: failed === true ? 'failed' : 'success',
     devices: found === true ? [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] : [],
     homes: [],
   }));
   await flow.get('discover-devices').emit();
-  assert.equal(flow.get('add-home').hidden, true);
+  assert.equal(flow.get('add-home').hidden, false);
+  await flow.get('add-home').emit();
+  let name = flow.get('homes-list').querySelectorAll('.field').find((field) => field['data-option'] === 'name').querySelector('input');
+  name.value = 'Manual';
+  await name.emit('input');
+  await setImmediate();
+  assert.deepEqual(flow.config.homes, [{ name: 'Manual' }]);
   assert.equal(flow.get('add-device').hidden, false);
   failed = true;
   await flow.get('discover-devices').emit();
@@ -1973,24 +2304,24 @@ test('empty discovery retains manual device entry and failed discovery also rest
   assert.equal(flow.get('add-device').hidden, true);
   failed = true;
   await flow.get('discover-devices').emit();
-  assert.equal(flow.get('add-device').hidden, true, 'retained discovered devices still use tiles and the picker');
+  assert.equal(flow.get('add-device').hidden, true, 'retained discovered devices still use tiles');
 });
 
 test('Heat Link overrides use runtime boost presets and numeric temperature limits', async () => {
-  const original = { serialNumber: 'HEATLINK', hotwaterBoostTime: '45m', hotwaterMinTemp: '20', hotwaterMaxTemp: '75' };
-  const flow = await deviceSettings(
+  let original = { serialNumber: 'HEATLINK', hotwaterBoostTime: '45m', hotwaterMinTemp: '20', hotwaterMaxTemp: '75' };
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'HEATLINK', name: 'Hot water', type: 'Heatlink' }] }),
     [original],
   );
   await flow.get('discover-devices').emit();
-  const row = flow.get('devices-list').children[0];
-  const boost = row.querySelectorAll('select').at(-1);
+  let row = await openDevice(flow);
+  let boost = row.querySelectorAll('select').at(-1);
   assert.deepEqual(
     boost.children.map((entry) => entry.value),
     ['', '30', '60', '120'],
   );
   assert.equal(boost.value, '60', 'legacy durations display the same nearest preset as runtime');
-  const temperatures = row.querySelectorAll('input').filter((input) => input.type === 'number');
+  let temperatures = row.querySelectorAll('input').filter((input) => input.type === 'number');
   assert.equal(temperatures.length, 2);
   assert.equal(temperatures[0].step, 0.5);
   assert.equal(temperatures[0].placeholder, '30');
@@ -2027,10 +2358,10 @@ test('Heat Link overrides use runtime boost presets and numeric temperature limi
 });
 
 test('discovered device exclusion follows device, home and global precedence without persisting inherited values', async () => {
-  for (const global of [false, true]) {
-    for (const homeExclude of [undefined, false, true]) {
-      for (const deviceExclude of [undefined, false, true]) {
-        const flow = await deviceSettings(
+  for (let global of [false, true]) {
+    for (let homeExclude of [undefined, false, true]) {
+      for (let deviceExclude of [undefined, false, true]) {
+        let flow = await deviceSettings(
           async () => ({
             status: 'success',
             homes: [{ name: 'Lawson' }],
@@ -2038,25 +2369,43 @@ test('discovered device exclusion follows device, home and global precedence wit
           }),
           [{ serialNumber: 'MANUAL', ...(deviceExclude === undefined ? {} : { exclude: deviceExclude }) }],
         );
-        const globalInput = flow.get('global-device-settings').querySelectorAll('input')[0];
+        let globalInput = flow.get('global-device-settings').querySelectorAll('input')[0];
         globalInput.checked = global;
         await globalInput.emit('change');
         await flow.get('discover-devices').emit();
-        flow.get('home-picker').value = 'LAWSON';
-        await flow.get('home-picker').emit('change');
-        const homeToggle = flow.get('homes-list').children[0].querySelectorAll('input')[0];
+        let homeTile = flow.get('home-gallery').querySelector('.device-tile');
+        let deviceTile = flow.get('device-gallery').querySelector('.device-tile');
+        assert.equal(homeTile['data-excluded'], String(global));
+        await homeTile.emit();
+        let homeToggle = flow.get('homes-list').children[0].querySelectorAll('input')[0];
         assert.equal(homeToggle.checked, global !== true);
         if (homeExclude !== undefined) {
           homeToggle.checked = homeExclude !== true;
           await homeToggle.emit('change');
         }
-        const deviceToggle = flow.get('devices-list').children[0].querySelectorAll('input')[0];
+        assert.equal(homeTile['data-excluded'], String(homeExclude ?? global));
+        assert.equal(homeTile.title, (homeExclude ?? global) === true ? 'Disabled' : 'Enabled');
+        let excluded = deviceExclude ?? homeExclude ?? global;
+        assert.equal(deviceTile['data-excluded'], String(excluded));
+        await openDevice(flow);
+        let deviceToggle = flow.get('devices-list').children[0].querySelectorAll('input')[0];
+        assert.equal(deviceTile.title, excluded === true ? 'Disabled' : 'Enabled');
+        assert.equal(deviceTile['aria-description'], deviceTile.title);
         assert.equal(deviceToggle.checked, (deviceExclude ?? homeExclude ?? global) !== true);
-        assert.equal(deviceToggle['aria-description'], deviceExclude === undefined ? 'Using default setting' : 'Device override');
+        assert.equal(
+          deviceToggle['aria-description'],
+          deviceExclude !== undefined ? 'Device override' : homeExclude !== undefined ? 'Using home setting' : 'Using global default',
+        );
         await setImmediate();
         assert.equal(flow.config.devices[0].exclude, deviceExclude, 'inherited values must remain absent from device configuration');
-        await flow.get('homes-list').children[0].querySelector('button').emit();
-        const after = flow.get('devices-list').children[0].querySelectorAll('input')[0];
+        await flow.get('homes-list').querySelector('.close-home-settings').emit();
+        let remove = flow.get('home-gallery').querySelector('.remove-home-tile-override');
+        assert.equal(remove.hidden, homeExclude === undefined);
+        if (homeExclude !== undefined) {
+          await remove.emit();
+        }
+        let after = flow.get('devices-list').children[0].querySelectorAll('input')[0];
+        assert.equal(deviceTile['data-excluded'], String(deviceExclude ?? global));
         assert.equal(after.checked, (deviceExclude ?? global) !== true);
       }
     }
@@ -2064,7 +2413,7 @@ test('discovered device exclusion follows device, home and global precedence wit
 });
 
 test('Google Home Add checks and saves the selected HomeGraph backend and hides it for other account types', async () => {
-  const flow = await ui();
+  let flow = await ui();
   await flow.get('open-connection').emit();
   assert.equal(flow.get('homegraph-option').hidden, false);
   assert.equal(flow.get('use-homegraph').checked, false);
@@ -2076,7 +2425,7 @@ test('Google Home Add checks and saves the selected HomeGraph backend and hides 
   await flow.get('use-account').emit();
   assert.equal(flow.updates.at(-1)[0].accounts.at(-1).useHomeGraph, true);
   await flow.get('open-connection').emit();
-  for (const type of ['google', 'nest']) {
+  for (let type of ['google', 'nest']) {
     flow.get('account-type').value = type;
     await flow.get('account-type').emit('change');
     assert.equal(flow.get('homegraph-option').hidden, true);
@@ -2085,14 +2434,14 @@ test('Google Home Add checks and saves the selected HomeGraph backend and hides 
 });
 
 test('Google Home Edit exposes HomeGraph below Field Test and saves the changed selection', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
-  const edit = accountTile(flow.get, 0);
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let edit = accountTile(flow.get, 0);
   await edit.handlers.get('click')({ currentTarget: edit });
-  const panel = flow.get('manual-account-editor');
-  const labels = panel.querySelectorAll('label').map((label) => label.textContent || label.children.at(-1)?.textContent);
+  let panel = flow.get('manual-account-editor');
+  let labels = panel.querySelectorAll('label').map((label) => label.textContent || label.children.at(-1)?.textContent);
   assert.ok(labels.indexOf('Use Google Home API (experimental)') > labels.indexOf('Use test API (advanced)'));
-  const toggles = panel.querySelectorAll('input').filter((input) => input.type === 'checkbox');
-  const homegraph = toggles.at(-1);
+  let toggles = panel.querySelectorAll('input').filter((input) => input.type === 'checkbox');
+  let homegraph = toggles.at(-1);
   assert.equal(homegraph.checked, false);
   homegraph.checked = true;
   await homegraph.emit('change');
@@ -2110,9 +2459,9 @@ test('Google Home Edit exposes HomeGraph below Field Test and saves the changed 
 });
 
 test('account staging validates backend choice and supports disabling an existing HomeGraph opt-in', () => {
-  const original = { name: 'Home', type: 'googlehome', ...homeCredentials, useHomeGraph: true };
-  const configs = [{ platform: 'NestAccfactory', accounts: [original] }];
-  const next = stageAccount(configs, {
+  let original = { name: 'Home', type: 'googlehome', ...homeCredentials, useHomeGraph: true };
+  let configs = [{ platform: 'NestAccfactory', accounts: [original] }];
+  let next = stageAccount(configs, {
     name: 'Home',
     type: 'googlehome',
     credentials: homeCredentials,
@@ -2121,15 +2470,15 @@ test('account staging validates backend choice and supports disabling an existin
   });
   assert.equal(next[0].accounts[0].useHomeGraph, false);
   assert.equal(original.useHomeGraph, true);
-  for (const value of ['true', 1, null]) {
+  for (let value of ['true', 1, null]) {
     assert.throws(() => stageAccount(configs, { name: 'Home', type: 'googlehome', credentials: homeCredentials, useHomeGraph: value }));
   }
   assert.throws(() => stageAccount(configs, { name: 'Nest', type: 'google', credentials, useHomeGraph: true }));
 });
 
 test('settings tabs support keyboard navigation without changing the draft', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
-  const before = structuredClone(flow.config);
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let before = structuredClone(flow.config);
   await flow.get('tab-devices').emit();
   assert.equal(flow.get('devices-settings').hidden, false);
   assert.equal(flow.get('accounts-settings').hidden, true);
@@ -2153,7 +2502,7 @@ test('settings tabs support keyboard navigation without changing the draft', asy
 });
 
 test('home and device header switches invert exclude, preserve inheritance on viewing and stage only deliberate overrides', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       homes: [{ name: 'Lawson' }],
@@ -2161,17 +2510,18 @@ test('home and device header switches invert exclude, preserve inheritance on vi
     }),
     [],
   );
-  const global = flow.get('global-device-settings').querySelector('input');
+  let global = flow.get('global-device-settings').querySelector('input');
   global.checked = true;
   await global.emit('change');
   await flow.get('discover-devices').emit();
-  const before = structuredClone(flow.config);
+  let before = structuredClone(flow.config);
   await flow.get('home-gallery').querySelector('.device-tile').emit();
-  const home = flow.get('homes-list').querySelector('.selected-home');
-  const homeControl = home.querySelector('.editor-inclusion');
-  const homeEnabled = homeControl.querySelector('input');
+  let home = flow.get('homes-list').querySelector('.selected-home');
+  let homeControl = home.querySelector('.editor-inclusion');
+  let homeEnabled = homeControl.querySelector('input');
   assert.equal(homeEnabled.checked, false);
-  assert.equal(homeEnabled['aria-description'], 'Using default setting');
+  assert.equal(homeEnabled['aria-description'], 'Using global default');
+  assert.equal(homeControl.querySelector('button'), null);
   assert.deepEqual(flow.config, before, 'opening a home preserves inherited exclusion');
   assert.equal(homeEnabled['aria-describedby'], home.querySelector('.editor-inclusion-help').id);
   assert.match(home.querySelector('.editor-inclusion-help').textContent, /Apple Home/);
@@ -2185,11 +2535,11 @@ test('home and device header switches invert exclude, preserve inheritance on vi
   assert.equal(flow.config.homes[0].exclude, false);
   assert.equal(homeControl.querySelector('span').textContent, 'Enabled');
   assert.equal(homeEnabled['aria-description'], 'Home override');
-  const devicesBefore = structuredClone(flow.config.devices);
+  let devicesBefore = structuredClone(flow.config.devices);
   await flow.get('device-gallery').querySelector('.device-tile').emit();
-  const device = flow.get('devices-list').querySelector('.selected-device');
-  const deviceControl = device.querySelector('.editor-inclusion');
-  const deviceEnabled = deviceControl.querySelector('input');
+  let device = flow.get('devices-list').querySelector('.selected-device');
+  let deviceControl = device.querySelector('.editor-inclusion');
+  let deviceEnabled = deviceControl.querySelector('input');
   assert.equal(deviceEnabled.checked, true, 'the home inclusion overrides the global exclusion');
   assert.deepEqual(flow.config.devices, devicesBefore, 'opening a device does not create an override');
   assert.equal(deviceEnabled['aria-describedby'], device.querySelector('.editor-inclusion-help').id);
@@ -2199,11 +2549,13 @@ test('home and device header switches invert exclude, preserve inheritance on vi
   await setImmediate();
   assert.equal(flow.config.devices[0].exclude, true);
   assert.equal(deviceControl.querySelector('span').textContent, 'Disabled');
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile')['data-excluded'], 'true');
   assert.equal(deviceEnabled['aria-description'], 'Device override');
   deviceEnabled.checked = true;
   await deviceEnabled.emit('change');
   await setImmediate();
   assert.equal(flow.config.devices[0].exclude, false, 'matching an inherited value remains an explicit override after editing');
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile')['data-excluded'], 'false');
   homeEnabled.checked = false;
   await homeEnabled.emit('change');
   await setImmediate();
@@ -2215,29 +2567,29 @@ test('home and device header switches invert exclude, preserve inheritance on vi
 });
 
 test('home options, global defaults and manual override descriptions expose useful help without saving defaults', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'failed', devices: [] }));
-  const before = structuredClone(flow.config);
-  for (const row of flow.get('global-device-settings').querySelectorAll('.setting-row')) {
+  let flow = await deviceSettings(async () => ({ status: 'failed', devices: [] }));
+  let before = structuredClone(flow.config);
+  for (let row of flow.get('global-device-settings').querySelectorAll('.setting-row')) {
     assert.equal(row.querySelector('input')['aria-describedby'], row.querySelector('.form-text').id);
   }
-  const description = flow
+  let description = flow
     .get('devices-list')
     .querySelectorAll('.setting-row')
     .find((row) => row['data-option'] === 'name');
   assert.match(description.querySelector('.form-text').textContent, /does not rename the device/);
   assert.deepEqual(flow.config, before);
   await flow.get('add-home').emit();
-  const rows = flow.get('homes-list').querySelectorAll('.setting-row');
-  for (const key of ['name', 'weather', 'elevation']) {
-    const row = rows.find((row) => row['data-option'] === key);
+  let rows = flow.get('homes-list').querySelectorAll('.setting-row');
+  for (let key of ['name', 'weather', 'elevation']) {
+    let row = rows.find((row) => row['data-option'] === key);
     assert.equal(row.querySelector('input')['aria-describedby'], row.querySelector('.form-text').id);
   }
-  const name = rows.find((row) => row['data-option'] === 'name').querySelector('input');
+  let name = rows.find((row) => row['data-option'] === 'name').querySelector('input');
   name.value = 'Lawson';
   await name.emit('input');
   await setImmediate();
   assert.deepEqual(flow.config.homes, [{ name: 'Lawson' }], 'showing help does not save weather, elevation or exclusion defaults');
-  const elevation = rows.find((row) => row['data-option'] === 'elevation');
+  let elevation = rows.find((row) => row['data-option'] === 'elevation');
   assert.equal(elevation.querySelector('label').textContent, 'Elevation');
   assert.match(elevation.querySelector('.form-text').textContent, /in metres/);
   assert.equal(elevation.querySelector('input').min, 0);
@@ -2246,7 +2598,7 @@ test('home options, global defaults and manual override descriptions expose usef
 });
 
 test('device settings explain cooldown timing and thermostat controls without writing defaults', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       devices: [
@@ -2257,13 +2609,14 @@ test('device settings explain cooldown timing and thermostat controls without wr
     [{ serialNumber: 'DOORBELL' }, { serialNumber: 'THERMOSTAT' }],
   );
   await flow.get('discover-devices').emit();
-  const rows = flow.get('devices-list').querySelectorAll('.setting-row');
-  for (const key of ['eveHistory', 'motionCooldown', 'doorbellCooldown', 'humiditySensor', 'fanDuration', 'logThermostatEvents']) {
-    const matching = rows.filter((row) => row['data-option'] === key);
+  let rows = (await openDevice(flow, 'Front Door')).querySelectorAll('.setting-row');
+  rows.push(...(await openDevice(flow, 'Kitchen')).querySelectorAll('.setting-row'));
+  for (let key of ['eveHistory', 'motionCooldown', 'doorbellCooldown', 'humiditySensor', 'fanDuration', 'logThermostatEvents']) {
+    let matching = rows.filter((row) => row['data-option'] === key);
     assert.equal(matching.length > 0, true);
-    for (const row of matching) {
-      const input = row.querySelector('input,select');
-      const help = row.querySelector('.form-text');
+    for (let row of matching) {
+      let input = row.querySelector('input,select');
+      let help = row.querySelector('.form-text');
       assert.equal(help.textContent.length > 0, true);
       assert.equal(input['aria-describedby'], help.id);
       if (key.endsWith('Cooldown') === true) {
@@ -2272,18 +2625,18 @@ test('device settings explain cooldown timing and thermostat controls without wr
       }
     }
   }
-  const motion = rows.find((row) => row['data-option'] === 'motionCooldown');
-  const doorbell = rows.find((row) => row['data-option'] === 'doorbellCooldown');
+  let motion = rows.find((row) => row['data-option'] === 'motionCooldown');
+  let doorbell = rows.find((row) => row['data-option'] === 'doorbellCooldown');
   assert.match(motion.querySelector('.form-text').textContent, /keep Apple Home motion active/);
   assert.match(doorbell.querySelector('.form-text').textContent, /reporting another doorbell press/);
   assert.deepEqual(flow.config.devices, [{ serialNumber: 'DOORBELL' }, { serialNumber: 'THERMOSTAT' }]);
-  const logging = rows.find((row) => row['data-option'] === 'logThermostatEvents');
+  let logging = rows.find((row) => row['data-option'] === 'logThermostatEvents');
   assert.equal(logging.querySelector('label').textContent, 'Thermostat change logging');
   assert.equal(
     logging.querySelector('.form-text').textContent,
     'Write mode and target-temperature changes, including their source, to the Homebridge log',
   );
-  const toggle = logging.querySelector('input');
+  let toggle = logging.querySelector('input');
   assert.equal(toggle.checked, false);
   assert.equal(logging.classList.contains('inherited-setting'), true);
   toggle.checked = true;
@@ -2297,18 +2650,17 @@ test('device settings explain cooldown timing and thermostat controls without wr
 });
 
 test('Protect motion logging is offered only for identified wired models without erasing saved overrides', async () => {
-  const devices = [
+  let devices = [
     { serialNumber: 'WIRED', name: 'Hallway', type: 'Protect', model: 'Protect (2nd gen, wired)' },
     { serialNumber: 'BATTERY', name: 'Garage', type: 'Protect', model: 'Protect (2nd gen, battery)' },
     { serialNumber: 'UNKNOWN', name: 'Bedroom', type: 'Protect' },
   ];
-  const overrides = devices.map((device) => ({ serialNumber: device.serialNumber, logMotionEvents: true }));
-  const flow = await deviceSettings(async () => ({ status: 'success', devices }), overrides);
-  const before = structuredClone(flow.config);
+  let overrides = devices.map((device) => ({ serialNumber: device.serialNumber, logMotionEvents: true }));
+  let flow = await deviceSettings(async () => ({ status: 'success', devices }), overrides);
+  let before = structuredClone(flow.config);
   await flow.get('discover-devices').emit();
-  const cards = flow.get('devices-list').children;
-  for (const [index, device] of devices.entries()) {
-    const fields = cards[index].querySelectorAll('.setting-row').map((row) => row['data-option']);
+  for (let device of devices) {
+    let fields = (await openDevice(flow, device.name)).querySelectorAll('.setting-row').map((row) => row['data-option']);
     assert.equal(fields.includes('logMotionEvents'), device.serialNumber === 'WIRED', device.serialNumber);
     assert.equal(fields.includes('eveHistory'), true, 'all Protects retain device history');
   }
@@ -2316,23 +2668,25 @@ test('Protect motion logging is offered only for identified wired models without
 });
 
 test('device controls distinguish explicit overrides and restore inheritance when numeric values are cleared', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] }),
     [{ serialNumber: 'CAMERA', eveHistory: true, ffmpegDebug: false, motionCooldown: '30' }],
   );
-  const before = structuredClone(flow.config);
+  let before = structuredClone(flow.config);
   await flow.get('discover-devices').emit();
-  const rows = flow.get('devices-list').querySelectorAll('.setting-row');
-  for (const key of ['eveHistory', 'ffmpegDebug', 'motionCooldown']) {
-    const row = rows.find((field) => field['data-option'] === key);
+  await openDevice(flow);
+  let rows = flow.get('devices-list').querySelectorAll('.setting-row');
+  for (let key of ['eveHistory', 'ffmpegDebug', 'motionCooldown']) {
+    let row = rows.find((field) => field['data-option'] === key);
     assert.equal(row.classList.contains('overridden-setting'), true, key);
+    assert.equal(row.querySelector('button'), null, 'the outline marks overrides without extra buttons');
     assert.equal(row.querySelector('input,select')['aria-description'], 'Device override');
   }
-  const capacity = rows.find((field) => field['data-option'] === 'maxStreams');
+  let capacity = rows.find((field) => field['data-option'] === 'maxStreams');
   assert.equal(capacity.classList.contains('inherited-setting'), true);
   assert.equal(capacity.classList.contains('overridden-setting'), false);
   assert.deepEqual(flow.config, before, 'opening settings never saves inherited defaults');
-  const input = capacity.querySelector('input');
+  let input = capacity.querySelector('input');
   input.value = '2';
   await input.emit('input');
   assert.equal(capacity.classList.contains('overridden-setting'), true);
@@ -2341,33 +2695,34 @@ test('device controls distinguish explicit overrides and restore inheritance whe
   await input.emit('input');
   assert.equal(capacity.classList.contains('overridden-setting'), false);
   assert.equal(capacity.classList.contains('inherited-setting'), true);
-  assert.equal(input['aria-description'], 'Using default setting');
+  assert.equal(input['aria-description'], 'Using built-in default');
   assert.equal(Object.hasOwn(flow.config.devices[0], 'maxStreams'), false);
 });
 
 test('device video options share global labels and help without changing scope or defaults', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] }),
     [{ serialNumber: 'CAMERA', custom: 'preserved' }],
   );
   await flow.get('discover-devices').emit();
-  const before = structuredClone(flow.config);
-  const globalRows = [
+  let before = structuredClone(flow.config);
+  let globalRows = [
     ...flow.get('options-fields').querySelectorAll('.setting-row'),
     ...flow.get('global-device-settings').querySelectorAll('.setting-row'),
   ];
-  const deviceRows = flow.get('devices-list').querySelectorAll('.setting-row');
-  for (const [key, title] of Object.entries({
+  await openDevice(flow);
+  let deviceRows = flow.get('devices-list').querySelectorAll('.setting-row');
+  for (let [key, title] of Object.entries({
     maxStreams: 'Maximum simultaneous viewers',
     logMotionEvents: 'Motion event logging',
     ffmpegDebug: 'Video processing logging',
     ffmpegHWAccel: 'Video hardware acceleration',
     ffmpegTranscode: 'Live video transcoding',
   })) {
-    const global = globalRows.find((row) => row['data-option'] === key);
-    const device = deviceRows.find((row) => row['data-option'] === key);
-    for (const row of [global, device]) {
-      const label = row.querySelector('label');
+    let global = globalRows.find((row) => row['data-option'] === key);
+    let device = deviceRows.find((row) => row['data-option'] === key);
+    for (let row of [global, device]) {
+      let label = row.querySelector('label');
       assert.equal(label.textContent || label.children.at(-1)?.textContent, title);
       assert.equal(row.querySelector('input')['aria-describedby'], row.querySelector('.form-text').id);
     }
@@ -2377,7 +2732,7 @@ test('device video options share global labels and help without changing scope o
     );
   }
   assert.deepEqual(flow.config, before, 'rendering shared copy does not save inherited defaults');
-  const hardware = deviceRows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input');
+  let hardware = deviceRows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input');
   hardware.checked = true;
   await hardware.emit('change');
   await setImmediate();
@@ -2386,30 +2741,49 @@ test('device video options share global labels and help without changing scope o
   assert.equal(Object.hasOwn(flow.config.options, 'ffmpegHWAccel'), false, 'device edits remain scoped to the device');
 });
 
+test('global FFmpeg changes refresh inherited camera settings and preserve explicit off', async () => {
+  let flow = await deviceSettings(
+    async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] }),
+    [{ serialNumber: 'CAMERA', ffmpegDebug: false }],
+  );
+  await flow.get('discover-devices').emit();
+  await openDevice(flow);
+  let input = (section, key) => flow.get(section).querySelectorAll('.setting-row')
+    .find((row) => row['data-option'] === key).querySelector('input');
+  for (let key of ['ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']) {
+    let global = input('options-fields', key);
+    global.checked = true;
+    await global.emit('change');
+    await setImmediate();
+    assert.equal(input('devices-list', key).checked, key !== 'ffmpegDebug');
+  }
+  assert.deepEqual(flow.config.devices, [{ serialNumber: 'CAMERA', ffmpegDebug: false }]);
+});
+
 test('grouped Options switches retain defaults, accessible descriptions and staged boolean values', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
-  const options = flow.get('options-fields');
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let options = flow.get('options-fields');
   assert.deepEqual(flow.config.options, {}, 'rendering effective defaults does not save them');
-  const groups = options.querySelectorAll('.options-group');
+  let groups = options.querySelectorAll('.options-group');
   assert.equal(groups.length, 2);
-  for (const group of groups) {
+  for (let group of groups) {
     assert.equal(group['aria-labelledby'], group.querySelector('h3').id);
     assert.equal(group.querySelector('.options-card') !== null, true);
   }
-  const rows = options.querySelectorAll('.setting-row');
+  let rows = options.querySelectorAll('.setting-row');
   assert.equal(rows.length, 7);
-  for (const row of rows) {
-    const input = row.querySelector('input');
+  for (let row of rows) {
+    let input = row.querySelector('input');
     assert.equal(row.querySelector('label').htmlFor, input.id);
     assert.equal(input['aria-describedby'], row.querySelector('.form-text').id);
     if (input.type === 'checkbox') {
       assert.equal(input.role ?? input['role'], 'switch');
     }
   }
-  for (const key of ['logMotionEvents', 'logHomeAwayEvents', 'logThermostatEvents', 'logHotWaterEvents']) {
+  for (let key of ['logMotionEvents', 'logHomeAwayEvents', 'logThermostatEvents', 'logHotWaterEvents']) {
     assert.equal(rows.some((row) => row['data-option'] === key), false, 'event defaults have one location under Devices');
   }
-  const debug = rows.find((row) => row['data-option'] === 'debug').querySelector('input');
+  let debug = rows.find((row) => row['data-option'] === 'debug').querySelector('input');
   assert.equal(debug.checked, false);
   debug.checked = true;
   await debug.emit('change');
@@ -2422,19 +2796,20 @@ test('grouped Options switches retain defaults, accessible descriptions and stag
 });
 
 test('Heat Link event logging card edits are per-device and remain independent of thermostat settings', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [
     { serialNumber: 'LINK', name: 'Hot water', type: 'Heatlink' },
     { serialNumber: 'PARENT', name: 'Thermostat', type: 'Thermostat' },
   ] }), [{ serialNumber: 'LINK' }, { serialNumber: 'PARENT' }]);
   await flow.get('discover-devices').emit();
-  const cards = flow.get('devices-list').children;
-  const row = cards[0].querySelectorAll('.setting-row').find((field) => field['data-option'] === 'logHotWaterEvents');
+  let parent = await openDevice(flow, 'Thermostat');
+  let link = await openDevice(flow, 'Hot water');
+  let row = link.querySelectorAll('.setting-row').find((field) => field['data-option'] === 'logHotWaterEvents');
   assert.notEqual(row, undefined);
   assert.equal(row.querySelector('input').checked, false);
   assert.equal(Object.hasOwn(flow.config.devices[0], 'logHotWaterEvents'), false);
-  assert.equal(cards[1].querySelectorAll('.setting-row').some((field) => field['data-option'] === 'logHotWaterEvents'), false);
-  for (const enabled of [true, false]) {
-    const input = flow.get('devices-list').children[0].querySelectorAll('.setting-row')
+  assert.equal(parent.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'logHotWaterEvents'), false);
+  for (let enabled of [true, false]) {
+    let input = flow.get('devices-list').children[0].querySelectorAll('.setting-row')
       .find((field) => field['data-option'] === 'logHotWaterEvents').querySelector('input');
     input.checked = enabled;
     await input.emit('change');
@@ -2445,39 +2820,39 @@ test('Heat Link event logging card edits are per-device and remain independent o
 });
 
 test('global event logging updates inherited device controls while preserving explicit overrides', async () => {
-  const kinds = [
+  let kinds = [
     ['Camera', 'logMotionEvents', true, 'Motion event logging'],
     ['Thermostat', 'logThermostatEvents', false, 'Thermostat change logging'],
     ['Heatlink', 'logHotWaterEvents', false, 'Hot water change logging'],
   ];
-  const devices = kinds.flatMap(([type]) => [
+  let devices = kinds.flatMap(([type]) => [
     { serialNumber: type + '-DEFAULT', name: type + ' default', type },
     { serialNumber: type + '-CUSTOM', name: type + ' custom', type },
   ]);
-  const overrides = kinds.flatMap(([type, key, value]) => [
+  let overrides = kinds.flatMap(([type, key, value]) => [
     { serialNumber: type + '-DEFAULT' },
     { serialNumber: type + '-CUSTOM', [key]: value !== true },
   ]);
-  const flow = await deviceSettings(async () => ({ status: 'success', devices }), overrides);
+  let flow = await deviceSettings(async () => ({ status: 'success', devices }), overrides);
   await flow.get('discover-devices').emit();
-  const before = structuredClone(flow.config.devices);
-  const section = flow.get('global-device-settings').querySelector('.global-settings-group');
+  let before = structuredClone(flow.config.devices);
+  let section = flow.get('global-device-settings').querySelector('.global-settings-group');
   assert.equal(section.querySelector('h4').textContent, 'Event logging');
   assert.equal(section['aria-labelledby'], section.querySelector('h4').id);
-  const globalRows = section.querySelectorAll('.setting-row');
+  let globalRows = section.querySelectorAll('.setting-row');
   assert.equal(globalRows.length, kinds.length);
-  for (const [index, [type, key, value, title]] of kinds.entries()) {
-    const row = globalRows.find((field) => field['data-option'] === key);
-    const toggle = row.querySelector('input');
+  for (let [type, key, value, title] of kinds) {
+    let row = globalRows.find((field) => field['data-option'] === key);
+    let toggle = row.querySelector('input');
     assert.equal(row.querySelector('label').textContent, title);
     assert.equal(toggle.checked, value);
-    for (const global of [value !== true, value]) {
+    for (let global of [value !== true, value]) {
       toggle.checked = global;
       await toggle.emit('change');
       await setImmediate();
-      const cards = flow.get('devices-list').children;
-      const inherited = cards[index * 2].querySelectorAll('.setting-row').find((field) => field['data-option'] === key);
-      const custom = cards[index * 2 + 1].querySelectorAll('.setting-row').find((field) => field['data-option'] === key);
+      let setting = (editor) => editor.querySelectorAll('.setting-row').find((field) => field['data-option'] === key);
+      let inherited = setting(await openDevice(flow, type + ' default'));
+      let custom = setting(await openDevice(flow, type + ' custom'));
       assert.equal(inherited.querySelector('label').textContent, title);
       assert.equal(custom.querySelector('label').textContent, title);
       assert.equal(inherited.querySelector('input').checked, global, type);
@@ -2488,23 +2863,23 @@ test('global event logging updates inherited device controls while preserving ex
     }
   }
   await flow.get('native-save').emit();
-  for (const [, key, value] of kinds) {
+  for (let [, key, value] of kinds) {
     assert.equal(flow.persisted.options[key], value);
   }
   assert.deepEqual(flow.persisted.devices, before);
 });
 
 test('native Save stays disabled for invalid text on another tab until it is corrected', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
-  const form = flow.get('settings-form');
-  const panel = flow.get('options-settings');
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let form = flow.get('settings-form');
+  let panel = flow.get('options-settings');
   panel.className = 'settings-panel';
   form.append(panel);
   panel.append(flow.get('options-fields'));
-  const inputs = panel.querySelectorAll('input');
+  let inputs = panel.querySelectorAll('input');
   inputs[0].value = '/custom/ffmpeg';
   await inputs[0].emit('input');
-  const limit = inputs.find((input) => input.type === 'number');
+  let limit = inputs.find((input) => input.type === 'number');
   limit.value = '999';
   limit.validity = { valid: false };
   await limit.emit('input');
@@ -2513,7 +2888,10 @@ test('native Save stays disabled for invalid text on another tab until it is cor
   assert.equal(flow.persisted, undefined);
   assert.equal(limit.value, '999');
   assert.equal(flow.get('native-save').disabled, true);
-  assert.match(flow.get('save-status').textContent, /Correct invalid/);
+  assert.match(flow.get('save-status').textContent, /Maximum simultaneous viewers.*Options/);
+  await flow.get('review-setting').emit();
+  assert.equal(flow.get('options-settings').hidden, false);
+  assert.deepEqual(limit.focusOptions, { preventScroll: true });
   limit.value = '2';
   limit.validity = { valid: true };
   await limit.emit('input');
@@ -2522,7 +2900,7 @@ test('native Save stays disabled for invalid text on another tab until it is cor
 });
 
 test('device tiles group inventory and stage an override only on an actual edit', async () => {
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     homes: [{ name: 'Lawson' }],
     devices: [
@@ -2531,14 +2909,14 @@ test('device tiles group inventory and stage an override only on an actual edit'
     ],
   }));
   await flow.get('discover-devices').emit();
-  const before = structuredClone(flow.config);
+  let before = structuredClone(flow.config);
   assert.equal(
     flow.get('devices-list').children.every((row) => row.hidden === true),
     true,
     'inventory initially hides saved overrides',
   );
   assert.equal(flow.get('unmatched-overrides').hidden, false);
-  const gallery = flow.get('device-gallery');
+  let gallery = flow.get('device-gallery');
   assert.deepEqual(
     gallery.querySelectorAll('h3').map((heading) => heading.textContent),
     ['Lawson', 'Other home'],
@@ -2551,11 +2929,11 @@ test('device tiles group inventory and stage an override only on an actual edit'
   await tiles[0].emit();
   assert.deepEqual(flow.config, before, 'browsing inventory must not stage an override');
   assert.equal(gallery.querySelectorAll('.device-home')[1].open, false, 'selection preserves collapsed homes');
-  const editor = flow.get('devices-list').querySelector('.selected-device');
+  let editor = flow.get('devices-list').querySelector('.selected-device');
   assert.equal(editor.querySelector('h4').textContent, '<Kitchen>');
-  assert.equal(flow.get('devices-list').children[0].hidden, true);
-  const humidityLabel = editor.querySelectorAll('label').find((label) => label.textContent === 'Humidity sensor');
-  const humidity = editor.querySelectorAll('input').find((input) => input.id === humidityLabel.htmlFor);
+  assert.equal(flow.get('devices-list').children.length, 1);
+  let humidityLabel = editor.querySelectorAll('label').find((label) => label.textContent === 'Humidity sensor');
+  let humidity = editor.querySelectorAll('input').find((input) => input.id === humidityLabel.htmlFor);
   humidity.checked = true;
   await humidity.emit('change');
   await setImmediate();
@@ -2576,7 +2954,7 @@ test('device tiles group inventory and stage an override only on an actual edit'
 });
 
 test('device selection retains all tile nodes without moving focus or scrolling to settings', async () => {
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     devices: [
       { serialNumber: 'THERMOSTAT', name: 'Kitchen', type: 'Thermostat', homeName: 'Home' },
@@ -2584,9 +2962,9 @@ test('device selection retains all tile nodes without moving focus or scrolling 
     ],
   }));
   await flow.get('discover-devices').emit();
-  const gallery = flow.get('device-gallery');
-  const tiles = gallery.querySelectorAll('.device-tile');
-  const summary = gallery.querySelector('summary');
+  let gallery = flow.get('device-gallery');
+  let tiles = gallery.querySelectorAll('.device-tile');
+  let summary = gallery.querySelector('summary');
   tiles[1].focus();
   await tiles[1].emit();
   assert.deepEqual(gallery.querySelectorAll('.device-tile'), tiles, 'selection retains every original tile');
@@ -2602,8 +2980,8 @@ test('device selection retains all tile nodes without moving focus or scrolling 
   assert.equal(tiles[1]['aria-expanded'], 'false');
   await tiles[1].emit();
   editor = flow.get('devices-list').querySelector('.selected-device');
-  const humidityLabel = editor.querySelectorAll('label').find((label) => label.textContent === 'Humidity sensor');
-  const humidity = editor.querySelectorAll('input').find((input) => input.id === humidityLabel.htmlFor);
+  let humidityLabel = editor.querySelectorAll('label').find((label) => label.textContent === 'Humidity sensor');
+  let humidity = editor.querySelectorAll('input').find((input) => input.id === humidityLabel.htmlFor);
   humidity.focus();
   humidity.checked = true;
   await humidity.emit('change');
@@ -2615,7 +2993,7 @@ test('device selection retains all tile nodes without moving focus or scrolling 
   assert.deepEqual(gallery.querySelectorAll('.device-tile'), tiles, 'the other original tile still works');
   assert.equal(tiles[1]['aria-pressed'], 'false');
   assert.equal(tiles[0]['aria-pressed'], 'true');
-  const camera = flow.get('devices-list').querySelector('.selected-device');
+  let camera = flow.get('devices-list').querySelector('.selected-device');
   assert.equal(camera.querySelector('h4').textContent, 'Entry');
   assert.equal(camera.focusOptions, undefined);
   assert.equal(camera.scrollCalls ?? 0, 0);
@@ -2628,19 +3006,19 @@ test('inline device settings follow the selected row across resizing, closing an
     type: 'Thermostat',
     homeName: index < 5 ? 'First home' : 'Second home',
   }));
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: inventory }));
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: inventory }));
   await flow.get('discover-devices').emit();
-  const gallery = flow.get('device-gallery');
-  const tiles = gallery.querySelectorAll('.device-tile');
-  const list = flow.get('devices-list');
+  let gallery = flow.get('device-gallery');
+  let tiles = gallery.querySelectorAll('.device-tile');
+  let list = flow.get('devices-list');
   await tiles[0].emit();
   assert.equal(list.parentElement, tiles[0].parentElement.parentElement);
   assert.equal(list.previousElementSibling, tiles[2].parentElement, 'desktop editor follows the complete three-tile row');
   assert.equal(tiles[0]['aria-expanded'], 'true');
   await tiles[2].emit();
-  const editor = list.querySelector('.selected-device');
+  let editor = list.querySelector('.selected-device');
   assert.equal(editor.querySelector('h4').textContent, 'Device 2');
-  const control = editor.querySelector('input');
+  let control = editor.querySelector('input');
   flow.document.activeElement = control;
   flow.wideLayout.matches = true;
   flow.wideLayout.changed();
@@ -2681,7 +3059,7 @@ test('inline device settings follow the selected row across resizing, closing an
   assert.equal(list.previousElementSibling, tiles[6].parentElement, 'an incomplete row still places the panel after its last tile');
   inventory = [{ ...inventory[5], name: 'Refreshed device', homeName: 'Refreshed home' }];
   await flow.get('discover-devices').emit();
-  const refreshed = gallery.querySelector('.device-tile');
+  let refreshed = gallery.querySelector('.device-tile');
   assert.notEqual(refreshed, tiles[5]);
   assert.equal(list.previousElementSibling, refreshed.parentElement);
   assert.equal(list.querySelector('.selected-device').querySelector('h4').textContent, 'Refreshed device');
@@ -2690,11 +3068,11 @@ test('inline device settings follow the selected row across resizing, closing an
 });
 
 test('tile removal clears only its override while the highlighted editor close action preserves settings', async () => {
-  const original = [
+  let original = [
     { serialNumber: 'FIRST', humiditySensor: true, custom: 'retained until removal' },
     { serialNumber: 'SECOND', eveHistory: false },
   ];
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       devices: [
@@ -2705,14 +3083,14 @@ test('tile removal clears only its override while the highlighted editor close a
     original,
   );
   await flow.get('discover-devices').emit();
-  const tiles = flow.get('device-gallery').querySelectorAll('.device-tile');
-  const firstRemove = tiles[1].parentElement.querySelector('.remove-tile-override');
+  let tiles = flow.get('device-gallery').querySelectorAll('.device-tile');
+  let firstRemove = tiles[1].parentElement.querySelector('.remove-tile-override');
   assert.equal(firstRemove.parentElement, tiles[1].parentElement, 'remove is a sibling of the selection button');
   assert.equal(firstRemove['aria-label'], 'Remove configuration override for Kitchen');
   assert.equal(firstRemove.hidden, false);
   await tiles[1].emit();
   let editor = flow.get('devices-list').querySelector('.selected-device');
-  const close = editor.querySelector('.close-device-settings');
+  let close = editor.querySelector('.close-device-settings');
   assert.equal(close.textContent, '×');
   assert.equal(close['aria-label'], 'Close device settings');
   assert.equal(editor.querySelector('.remove-device-override').hidden, true, 'expanded editor has no visible remove action');
@@ -2728,8 +3106,8 @@ test('tile removal clears only its override while the highlighted editor close a
   assert.equal(editor.querySelector('h4').textContent, 'Bedroom');
   await tiles[1].emit();
   editor = flow.get('devices-list').querySelector('.selected-device');
-  const humidityLabel = editor.querySelectorAll('label').find((label) => label.textContent === 'Humidity sensor');
-  const humidity = editor.querySelectorAll('input').find((input) => input.id === humidityLabel.htmlFor);
+  let humidityLabel = editor.querySelectorAll('label').find((label) => label.textContent === 'Humidity sensor');
+  let humidity = editor.querySelectorAll('input').find((input) => input.id === humidityLabel.htmlFor);
   humidity.checked = true;
   await humidity.emit('change');
   await setImmediate();
@@ -2740,26 +3118,26 @@ test('tile removal clears only its override while the highlighted editor close a
 });
 
 test('home tiles open settings inline without saving defaults and retain focus while editing', async () => {
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     homes: [{ name: 'Lawson' }, { name: 'Other home' }],
     devices: [],
   }));
   await flow.get('discover-devices').emit();
-  const gallery = flow.get('home-gallery');
-  const tiles = gallery.querySelectorAll('.device-tile');
-  const before = structuredClone(flow.config);
+  let gallery = flow.get('home-gallery');
+  let tiles = gallery.querySelectorAll('.device-tile');
+  let before = structuredClone(flow.config);
   assert.equal(tiles.length, 2);
   assert.equal(tiles[0].querySelector('img').src, 'icons/home.png');
   await tiles[0].emit();
   assert.deepEqual(flow.config, before, 'viewing a home must not create an override');
-  const list = flow.get('homes-list');
+  let list = flow.get('homes-list');
   let editor = list.querySelector('.selected-home');
   assert.equal(editor.querySelector('h3').textContent, 'Lawson');
   assert.equal(list.previousElementSibling, tiles[1].parentElement);
   assert.equal(tiles[0]['aria-expanded'], 'true');
-  const inputs = editor.querySelectorAll('input');
-  assert.equal(inputs[0]['aria-description'], 'Using default setting');
+  let inputs = editor.querySelectorAll('input');
+  assert.equal(inputs[0]['aria-description'], 'Using built-in default');
   inputs[1].checked = true;
   inputs[1].focus();
   await inputs[1].emit('change');
@@ -2772,14 +3150,14 @@ test('home tiles open settings inline without saving defaults and retain focus w
   assert.equal(list.querySelector('.selected-home'), editor, 'home edits retain the current form');
   assert.deepEqual(gallery.querySelectorAll('.device-tile'), tiles);
   assert.equal(tiles[0].querySelector('.device-tile-state').textContent, 'Custom settings');
-  const saved = structuredClone(flow.config);
+  let saved = structuredClone(flow.config);
   await editor.querySelector('.close-home-settings').emit();
   assert.deepEqual(flow.config, saved, 'closing preserves home settings');
   assert.equal(list.parentElement, flow.get('home-list-host'));
   assert.equal(tiles[0]['aria-expanded'], 'false');
   assert.deepEqual(tiles[0].focusOptions, { preventScroll: true });
   await tiles[1].emit();
-  const remove = tiles[0].parentElement.querySelector('.remove-home-tile-override');
+  let remove = tiles[0].parentElement.querySelector('.remove-home-tile-override');
   assert.equal(remove.hidden, false);
   await remove.emit();
   await setImmediate();
@@ -2791,24 +3169,24 @@ test('home tiles open settings inline without saving defaults and retain focus w
 });
 
 test('home inline placement responds to width and discovery retirement restores manual editing', async () => {
-  const flow = await deviceSettings(async () => ({
+  let flow = await deviceSettings(async () => ({
     status: 'success',
     homes: Array.from({ length: 5 }, (_, index) => ({ name: 'Home ' + index })),
     devices: [],
   }));
   await flow.get('discover-devices').emit();
-  const gallery = flow.get('home-gallery');
-  const tiles = gallery.querySelectorAll('.device-tile');
+  let gallery = flow.get('home-gallery');
+  let tiles = gallery.querySelectorAll('.device-tile');
   await tiles[0].emit();
-  const list = flow.get('homes-list');
+  let list = flow.get('homes-list');
   assert.equal(list.previousElementSibling, tiles[2].parentElement);
   flow.layout.matches = true;
   flow.layout.changed();
   assert.equal(list.previousElementSibling, tiles[1].parentElement);
-  const elevation = list.querySelector('.selected-home').querySelectorAll('input')[2];
+  let elevation = list.querySelector('.selected-home').querySelectorAll('input')[2];
   elevation.value = '200';
   await elevation.emit('input');
-  const enabled = flow.get('accounts-list').querySelector('.account-enabled').querySelector('input');
+  let enabled = flow.get('accounts-list').querySelector('.account-enabled').querySelector('input');
   enabled.checked = false;
   await enabled.emit('change');
   await setImmediate();
@@ -2823,7 +3201,7 @@ test('home inline placement responds to width and discovery retirement restores 
 });
 
 test('discovery sorts home and device icons naturally by name with unassigned devices last', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       homes: [{ name: 'Zulu' }, { name: 'Home 10' }, { name: 'alpha' }, { name: 'Home 2' }],
@@ -2842,15 +3220,15 @@ test('discovery sorts home and device icons naturally by name with unassigned de
       { serialNumber: 'ENTRY2', eveHistory: false },
     ],
   );
-  const before = structuredClone(flow.config);
+  let before = structuredClone(flow.config);
   await flow.get('discover-devices').emit();
   assert.deepEqual(flow.config, before, 'sorting must not reorder or rewrite saved overrides');
-  const homeNames = flow
+  let homeNames = flow
     .get('home-gallery')
     .querySelectorAll('.device-tile-name')
     .map((node) => node.textContent);
   assert.deepEqual(homeNames, ['alpha', 'Home 2', 'Home 10', 'Zulu']);
-  const groups = flow.get('device-gallery').querySelectorAll('.device-home');
+  let groups = flow.get('device-gallery').querySelectorAll('.device-home');
   assert.deepEqual(
     groups.map((group) => group.querySelector('h3').textContent),
     ['Alpha', 'Zulu', 'Other devices'],
@@ -2863,7 +3241,7 @@ test('discovery sorts home and device icons naturally by name with unassigned de
     groups[2].querySelectorAll('.device-tile-name').map((node) => node.textContent),
     ['Attic', 'yard'],
   );
-  const entries = groups[0].querySelectorAll('.device-tile');
+  let entries = groups[0].querySelectorAll('.device-tile');
   await entries[2].emit();
   assert.equal(
     flow.get('devices-list').querySelector('.selected-device').querySelector('.device-meta').textContent,
@@ -2878,11 +3256,11 @@ test('discovery sorts home and device icons naturally by name with unassigned de
 });
 
 test('unmatched overrides are a collapsible gallery containing only undiscovered saved serials', async () => {
-  const original = [
+  let original = [
     { serialNumber: 'KNOWN', name: 'Known camera', eveHistory: false },
     { serialNumber: ' missing ', name: '<Saved description>', custom: { preserve: true }, motionCooldown: '45s' },
   ];
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'partial',
       devices: [{ serialNumber: 'KNOWN', name: 'Entry', type: 'Camera', homeName: 'Home' }],
@@ -2890,9 +3268,9 @@ test('unmatched overrides are a collapsible gallery containing only undiscovered
     original,
   );
   await flow.get('discover-devices').emit();
-  const section = flow.get('unmatched-overrides');
-  const gallery = flow.get('unmatched-gallery');
-  const tiles = gallery.querySelectorAll('.device-tile');
+  let section = flow.get('unmatched-overrides');
+  let gallery = flow.get('unmatched-gallery');
+  let tiles = gallery.querySelectorAll('.device-tile');
   assert.equal(section.hidden, false);
   assert.equal(tiles.length, 1);
   assert.equal(tiles[0].querySelector('img').src, 'icons/devices.png');
@@ -2901,16 +3279,16 @@ test('unmatched overrides are a collapsible gallery containing only undiscovered
   section.open = true;
   await tiles[0].emit();
   assert.deepEqual(flow.config.devices, original, 'opening unmatched settings must not modify the override');
-  const list = flow.get('devices-list');
-  const editor = list.querySelector('.selected-device');
+  let list = flow.get('devices-list');
+  let editor = list.querySelector('.selected-device');
   assert.equal(list.parentElement, gallery);
   assert.equal(list.children.filter((row) => row.hidden === false).length, 1);
-  assert.equal(list.children[0].hidden, true, 'discovered overrides are never duplicated in this section');
+  assert.equal(list.children.length, 1, 'discovered overrides are never duplicated in this section');
   assert.equal(
     editor.querySelectorAll('label').some((label) => label.textContent === 'Motion cooldown'),
     false,
   );
-  const exclude = editor.querySelectorAll('input').find((input) => input.type === 'checkbox');
+  let exclude = editor.querySelectorAll('input').find((input) => input.type === 'checkbox');
   exclude.checked = false;
   await exclude.emit('change');
   await setImmediate();
@@ -2931,11 +3309,11 @@ test('unmatched overrides are a collapsible gallery containing only undiscovered
 
 test('unmatched overrides become discovered tiles after rediscovery and stay editable after discovery failure', async () => {
   let result = { status: 'success', devices: [] };
-  const original = [{ serialNumber: 'MATCH', name: 'Saved name', custom: 'preserved' }];
-  const flow = await deviceSettings(async () => result, original);
+  let original = [{ serialNumber: 'MATCH', name: 'Saved name', custom: 'preserved' }];
+  let flow = await deviceSettings(async () => result, original);
   await flow.get('discover-devices').emit();
   assert.equal(flow.get('unmatched-overrides').hidden, false, 'empty successful discovery retains unmatched overrides');
-  const tile = flow.get('unmatched-gallery').querySelector('.device-tile');
+  let tile = flow.get('unmatched-gallery').querySelector('.device-tile');
   await tile.emit();
   result = { status: 'success', devices: [{ serialNumber: 'MATCH', name: 'Real name', type: 'Thermostat' }] };
   await flow.get('discover-devices').emit();
@@ -2951,7 +3329,7 @@ test('unmatched overrides become discovered tiles after rediscovery and stay edi
 });
 
 test('home, device and unmatched tiles toggle closed without modifying saved configuration', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       homes: [{ name: 'Lawson' }],
@@ -2963,14 +3341,14 @@ test('home, device and unmatched tiles toggle closed without modifying saved con
     ],
   );
   await flow.get('discover-devices').emit();
-  const before = structuredClone(flow.config);
-  for (const [galleryId, listId, hostId] of [
+  let before = structuredClone(flow.config);
+  for (let [galleryId, listId, hostId] of [
     ['home-gallery', 'homes-list', 'home-list-host'],
     ['device-gallery', 'devices-list', 'device-list-host'],
     ['unmatched-gallery', 'devices-list', 'device-list-host'],
   ]) {
-    const gallery = flow.get(galleryId);
-    const tile = gallery.querySelector('.device-tile');
+    let gallery = flow.get(galleryId);
+    let tile = gallery.querySelector('.device-tile');
     await tile.emit();
     assert.equal(tile['aria-expanded'], 'true');
     assert.equal(tile['aria-pressed'], 'true');
@@ -2987,10 +3365,10 @@ test('home, device and unmatched tiles toggle closed without modifying saved con
 });
 
 test('account tiles toggle inline settings, retain verification and never expose credentials on the gallery', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
-  const gallery = flow.get('account-gallery');
-  const tiles = gallery.querySelectorAll('.device-tile');
-  const before = structuredClone(flow.config);
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let gallery = flow.get('account-gallery');
+  let tiles = gallery.querySelectorAll('.device-tile');
+  let before = structuredClone(flow.config);
   assert.equal(tiles.length, 2);
   assert.equal(tiles[0].querySelector('img').src, 'icons/account-verified.png');
   assert.equal(tiles[0].querySelector('.device-meta').textContent, 'Google Home');
@@ -2998,7 +3376,7 @@ test('account tiles toggle inline settings, retain verification and never expose
   assert.equal(tiles[0].querySelector('.account-tile-status').textContent, 'Enabled · Connection verified');
   assert.equal(tiles[1].querySelector('.account-tile-status').textContent, 'Disabled · Not checked');
   assert.equal(gallery.querySelectorAll('input').length, 0, 'credentials are not rendered on collapsed tiles');
-  const list = flow.get('accounts-list');
+  let list = flow.get('accounts-list');
   assert.equal(
     list.children.every((entry) => entry.hidden === true),
     true,
@@ -3024,10 +3402,10 @@ test('account tiles toggle inline settings, retain verification and never expose
 });
 
 test('switching account tiles retains staged fields and removal still requires confirmation', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
   await accountTile(flow.get, 0).emit();
-  const editor = flow.get('manual-account-editor');
-  const name = editor.querySelector('input');
+  let editor = flow.get('manual-account-editor');
+  let name = editor.querySelector('input');
   name.value = 'Renamed home';
   await name.emit('input');
   await accountTile(flow.get, 1).emit();
@@ -3036,11 +3414,11 @@ test('switching account tiles retains staged fields and removal still requires c
   await accountTile(flow.get, 0).emit();
   assert.equal(editor.querySelector('input').value, 'Renamed home');
   await collapseAccount(flow.get);
-  const before = flow.config.accounts.length;
-  const tile = accountTile(flow.get, 0);
+  let before = flow.config.accounts.length;
+  let tile = accountTile(flow.get, 0);
   await tile.parentElement.querySelector('.remove-account-tile').emit();
   assert.equal(flow.config.accounts.length, before);
-  const confirmation = flow.get('accounts-list').children[0].querySelector('.account-removal-panel');
+  let confirmation = flow.get('accounts-list').children[0].querySelector('.account-removal-panel');
   await confirmation
     .querySelectorAll('button')
     .find((button) => button.textContent === 'Remove account')
@@ -3050,20 +3428,20 @@ test('switching account tiles retains staged fields and removal still requires c
 
 test('closing an account tile retains staged credentials and retires local check feedback', async () => {
   let pending = undefined;
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [] }),
     [],
     async () => pending?.promise ?? { status: 'success' },
   );
-  const gallery = flow.get('account-gallery');
-  const tile = gallery.querySelector('.device-tile');
+  let gallery = flow.get('account-gallery');
+  let tile = gallery.querySelector('.device-tile');
   await tile.emit();
-  const editor = flow.get('manual-account-editor');
-  const token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-refresh');
+  let editor = flow.get('manual-account-editor');
+  let token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-refresh');
   token.value = 'fabricated-unapplied-refresh';
   await token.emit('input');
   pending = Promise.withResolvers();
-  const checking = editor.querySelector('.account-check').emit();
+  let checking = editor.querySelector('.account-check').emit();
   assert.equal(editor.querySelector('.account-check').disabled, true);
   assert.equal(editor.querySelector('.account-status').textContent, 'Checking…');
   await tile.emit();
@@ -3080,26 +3458,26 @@ test('closing an account tile retains staged credentials and retires local check
 });
 
 test('account avatar badges reflect pending, failed and timed-out checks with accessible status text', async () => {
-  for (const [result, artwork, label] of [
+  for (let [result, artwork, label] of [
     ['success', 'verified', 'Connection verified'],
     ['failed', 'failed', 'Connection failed'],
     ['timeout', 'timeout', 'Connection timed out'],
   ]) {
     let pending = undefined;
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({ status: 'success', devices: [] }),
       [],
       async () => pending?.promise ?? { status: 'success' },
     );
-    const tile = flow.get('account-gallery').querySelector('.device-tile');
-    const icon = tile.querySelector('img');
-    const before = structuredClone(flow.config);
+    let tile = flow.get('account-gallery').querySelector('.device-tile');
+    let icon = tile.querySelector('img');
+    let before = structuredClone(flow.config);
     pending = Promise.withResolvers();
-    const check = flow
+    let check = flow
       .get('accounts-list')
       .children[0].querySelectorAll('button')
       .find((button) => button.textContent === 'Check connection');
-    const checking = check.emit();
+    let checking = check.emit();
     assert.equal(icon.src, 'icons/account-pending.png');
     assert.equal(tile['aria-busy'], 'true');
     assert.equal(tile.title, 'Enabled · Checking…');
@@ -3114,16 +3492,18 @@ test('account avatar badges reflect pending, failed and timed-out checks with ac
   }
 });
 
-test('disabled and unchecked account badges stay distinct from a verified connection', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
-  const tiles = flow.get('account-gallery').querySelectorAll('.device-tile');
-  const icon = tiles[1].querySelector('img');
-  assert.equal(icon.src, 'icons/account-disabled.png');
+test('unchecked accounts share a plain avatar and retain badges after verification', async () => {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let tiles = flow.get('account-gallery').querySelectorAll('.device-tile');
+  let icon = tiles[1].querySelector('img');
+  assert.equal(icon.src, 'icons/account.svg');
+  assert.equal(tiles[1]['data-excluded'], 'true');
   let enabled = flow.get('accounts-list').children[1].querySelector('input');
   enabled.checked = true;
   await enabled.emit('change');
-  assert.equal(icon.src, 'icons/account-unchecked.png');
-  const check = flow
+  assert.equal(icon.src, 'icons/account.svg');
+  assert.equal(tiles[1]['data-excluded'], 'false');
+  let check = flow
     .get('accounts-list')
     .children[1].querySelectorAll('button')
     .find((button) => button.textContent === 'Check connection');
@@ -3133,29 +3513,30 @@ test('disabled and unchecked account badges stay distinct from a verified connec
   enabled.checked = false;
   await enabled.emit('change');
   assert.equal(icon.src, 'icons/account-disabled-verified.png', 'muted disabled avatar retains the verified badge');
+  assert.equal(tiles[1]['data-excluded'], 'true');
   assert.equal(tiles[1].title, 'Disabled · Connection verified');
 });
 
 test('account tile sorting uses names without reordering saved accounts or misrouting actions', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
   // Rename through the real editor so sorting is checked after changes as well
   // as discovery/startup, while account precedence stays in its original order.
-  for (const [index, name] of [
+  for (let [index, name] of [
     [0, 'Zulu 10'],
     [1, 'zulu 2'],
   ]) {
-    const row = flow.get('accounts-list').children[index].querySelector('.account-row');
-    const edit = accountTile(flow.get, Number(row.id.slice('account-'.length)));
+    let row = flow.get('accounts-list').children[index].querySelector('.account-row');
+    let edit = accountTile(flow.get, Number(row.id.slice('account-'.length)));
     await edit.emit('click', { currentTarget: edit });
-    const editor = flow.get('manual-account-editor');
-    const input = editor.querySelector('input');
+    let editor = flow.get('manual-account-editor');
+    let input = editor.querySelector('input');
     input.value = name;
     await input.emit('input');
     await collapseAccount(flow.get);
     await setImmediate();
   }
-  const gallery = flow.get('account-gallery');
-  const tiles = gallery.querySelectorAll('.device-tile');
+  let gallery = flow.get('account-gallery');
+  let tiles = gallery.querySelectorAll('.device-tile');
   assert.deepEqual(
     tiles.map((tile) => tile.querySelector('.device-tile-name').textContent),
     ['zulu 2', 'Zulu 10'],
@@ -3168,14 +3549,14 @@ test('account tile sorting uses names without reordering saved accounts or misro
     flow.config.accounts.map((account) => account.type),
     ['googlehome', 'nest'],
   );
-  assert.equal(tiles[0].querySelector('img').src, 'icons/account-disabled.png');
+  assert.equal(tiles[0].querySelector('img').src, 'icons/account.svg');
   assert.equal(tiles[1].querySelector('img').src, 'icons/account-verified.png');
   // The second visible tile belongs to the first saved account.
   await flow.get('accounts-list').children[1].querySelector('.close-account-settings').emit();
   await tiles[1].emit();
   assert.equal(flow.get('accounts-list').children[0].hidden, false);
   assert.equal(flow.get('accounts-list').children[1].hidden, true);
-  const check = flow
+  let check = flow
     .get('accounts-list')
     .children[0].querySelectorAll('button')
     .find((button) => button.textContent === 'Check connection');
@@ -3183,7 +3564,7 @@ test('account tile sorting uses names without reordering saved accounts or misro
   assert.equal(flow.requests.at(-1).payload.type, 'googlehome');
   assert.equal(flow.requests.at(-1).payload.refreshToken, 'fabricated-refresh');
   await tiles[0].parentElement.querySelector('.remove-account-tile').emit();
-  const confirmation = flow.get('accounts-list').children[1].querySelector('.account-removal-panel');
+  let confirmation = flow.get('accounts-list').children[1].querySelector('.account-removal-panel');
   assert.equal(confirmation.hidden, false);
   assert.equal(flow.config.accounts.length, 2);
   await confirmation
@@ -3199,11 +3580,11 @@ test('account tile sorting uses names without reordering saved accounts or misro
 });
 
 test('opening an account tile directly exposes editable configuration while retaining its Enabled control', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
   let tile = accountTile(flow.get, 0);
-  const before = structuredClone(flow.config);
+  let before = structuredClone(flow.config);
   await tile.emit();
-  const editor = flow.get('manual-account-editor');
+  let editor = flow.get('manual-account-editor');
   assert.equal(editor.hidden, false);
   assert.equal(editor.querySelector('input').value, 'Home');
   assert.equal(editor.querySelector('input').focusOptions, undefined);
@@ -3214,12 +3595,12 @@ test('opening an account tile directly exposes editable configuration while reta
   );
   assert.equal(editor.parentElement, row);
   assert.deepEqual(flow.config, before, 'viewing editable fields must not stage defaults or credentials');
-  const enabled = row.querySelector('.account-enabled').querySelector('input');
+  let enabled = row.querySelector('.account-enabled').querySelector('input');
   enabled.checked = false;
   await enabled.emit('change');
   row = flow.get('accounts-list').children[0].querySelector('.account-row');
   assert.equal(editor.parentElement, row, 'the Enabled update retains the credential form');
-  const token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-refresh');
+  let token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-refresh');
   token.value = 'fabricated-replacement-refresh';
   await token.emit('input');
   await collapseAccount(flow.get);
@@ -3231,7 +3612,7 @@ test('opening an account tile directly exposes editable configuration while reta
   tile = accountTile(flow.get, 0);
   assert.equal(tile['aria-expanded'], 'false');
   assert.deepEqual(tile.focusOptions, { preventScroll: true });
-  const applied = structuredClone(flow.config);
+  let applied = structuredClone(flow.config);
   await tile.emit();
   assert.equal(
     editor.querySelectorAll('input').some((input) => input.value === 'fabricated-replacement-refresh'),
@@ -3247,24 +3628,24 @@ test('opening an account tile directly exposes editable configuration while reta
 });
 
 test('explicit checks on disabled accounts show progress and results without enabling or saving the account', async () => {
-  for (const [result, appearance, message] of [
+  for (let [result, appearance, message] of [
     ['success', 'verified', 'Connection successful'],
     ['failed', 'failed', 'Connection failed. Check the sign-in fields.'],
     ['timeout', 'timeout', 'Connection timed out'],
   ]) {
     let pending = undefined;
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({ status: 'success', devices: [] }),
       [],
       async () => pending?.promise ?? { status: 'success' },
     );
-    const tile = accountTile(flow.get, 1);
-    const before = structuredClone(flow.config);
+    let tile = accountTile(flow.get, 1);
+    let before = structuredClone(flow.config);
     await tile.emit();
-    const editor = flow.get('manual-account-editor');
-    const icon = tile.querySelector('img');
+    let editor = flow.get('manual-account-editor');
+    let icon = tile.querySelector('img');
     pending = Promise.withResolvers();
-    const checking = editor.querySelector('.account-check').emit();
+    let checking = editor.querySelector('.account-check').emit();
     assert.equal(icon.src, 'icons/account-disabled-pending.png');
     assert.equal(tile['aria-busy'], 'true');
     assert.equal(editor.querySelector('.account-status').textContent, 'Checking…');
@@ -3283,12 +3664,12 @@ test('explicit checks on disabled accounts show progress and results without ena
 });
 
 test('account tiles open token fields when DOM queries return browser NodeLists rather than arrays', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
-  const list = flow.get('accounts-list');
-  const query = list.querySelectorAll.bind(list);
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let list = flow.get('accounts-list');
+  let query = list.querySelectorAll.bind(list);
   // Browser NodeLists are indexed and iterable, but have no Array.find().
   list.querySelectorAll = (selector) => {
-    const items = query(selector);
+    let items = query(selector);
     return {
       ...items,
       length: items.length,
@@ -3297,14 +3678,14 @@ test('account tiles open token fields when DOM queries return browser NodeLists 
     };
   };
   assert.equal(list.querySelectorAll('.account-row').find, undefined);
-  const before = structuredClone(flow.config);
-  for (const [index, token] of [
+  let before = structuredClone(flow.config);
+  for (let [index, token] of [
     [0, 'fabricated-refresh'],
     [1, 'fabricated-nest'],
   ]) {
-    const tile = accountTile(flow.get, index);
+    let tile = accountTile(flow.get, index);
     await tile.emit();
-    const editor = flow.get('manual-account-editor');
+    let editor = flow.get('manual-account-editor');
     assert.equal(editor.hidden, false, 'the tile must open the editable form, not stop at its summary');
     assert.equal(
       editor.querySelectorAll('input').some((input) => input.value === token),
@@ -3324,7 +3705,7 @@ test('account tiles open token fields when DOM queries return browser NodeLists 
 });
 
 test('startup automatically populates home and device tiles from verified enabled accounts without saving overrides', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       homes: [{ name: 'Refreshed home' }],
@@ -3344,7 +3725,7 @@ test('startup automatically populates home and device tiles from verified enable
     flow.requests.map((request) => request.route),
     ['/accounts/test'],
   );
-  const payload = flow.requests[0].payload;
+  let payload = flow.requests[0].payload;
   assert.equal(payload.discover, true);
   assert.deepEqual(payload.deviceOverrides, [{ serialNumber: 'MANUAL', custom: 'preserved' }]);
   assert.equal(payload.name, 'Home');
@@ -3360,13 +3741,13 @@ test('startup automatically populates home and device tiles from verified enable
 });
 
 test('startup skips disabled or unverified accounts and leaves manual discovery available', async () => {
-  for (const accounts of [[], [{ name: 'Disabled', type: 'nest', access_token: 'fabricated', exclude: true }]]) {
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, { accounts });
+  for (let accounts of [[], [{ name: 'Disabled', type: 'nest', access_token: 'fabricated', exclude: true }]]) {
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, { accounts });
     assert.equal(flow.requests.length, 0);
     assert.notEqual(flow.get('discover-devices').disabled, true);
     assert.equal(flow.get('add-home').hidden, false);
   }
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [] }),
     [],
     async () => ({ status: 'failed' }),
@@ -3381,9 +3762,32 @@ test('startup skips disabled or unverified accounts and leaves manual discovery 
   assert.equal(flow.requests.at(-1).payload.discover, true);
 });
 
+test('renaming an account during refresh keeps its pending result and the edited name', async () => {
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(() => pending.promise, []);
+  await accountTile(flow.get, 0).emit();
+  let refresh = flow.get('discover-devices').emit();
+  let name = flow.get('manual-account-editor').querySelector('input');
+  name.value = 'Updated display name';
+  await name.emit('input');
+  pending.resolve({
+    status: 'success',
+    homes: [{ name: 'Main' }],
+    devices: [{ serialNumber: 'CAM', name: 'Entry', type: 'Camera' }],
+  });
+  await refresh;
+  await setImmediate();
+  assert.equal(flow.requests.length, 2, 'one startup check and one manual refresh');
+  assert.equal(flow.get('device-discovery-status').textContent, '');
+  assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'Main');
+  assert.equal(flow.get('device-gallery').querySelector('.device-tile-name').textContent, 'Entry');
+  assert.equal(flow.config.accounts[0].name, 'Updated display name');
+  assert.match(accountTile(flow.get, 0).querySelector('img').src, /account-verified/);
+});
+
 test('automatic discovery rejects replies for superseded credentials and permits a refresh', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(
     async (payload) => {
       assert.equal(payload.accounts[0].refreshToken, 'fabricated-replacement');
       return { status: 'success', homes: [{ name: 'Current home' }], devices: [] };
@@ -3396,15 +3800,15 @@ test('automatic discovery rejects replies for superseded credentials and permits
   assert.equal(flow.get('discover-devices')['aria-busy'], 'true');
   assert.equal(flow.get('home-discovery-progress').hidden, false);
   await accountTile(flow.get, 0).emit();
-  const editor = flow.get('manual-account-editor');
-  const token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-refresh');
+  let editor = flow.get('manual-account-editor');
+  let token = editor.querySelectorAll('input').find((input) => input.value === 'fabricated-refresh');
   token.value = 'fabricated-replacement';
   await token.emit('input');
   await collapseAccount(flow.get);
   pending.resolve({ status: 'success', homes: [{ name: 'Stale home' }], devices: [] });
   await flow.ready;
   assert.equal(flow.get('home-gallery').children.length, 0);
-  assert.equal(flow.get('device-discovery-status').textContent, 'Accounts changed. Discover homes and devices again.');
+  assert.equal(flow.get('device-discovery-status').textContent, 'Accounts changed. Refresh homes and devices.');
   assert.equal(flow.get('home-discovery-progress').hidden, true);
   assert.equal(flow.get('discover-devices')['aria-busy'], 'false');
   await flow.get('discover-devices').emit();
@@ -3412,8 +3816,8 @@ test('automatic discovery rejects replies for superseded credentials and permits
 });
 
 test('closing settings during startup prevents later checks and automatic discovery', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [] }),
     [],
     () => pending.promise,
@@ -3436,8 +3840,8 @@ test('closing settings during startup prevents later checks and automatic discov
 });
 
 test('manual discovery during startup cannot start a duplicate session', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [] }),
     [],
     () => pending.promise,
@@ -3456,12 +3860,12 @@ test('manual discovery during startup cannot start a duplicate session', async (
 });
 
 test('automatic discovery scopes accounts to verified credentials and marks skipped accounts as incomplete', async () => {
-  const accounts = [
+  let accounts = [
     { name: 'Good', type: 'googlehome', refreshToken: 'fabricated-good' },
     { name: 'Bad', type: 'nest', access_token: 'fabricated-bad' },
     { name: 'Disabled', type: 'nest', access_token: 'fabricated-disabled', exclude: true },
   ];
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [] }),
     [],
     async (route, payload) => ({
@@ -3483,17 +3887,17 @@ test('automatic discovery scopes accounts to verified credentials and marks skip
   );
   assert.deepEqual(flow.config.accounts, accounts);
   assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'Verified home');
-  assert.equal(flow.get('device-discovery-status').textContent, 'Discovery may be incomplete.');
+  assert.equal(flow.get('device-discovery-status').textContent, 'Some homes or devices may be missing.');
 });
 
 test('closing settings during automatic discovery ignores late inventory without changing the draft', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     discover: () => pending.promise,
     waitForChecks: false,
   });
   await setImmediate();
-  const before = structuredClone(flow.config);
+  let before = structuredClone(flow.config);
   assert.equal(flow.get('device-discovery-progress').hidden, false);
   await flow.get('native-close').emit();
   pending.resolve({
@@ -3509,7 +3913,7 @@ test('closing settings during automatic discovery ignores late inventory without
 });
 
 test('selected account, home and device tiles hide removal until their settings close', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       homes: [{ name: 'Lawson' }],
@@ -3521,22 +3925,26 @@ test('selected account, home and device tiles hide removal until their settings 
     ],
   );
   await flow.get('discover-devices').emit();
-  const home = flow.get('home-gallery').querySelector('.device-tile');
+  let home = flow.get('home-gallery').querySelector('.device-tile');
   await home.emit();
-  const homeEditor = flow.get('homes-list').querySelector('.selected-home');
-  const weather = homeEditor.querySelectorAll('input')[1];
+  let homeEditor = flow.get('homes-list').querySelector('.selected-home');
+  let weather = homeEditor.querySelectorAll('input')[1];
   weather.checked = true;
   await weather.emit('change');
   await homeEditor.querySelector('.close-home-settings').emit();
-  const before = structuredClone(flow.config);
-  for (const [galleryId, removeClass, listId, closeClass] of [
+  let before = structuredClone(flow.config);
+  for (let [galleryId, removeClass, listId, closeClass] of [
     ['account-gallery', '.remove-account-tile', 'accounts-list', '.close-account-settings'],
     ['home-gallery', '.remove-home-tile-override', 'homes-list', '.close-home-settings'],
     ['device-gallery', '.remove-tile-override', 'devices-list', '.close-device-settings'],
     ['unmatched-gallery', '.remove-tile-override', 'devices-list', '.close-device-settings'],
   ]) {
-    const tile = flow.get(galleryId).querySelector('.device-tile');
-    const remove = tile.parentElement.querySelector(removeClass);
+    let tile = flow.get(galleryId).querySelector('.device-tile');
+    let remove = tile.parentElement.querySelector(removeClass);
+    assert.equal(remove.classList.contains('remove-action'), true);
+    assert.equal(remove.textContent, '');
+    assert.match(remove['aria-label'], /^Remove /);
+    assert.equal(remove.title, remove['aria-label']);
     assert.equal(remove.hidden, false);
     await tile.emit();
     assert.equal(remove.hidden, true, galleryId + ': only the panel close action remains visible');
@@ -3544,15 +3952,18 @@ test('selected account, home and device tiles hide removal until their settings 
     assert.equal(remove.hidden, false, 'toggling closed restores removal');
     await tile.emit();
     assert.equal(remove.hidden, true);
-    await flow.get(listId).querySelector(closeClass).emit();
+    let close = flow.get(listId).querySelector(closeClass);
+    assert.equal(close.textContent, '×');
+    assert.equal(close.classList.contains('remove-action'), false);
+    await close.emit();
     assert.equal(remove.hidden, false, 'panel close restores removal');
     assert.deepEqual(flow.config, before, 'changing visibility never removes an override or edits configuration');
   }
 });
 
 test('startup publishes each account inventory before green and preserves source preference across accounts', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     waitForChecks: false,
     accounts: [
       { name: 'First', type: 'googlehome', refreshToken: 'fabricated-first' },
@@ -3581,8 +3992,8 @@ test('startup publishes each account inventory before green and preserves source
 });
 
 test('valid startup authentication remains green when inventory fails or contains no devices', async () => {
-  for (const status of ['failed', 'partial', 'success']) {
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  for (let status of ['failed', 'partial', 'success']) {
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       discover: async () => ({ status, devices: [], homes: [] }),
     });
     assert.match(accountTile(flow.get, 0).querySelector('img').src, /account-verified/);
@@ -3592,18 +4003,18 @@ test('valid startup authentication remains green when inventory fails or contain
       status === 'success'
         ? 'No homes or devices found.'
         : status === 'partial'
-          ? 'Discovery may be incomplete.'
-          : 'Unable to discover homes and devices. Check account connections or add a home or device manually.',
+          ? 'Some homes or devices may be missing.'
+          : 'Unable to refresh homes and devices. Check account connections or add a home or device manually.',
     );
   }
 });
 
-for (const automatic of [true, false]) {
+for (let automatic of [true, false]) {
   test((automatic === true ? 'startup' : 'refresh') + ' limits discovery to three accounts and publishes fast results', async () => {
-    const slow = Promise.withResolvers();
-    const others = Promise.withResolvers();
-    const read = async ({ accounts }) => {
-      const index = Number(accounts[0].name.slice(-1));
+    let slow = Promise.withResolvers();
+    let others = Promise.withResolvers();
+    let read = async ({ accounts }) => {
+      let index = Number(accounts[0].name.slice(-1));
       if (index === 0) {
         return await slow.promise;
       }
@@ -3612,7 +4023,7 @@ for (const automatic of [true, false]) {
       }
       return await others.promise;
     };
-    const flow = await deviceSettings(read, [], undefined, {
+    let flow = await deviceSettings(read, [], undefined, {
       waitForChecks: automatic === false,
       accounts: Array.from({ length: 5 }, (_, index) => ({
         name: 'Account ' + index,
@@ -3621,10 +4032,10 @@ for (const automatic of [true, false]) {
       })),
       discover: automatic === true ? read : async () => ({ status: 'success', devices: [] }),
     });
-    const initial = flow.requests.length;
-    const refreshing = automatic === true ? flow.ready : flow.get('discover-devices').emit();
+    let initial = flow.requests.length;
+    let refreshing = automatic === true ? flow.ready : flow.get('discover-devices').emit();
     await setImmediate();
-    const baseline = automatic === true ? 0 : initial;
+    let baseline = automatic === true ? 0 : initial;
     assert.equal(flow.requests.length - baseline, 4, 'one fast account frees one of the three initial worker slots');
     assert.equal(flow.get('device-gallery').querySelector('.device-tile-name').textContent, 'Later account');
     assert.match(accountTile(flow.get, 0).querySelector('img').src, /account-pending/);
@@ -3643,7 +4054,7 @@ for (const automatic of [true, false]) {
 }
 
 test('switching tabs closes home, device and unmatched editors while retaining staged settings', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       homes: [{ name: 'Lawson' }],
@@ -3652,20 +4063,20 @@ test('switching tabs closes home, device and unmatched editors while retaining s
     [{ serialNumber: 'MANUAL', name: 'Unmatched device', eveHistory: true }],
   );
   await flow.get('discover-devices').emit();
-  for (const [tab, galleryId, listId, hostId] of [
+  for (let [tab, galleryId, listId, hostId] of [
     ['homes', 'home-gallery', 'homes-list', 'home-list-host'],
     ['devices', 'device-gallery', 'devices-list', 'device-list-host'],
     ['devices', 'unmatched-gallery', 'devices-list', 'device-list-host'],
   ]) {
     await flow.get('tab-' + tab).emit();
-    const tile = flow.get(galleryId).querySelector('.device-tile');
+    let tile = flow.get(galleryId).querySelector('.device-tile');
     await tile.emit();
-    const row = flow.get(listId).children.find((entry) => entry.hidden !== true);
-    const toggle = row.querySelector('input');
+    let row = flow.get(listId).children.find((entry) => entry.hidden !== true);
+    let toggle = row.querySelector('input');
     toggle.checked = true;
     await toggle.emit('change');
     await setImmediate();
-    const staged = structuredClone(flow.config);
+    let staged = structuredClone(flow.config);
     assert.equal(tile['aria-expanded'], 'true');
     await flow.get('tab-' + tab).emit();
     assert.equal(tile['aria-expanded'], 'true', 'reselecting the current tab keeps its card open');
@@ -3687,11 +4098,11 @@ test('switching tabs closes home, device and unmatched editors while retaining s
   }
 });
 
-for (const status of ['success', 'failed', 'timeout']) {
-  test('enabling and checking another account preserves discovered tiles and pickers: ' + status, async () => {
-    const pending = Promise.withResolvers();
+for (let status of ['success', 'failed', 'timeout']) {
+  test('enabling and checking another account preserves discovered home and device tiles: ' + status, async () => {
+    let pending = Promise.withResolvers();
     let checking = false;
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({
         status: 'success',
         homes: [{ name: 'Lawson' }],
@@ -3701,10 +4112,10 @@ for (const status of ['success', 'failed', 'timeout']) {
       async () => (checking === true ? await pending.promise : { status: 'success' }),
     );
     await flow.get('discover-devices').emit();
-    const home = flow.get('home-gallery').querySelector('.device-tile');
-    const device = flow.get('device-gallery').querySelector('.device-tile');
+    let home = flow.get('home-gallery').querySelector('.device-tile');
+    let device = flow.get('device-gallery').querySelector('.device-tile');
     await accountTile(flow.get, 1).emit();
-    const enabled = flow
+    let enabled = flow
       .get('accounts-list')
       .querySelectorAll('input')
       .find((input) => input.id === 'enabled-account-1');
@@ -3714,9 +4125,9 @@ for (const status of ['success', 'failed', 'timeout']) {
     assert.equal(flow.config.accounts[1].exclude, false);
     assert.equal(flow.get('home-gallery').querySelector('.device-tile'), home);
     assert.equal(flow.get('device-gallery').querySelector('.device-tile'), device);
-    const editor = flow.get('manual-account-editor');
+    let editor = flow.get('manual-account-editor');
     checking = true;
-    const checked = editor.querySelector('.account-check').emit();
+    let checked = editor.querySelector('.account-check').emit();
     await setImmediate();
     assert.equal(flow.get('home-gallery').querySelector('.device-tile'), home, 'tiles stay available while the check is pending');
     assert.equal(flow.get('device-gallery').querySelector('.device-tile'), device);
@@ -3724,24 +4135,20 @@ for (const status of ['success', 'failed', 'timeout']) {
     await checked;
     assert.equal(flow.get('home-gallery').querySelector('.device-tile'), home, 'a connection result does not retire inventory');
     assert.equal(flow.get('device-gallery').querySelector('.device-tile'), device);
-    assert.notEqual(flow.get('device-discovery-status').textContent, 'Accounts changed. Discover homes and devices again.');
-    const saved = structuredClone(flow.config.accounts);
-    const picker = flow.get('home-picker');
-    picker.value = 'LAWSON';
-    await picker.emit('change');
-    await setImmediate();
-    assert.deepEqual(flow.config.homes, [{ name: 'Lawson' }], 'previously discovered homes remain selectable');
-    const devices = flow.get('device-picker');
-    devices.value = 'KNOWN';
-    await devices.emit('change');
-    await setImmediate();
-    assert.equal(flow.config.devices[0].serialNumber, 'KNOWN', 'previously discovered devices remain selectable');
+    assert.notEqual(flow.get('device-discovery-status').textContent, 'Accounts changed. Refresh homes and devices.');
+    let saved = structuredClone(flow.config.accounts);
+    await home.emit();
+    assert.equal(flow.get('homes-list').querySelector('.selected-home').querySelector('h3').textContent, 'Lawson');
+    assert.equal(flow.config.homes, undefined);
+    await openDevice(flow, 'Kitchen');
+    assert.equal(flow.get('devices-list').querySelector('.device-meta').textContent, 'Serial KNOWN');
+    assert.deepEqual(flow.config.devices, []);
     assert.deepEqual(flow.config.accounts, saved);
   });
 }
 
 test('enabling an account with the same credentials also preserves discovered inventory', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({
       status: 'success',
       homes: [{ name: 'Lawson' }],
@@ -3757,10 +4164,10 @@ test('enabling an account with the same credentials also preserves discovered in
     },
   );
   await flow.get('discover-devices').emit();
-  const home = flow.get('home-gallery').querySelector('.device-tile');
-  const device = flow.get('device-gallery').querySelector('.device-tile');
+  let home = flow.get('home-gallery').querySelector('.device-tile');
+  let device = flow.get('device-gallery').querySelector('.device-tile');
   await accountTile(flow.get, 1).emit();
-  const enabled = flow
+  let enabled = flow
     .get('accounts-list')
     .querySelectorAll('input')
     .find((input) => input.id === 'enabled-account-1');
@@ -3770,11 +4177,11 @@ test('enabling an account with the same credentials also preserves discovered in
   assert.equal(flow.get('device-gallery').querySelector('.device-tile'), device);
 });
 
-for (const discoveryStatus of ['success', 'partial', 'failed', 'timeout']) {
+for (let discoveryStatus of ['success', 'partial', 'failed', 'timeout']) {
   test('checking a newly enabled account merges its inventory without another discovery request: ' + discoveryStatus, async () => {
-    const pending = Promise.withResolvers();
+    let pending = Promise.withResolvers();
     let checking = false;
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({
         status: 'success',
         homes: [{ name: 'First home' }],
@@ -3792,16 +4199,16 @@ for (const discoveryStatus of ['success', 'partial', 'failed', 'timeout']) {
       },
     );
     await flow.get('discover-devices').emit();
-    const requests = flow.requests.length;
+    let requests = flow.requests.length;
     await accountTile(flow.get, 1).emit();
-    const enabled = flow
+    let enabled = flow
       .get('accounts-list')
       .querySelectorAll('input')
       .find((input) => input.id === 'enabled-account-1');
     enabled.checked = true;
     await enabled.emit('change');
     if (discoveryStatus === 'success') {
-      const name = flow
+      let name = flow
         .get('manual-account-editor')
         .querySelectorAll('input')
         .find((input) => input.value === 'Secondary');
@@ -3809,11 +4216,11 @@ for (const discoveryStatus of ['success', 'partial', 'failed', 'timeout']) {
       await name.emit('input');
     }
     checking = true;
-    const check = flow.get('manual-account-editor').querySelector('.account-check').emit();
+    let check = flow.get('manual-account-editor').querySelector('.account-check').emit();
     await setImmediate();
     assert.equal(flow.get('discover-devices').disabled, true);
     assert.equal(flow.get('device-gallery').querySelector('.device-tile-name').textContent, 'Old camera');
-    const available = ['success', 'partial'].includes(discoveryStatus);
+    let available = ['success', 'partial'].includes(discoveryStatus);
     pending.resolve({
       status: 'success',
       discoveryStatus,
@@ -3822,7 +4229,7 @@ for (const discoveryStatus of ['success', 'partial', 'failed', 'timeout']) {
       devices: available === true ? [{ serialNumber: 'NEW', name: 'New thermostat', type: 'Thermostat', homeName: 'Second home' }] : [],
     });
     await check;
-    const names = () =>
+    let names = () =>
       flow
         .get('device-gallery')
         .querySelectorAll('.device-tile-name')
@@ -3843,11 +4250,11 @@ for (const discoveryStatus of ['success', 'partial', 'failed', 'timeout']) {
   });
 }
 
-for (const preferred of ['source-priority', 'config-order']) {
+for (let preferred of ['source-priority', 'config-order']) {
   test('account check inventory merging preserves ' + preferred, async () => {
     let checking = false;
-    const firstDisabled = preferred === 'config-order';
-    const accounts = [
+    let firstDisabled = preferred === 'config-order';
+    let accounts = [
       {
         name: 'First',
         type: 'googlehome',
@@ -3857,13 +4264,13 @@ for (const preferred of ['source-priority', 'config-order']) {
       },
       { name: 'Second', type: 'nest', access_token: 'fabricated-second', exclude: firstDisabled === false },
     ];
-    const original = {
+    let original = {
       status: 'success',
       priority: preferred === 'source-priority' ? 1 : 0,
       devices: [{ serialNumber: 'SHARED', name: 'Original', type: 'Camera' }],
       homes: [],
     };
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({ ...original, accounts: [{ ...original, index: 0 }] }),
       [],
       async () =>
@@ -3879,9 +4286,9 @@ for (const preferred of ['source-priority', 'config-order']) {
       { accounts },
     );
     await flow.get('discover-devices').emit();
-    const index = firstDisabled === true ? 0 : 1;
+    let index = firstDisabled === true ? 0 : 1;
     await accountTile(flow.get, index).emit();
-    const enabled = flow
+    let enabled = flow
       .get('accounts-list')
       .querySelectorAll('input')
       .find((input) => input.id === 'enabled-account-' + index);
@@ -3899,9 +4306,9 @@ for (const preferred of ['source-priority', 'config-order']) {
 }
 
 test('disabling a pending account check ignores its late inventory while preserving other accounts', async () => {
-  const pending = Promise.withResolvers();
+  let pending = Promise.withResolvers();
   let checking = false;
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'OLD', name: 'Old camera', type: 'Camera' }] }),
     [],
     async () => (checking === true ? await pending.promise : { status: 'success' }),
@@ -3915,7 +4322,7 @@ test('disabling a pending account check ignores its late inventory while preserv
   enabled.checked = true;
   await enabled.emit('change');
   checking = true;
-  const check = flow.get('manual-account-editor').querySelector('.account-check').emit();
+  let check = flow.get('manual-account-editor').querySelector('.account-check').emit();
   await setImmediate();
   enabled = flow
     .get('accounts-list')
@@ -3947,21 +4354,21 @@ test('partial account checks retain that account previous identities while compl
     devices: [{ serialNumber: 'NEW', name: 'New device', type: 'Camera' }],
     homes: [{ name: 'Second home' }],
   };
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'OLD', name: 'Old device', type: 'Camera' }] }),
     [],
     async () => (checking === true ? result : { status: 'success' }),
   );
   await flow.get('discover-devices').emit();
   await accountTile(flow.get, 1).emit();
-  const enabled = flow
+  let enabled = flow
     .get('accounts-list')
     .querySelectorAll('input')
     .find((input) => input.id === 'enabled-account-1');
   enabled.checked = true;
   await enabled.emit('change');
   checking = true;
-  const check = () => flow.get('manual-account-editor').querySelector('.account-check').emit();
+  let check = () => flow.get('manual-account-editor').querySelector('.account-check').emit();
   await check();
   result = {
     status: 'success',
@@ -3978,7 +4385,7 @@ test('partial account checks retain that account previous identities while compl
     ['Later device', 'New device', 'Old device'],
   );
   assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'Second home');
-  assert.equal(flow.get('device-discovery-status').textContent, 'Discovery may be incomplete.');
+  assert.equal(flow.get('device-discovery-status').textContent, 'Some homes or devices may be missing.');
   result.discoveryStatus = 'success';
   await check();
   assert.deepEqual(
@@ -3992,8 +4399,8 @@ test('partial account checks retain that account previous identities while compl
 });
 
 test('provider tiles select credential fields and invalidate a previous connection check', async () => {
-  const flow = await ui();
-  const tiles = flow.get('account-type-tiles').children;
+  let flow = await ui();
+  let tiles = flow.get('account-type-tiles').children;
   assert.deepEqual(
     tiles.map((tile) => tile.value),
     ['googlehome', 'google', 'nest'],
@@ -4019,25 +4426,25 @@ test('provider tiles select credential fields and invalidate a previous connecti
   assert.equal(flow.get('account-type-field').hidden, true);
 });
 
-for (const account of [
+for (let account of [
   { name: 'Disabled Google Home', type: 'googlehome', refreshToken: 'fabricated-refresh', exclude: true },
   { name: 'Disabled Google Nest', type: 'google', ...credentials, exclude: true },
   { name: 'Disabled Nest', type: 'nest', access_token: 'fabricated-nest', exclude: true },
 ]) {
   test('enabling and checking a disabled ' + account.type + ' account retains its enabled state', async () => {
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({ status: 'success', devices: [] }),
       [],
       async () => ({ status: 'success', discoveryStatus: 'success', devices: [], homes: [] }),
       { accounts: [account] },
     );
     await accountTile(flow.get, 0).emit();
-    const row = flow.get('accounts-list').children[0].querySelector('.account-row');
-    const enabled = row.querySelector('.account-enabled').querySelector('input');
+    let row = flow.get('accounts-list').children[0].querySelector('.account-row');
+    let enabled = row.querySelector('.account-enabled').querySelector('input');
     assert.equal(enabled.checked, false);
     enabled.checked = true;
     await enabled.emit('change');
-    const editor = flow.get('manual-account-editor');
+    let editor = flow.get('manual-account-editor');
     await editor.querySelector('.account-check').emit();
     await collapseAccount(flow.get);
     assert.equal(flow.config.accounts[0].exclude, false);
@@ -4054,23 +4461,23 @@ for (const account of [
   });
 }
 
-for (const state of ['success', 'failed', 'timeout']) {
+for (let state of ['success', 'failed', 'timeout']) {
   test('checking an enabled account shows verification progress and ' + state + ' without reverting Enabled', async () => {
     let finish = undefined;
-    const response = new Promise((resolve) => {
+    let response = new Promise((resolve) => {
       finish = resolve;
     });
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({ status: 'success', devices: [] }),
       [],
       async () => response,
       { accounts: [{ name: 'Disabled', type: 'nest', access_token: 'fabricated-nest', exclude: true }] },
     );
     await accountTile(flow.get, 0).emit();
-    const enabled = flow.get('accounts-list').children[0].querySelector('.account-enabled').querySelector('input');
+    let enabled = flow.get('accounts-list').children[0].querySelector('.account-enabled').querySelector('input');
     enabled.checked = true;
     await enabled.emit('change');
-    const checking = flow.get('manual-account-editor').querySelector('.account-check').emit();
+    let checking = flow.get('manual-account-editor').querySelector('.account-check').emit();
     await setImmediate();
     assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-pending.png');
     finish({ status: state, discoveryStatus: 'success', devices: [], homes: [] });
@@ -4085,20 +4492,20 @@ for (const state of ['success', 'failed', 'timeout']) {
 }
 
 test('editing another account during a check stages it without starting another request', async () => {
-  const pending = Promise.withResolvers();
+  let pending = Promise.withResolvers();
   let checking = false;
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [] }),
     [],
     async () => (checking === true ? pending.promise : { status: 'success' }),
   );
   await accountTile(flow.get, 0).emit();
   checking = true;
-  const first = flow.get('manual-account-editor').querySelector('.account-check').emit();
+  let first = flow.get('manual-account-editor').querySelector('.account-check').emit();
   await setImmediate();
-  const before = flow.requests.length;
+  let before = flow.requests.length;
   await accountTile(flow.get, 1).emit();
-  const token = flow
+  let token = flow
     .get('manual-account-editor')
     .querySelectorAll('input')
     .find((input) => input.value === 'fabricated-nest');
@@ -4113,8 +4520,8 @@ test('editing another account during a check stages it without starting another 
 });
 
 test('disabling an account during startup clears orange indicators and manual refresh verifies enabled accounts', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(
     async ({ accounts }) => {
       assert.equal(accounts.length, 1);
       assert.equal(accounts[0].name, 'First');
@@ -4139,26 +4546,26 @@ test('disabling an account during startup clears orange indicators and manual re
   await setImmediate();
   assert.equal(accountTile(flow.get, 1)['aria-busy'], 'true');
   await accountTile(flow.get, 1).emit();
-  const enabled = flow.get('accounts-list').children[1].querySelector('.account-enabled').querySelector('input');
+  let enabled = flow.get('accounts-list').children[1].querySelector('.account-enabled').querySelector('input');
   enabled.checked = false;
   await enabled.emit('change');
-  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account-disabled.png');
+  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account.svg');
   assert.equal(accountTile(flow.get, 1)['aria-busy'], 'false');
   await collapseAccount(flow.get);
   pending.resolve({ status: 'success', devices: [], homes: [] });
   await flow.ready;
   assert.equal(accountTile(flow.get, 0)['aria-busy'], 'false');
-  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account-disabled.png');
+  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account.svg');
   await flow.get('discover-devices').emit();
   assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-verified.png');
-  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account-disabled.png');
+  assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account.svg');
 });
 
-for (const state of ['success', 'failed', 'timeout', 'throws']) {
+for (let state of ['success', 'failed', 'timeout', 'throws']) {
   test('manual discovery replaces pending account badges with ' + state, async () => {
-    const pending = Promise.withResolvers();
-    const flow = await deviceSettings(async () => pending.promise, []);
-    const refreshing = flow.get('discover-devices').emit();
+    let pending = Promise.withResolvers();
+    let flow = await deviceSettings(async () => pending.promise, []);
+    let refreshing = flow.get('discover-devices').emit();
     await setImmediate();
     assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-pending.png');
     if (state === 'throws') {
@@ -4180,16 +4587,16 @@ for (const state of ['success', 'failed', 'timeout', 'throws']) {
   });
 }
 
-for (const finalStatus of ['partial', 'success']) {
+for (let finalStatus of ['partial', 'success']) {
   test('manual discovery retains partial identities and replaces complete snapshots: ' + finalStatus, async () => {
     let result = {
       status: 'success',
       devices: [{ serialNumber: 'OLD', name: 'Old camera', type: 'Camera' }],
       homes: [{ name: 'Old home' }],
     };
-    const flow = await deviceSettings(async () => result, [{ serialNumber: 'OLD', custom: 'preserved' }]);
+    let flow = await deviceSettings(async () => result, [{ serialNumber: 'OLD', custom: 'preserved' }]);
     await flow.get('discover-devices').emit();
-    const before = structuredClone(flow.config);
+    let before = structuredClone(flow.config);
     result = {
       status: finalStatus,
       devices: [{ serialNumber: 'NEW', name: 'New camera', type: 'Camera' }],
@@ -4216,13 +4623,13 @@ for (const finalStatus of ['partial', 'success']) {
 }
 
 test('manual discovery owns connection controls until it settles', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(async () => pending.promise, []);
-  const refreshing = flow.get('discover-devices').emit();
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(async () => pending.promise, []);
+  let refreshing = flow.get('discover-devices').emit();
   await setImmediate();
   await accountTile(flow.get, 0).emit();
-  const check = flow.get('manual-account-editor').querySelector('.account-check');
-  const before = flow.requests.length;
+  let check = flow.get('manual-account-editor').querySelector('.account-check');
+  let before = flow.requests.length;
   try {
     assert.equal(check.disabled, true);
     assert.equal(flow.get('open-connection').disabled, true);
@@ -4242,10 +4649,10 @@ test('manual discovery owns connection controls until it settles', async () => {
 
 test('partial manual discovery retains a failed account inventory without claiming completeness', async () => {
   let failing = false;
-  const camera = (serialNumber) => ({ serialNumber, name: serialNumber, type: 'Camera' });
-  const flow = await deviceSettings(
+  let camera = (serialNumber) => ({ serialNumber, name: serialNumber, type: 'Camera' });
+  let flow = await deviceSettings(
     async ({ accounts }) => {
-      const second = accounts[0].name === 'Second';
+      let second = accounts[0].name === 'Second';
       return {
         status: second === true && failing === true ? 'timeout' : 'success',
         devices: second === true && failing === true ? [] : [camera(second === true ? 'TWO' : 'ONE')],
@@ -4271,20 +4678,20 @@ test('partial manual discovery retains a failed account inventory without claimi
       .map((name) => name.textContent),
     ['ONE', 'TWO'],
   );
-  assert.equal(flow.get('device-discovery-status').textContent, 'Discovery may be incomplete.');
+  assert.equal(flow.get('device-discovery-status').textContent, 'Some homes or devices may be missing.');
   assert.equal(accountTile(flow.get, 1).querySelector('img').src, 'icons/account-timeout.png');
 });
 
 test('enabling an account during discovery stages it without a conflicting request', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(async () => pending.promise, []);
-  const refresh = flow.get('discover-devices').emit();
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(async () => pending.promise, []);
+  let refresh = flow.get('discover-devices').emit();
   await setImmediate();
   await accountTile(flow.get, 1).emit();
-  const enabled = flow.get('accounts-list').children[1].querySelector('.account-enabled').querySelector('input');
+  let enabled = flow.get('accounts-list').children[1].querySelector('.account-enabled').querySelector('input');
   enabled.checked = true;
   await enabled.emit('change');
-  const before = flow.requests.length;
+  let before = flow.requests.length;
   await collapseAccount(flow.get);
   assert.equal(flow.requests.length, before);
   pending.resolve({ status: 'success', devices: [], homes: [] });
@@ -4295,13 +4702,13 @@ test('enabling an account during discovery stages it without a conflicting reque
 });
 
 test('native Save waits for queued drafts and permits an unchanged open account editor', async () => {
-  const one = Promise.withResolvers();
-  const two = Promise.withResolvers();
+  let one = Promise.withResolvers();
+  let two = Promise.withResolvers();
   let stages = 0;
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     stage: async () => (++stages === 1 ? one.promise : two.promise),
   });
-  const path = flow.get('options-fields').querySelector('input');
+  let path = flow.get('options-fields').querySelector('input');
   path.value = '/first/ffmpeg';
   await path.emit('input');
   path.value = '/second/ffmpeg';
@@ -4327,14 +4734,14 @@ test('native Save waits for queued drafts and permits an unchanged open account 
 
 test('failed draft staging keeps native Save disabled and Retry stages the latest settings', async () => {
   let fail = true;
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     stage: async () => {
       if (fail === true) {
         throw new Error('fabricated-secret-token');
       }
     },
   });
-  const path = flow.get('options-fields').querySelector('input');
+  let path = flow.get('options-fields').querySelector('input');
   path.value = '/custom/ffmpeg';
   await path.emit('input');
   await setImmediate();
@@ -4352,9 +4759,9 @@ test('failed draft staging keeps native Save disabled and Retry stages the lates
   assert.equal(flow.get('native-save').disabled, true);
 });
 
-for (const appearance of ['light', 'dark', 'unavailable']) {
+for (let appearance of ['light', 'dark', 'unavailable']) {
   test('content appearance follows the host with a system fallback: ' + appearance, async () => {
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       appearance,
       appearanceError: appearance === 'unavailable',
     });
@@ -4362,29 +4769,29 @@ for (const appearance of ['light', 'dark', 'unavailable']) {
   });
 }
 
-for (const account of [
+for (let account of [
   { name: 'Google', type: 'google', ...credentials, key: 'issueToken', invalid: 'https://untrusted.invalid/token' },
   { name: 'Nest', type: 'nest', access_token: 'fabricated-nest-token', key: 'access_token', invalid: '' },
   { name: 'Home', type: 'googlehome', refreshToken: 'fabricated-refresh', key: 'refreshToken', invalid: '' },
 ]) {
   test('invalid staged ' + account.type + ' credentials remain editable after collapsing and never reach a check', async () => {
-    const { key, invalid, ...original } = account;
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    let { key, invalid, ...original } = account;
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       accounts: [{ ...original, exclude: true, custom: { preserve: true } }],
     });
     await accountTile(flow.get, 0).emit();
-    const editor = flow.get('manual-account-editor');
-    const input = editor.querySelectorAll('input').find((input) => input.value === original[key]);
+    let editor = flow.get('manual-account-editor');
+    let input = editor.querySelectorAll('input').find((input) => input.value === original[key]);
     input.value = invalid;
     await input.emit('input');
-    const before = flow.requests.length;
+    let before = flow.requests.length;
     await editor.querySelector('.account-check').emit();
     assert.equal(flow.requests.length, before, 'invalid credentials cannot select a network destination or start authentication');
     await collapseAccount(flow.get);
     assert.equal(flow.get('native-save').disabled, true);
     assert.match(flow.get('save-status').textContent, /valid sign-in fields/);
-    await accountTile(flow.get, 0).emit();
-    const reopened = editor
+    await flow.get('review-setting').emit();
+    let reopened = editor
       .querySelectorAll('input')
       .find(
         (input) =>
@@ -4397,9 +4804,10 @@ for (const account of [
             ).htmlFor,
       );
     assert.equal(reopened.value, invalid);
+    assert.deepEqual(reopened.focusOptions, { preventScroll: true });
     reopened.value = original[key];
     await reopened.emit('input');
-    const name = editor.querySelector('input');
+    let name = editor.querySelector('input');
     name.value = original.name + ' edited';
     await name.emit('input');
     await setImmediate();
@@ -4413,7 +4821,7 @@ for (const account of [
 }
 
 test('clearing an optional device ID stages its removal and keeps Save available', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     accounts: [
       {
         name: 'Home',
@@ -4425,12 +4833,12 @@ test('clearing an optional device ID stages its removal and keeps Save available
     ],
   });
   await accountTile(flow.get, 0).emit();
-  const editor = flow.get('manual-account-editor');
+  let editor = flow.get('manual-account-editor');
   assert.deepEqual(
     editor.querySelectorAll('button').map((button) => button.textContent),
     ['Check connection'],
   );
-  const deviceId = editor.querySelectorAll('input').find((input) => input.value === '11111111-2222-3333-4444-555555555555');
+  let deviceId = editor.querySelectorAll('input').find((input) => input.value === '11111111-2222-3333-4444-555555555555');
   deviceId.value = '';
   await deviceId.emit('input');
   await collapseAccount(flow.get);
@@ -4440,9 +4848,9 @@ test('clearing an optional device ID stages its removal and keeps Save available
   assert.equal(flow.persisted, undefined);
 });
 
-for (const host of ['dark', 'light']) {
+for (let host of ['dark', 'light']) {
   test('injected Homebridge ' + host + ' mode overrides a conflicting SDK/browser fallback', async () => {
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       appearance: host === 'dark' ? 'light' : 'dark',
       bodyClasses: ['config-ui-x-orange', ...(host === 'dark' ? ['dark-mode'] : [])],
     });
@@ -4451,8 +4859,8 @@ for (const host of ['dark', 'light']) {
 }
 
 test('automatic startup waits for Homebridge ready before reading its supplied appearance', async () => {
-  const previous = globalThis.window;
-  const bridge = new EventTarget();
+  let previous = globalThis.window;
+  let bridge = new EventTarget();
   let reads = 0;
   let appearance = undefined;
   Object.assign(bridge, {
@@ -4466,7 +4874,7 @@ test('automatic startup waits for Homebridge ready before reading its supplied a
     },
     getPluginConfigSchema: async () => ({}),
   });
-  const bodyClasses = ['config-ui-x-orange', 'dark-mode'];
+  let bodyClasses = ['config-ui-x-orange', 'dark-mode'];
   globalThis.window = {
     homebridge: bridge,
     document: {
@@ -4510,9 +4918,9 @@ test('automatic startup waits for Homebridge ready before reading its supplied a
   }
 });
 
-for (const existing of [false, true]) {
+for (let existing of [false, true]) {
   test('invalid device input survives editor navigation without staging it: existing=' + existing, async () => {
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({
         status: 'success',
         devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }],
@@ -4521,10 +4929,10 @@ for (const existing of [false, true]) {
     );
     await flow.get('discover-devices').emit();
     await flow.get('tab-devices').emit();
-    const tile = flow.get('device-gallery').querySelector('.device-tile');
+    let tile = flow.get('device-gallery').querySelector('.device-tile');
     await tile.emit();
     let editor = flow.get('devices-list').querySelector('.selected-device');
-    const limit = editor
+    let limit = editor
       .querySelectorAll('.field')
       .find((row) => row['data-option'] === 'maxStreams')
       .querySelector('input');
@@ -4532,19 +4940,24 @@ for (const existing of [false, true]) {
     limit.validity = { valid: false };
     await limit.emit('input');
     await flow.get('tab-options').emit();
-    const path = flow.get('options-fields').querySelector('input');
+    let path = flow.get('options-fields').querySelector('input');
     path.value = '/custom/ffmpeg';
     await path.emit('input');
     await setImmediate();
     assert.equal(flow.get('native-save').disabled, true, 'a different valid edit cannot hide unfinished device input');
     assert.equal(flow.config.devices[0]?.maxStreams, existing === true ? 3 : undefined);
-    await flow.get('tab-devices').emit();
-    await tile.emit();
+    assert.match(flow.get('save-status').textContent, /Maximum simultaneous viewers.*Entry/);
+    flow.get('device-gallery').querySelector('.device-home').open = false;
+    assert.equal(flow.get('review-setting').hidden, false);
+    await flow.get('review-setting').emit();
+    assert.equal(flow.get('devices-settings').hidden, false);
+    assert.equal(flow.get('device-gallery').querySelector('.device-home').open, true);
     editor = flow.get('devices-list').querySelector('.selected-device');
-    const restored = editor
+    let restored = editor
       .querySelectorAll('.field')
       .find((row) => row['data-option'] === 'maxStreams')
       .querySelector('input');
+    assert.deepEqual(restored.focusOptions, { preventScroll: true });
     assert.equal(restored.value, '99');
     assert.equal(restored.validity.valid, false);
     restored.value = '2';
@@ -4558,16 +4971,16 @@ for (const existing of [false, true]) {
 }
 
 test('invalid home input survives renaming and redraws and is discarded with its override', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'failed', devices: [] }), []);
+  let flow = await deviceSettings(async () => ({ status: 'failed', devices: [] }), []);
   await flow.get('add-home').emit();
   let editor = flow.get('homes-list').querySelector('.override-row');
-  const name = editor
+  let name = editor
     .querySelectorAll('.field')
     .find((row) => row['data-option'] === 'name')
     .querySelector('input');
   name.value = 'Original';
   await name.emit('input');
-  const elevation = editor
+  let elevation = editor
     .querySelectorAll('.field')
     .find((row) => row['data-option'] === 'elevation')
     .querySelector('input');
@@ -4577,11 +4990,15 @@ test('invalid home input survives renaming and redraws and is discarded with its
   name.value = 'Renamed';
   await name.emit('input');
   await name.emit('blur');
+  await flow.get('tab-devices').emit();
+  await flow.get('review-setting').emit();
+  assert.equal(flow.get('homes-settings').hidden, false);
   editor = flow.get('homes-list').querySelector('.override-row');
-  const restored = editor
+  let restored = editor
     .querySelectorAll('.field')
     .find((row) => row['data-option'] === 'elevation')
     .querySelector('input');
+  assert.deepEqual(restored.focusOptions, { preventScroll: true });
   assert.equal(restored.value, '1.5');
   assert.equal(restored.validity.valid, false);
   assert.equal(flow.get('native-save').disabled, true);
@@ -4591,19 +5008,19 @@ test('invalid home input survives renaming and redraws and is discarded with its
   assert.deepEqual(flow.config.homes, []);
 });
 
-for (const failure of [false, true]) {
+for (let failure of [false, true]) {
   test('adding an account locks the checked form until staging settles: failure=' + failure, async () => {
-    const pending = Promise.withResolvers();
-    const flow = await ui(undefined, configs, () => pending.promise);
+    let pending = Promise.withResolvers();
+    let flow = await ui(undefined, configs, () => pending.promise);
     flow.get('issue-token').value = credentials.issueToken;
     flow.get('account-cookie').value = credentials.cookie;
     await flow.get('connect').emit();
-    const adding = flow.get('use-account').emit();
+    let adding = flow.get('use-account').emit();
     await setImmediate();
-    for (const id of ['account-name', 'account-type', 'connect', 'issue-token', 'account-cookie', 'field-test', 'use-homegraph']) {
+    for (let id of ['account-name', 'account-type', 'connect', 'issue-token', 'account-cookie', 'field-test', 'use-homegraph']) {
       assert.equal(flow.get(id).disabled, true, id + ' cannot change the checked snapshot while staging');
     }
-    for (const button of flow.get('account-type-tiles').children) {
+    for (let button of flow.get('account-type-tiles').children) {
       assert.equal(button.disabled, true);
     }
     if (failure === true) {
@@ -4629,9 +5046,9 @@ for (const failure of [false, true]) {
 }
 
 test('draft staging coalesces intermediate edits and ignores duplicate blur writes', async () => {
-  const pending = Promise.withResolvers();
-  const stages = [];
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let pending = Promise.withResolvers();
+  let stages = [];
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     stage: async (next) => {
       stages.push(structuredClone(next));
       if (stages.length === 1) {
@@ -4639,11 +5056,11 @@ test('draft staging coalesces intermediate edits and ignores duplicate blur writ
       }
     },
   });
-  const path = flow.get('options-fields').querySelector('input');
+  let path = flow.get('options-fields').querySelector('input');
   path.value = '/first/ffmpeg';
   await path.emit('input');
   await setImmediate();
-  for (const value of ['/second/ffmpeg', '/third/ffmpeg', '/latest/ffmpeg']) {
+  for (let value of ['/second/ffmpeg', '/third/ffmpeg', '/latest/ffmpeg']) {
     path.value = value;
     await path.emit('input');
   }
@@ -4665,24 +5082,25 @@ test('draft staging coalesces intermediate edits and ignores duplicate blur writ
 
 test('unfinished numeric input can be discarded when discovery retires its temporary editor', async () => {
   let devices = [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }];
-  const flow = await deviceSettings(async () => ({ status: 'success', devices }), []);
+  let flow = await deviceSettings(async () => ({ status: 'success', devices }), []);
   await flow.get('discover-devices').emit();
   await flow.get('device-gallery').querySelector('.device-tile').emit();
-  const editor = flow.get('devices-list').querySelector('.selected-device');
-  const limit = editor
+  let editor = flow.get('devices-list').querySelector('.selected-device');
+  let limit = editor
     .querySelectorAll('.field')
     .find((row) => row['data-option'] === 'maxStreams')
     .querySelector('input');
   limit.value = '99';
   limit.validity = { valid: false };
   await limit.emit('input');
-  const path = flow.get('options-fields').querySelector('input');
+  let path = flow.get('options-fields').querySelector('input');
   path.value = '/custom/ffmpeg';
   await path.emit('input');
   devices = [];
   await flow.get('discover-devices').emit();
   assert.equal(flow.get('devices-list').querySelector('.selected-device'), null);
   assert.equal(flow.get('native-save').disabled, true);
+  assert.equal(flow.get('review-setting').hidden, true);
   assert.equal(flow.get('discard-invalid-settings').hidden, false);
   await flow.get('discard-invalid-settings').emit();
   await setImmediate();
@@ -4694,8 +5112,8 @@ test('unfinished numeric input can be discarded when discovery retires its tempo
 
 // Model only the parent dialog owned by this iframe, including its native controls.
 function dialogHeaderFixture(document, footer) {
-  const make = (tag, className, text) => {
-    const element = new SettingsElement();
+  let make = (tag, className, text) => {
+    let element = new SettingsElement();
     element.tag = tag;
     element.className = className;
     element.textContent = text ?? '';
@@ -4704,21 +5122,21 @@ function dialogHeaderFixture(document, footer) {
     };
     return element;
   };
-  const host = { head: make('head'), createElement: (tag) => make(tag) };
-  const source = document.getElementById('project-header');
+  let host = { head: make('head'), createElement: (tag) => make(tag) };
+  let source = document.getElementById('project-header');
   source.hidden = false;
-  const logo = make('img', 'project-logo');
+  let logo = make('img', 'project-logo');
   logo.src = 'http://localhost/api/plugins/settings-ui/homebridge-nest-accfactory/icons/logo.png';
   logo.alt = 'Nest Accfactory project logo';
-  const heading = make('h1', undefined, 'Nest Accfactory');
-  const website = make('a', 'project-website', 'Your Nest devices. In Apple Home.');
+  let heading = make('h1', undefined, 'Nest Accfactory');
+  let website = make('a', 'project-website', 'Your Nest devices. In Apple Home.');
   website.href = 'https://n0rt0nthec4t.dev/homebridge-nest-accfactory';
   website.getAttribute = () => 'Project website (opens in a new tab)';
   source.append(logo, heading, website);
-  const title = make('h4', 'modal-title');
+  let title = make('h4', 'modal-title');
   title.id = 'native-dialog-title';
   title.ownerDocument = host;
-  const original = make('span', undefined, 'Nest Accfactory');
+  let original = make('span', undefined, 'Nest Accfactory');
   title.append(original);
   Object.defineProperty(title, 'childNodes', { get: () => title.children });
   Object.defineProperty(title, 'classList', {
@@ -4734,15 +5152,15 @@ function dialogHeaderFixture(document, footer) {
       },
     },
   });
-  const header = make('header', 'modal-header');
-  const divider = make('hr');
+  let header = make('header', 'modal-header');
+  let divider = make('hr');
   header.append(title, footer.close, divider);
-  const frame = make('iframe');
-  const body = make('div', 'modal-body');
+  let frame = make('iframe');
+  let body = make('div', 'modal-body');
   body.append(frame);
-  const nativeFooter = make('footer', 'modal-footer');
+  let nativeFooter = make('footer', 'modal-footer');
   nativeFooter.append(footer.save);
-  const modal = make('section', 'modal-content');
+  let modal = make('section', 'modal-content');
   modal.append(header, body, nativeFooter);
   document.defaultView.frameElement = frame;
   document.baseURI = 'http://localhost/api/plugins/settings-ui/homebridge-nest-accfactory/index.html';
@@ -4750,10 +5168,10 @@ function dialogHeaderFixture(document, footer) {
 }
 
 test('dialog branding replaces only the native title and restores it on close', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, { header: dialogHeaderFixture });
-  const fixture = flow.headerFixture;
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, { header: dialogHeaderFixture });
+  let fixture = flow.headerFixture;
   assert.equal(fixture.source.hidden, true);
-  const brand = fixture.title.querySelector('.nest-dialog-brand');
+  let brand = fixture.title.querySelector('.nest-dialog-brand');
   assert.notEqual(brand, null);
   assert.equal(brand.querySelector('img').src, 'http://localhost/api/plugins/settings-ui/homebridge-nest-accfactory/icons/logo.png');
   assert.equal(brand.querySelector('.nest-dialog-brand-name').textContent, 'Nest Accfactory');
@@ -4764,7 +5182,7 @@ test('dialog branding replaces only the native title and restores it on close', 
   assert.equal(fixture.host.head.children.length, 1);
   assert.match(fixture.host.head.children[0].href, /\/header\.css$/);
   await accountTile(flow.get, 0).emit();
-  const enabled = flow.get('accounts-list').children[0].querySelector('.account-enabled').querySelector('input');
+  let enabled = flow.get('accounts-list').children[0].querySelector('.account-enabled').querySelector('input');
   enabled.checked = false;
   await enabled.emit('change');
   await flow.get('native-save').emit();
@@ -4776,11 +5194,11 @@ test('dialog branding replaces only the native title and restores it on close', 
   assert.equal(fixture.source.hidden, false);
 });
 
-for (const mode of ['cross-origin', 'missing title', 'stylesheet failure']) {
+for (let mode of ['cross-origin', 'missing title', 'stylesheet failure']) {
   test('dialog branding retains its inline fallback for ' + mode, async () => {
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       header: (document, footer) => {
-        const fixture = dialogHeaderFixture(document, footer);
+        let fixture = dialogHeaderFixture(document, footer);
         if (mode === 'cross-origin') {
           Object.defineProperty(document.defaultView, 'frameElement', {
             get: () => {
@@ -4793,7 +5211,7 @@ for (const mode of ['cross-origin', 'missing title', 'stylesheet failure']) {
         return fixture;
       },
     });
-    const fixture = flow.headerFixture;
+    let fixture = flow.headerFixture;
     if (mode === 'stylesheet failure') {
       await fixture.host.head.children[0].emit('error');
     }
@@ -4804,9 +5222,9 @@ for (const mode of ['cross-origin', 'missing title', 'stylesheet failure']) {
   });
 }
 
-for (const appearance of ['light', 'dark']) {
+for (let appearance of ['light', 'dark']) {
   test('dialog branding receives the resolved ' + appearance + ' palette independently of the host accent', async () => {
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       header: dialogHeaderFixture,
       appearance: appearance === 'dark' ? 'light' : 'dark',
       bodyClasses: ['config-ui-x-orange', ...(appearance === 'dark' ? ['dark-mode'] : [])],
@@ -4816,20 +5234,20 @@ for (const appearance of ['light', 'dark']) {
   });
 }
 
-for (const status of ['success', 'failed', 'timeout']) {
+for (let status of ['success', 'failed', 'timeout']) {
   test('saved home and device fallback forms wait for initial discovery: ' + status, async () => {
-    const pending = Promise.withResolvers();
-    const savedHome = { name: 'Lawson', exclude: true, weather: true };
-    const savedDevice = { serialNumber: 'KNOWN', name: 'Kitchen', eveHistory: false };
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [savedDevice], undefined, {
+    let pending = Promise.withResolvers();
+    let savedHome = { name: 'Lawson', exclude: true, weather: true };
+    let savedDevice = { serialNumber: 'KNOWN', name: 'Kitchen', eveHistory: false };
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [savedDevice], undefined, {
       waitForChecks: false,
       homes: [savedHome],
       discover: async () => pending.promise,
     });
     await setImmediate();
     assert.equal(flow.get('home-discovery-progress').hidden, false);
-    assert.equal(flow.get('homes-list').children[0].hidden, true);
-    assert.equal(flow.get('devices-list').children[0].hidden, true);
+    assert.equal(flow.get('homes-list').children.length, 0);
+    assert.equal(flow.get('devices-list').children.length, 0);
     pending.resolve({
       status,
       homes: status === 'success' ? [{ name: 'Lawson' }] : [],
@@ -4837,18 +5255,18 @@ for (const status of ['success', 'failed', 'timeout']) {
     });
     await flow.ready;
     assert.equal(flow.get('home-discovery-progress').hidden, true);
-    assert.equal(flow.get('homes-list').children[0].hidden, status === 'success');
-    assert.equal(flow.get('devices-list').children[0].hidden, status === 'success');
+    assert.equal(flow.get('homes-list').children.length, status === 'success' ? 0 : 1);
+    assert.equal(flow.get('devices-list').children.length, status === 'success' ? 0 : 1);
     assert.equal(flow.get('home-gallery').querySelectorAll('.device-tile').length, status === 'success' ? 1 : 0);
     assert.deepEqual(flow.config.homes, [savedHome]);
     assert.deepEqual(flow.config.devices, [savedDevice]);
   });
 }
 
-for (const status of ['success', 'partial', 'failed']) {
+for (let status of ['success', 'partial', 'failed']) {
   test('opening an untouched manual device editor during discovery leaves no blank override: ' + status, async () => {
-    const pending = Promise.withResolvers();
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    let pending = Promise.withResolvers();
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       waitForChecks: false,
       discover: async () => pending.promise,
     });
@@ -4871,7 +5289,7 @@ for (const status of ['success', 'partial', 'failed']) {
     if (status !== 'failed') {
       assert.equal(flow.get('devices-list').children.length, 0, 'inventory retires the untouched manual editor');
       await flow.get('device-gallery').querySelector('.device-tile').emit();
-      const toggle = flow.get('devices-list').querySelector('input');
+      let toggle = flow.get('devices-list').querySelector('input');
       toggle.checked = false;
       await toggle.emit('change');
       await setImmediate();
@@ -4887,15 +5305,15 @@ for (const status of ['success', 'partial', 'failed']) {
 }
 
 test('discovery preserves an edited manual override and its missing-serial validation', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     waitForChecks: false,
     discover: async () => pending.promise,
   });
   await setImmediate();
   await flow.get('add-device').emit();
-  const row = flow.get('devices-list').children.at(-1);
-  const description = row.querySelectorAll('.field').find((field) => field['data-option'] === 'name').querySelector('input');
+  let row = flow.get('devices-list').children.at(-1);
+  let description = row.querySelectorAll('.field').find((field) => field['data-option'] === 'name').querySelector('input');
   description.value = 'Unlisted camera';
   await description.emit('input');
   pending.resolve({ status: 'success', devices: [{ serialNumber: 'KNOWN', name: 'Kitchen', type: 'Thermostat' }] });
@@ -4904,8 +5322,10 @@ test('discovery preserves an edited manual override and its missing-serial valid
   assert.equal(flow.get('devices-list').children[0].hidden, false);
   assert.match(flow.get('save-status').textContent, /serial number/);
   assert.equal(flow.get('native-save').disabled, true);
-  const serial = flow.get('devices-list').children[0].querySelectorAll('.field')
+  await flow.get('review-setting').emit();
+  let serial = flow.get('devices-list').children[0].querySelectorAll('.field')
     .find((field) => field['data-option'] === 'serialNumber').querySelector('input');
+  assert.deepEqual(serial.focusOptions, { preventScroll: true });
   serial.value = 'MANUAL';
   await serial.emit('input');
   await setImmediate();
@@ -4913,10 +5333,10 @@ test('discovery preserves an edited manual override and its missing-serial valid
   assert.equal(flow.get('native-save').disabled, false);
 });
 
-for (const status of ['success', 'partial', 'failed']) {
+for (let status of ['success', 'partial', 'failed']) {
   test('untouched manual home editor retires after discovery without a stale warning: ' + status, async () => {
-    const pending = Promise.withResolvers();
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    let pending = Promise.withResolvers();
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       waitForChecks: false,
       discover: async () => pending.promise,
     });
@@ -4931,34 +5351,32 @@ for (const status of ['success', 'partial', 'failed']) {
       assert.equal(flow.get('homes-list').querySelector('.override-row').hidden, false);
     } else {
       assert.equal(flow.get('homes-list').querySelector('.override-row'), null);
-      assert.equal(flow.get('home-picker-field').hidden, false);
-      assert.equal(flow.get('home-tools').hidden, false);
-      flow.get('home-picker').value = 'LAWSON';
-      await flow.get('home-picker').emit('change');
-      assert.deepEqual(flow.config.homes, [{ name: 'Lawson' }]);
+      await flow.get('home-gallery').querySelector('.device-tile').emit();
+      let toggle = flow.get('homes-list').querySelector('input');
+      toggle.checked = false;
+      await toggle.emit('change');
       assert.equal(flow.get('homes-list').querySelector('.override-row').hidden, false);
-      assert.equal(flow.get('home-picker-field').hidden, true, 'the picker hides once all discovered homes have overrides');
       await flow.get('tab-devices').emit();
       await setImmediate();
       assert.equal(flow.get('save-status').textContent, '');
       assert.equal(flow.get('native-save').disabled, false);
       await flow.get('native-save').emit();
-      assert.deepEqual(flow.persisted.homes, [{ name: 'Lawson' }]);
+      assert.deepEqual(flow.persisted.homes, [{ name: 'Lawson', exclude: true }]);
     }
   });
 }
 
-for (const edit of ['weather', 'elevation', 'invalid-elevation', 'name']) {
+for (let edit of ['weather', 'elevation', 'invalid-elevation', 'name']) {
   test('discovery preserves manual home edits: ' + edit, async () => {
-    const pending = Promise.withResolvers();
-    const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+    let pending = Promise.withResolvers();
+    let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
       waitForChecks: false,
       discover: async () => pending.promise,
     });
     await setImmediate();
     await flow.get('add-home').emit();
-    const key = edit === 'invalid-elevation' ? 'elevation' : edit;
-    const input = flow.get('homes-list').querySelectorAll('.field')
+    let key = edit === 'invalid-elevation' ? 'elevation' : edit;
+    let input = flow.get('homes-list').querySelectorAll('.field')
       .find((field) => field['data-option'] === key).querySelector('input');
     if (edit === 'weather') {
       input.checked = true;
@@ -4972,13 +5390,13 @@ for (const edit of ['weather', 'elevation', 'invalid-elevation', 'name']) {
     }
     pending.resolve({ status: 'success', homes: [{ name: 'Lawson' }], devices: [] });
     await flow.ready;
-    const row = flow.get('homes-list').querySelector('.override-row');
+    let row = flow.get('homes-list').querySelector('.override-row');
     assert.equal(row.hidden, false);
     if (edit === 'name') {
       assert.deepEqual(flow.config.homes, [{ name: 'Other home' }]);
       assert.equal(flow.get('save-status').textContent, '');
     } else if (edit === 'invalid-elevation') {
-      const restored = row.querySelectorAll('.field').find((field) => field['data-option'] === 'elevation').querySelector('input');
+      let restored = row.querySelectorAll('.field').find((field) => field['data-option'] === 'elevation').querySelector('input');
       assert.equal(restored.value, '1.5');
       assert.equal(restored.validity.valid, false);
       assert.equal(flow.get('native-save').disabled, true);
@@ -4992,8 +5410,8 @@ for (const edit of ['weather', 'elevation', 'invalid-elevation', 'name']) {
 }
 
 function ffmpegFields(flow) {
-  const rows = flow.get('options-fields').querySelectorAll('.setting-row');
-  const path = rows.find((row) => row['data-option'] === 'ffmpegPath');
+  let rows = flow.get('options-fields').querySelectorAll('.setting-row');
+  let path = rows.find((row) => row['data-option'] === 'ffmpegPath');
   return {
     path: path.querySelector('input'),
     check: path.querySelector('button'),
@@ -5003,9 +5421,9 @@ function ffmpegFields(flow) {
   };
 }
 
-for (const hardware of [false, true]) {
+for (let hardware of [false, true]) {
   test('FFmpeg UI applies verified hardware availability globally and per camera without changing preferences: ' + hardware, async () => {
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Front', type: 'Camera' }] }),
       [{ serialNumber: 'CAMERA', ffmpegHWAccel: true }],
       async () => ({ status: 'ready', version: '8.0', hardware }),
@@ -5013,16 +5431,16 @@ for (const hardware of [false, true]) {
     );
     await flow.get('discover-devices').emit();
     await flow.get('device-gallery').querySelector('.device-tile').emit();
-    const camera = () => flow.get('devices-list').querySelectorAll('.setting-row')
+    let camera = () => flow.get('devices-list').querySelectorAll('.setting-row')
       .find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input');
-    const fields = ffmpegFields(flow);
+    let fields = ffmpegFields(flow);
     assert.equal(
       flow.requests.some((request) => request.route === '/ffmpeg/check'),
       false,
       'opening settings does not probe FFmpeg',
     );
     assert.equal(fields.hardware.disabled, false);
-    const before = structuredClone(flow.config);
+    let before = structuredClone(flow.config);
     await fields.check.emit();
     assert.deepEqual(flow.requests.at(-1), { route: '/ffmpeg/check', payload: { path: '' } });
     assert.equal(fields.message.textContent, 'FFmpeg 8.0 is ready');
@@ -5054,7 +5472,7 @@ for (const hardware of [false, true]) {
   });
 }
 
-for (const result of [
+for (let result of [
   { status: 'unavailable' },
   { status: 'unsupported', version: '7.1', requiredVersion: '8.0', missing: [] },
   { status: 'unsupported', version: '8.0', requiredVersion: '8.0', missing: ['libfdk_aac encoder'] },
@@ -5062,12 +5480,12 @@ for (const result of [
   { status: 'failed' },
 ]) {
   test('FFmpeg UI explains failed checks without treating hardware as unavailable: ' + JSON.stringify(result), async () => {
-    const flow = await deviceSettings(
+    let flow = await deviceSettings(
       async () => ({ status: 'failed', devices: [] }),
       [],
       async () => result,
     );
-    const fields = ffmpegFields(flow);
+    let fields = ffmpegFields(flow);
     await fields.check.emit();
     assert.equal(fields.message.hidden, false);
     assert.match(fields.message.className, /ffmpeg-check-error/);
@@ -5082,15 +5500,15 @@ for (const result of [
 }
 
 test('FFmpeg UI rejects overlapping checks and ignores a reply for an edited path', async () => {
-  const pending = Promise.withResolvers();
-  const flow = await deviceSettings(
+  let pending = Promise.withResolvers();
+  let flow = await deviceSettings(
     async () => ({ status: 'failed', devices: [] }),
     [],
     async (route) => (route === '/ffmpeg/check' ? pending.promise : { status: 'success' }),
     { options: { ffmpegPath: '/old/ffmpeg', ffmpegHWAccel: true } },
   );
-  const fields = ffmpegFields(flow);
-  const checking = fields.check.emit();
+  let fields = ffmpegFields(flow);
+  let checking = fields.check.emit();
   await fields.check.emit();
   assert.equal(fields.check.disabled, true);
   assert.equal(fields.check['data-connection-state'], 'pending');
@@ -5107,7 +5525,7 @@ test('FFmpeg UI rejects overlapping checks and ignores a reply for an edited pat
 });
 
 test('FFmpeg UI reports IPC failures without exposing backend errors', async () => {
-  const flow = await deviceSettings(
+  let flow = await deviceSettings(
     async () => ({ status: 'failed', devices: [] }),
     [],
     async (route) => {
@@ -5117,30 +5535,30 @@ test('FFmpeg UI reports IPC failures without exposing backend errors', async () 
       return { status: 'success' };
     },
   );
-  const fields = ffmpegFields(flow);
+  let fields = ffmpegFields(flow);
   await fields.check.emit();
   assert.equal(fields.message.textContent, 'Unable to check FFmpeg — try again');
   assert.equal(fields.hardware.disabled, false);
   assert.equal(fields.check.disabled, false);
 });
 
-for (const result of ['success', 'failed', 'timeout']) {
+for (let result of ['success', 'failed', 'timeout']) {
   test('closing settings retires an explicit account check without late UI changes: ' + result, async () => {
-    const pending = Promise.withResolvers();
-    const flow = await deviceSettings(
+    let pending = Promise.withResolvers();
+    let flow = await deviceSettings(
       async () => ({ status: 'success', devices: [] }),
       [],
       () => pending.promise,
       { accounts: [{ name: 'Disabled', type: 'nest', access_token: 'fabricated-nest', exclude: true }] },
     );
     await accountTile(flow.get, 0).emit();
-    const editor = flow.get('manual-account-editor');
-    const checking = editor.querySelector('.account-check').emit();
-    const feedback = editor.querySelector('.connection-feedback');
-    const before = structuredClone(flow.config);
+    let editor = flow.get('manual-account-editor');
+    let checking = editor.querySelector('.account-check').emit();
+    let feedback = editor.querySelector('.connection-feedback');
+    let before = structuredClone(flow.config);
     await flow.get('native-close').emit();
-    const badge = accountTile(flow.get, 0).querySelector('img').src;
-    const message = feedback.textContent;
+    let badge = accountTile(flow.get, 0).querySelector('img').src;
+    let message = feedback.textContent;
     pending.resolve({
       status: result,
       discoveryStatus: 'success',
@@ -5158,7 +5576,7 @@ for (const result of ['success', 'failed', 'timeout']) {
 
 test('wizard verification becomes an account badge only after staging succeeds and survives a retry', async () => {
   let rejectStage = true;
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [], undefined, {
     accounts: [],
     stage: async () => {
       if (rejectStage === true) {
@@ -5176,23 +5594,28 @@ test('wizard verification becomes an account badge only after staging succeeds a
   assert.equal(flow.requests.length, 1);
   rejectStage = false;
   await flow.get('use-account').emit();
+  await setImmediate();
   assert.equal(flow.config.accounts.length, 1);
   assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-verified.png');
-  assert.equal(flow.requests.length, 1, 'staging retry reuses the verified form without another request');
+  assert.equal(flow.requests.length, 2, 'only successful staging starts discovery');
+  assert.equal(flow.requests[1].payload.discover, true);
   assert.equal(flow.persisted, undefined, 'Homebridge still owns the final Save');
 });
 
-test('adding a checked account preserves existing verification and requires no repeated check', async () => {
-  const flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), []);
+test('adding a checked account discovers only the new account and preserves existing verification', async () => {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), []);
   assert.equal(accountTile(flow.get, 0).querySelector('img').src, 'icons/account-verified.png');
   await flow.get('open-connection').emit();
   flow.get('google-home-refresh').value = 'fabricated-added-account-refresh';
   await flow.get('connect').emit();
-  const requests = flow.requests.length;
+  let requests = flow.requests.length;
   await flow.get('use-account').emit();
+  await setImmediate();
   assert.equal(flow.config.accounts.length, 3);
-  for (const index of [0, 2]) {
+  for (let index of [0, 2]) {
     assert.equal(accountTile(flow.get, index).querySelector('img').src, 'icons/account-verified.png');
   }
-  assert.equal(flow.requests.length, requests);
+  assert.equal(flow.requests.length, requests + 1);
+  assert.equal(flow.requests.at(-1).payload.discover, true);
+  assert.equal(flow.requests.at(-1).payload.refreshToken, 'fabricated-added-account-refresh');
 });
