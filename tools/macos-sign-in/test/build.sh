@@ -33,7 +33,7 @@ if "$root/build.sh" --metadata --changelog "$staging/empty.md" > /dev/null 2>&1;
   printf 'FAIL: accepted empty release notes\n' >&2; exit 1
 fi
 count=$((count + 1))
-if "$root/build.sh" --tag mac-sign-in-v0.1.0 > /dev/null 2>&1; then
+if "$root/build.sh" --tag mac-sign-in-v0.1.1 > /dev/null 2>&1; then
   printf 'FAIL: permitted a release without Developer ID and notarization\n' >&2; exit 1
 fi
 count=$((count + 1))

@@ -5,11 +5,11 @@
 # Responsibilities:
 # - Validate helper versions, release notes and signing requirements
 # - Compile universal macOS command and Catalyst reflection worker binaries
-# - Sign both executables and optionally submit the archive to Apple
+# - Sign both executables and optionally submit the worker and disk image to Apple
 # - Verify the mounted disk image before exporting artifacts and checksums
 #
 # Offline checks use fabricated input and never open Google authentication.
-# Code version 2026.11.29
+# Code version 2026.12.13
 
 set -euo pipefail
 
@@ -235,6 +235,29 @@ SIGN_IN_DELIVERY="$bundle" "$directory/test/command.sh"
 name="Nest-Accfactory-Sign-In-$version-macOS-universal"
 archive="$staging/$name.dmg"
 
+# Apple accepts a ZIP for submission but the ticket attaches to the app inside.
+notarize() {
+  local submission="$1" target="$2" result="$3"
+  local -a notary_args
+  notary_args=(--keychain-profile "$profile")
+  if [[ -n "$notary_keychain" ]]; then
+    notary_args+=(--keychain "$notary_keychain")
+  fi
+  (umask 077; xcrun notarytool submit "$submission" "${notary_args[@]}" \
+    --wait --timeout 20m --output-format json > "$result")
+  [[ $(plutil -extract status raw -o - "$result") == Accepted ]] || {
+    printf 'Notarization was not accepted. Inspect the local result file.\n' >&2; exit 1
+  }
+  xcrun stapler staple "$target"
+  xcrun stapler validate "$target"
+}
+
+if [[ -n "$profile" ]]; then
+  # The worker is launched directly. Staple it before sealing the read-only image.
+  ditto -c -k --keepParent "$worker" "$staging/worker.zip"
+  notarize "$staging/worker.zip" "$worker" "$output/$name.worker.notarization.json"
+fi
+
 # A disk image carries a stapled ticket for the distribution, including the raw
 # command, which cannot carry its own ticket. Users run the command from this
 # read-only volume with its resources and worker kept together.
@@ -248,20 +271,7 @@ codesign "${image_sign_args[@]}" "$archive"
 codesign --verify --strict "$archive"
 hdiutil verify "$archive" >> "$log" 2>&1
 if [[ -n "$profile" ]]; then
-  # Submit the complete signed image. Apple receives bundled code/context, not
-  # account credentials. Staple the accepted ticket before exporting the image.
-  result="$output/$name.notarization.json"
-  notary_args=(--keychain-profile "$profile")
-  if [[ -n "$notary_keychain" ]]; then
-    notary_args+=(--keychain "$notary_keychain")
-  fi
-  (umask 077; xcrun notarytool submit "$archive" "${notary_args[@]}" \
-    --wait --timeout 20m --output-format json > "$result")
-  [[ $(plutil -extract status raw -o - "$result") == Accepted ]] || {
-    printf 'Notarization was not accepted. Inspect the local result file.\n' >&2; exit 1
-  }
-  xcrun stapler staple "$archive"
-  xcrun stapler validate "$archive"
+  notarize "$archive" "$archive" "$output/$name.notarization.json"
   spctl --assess --type open --context context:primary-signature "$archive"
 fi
 
@@ -273,6 +283,8 @@ codesign --verify --all-architectures --strict "$mounted/nest-sign-in"
 codesign --verify --all-architectures --strict "$mounted/Worker/SignIn.app"
 SIGN_IN_DELIVERY="$mounted" "$directory/test/command.sh"
 if [[ -n "$profile" ]]; then
+  xcrun stapler validate "$mounted/Worker/SignIn.app"
+  syspolicy_check distribution "$mounted/Worker/SignIn.app"
   codesign --verify --all-architectures --strict -R=notarized --check-notarization "$mounted/nest-sign-in"
   codesign --verify --all-architectures --strict -R=notarized --check-notarization "$mounted/Worker/SignIn.app"
 fi

@@ -20,7 +20,7 @@ The download runs without Node.js or Xcode.
 ## Connect your account
 
 1. Download `Nest-Accfactory-Sign-In-<version>-macOS-universal.dmg` from
-   [GitHub Releases](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/releases/tag/mac-sign-in-v0.1.0)
+   [GitHub Releases](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/releases/tag/mac-sign-in-v0.1.1)
    and double-click it to open the **Nest Accfactory Sign-in** disk image.
 2. Open Terminal and run:
 
@@ -89,9 +89,9 @@ For a Developer ID-signed and notarized package:
   --notary-profile 'YourNotarizationProfile'
 ```
 
-The notarization option uploads the archive, including its bundled Google Home
-app context and receipt, to Apple. No user account credentials are collected by
-the build. The disk image carries a stapled notarization ticket for the distribution.
+The build submits the worker and then the disk image to Apple for notarization.
+The image includes the Google Home app context and receipt. The build collects
+no user credentials. Both the worker and the image carry stapled tickets.
 
 `--keychain` and `--notary-keychain` select explicit keychains. The corresponding
 environment defaults are `MAC_SIGNING_IDENTITY`, `MAC_SIGNING_KEYCHAIN`,
@@ -117,18 +117,19 @@ and attach it to the Actions run for seven days. These builds use ad-hoc signing
 they are for testing and are not notarized release downloads. No Google sign-in
 runs in CI.
 
-To publish the initial release, commit the helper source and workflow, then push
+To publish a release, commit the helper source and workflow, then push
 its version tag:
 
 ```sh
-git tag mac-sign-in-v0.1.0
-git push origin mac-sign-in-v0.1.0
+git tag mac-sign-in-v0.1.1
+git push origin mac-sign-in-v0.1.1
 ```
 
 The tag must match a version in the helper changelog. After both runners pass, the
-release job builds a Developer ID-signed universal DMG, submits it to Apple,
-staples the image's ticket and verifies the mounted package. It publishes only the
-DMG, with its checksum and Terminal instructions in the release notes. A matching
+release job signs, notarizes and staples the worker before packaging it in a
+signed, notarized and stapled universal DMG. After checking the mounted package,
+it publishes only the DMG. Release notes include its checksum and Terminal
+instructions. A matching
 draft is reused, including an untagged draft with the exact helper/version title.
 Published versions are never replaced. The helper is not marked as the repository's
 Latest release. Plugin versions and npm publishing are separate.

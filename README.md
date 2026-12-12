@@ -98,7 +98,7 @@ Use the macOS command line sign in helper to obtain your Google Home credentials
 
 The sign in helper runs independently of Homebridge. You do not need to run Homebridge on a Mac to use this authentication method. Homebridge can continue to run on a Raspberry Pi, Linux server or any other supported platform.
 
-Download the **universal DMG** from [GitHub Releases](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/releases/tag/mac-sign-in-v0.1.0). Open the disk image, then run the following in Terminal:
+Download the **universal DMG** from [GitHub Releases](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/releases/tag/mac-sign-in-v0.1.1). Open the disk image, then run the following in Terminal:
 
 ```sh
 "/Volumes/Nest Accfactory Sign-in/nest-sign-in"

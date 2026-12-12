@@ -8,6 +8,12 @@ and this tool follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
+### Changed
+
+- The bundled sign-in worker now carries its own stapled Apple notarization ticket alongside the signed and stapled disk image. This addresses the missing ticket diagnostic investigated in [#383](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/383). The reported launch failure on macOS 26.6.2 still needs confirmation.
+
 ## [0.1.0]
 
 ### Added
