@@ -79,6 +79,7 @@ const TRANSPORTS = {
 };
 
 const PREBUFFER_LENGTH = 4000;
+const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across camera instances.
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
@@ -102,13 +103,15 @@ export default class NestCamera extends HomeKitDevice {
   constructor(accessory, api, deviceData) {
     super(accessory, api, deviceData);
 
-    // Load support image files as required
+    // Load static support images once per resolved file path; missing files remain uncached.
     const loadImageResource = (filename, label) => {
-      let buffer = undefined;
       let file = path.resolve(__dirname, RESOURCE_PATH, filename);
-      if (fs.existsSync(file) === true) {
+      let buffer = CAMERA_IMAGE_CACHE.get(file);
+      if (buffer === undefined && fs.existsSync(file) === true) {
         buffer = fs.readFileSync(file);
-      } else {
+        CAMERA_IMAGE_CACHE.set(file, buffer);
+      }
+      if (buffer === undefined) {
         this.log?.warn?.('Failed to load %s image resource for "%s"', label, this.deviceData.description);
       }
       return buffer;

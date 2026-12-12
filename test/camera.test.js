@@ -6,6 +6,7 @@ import { Buffer } from 'node:buffer';
 import child_process from 'node:child_process';
 import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
@@ -26,7 +27,9 @@ let baseModule =
   'data:text/javascript,' +
   encodeURIComponent(
     'import { EventEmitter } from "node:events"; export default class extends EventEmitter {' +
-      'constructor(accessory, api, data) { super(); this.hap = api.hap; this.deviceData = data; this.uuid = data.serialNumber; }' +
+      'constructor(accessory, api, data) {' +
+      ' super(); this.hap = api.hap; this.deviceData = data; this.uuid = data.serialNumber; this.log = data.log;' +
+      ' }' +
       'addTimer() {} removeTimer() {} postSetupDetail() {} static makeValidHKName(name) { return name; } }',
   );
 let streamModule =
@@ -50,6 +53,56 @@ source = source.replace(/from '([^']+)'/g, (match, specifier) => {
   return 'from ' + JSON.stringify(target);
 });
 let { default: Camera, processRawData } = await importSource(location, source);
+
+test('camera fallback images cache existing JPEG buffers without caching missing files', async (t) => {
+  t.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Mock probe') }));
+  let warnings = [];
+  let log = {
+    warn: (...args) => warnings.push(args),
+    info() {},
+    debug() {},
+  };
+  let minimalHap = { H264Profile: {}, H264Level: {}, VideoCodecType: { H264: 0 }, SRTPCryptoSuites: { NONE: 0 } };
+  let exists = t.mock.method(fs, 'existsSync', () => false);
+  let missingCamera = new Camera(undefined, { hap: minimalHap }, { serialNumber: 'CACHE-MISSING', description: 'Missing Cam', log });
+  assert.equal(warnings.length, 3);
+  for (let warning of warnings) {
+    assert.match(warning[0], /^Failed to load .* image resource/);
+  }
+  exists.mock.restore();
+
+  let readFileSync = fs.readFileSync;
+  let resourceReads = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (String(file).endsWith('.jpg') === true) {
+      resourceReads++;
+    }
+    return readFileSync.call(fs, file, ...args);
+  });
+
+  let first = new Camera(undefined, { hap: minimalHap }, { serialNumber: 'CACHE-1', description: 'Cam One', log });
+  let second = new Camera(undefined, { hap: minimalHap }, { serialNumber: 'CACHE-2', description: 'Cam Two', log });
+  assert.equal(resourceReads, 3);
+  assert.equal(warnings.length, 3);
+
+  for (let [flags, expectedState] of [
+    [{ migrating: true, online: true, streaming_enabled: true }, 'transfer'],
+    [{ migrating: false, online: false, streaming_enabled: true }, 'offline'],
+    [{ migrating: false, online: true, streaming_enabled: false }, 'off'],
+  ]) {
+    for (let instance of [first, second]) {
+      instance.deviceData = { ...instance.deviceData, ...flags };
+      let delivered = undefined;
+      await instance.handleSnapshotRequest({}, (error, buffer) => {
+        assert.equal(error, null, expectedState + ' fallback should succeed');
+        delivered = buffer;
+      });
+      assert.ok(Buffer.isBuffer(delivered) === true && delivered.length > 3);
+      assert.deepEqual([...delivered.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+    }
+  }
+  void missingCamera;
+});
 
 test('Protobuf cameras default to two live viewers and forward configured counts independently of HKSV', (t) => {
   t.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Mock probe') }));
