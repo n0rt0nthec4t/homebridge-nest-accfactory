@@ -31,7 +31,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         JSON.stringify(new URL('../src/plugins/camera/streamtransport.js', import.meta.url).href) +
         ';' +
         'export let latest; export default class extends StreamTransport {' +
-        'constructor(...args) { super(...args); latest = this; }' +
+        'constructor(...args) { super(...args); this.options = args[0]; latest = this; }' +
         'async doOpen() { this.setState(StreamTransport.STATE.READY); }' +
         'async doClose() { this.setState(StreamTransport.STATE.CLOSED); } }',
     );
@@ -1451,6 +1451,28 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let results = await Promise.all(requests);
     assert.equal(results[0].snapshot, firstImage);
     assert.equal(results[1].snapshot, secondImage);
+  });
+
+  test('NexusTalk cameras wire camera_olive_token lookups through device GET while WebRTC omits them', async (context) => {
+    let requests = [];
+    let { device: nexusDevice } = await setup(context, 'camera', { streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
+    await classes.camera.prototype.onUpdate.call(nexusDevice, nexusDevice.deviceData);
+    let nexusTransport = sourceTransport.latest;
+    nexusDevice.get = async (values) => {
+      requests.push(values);
+      return { camera_olive_token: values.camera_olive_token?.refresh === true ? 'refreshed-olive' : 'initial-olive' };
+    };
+    assert.equal(typeof nexusTransport.options.resolveOliveToken, 'function');
+    assert.equal(await nexusTransport.options.resolveOliveToken(false), 'initial-olive');
+    assert.equal(await nexusTransport.options.resolveOliveToken(true), 'refreshed-olive');
+    assert.deepEqual(requests, [
+      { uuid: 'DEVICE_CAMERA', camera_olive_token: true },
+      { uuid: 'DEVICE_CAMERA', camera_olive_token: { refresh: true } },
+    ]);
+
+    let { device: webrtcDevice } = await setup(context, 'camera', { streaming_protocols: ['PROTOCOL_WEBRTC'] });
+    await classes.camera.prototype.onUpdate.call(webrtcDevice, webrtcDevice.deviceData);
+    assert.equal(sourceTransport.latest.options.resolveOliveToken, undefined);
   });
 }
 

@@ -97,6 +97,10 @@ export default class NexusTalk extends StreamTransport {
   };
 
   #legacyDeviceId = undefined; // Quartz ID resolved from the same HomeGraph device as the protobuf ID
+  #resolveOliveToken = undefined; // Account-scoped Olive token resolver for HomeGraph sessions without a Nest token
+  #oliveToken = undefined; // Latest resolved Foyer Olive token used when apiAccess.token is absent
+  #refreshOliveToken = false; // Force fresh Foyer Olive token on next open after authorisation failure
+  #openGeneration = 0; // Retires pending token resolution across close, update and shutdown
 
   #socket = undefined; // TCP socket object
   #packetBuffer = undefined; // Incoming packet buffer
@@ -164,11 +168,12 @@ export default class NexusTalk extends StreamTransport {
     this.talkback.sampleRate = 16000;
     this.talkback.channels = 1;
 
+    this.#resolveOliveToken = typeof options?.resolveOliveToken === 'function' ? options.resolveOliveToken : undefined;
     this.update(options);
   }
 
   get token() {
-    return this.apiAccess.token;
+    return this.apiAccess.token ?? this.#oliveToken;
   }
 
   get useGoogleAuth() {
@@ -176,7 +181,11 @@ export default class NexusTalk extends StreamTransport {
   }
 
   async shutdown() {
+    this.#openGeneration++;
     this.#legacyDeviceId = undefined;
+    this.#resolveOliveToken = undefined;
+    this.#oliveToken = undefined;
+    this.#refreshOliveToken = false;
     this.apiAccess = {};
     await this.close();
   }
@@ -208,8 +217,52 @@ export default class NexusTalk extends StreamTransport {
     this.#authorised = false;
     this.#resetPacketState(true);
 
+    let generation = ++this.#openGeneration;
     this.#host = connectHost; // Update internal host name since we're about to connect
     this.setState(StreamTransport.STATE.CONNECTING, { host: connectHost });
+
+    if (this.useGoogleAuth === true && (typeof this.apiAccess.token !== 'string' || this.apiAccess.token === '')) {
+      let uuid = this.uuid;
+      let oauth2 = this.apiAccess.oauth2;
+      let accountUUID = this.apiAccess.accountUUID;
+      let fieldTest = this.apiAccess.fieldTest === true;
+      let refresh = this.#refreshOliveToken === true;
+      this.#refreshOliveToken = false;
+
+      let oliveToken = undefined;
+      try {
+        oliveToken = typeof this.#resolveOliveToken === 'function' ? await this.#resolveOliveToken(refresh) : undefined;
+      } catch {
+        oliveToken = undefined;
+      }
+
+      if (
+        generation !== this.#openGeneration ||
+        this.connecting !== true ||
+        (this.#socket !== undefined && this.#socket.destroyed === false)
+      ) {
+        return false;
+      }
+
+      if (
+        this.uuid !== uuid ||
+        this.apiAccess.oauth2 !== oauth2 ||
+        this.apiAccess.accountUUID !== accountUUID ||
+        (this.apiAccess.fieldTest === true) !== fieldTest
+      ) {
+        this.#host = undefined;
+        this.setState(StreamTransport.STATE.CLOSED, { reason: 'credentials-updated', host: connectHost });
+        return false;
+      }
+
+      if (typeof oliveToken !== 'string' || oliveToken === '') {
+        this.#host = undefined;
+        this.setState(StreamTransport.STATE.CLOSED, { reason: 'token-missing', host: connectHost });
+        return false;
+      }
+
+      this.#oliveToken = oliveToken;
+    }
 
     // Wrap tls.connect() in a Promise so we can await the TLS handshake.
     try {
@@ -330,6 +383,7 @@ export default class NexusTalk extends StreamTransport {
   }
 
   async doClose(stopStreamFirst = true) {
+    this.#openGeneration++;
     let reconnecting = this.#reconnectPending === true;
     let hadSocket = this.#socket !== undefined;
     let closeHost = this.#host;
@@ -387,7 +441,8 @@ export default class NexusTalk extends StreamTransport {
   async doUpdate(options = {}) {
     let oldUuid = this.uuid;
     let oldOAuth2 = this.apiAccess.oauth2;
-    let oldFieldTest = this.apiAccess.fieldTest;
+    let oldAccount = this.apiAccess.accountUUID;
+    let oldFieldTest = this.apiAccess.fieldTest === true;
     let newToken = undefined;
     let newHost = undefined;
     let newUuid = undefined;
@@ -399,6 +454,10 @@ export default class NexusTalk extends StreamTransport {
       return;
     }
 
+    if (typeof options.resolveOliveToken === 'function') {
+      this.#resolveOliveToken = options.resolveOliveToken;
+    }
+
     // Streamer supplies account credentials and resolved IDs; omitted options retain their values.
     newUuid = typeof options?.uuid === 'string' && options.uuid !== '' ? options.uuid : undefined;
     newHost = typeof options?.host === 'string' && options.host !== '' ? options.host : undefined;
@@ -407,8 +466,11 @@ export default class NexusTalk extends StreamTransport {
     if (typeof options?.apiAccess === 'object' && options.apiAccess !== null) {
       apiAccess.oauth2 =
         typeof options.apiAccess.oauth2 === 'string' && options.apiAccess.oauth2 !== '' ? options.apiAccess.oauth2 : undefined;
-      if (newToken !== undefined) {
-        apiAccess.token = newToken;
+      apiAccess.token = newToken;
+      if (typeof options.apiAccess.accountUUID === 'string' && options.apiAccess.accountUUID !== '') {
+        apiAccess.accountUUID = options.apiAccess.accountUUID;
+      } else if (Object.hasOwn(options.apiAccess, 'accountUUID') === true) {
+        apiAccess.accountUUID = undefined;
       }
     }
     if (typeof options.fieldTest === 'boolean') {
@@ -426,7 +488,23 @@ export default class NexusTalk extends StreamTransport {
       this.uuid = newUuid;
     }
 
-    if (oldUuid !== this.uuid || oldOAuth2 !== this.apiAccess.oauth2 || oldFieldTest !== this.apiAccess.fieldTest) {
+    if (
+      oldUuid !== this.uuid ||
+      oldOAuth2 !== this.apiAccess.oauth2 ||
+      oldAccount !== this.apiAccess.accountUUID ||
+      oldFieldTest !== (this.apiAccess.fieldTest === true) ||
+      this.apiAccess.token !== undefined
+    ) {
+      this.#oliveToken = undefined;
+      this.#refreshOliveToken = false;
+    }
+
+    if (
+      oldUuid !== this.uuid ||
+      oldFieldTest !== (this.apiAccess.fieldTest === true) ||
+      Boolean(oldOAuth2) !== Boolean(this.apiAccess.oauth2) ||
+      (this.apiAccess.accountUUID !== undefined ? oldAccount !== this.apiAccess.accountUUID : oldOAuth2 !== this.apiAccess.oauth2)
+    ) {
       this.#legacyDeviceId = undefined;
     }
     if (options.cameraIds !== undefined) {
@@ -1078,6 +1156,8 @@ export default class NexusTalk extends StreamTransport {
 
       if (decodedMessage.code === 'ERROR_AUTHORIZATION_FAILED') {
         this?.log?.debug?.('Authorisation failed on "%s" for uuid "%s". Reconnecting NexusTalk session.', this.#host, this.uuid);
+        this.#oliveToken = undefined;
+        this.#refreshOliveToken = true;
         this.#requestReconnect(this.#host, 'reauthorise');
         this.close();
       } else {
