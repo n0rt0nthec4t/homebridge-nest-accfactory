@@ -2009,14 +2009,14 @@ export default class HomeGraphAPI {
 
   // A graph GET may start discovery. Device queries use this account's discovered
   // resources; location_weather uses the shared virtual weather field names.
-  async get(resourceId = undefined, key = undefined) {
+  async get(resourceId = undefined, key = undefined, parameters = undefined) {
     if (resourceId === undefined) {
       if ((await this.connect()) !== true) {
         return;
       }
       return { source: DATA_SOURCE.HOMEGRAPH, value: structuredClone(this.#connection.graph) };
     }
-    if (key === 'camera_ids' && this.#connection?.pending !== undefined) {
+    if ((key === 'camera_ids' || key === 'camera_olive_token') && this.#connection?.pending !== undefined) {
       await this.#connection.pending;
     }
     if (key === 'location_weather') {
@@ -2064,6 +2064,23 @@ export default class HomeGraphAPI {
       let connection = this.#connection;
       let ids = await this.getCameraIds(id);
       return this.#connection === connection && this.#isDeviceCurrent(id, resource) === true ? ids : undefined;
+    }
+
+    if (
+      key === 'camera_olive_token' &&
+      cameraAvailable === true &&
+      ['action.devices.types.CAMERA', 'action.devices.types.DOORBELL'].includes(resource.value.googleHome.type) === true
+    ) {
+      let connection = this.#connection;
+      let token = this.#token();
+      if (parameters?.refresh === true && connection.oliveToken?.oauth === token) {
+        connection.oliveToken = undefined;
+      }
+      return await this.#getOliveToken(
+        connection,
+        token,
+        () => this.#connection === connection && this.#token() === token && this.#isDeviceCurrent(id, resource) === true,
+      );
     }
 
     if (key === 'camera_snapshot') {
@@ -2322,24 +2339,46 @@ export default class HomeGraphAPI {
     }
   }
 
-  // Nexus images require a Foyer-issued Nest credential. Cache it only for this
-  // connection and OAuth identity, renewing before expiry and rejecting stale replies.
+  // Nexus snapshots and NexusTalk streams on HomeGraph share a Foyer-issued Olive credential.
+  // Cache and coalesce requests per connection and OAuth identity, renewing before expiry.
   async #getOliveToken(connection, token, isCurrent) {
     let cached = connection.oliveToken;
-    if (cached?.oauth !== token || cached.expires <= Date.now()) {
-      let result = await this.#request(connection, 'ClientOliveTokenService', 'GetOliveToken', {}, isCurrent);
+    if (cached?.oauth === token && cached.expires > Date.now()) {
+      return isCurrent() === true ? cached.token : undefined;
+    }
+    let pending = connection.oliveTokenPending?.oauth === token ? connection.oliveTokenPending : undefined;
+    if (pending === undefined) {
+      let entry = { oauth: token, promise: undefined };
+      pending = entry;
+      connection.oliveTokenPending = entry;
+      entry.promise = (async () => {
+        let isAccountCurrent = () => this.#connection === connection && this.#token() === token && connection.oliveTokenPending === entry;
+        let result = await this.#request(connection, 'ClientOliveTokenService', 'GetOliveToken', {}, isAccountCurrent);
+        if (isAccountCurrent() !== true) {
+          return;
+        }
+        let duration = Number(result?.response?.validity?.seconds);
+        let olive = result?.response?.token;
+        if (typeof olive !== 'string' || olive.trim() === '' || Number.isFinite(duration) !== true || duration <= 0) {
+          throw new Error('Snapshot credential unavailable');
+        }
+        connection.oliveToken = { oauth: token, token: olive, expires: Date.now() + Math.min(duration, 3600) * 1000 - 10000 };
+        return olive;
+      })().finally(() => {
+        if (connection.oliveTokenPending === entry) {
+          connection.oliveTokenPending = undefined;
+        }
+      });
+    }
+    try {
+      let olive = await pending.promise;
+      return isCurrent() === true ? olive : undefined;
+    } catch (error) {
       if (isCurrent() !== true) {
         return;
       }
-      let duration = Number(result?.response?.validity?.seconds);
-      let olive = result?.response?.token;
-      if (typeof olive !== 'string' || olive.trim() === '' || Number.isFinite(duration) !== true || duration <= 0) {
-        throw new Error('Snapshot credential unavailable');
-      }
-      cached = { oauth: token, token: olive, expires: Date.now() + Math.min(duration, 3600) * 1000 - 10000 };
-      connection.oliveToken = cached;
+      throw error;
     }
-    return cached.token;
   }
 
   // Share in-flight timeline reads only, matching protobuf camera history reads.

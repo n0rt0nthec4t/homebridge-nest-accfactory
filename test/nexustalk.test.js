@@ -484,7 +484,11 @@ test('NexusTalk without a host stays closed without opening TLS', async (context
 });
 test('NexusTalk Google credentials use an olive token on the wire', async (context) => {
   let flow = setup(context, { apiAccess: { token: 'olive-fixture', oauth2: 'oauth-fixture' } });
-  let socket = await open(flow);
+  let opening = flow.transport.open();
+  await setImmediate();
+  let socket = flow.sockets.at(-1);
+  socket.handshake();
+  await opening;
   let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(socket.writes[1]);
   let auth = root.lookupType('nest.nexustalk.v1.AuthoriseRequest').decode(hello.authoriseRequest);
   assert.equal(auth.oliveToken, 'olive-fixture');
@@ -547,7 +551,11 @@ test('NexusTalk partial identity updates preserve Google authentication for the 
   await flow.transport.update({ uuid: 'camera.replacement' });
   assert.equal(flow.transport.useGoogleAuth, true);
   assert.equal(flow.transport.token, 'olive-fixture');
-  let socket = await open(flow);
+  let opening = flow.transport.open();
+  await setImmediate();
+  let socket = flow.sockets.at(-1);
+  socket.handshake();
+  await opening;
   let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(socket.writes[1]);
   let auth = root.lookupType('nest.nexustalk.v1.AuthoriseRequest').decode(hello.authoriseRequest);
   assert.equal(auth.oliveToken, 'olive-fixture');
@@ -1256,4 +1264,179 @@ test('NexusTalk requires resolved IDs for a Protobuf camera and clears IDs on so
   await opening;
   let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(flow.sockets[0].writes[1]);
   assert.equal(hello.uuid, 'replacement-camera');
+});
+
+test('NexusTalk resolves Foyer Olive tokens on demand when oauth2 is supplied without a static token', async (context) => {
+  let tokenCalls = [];
+  let states = [];
+  let flow = setup(context, {
+    uuid: 'google-camera-uuid',
+    cameraIds: { legacyDeviceId: 'quartz-legacy-id' },
+    apiAccess: { oauth2: 'oauth-1', accountUUID: 'account-1', token: 'stale-nest-jwt' },
+    resolveOliveToken: async (refresh) => {
+      tokenCalls.push(refresh);
+      return 'olive-' + tokenCalls.length;
+    },
+  });
+  let baseState = flow.transport.consumer.state;
+  flow.transport.consumer.state = (state, reason) => {
+    states.push({ state, reason });
+    baseState?.(state, reason);
+  };
+
+  // Explicit HomeGraph update without token clears stale static apiAccess.token.
+  await flow.transport.update({ apiAccess: { oauth2: 'oauth-1', accountUUID: 'account-1', fieldTest: false } });
+  assert.equal(flow.transport.token, undefined);
+
+  let opening = flow.transport.open();
+  await setImmediate();
+  let socket = flow.sockets.at(-1);
+  socket.handshake();
+  await opening;
+  assert.deepEqual(tokenCalls, [false]);
+  let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(socket.writes[1]);
+  let auth = root.lookupType('nest.nexustalk.v1.AuthoriseRequest').decode(hello.authoriseRequest);
+  assert.equal(hello.uuid, 'quartz-legacy-id');
+  assert.equal(auth.oliveToken, 'olive-1');
+
+  // Server ERROR_AUTHORIZATION_FAILED triggers a forced token refresh on reconnect.
+  begin(socket);
+  socket.emit('data', packet(201, 'Error', { code: 'ERROR_AUTHORIZATION_FAILED', message: 'Expired' }));
+  socket.emit('close');
+  await setImmediate();
+  let reconnected = flow.sockets.at(-1);
+  assert.notEqual(reconnected, socket);
+  reconnected.handshake();
+  await setImmediate();
+  assert.deepEqual(tokenCalls, [false, true]);
+  let refreshHello = root.lookupType('nest.nexustalk.v1.Hello').decode(reconnected.writes[1]);
+  let refreshAuth = root.lookupType('nest.nexustalk.v1.AuthoriseRequest').decode(refreshHello.authoriseRequest);
+  assert.equal(refreshAuth.oliveToken, 'olive-2');
+  assert.ok(states.some((entry) => entry.state === 'transport-connecting'));
+});
+
+test('NexusTalk same-account oauth2 renewal preserves Quartz ID while switching accounts clears it', async (context) => {
+  let tokenCalls = 0;
+  let flow = setup(context, {
+    uuid: 'google-camera-uuid',
+    cameraIds: { legacyDeviceId: 'quartz-legacy-id' },
+    apiAccess: { oauth2: 'oauth-1', accountUUID: 'account-1' },
+    resolveOliveToken: async () => 'olive-' + ++tokenCalls,
+  });
+  await flow.transport.update({
+    resolveOliveToken: async () => 'replaced-olive-' + ++tokenCalls,
+    apiAccess: { oauth2: 'oauth-2', accountUUID: 'account-1' },
+  });
+  let opening = flow.transport.open();
+  await setImmediate();
+  let socket = flow.sockets.at(-1);
+  socket.handshake();
+  await opening;
+  let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(socket.writes[1]);
+  assert.equal(hello.uuid, 'quartz-legacy-id');
+  assert.equal(root.lookupType('nest.nexustalk.v1.AuthoriseRequest').decode(hello.authoriseRequest).oliveToken, 'replaced-olive-1');
+
+  await flow.transport.update({ apiAccess: { oauth2: 'oauth-3', accountUUID: 'account-2' } });
+  await flow.transport.open();
+  assert.equal(flow.sockets.length, 1, 'account switch clears resolved Quartz ID');
+});
+
+test('NexusTalk retires pending Olive token lookups closed before TLS connects', async (context) => {
+  let pending = Promise.withResolvers();
+  let flow = setup(context, {
+    uuid: 'google-camera-uuid',
+    cameraIds: { legacyDeviceId: 'quartz-legacy-id' },
+    apiAccess: { oauth2: 'oauth-1', accountUUID: 'account-1' },
+    resolveOliveToken: async () => pending.promise,
+    consumer: {
+      active: () => true,
+      media: () => {},
+      state: () => {},
+    },
+  });
+
+  // Closing mid-lookup retires the pending open before TLS connects.
+  let firstOpen = flow.transport.open();
+  await setImmediate();
+  await flow.transport.close();
+  pending.resolve('late-olive');
+  await firstOpen;
+  assert.equal(flow.sockets.length, 0);
+});
+
+test('NexusTalk transitions cleanly to closed(token-missing) when Olive token lookup fails or returns empty', async (context) => {
+  let states = [];
+  let flow = setup(context, {
+    uuid: 'google-camera-uuid',
+    cameraIds: { legacyDeviceId: 'quartz-legacy-id' },
+    apiAccess: { oauth2: 'oauth-1', accountUUID: 'account-1' },
+    resolveOliveToken: async () => {
+      throw new Error('token lookup failed');
+    },
+    consumer: {
+      active: () => true,
+      media: () => {},
+      state: (state, reason) => states.push({ state, reason }),
+    },
+  });
+  assert.equal(await flow.transport.open(), false);
+  assert.equal(flow.sockets.length, 0);
+  assert.equal(states.at(-1).state, 'transport-closed');
+  assert.equal(states.at(-1).reason, 'token-missing');
+});
+
+test('NexusTalk transitions to retryable CLOSED when oauth2 renews mid-lookup and isolates stale open attempts', async (context) => {
+  let lookups = [];
+  let states = [];
+  let flow = setup(context, {
+    uuid: 'google-camera-uuid',
+    cameraIds: { legacyDeviceId: 'quartz-legacy-id' },
+    apiAccess: { oauth2: 'oauth-1', accountUUID: 'account-1' },
+    resolveOliveToken: async () => {
+      let entry = Promise.withResolvers();
+      lookups.push(entry);
+      return entry.promise;
+    },
+    consumer: {
+      active: () => true,
+      media: () => {},
+      state: (state, reason) => states.push({ state, reason }),
+    },
+  });
+
+  // OAuth renewal during Olive lookup closes the stale open attempt so retry is not stuck in CONNECTING.
+  let invalidatedOpen = flow.transport.open();
+  await setImmediate();
+  assert.equal(flow.transport.connecting, true);
+  await flow.transport.update({ apiAccess: { oauth2: 'oauth-2', accountUUID: 'account-1' } });
+  lookups[0].resolve('olive-stale');
+  assert.equal(await invalidatedOpen, false);
+  assert.equal(flow.sockets.length, 0);
+  assert.equal(flow.transport.connecting, false);
+  assert.equal(flow.transport.closed, true);
+  assert.equal(states.at(-1).state, 'transport-closed');
+  assert.equal(states.at(-1).reason, 'credentials-updated');
+
+  // Immediate retry succeeds, and a stale superseded lookup cannot close the replacement open attempt.
+  let staleOpen = flow.transport.open();
+  await setImmediate();
+  assert.equal(lookups.length, 2);
+  await flow.transport.update({ apiAccess: { oauth2: 'oauth-3', accountUUID: 'account-1' } });
+  let replacementOpen = flow.transport.open();
+  await setImmediate();
+  assert.equal(lookups.length, 3);
+
+  // Settle superseded lookup after replacement open started: replacement must stay CONNECTING -> READY.
+  lookups[1].reject(new Error('stale lookup failure'));
+  assert.equal(await staleOpen, false);
+  assert.equal(flow.transport.connecting, true);
+
+  lookups[2].resolve('olive-replacement');
+  await setImmediate();
+  let socket = flow.sockets.at(-1);
+  assert.notEqual(socket, undefined);
+  socket.handshake();
+  await replacementOpen;
+  let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(socket.writes[1]);
+  assert.equal(root.lookupType('nest.nexustalk.v1.AuthoriseRequest').decode(hello.authoriseRequest).oliveToken, 'olive-replacement');
 });

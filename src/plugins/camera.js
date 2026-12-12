@@ -1288,6 +1288,17 @@ export default class NestCamera extends HomeKitDevice {
       apiAccess: deviceData?.apiAccess,
       fieldTest: deviceData?.apiAccess?.fieldTest === true,
       host: protocol === STREAMING_PROTOCOL.NEXUSTALK ? deviceData.nexustalk_host : undefined,
+      ...(protocol === STREAMING_PROTOCOL.NEXUSTALK
+        ? {
+            resolveOliveToken: async (refresh = false) =>
+              (
+                await this.get({
+                  uuid: this.deviceData.nest_google_device_uuid,
+                  camera_olive_token: refresh === true ? { refresh: true } : true,
+                })
+              )?.camera_olive_token,
+          }
+        : {}),
     });
 
     return new Streamer(this.uuid, deviceData, {

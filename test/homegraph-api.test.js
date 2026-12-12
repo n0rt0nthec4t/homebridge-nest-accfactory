@@ -1690,6 +1690,125 @@ test('retired Olive replies do not start image downloads or cache credentials', 
   assert.equal(flow.fetch.mock.callCount(), 0);
 });
 
+test('camera_olive_token mints, caches, coalesces across cameras and honours refresh', async (context) => {
+  let flow = await cameraSetup(context, { legacy: true });
+  let secondCamera = device('camera-two', 'CAMERA');
+  secondCamera.otherIds = { otherThirdPartyId: [{ idType: 'PHX', id: 'DEVICE_CAMERA_TWO' }] };
+  flow.client.resources.set('camera-two', {
+    source: DATA_SOURCE.HOMEGRAPH,
+    structureId: 'home',
+    device: secondCamera,
+    metadata: { type: 'Camera', homeId: 'home', identity: {} },
+    value: { structureId: 'home', googleHome: secondCamera, traits: [] },
+  });
+
+  let oliveCalls = [];
+  flow.transports[0].command.mock.mockImplementation(async (_prefix, _service, method) => {
+    if (method === 'GetOliveToken') {
+      let pending = Promise.withResolvers();
+      oliveCalls.push(pending);
+      return pending.promise;
+    }
+    return { status: 0, data: [] };
+  });
+
+  let firstRead = flow.client.get('camera', 'camera_olive_token');
+  let secondRead = flow.client.get('camera-two', 'camera_olive_token');
+  await setImmediate();
+  assert.equal(oliveCalls.length, 1, 'concurrent cameras share one in-flight GetOliveToken RPC');
+  oliveCalls[0].resolve({ status: 0, data: [{ response: { token: 'olive-1', validity: { seconds: 300 } } }] });
+  assert.deepEqual(await Promise.all([firstRead, secondRead]), ['olive-1', 'olive-1']);
+
+  assert.equal(await flow.client.get('camera', 'camera_olive_token'), 'olive-1');
+  assert.equal(oliveCalls.length, 1, 'cached Olive credential is reused before expiry');
+
+  // Concurrent refresh requests share one pending account-scoped GetOliveToken RPC.
+  let refreshed = flow.client.get('camera', 'camera_olive_token', { refresh: true });
+  let overlappingRefresh = flow.client.get('camera-two', 'camera_olive_token', { refresh: true });
+  await setImmediate();
+  assert.equal(oliveCalls.length, 2, 'concurrent refresh requests share one pending GetOliveToken RPC');
+  oliveCalls[1].resolve({ status: 0, data: [{ response: { token: 'olive-fresh', validity: { seconds: 300 } } }] });
+  assert.deepEqual(await Promise.all([refreshed, overlappingRefresh]), ['olive-fresh', 'olive-fresh']);
+  assert.equal(await flow.client.get('camera', 'camera_olive_token'), 'olive-fresh');
+});
+
+test('delayed Olive credential failures leave a newer OAuth credential intact', async (context) => {
+  let flow = await cameraSetup(context, { legacy: true });
+  let secondCamera = device('camera-two', 'CAMERA');
+  secondCamera.otherIds = { otherThirdPartyId: [{ idType: 'PHX', id: 'DEVICE_CAMERA_TWO' }] };
+  flow.client.resources.set('camera-two', {
+    source: DATA_SOURCE.HOMEGRAPH,
+    structureId: 'home',
+    device: secondCamera,
+    metadata: { type: 'Camera', homeId: 'home', identity: {} },
+    value: { structureId: 'home', googleHome: secondCamera, traits: [] },
+  });
+
+  let oliveCalls = [];
+  flow.transports[0].command.mock.mockImplementation(async (_prefix, _service, method) => {
+    if (method === 'GetOliveToken') {
+      let pending = Promise.withResolvers();
+      oliveCalls.push(pending);
+      return pending.promise;
+    }
+    return { status: 0, data: [] };
+  });
+
+  let olderRead = flow.client.get('camera', 'camera_olive_token');
+  await setImmediate();
+  assert.equal(oliveCalls.length, 1);
+
+  flow.session.account.cameraAuth.oauth2 = 'replacement-oauth';
+  let newerRead = flow.client.get('camera-two', 'camera_olive_token');
+  await setImmediate();
+  assert.equal(oliveCalls.length, 2);
+
+  oliveCalls[1].resolve({ status: 0, data: [{ response: { token: 'olive-new', validity: { seconds: 300 } } }] });
+  assert.equal(await newerRead, 'olive-new');
+
+  oliveCalls[0].reject(new Error('delayed older credential failure'));
+  assert.equal(await olderRead, undefined);
+  assert.equal(await flow.client.get('camera', 'camera_olive_token'), 'olive-new');
+  assert.equal(oliveCalls.length, 2, 'newer cached Olive credential survives delayed older failure');
+});
+
+test('camera_olive_token rejects non-Nest, non-camera and retired targets without leaking RPCs', async (context) => {
+  let flow = await cameraSetup(context, { legacy: true });
+  let oliveCount = () => flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetOliveToken').length;
+
+  assert.equal(await flow.client.get('thermostat', 'camera_olive_token'), undefined);
+  assert.equal(oliveCount(), 0);
+
+  flow.client.resources.get('camera').value.googleHome.id.thirdPartyId.idType = 'other-provider';
+  assert.equal(await flow.client.get('camera', 'camera_olive_token'), undefined);
+  assert.equal(oliveCount(), 0);
+
+  flow.client.resources.get('camera').value.googleHome.id.thirdPartyId.idType = 'nest-camera';
+  let gate = Promise.withResolvers();
+  flow.transports[0].command.mock.mockImplementation(async (_prefix, _service, method) => {
+    if (method === 'GetOliveToken') {
+      await gate.promise;
+      return { status: 0, data: [flow.olive] };
+    }
+    return { status: 0, data: [] };
+  });
+  let secondCamera = device('camera-two', 'CAMERA');
+  flow.client.resources.set('camera-two', {
+    source: DATA_SOURCE.HOMEGRAPH,
+    structureId: 'home',
+    device: secondCamera,
+    metadata: { type: 'Camera', homeId: 'home', identity: {} },
+    value: { structureId: 'home', googleHome: secondCamera, traits: [] },
+  });
+  let deletedRead = flow.client.get('camera', 'camera_olive_token');
+  let validRead = flow.client.get('camera-two', 'camera_olive_token');
+  await setImmediate();
+  flow.client.resources.delete('camera');
+  gate.resolve();
+  assert.equal(await deletedRead, undefined);
+  assert.equal(await validRead, 'private-olive-fixture');
+});
+
 const pushRegistration = async () => ({ uuid: 'account', androidId: '123', securityToken: '456' });
 
 async function typedThermostat(context, options = {}) {
