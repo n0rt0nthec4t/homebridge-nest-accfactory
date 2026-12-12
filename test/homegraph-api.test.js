@@ -4852,6 +4852,64 @@ for (let unit of ['C', 'F']) {
   });
 }
 
+test('a battery timeout leaves shared camera discovery available to a viewer', async (context) => {
+  let flow = setup(context);
+  let now = 100000;
+  context.mock.method(Date, 'now', () => now);
+  await flow.client.getCameraIds('missing');
+  now += 5000;
+  let reply = Promise.withResolvers();
+  let command = flow.transports[0].command;
+  command.mock.mockImplementation(() => reply.promise);
+  let battery = flow.client.getCameraBattery('private-one');
+  let viewer = flow.client.getCameraIds('private-one');
+  context.mock.timers.tick(1500);
+  assert.equal(await battery, undefined);
+  reply.resolve({ status: 0, data: [{ unassignedDevices: [device('one', 'CAMERA')] }] });
+  assert.equal((await viewer).googleDeviceId, 'one');
+  assert.equal(command.mock.callCount(), 2);
+});
+
+for (let type of ['CAMERA', 'DOORBELL']) {
+  test(type + ' battery reads require an exact device and a valid numeric charge', async (context) => {
+    let flow = setup(context);
+    flow.graph = { unassignedDevices: [device('one', type)] };
+    let read = () => flow.client.getCameraBattery('private-one');
+    assert.equal(await flow.client.getCameraBattery('unknown'), undefined);
+    for (let level of [0, 65.9, 100, -1, 101, '66', NaN, undefined]) {
+      flow.traits = [
+        {
+          uuid: { value: 'one' },
+          category: [
+            category('charging', {
+              capacityRemainingPercentage: { number: level },
+              isCharging: { boolean: false },
+              descriptiveCapacityRemaining: { text: 'high' },
+            }),
+          ],
+        },
+      ];
+      assert.deepEqual(await read(), [0, 65.9, 100].includes(level) ? { level: Math.round(level), charging: false } : undefined);
+    }
+    let command = flow.transports[0].command;
+    assert.deepEqual(command.mock.calls.at(-1).arguments[3], { deviceIds: [{ uuid: 'one' }] });
+    flow.traits[0].category = [category('charging', { capacityRemainingPercentage: { number: 10 } })];
+    assert.deepEqual(await read(), { level: 10, charging: undefined });
+    flow.traits[0].uuid.value = 'another';
+    assert.equal(await read(), undefined);
+    flow.traits[0].uuid.value = 'one';
+    command.mock.mockImplementation(async () => {
+      throw new Error('private-backend-message');
+    });
+    await assert.rejects(read(), { message: 'Camera battery request failed' });
+    command.mock.mockImplementation(async () => {
+      flow.client.disconnect();
+      return { status: 0, data: [{ device: flow.traits }] };
+    });
+    assert.equal(await read(), undefined);
+  });
+}
+
 // Camera discovery is owned by the account, independently of individual media consumers.
 test('camera lookups share one Protobuf-account graph request and retain IDs without starting discovery', async (context) => {
   let flow = setup(context);

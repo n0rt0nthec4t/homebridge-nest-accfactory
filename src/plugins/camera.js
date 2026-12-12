@@ -98,6 +98,7 @@ export default class NestCamera extends HomeKitDevice {
   #cameraImages = {}; // Snapshot resource images
   #snapshotRead = undefined; // Pending shared snapshot; null blocks acquisition during removal/shutdown
   #motionCooldownActive = false; // Flag to track if motion cooldown is active
+  #batteryReading; // Supplemental HomeGraph reading for a protobuf camera.
   #lastMotionEvent = { start: 0, end: 0 }; // Stable episode start and latest continuation; survives cooldown and empty polls.
 
   constructor(accessory, api, deviceData) {
@@ -195,6 +196,9 @@ export default class NestCamera extends HomeKitDevice {
     // Setup battery service if required and not already present on the accessory
     if (this.deviceData.model.includes('battery') === true && Number.isFinite(Number(this.deviceData?.battery_level)) === true) {
       this.batteryService = this.addService(this.hap.Service.Battery, '', 1, { hidden: true });
+      if (this.deviceData.poll_camera_battery === true) {
+        this.addTimer(TIMERS.CAMERA_BATTERY.name, TIMERS.CAMERA_BATTERY);
+      }
     }
 
     // Setup set characteristics
@@ -355,22 +359,10 @@ export default class NestCamera extends HomeKitDevice {
       this.#snapshotRead = undefined;
     }
 
-    // Update battery status
-    if (this.batteryService !== undefined) {
-      this.batteryService.updateCharacteristic(this.hap.Characteristic.BatteryLevel, deviceData.battery_level);
-      this.batteryService.updateCharacteristic(
-        this.hap.Characteristic.StatusLowBattery,
-        deviceData.battery_level > LOW_BATTERY_LEVEL
-          ? this.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL
-          : this.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW,
-      );
-      this.batteryService.updateCharacteristic(
-        this.hap.Characteristic.ChargingState,
-        (deviceData.battery_level > this.deviceData.battery_level && this.deviceData.battery_level !== 0 ? true : false)
-          ? this.hap.Characteristic.ChargingState.CHARGING
-          : this.hap.Characteristic.ChargingState.NOT_CHARGING,
-      );
+    if (deviceData.nest_google_device_uuid !== this.deviceData.nest_google_device_uuid) {
+      this.#batteryReading = undefined;
     }
+    this.#updateBattery(deviceData);
 
     if (this.deviceData.migrating !== true && deviceData.migrating === true) {
       // Migration happening between Nest <-> Google Home apps. We'll stop any active streams, close the current streaming object
@@ -524,6 +516,23 @@ export default class NestCamera extends HomeKitDevice {
     }
   }
 
+  #updateBattery(deviceData) {
+    if (this.batteryService === undefined) {
+      return;
+    }
+    // A protobuf update may still report 100% between precise Google Home reads.
+    let level = this.#batteryReading?.level ?? deviceData.battery_level;
+    let charging =
+      this.#batteryReading?.charging ?? (deviceData.battery_level > this.deviceData.battery_level && this.deviceData.battery_level !== 0);
+    let C = this.hap.Characteristic;
+    this.batteryService.updateCharacteristic(C.BatteryLevel, level);
+    this.batteryService.updateCharacteristic(
+      C.StatusLowBattery,
+      level > LOW_BATTERY_LEVEL ? C.StatusLowBattery.BATTERY_LEVEL_NORMAL : C.StatusLowBattery.BATTERY_LEVEL_LOW,
+    );
+    this.batteryService.updateCharacteristic(C.ChargingState, charging ? C.ChargingState.CHARGING : C.ChargingState.NOT_CHARGING);
+  }
+
   async onShutdown() {
     // Do not admit new snapshot work while the camera is shutting down.
     this.#snapshotRead = null;
@@ -556,6 +565,15 @@ export default class NestCamera extends HomeKitDevice {
     // HomeKit stopped sending live-video RTCP feedback; use the normal stop path.
     if (message.timer === 'live-rtcp-' + message.sessionID && this.#liveSessions.has(message.sessionID) === true) {
       await this.handleStreamRequest({ type: this.hap.StreamRequestTypes.STOP, sessionID: message.sessionID });
+    }
+
+    if (message.timer === TIMERS.CAMERA_BATTERY.name && this.hasTimer(message.timer) === true) {
+      let uuid = this.deviceData.nest_google_device_uuid;
+      let response = await this.get({ uuid, camera_battery: true });
+      if (this.hasTimer(message.timer) === true && uuid === this.deviceData.nest_google_device_uuid) {
+        this.#batteryReading = response?.camera_battery;
+        this.#updateBattery(this.deviceData);
+      }
     }
 
     // Handle camera events polling timer
@@ -1862,6 +1880,8 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         continue;
       }
       let tempDevice = { manufacturer: 'Nest', ...result.data };
+      // Native HomeGraph devices already receive charging traits through their subscription.
+      tempDevice.poll_camera_battery = camera.context.sources.googlehome === undefined;
       if (result.hasRequired === true) {
         let { deviceOptions, eveHistory, excluded } = resolveDeviceOptions(config, tempDevice);
 

@@ -9,7 +9,7 @@
 // acknowledge System cache commits independently of HomeKit delivery. System owns
 // the combined resource view and accessories.
 //
-// Code version 2026.12.10
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -129,6 +129,7 @@ export default class Accounts {
     account.googleProtobufAPI = new GoogleProtobufAPI({
       ...options,
       cameraIds: (id) => account.homegraphAPI.getCameraIds(id),
+      cameraBattery: (id) => account.homegraphAPI.getCameraBattery(id),
     });
 
     // Declare source ownership and preference once; System consumes this registry

@@ -60,6 +60,7 @@ export default class GoogleProtobufAPI {
       log: options.log,
       onData: options.onData,
       cameraIds: options.cameraIds,
+      cameraBattery: options.cameraBattery,
       discoveryOnly: options.discoveryOnly === true,
     };
 
@@ -1056,20 +1057,21 @@ export default class GoogleProtobufAPI {
       resourceId.startsWith('DEVICE_') === true &&
       this.#observation?.transport !== undefined;
 
-    if (key === 'camera_ids' && cameraAvailable === true) {
+    if ((key === 'camera_ids' || key === 'camera_battery') && cameraAvailable === true) {
       let type = resource.value.device_info?.typeName;
       if ([...PROTOBUF_RESOURCES.CAMERA, ...PROTOBUF_RESOURCES.DOORBELL, ...PROTOBUF_RESOURCES.FLOODLIGHT].includes(type) === true) {
         // The lookup may outlive an Observe reconnect or device removal/replacement.
-        // Return its IDs only while this subscription still owns the same camera.
+        // Return the result only while this subscription still owns the same camera.
         let observation = this.#observation;
         let serial = resource.value.device_identity?.serialNumber;
-        let ids = await this.#options.cameraIds?.(resourceId);
+        let lookup = key === 'camera_ids' ? this.#options.cameraIds : this.#options.cameraBattery;
+        let reading = await lookup?.(resourceId);
         let current = this.resources.get(resourceId)?.value;
         return observation === this.#observation &&
           account.authorised === true &&
           current?.device_info?.typeName === type &&
           current?.device_identity?.serialNumber === serial
-          ? ids
+          ? reading
           : undefined;
       }
     }
