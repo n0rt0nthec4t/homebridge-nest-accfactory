@@ -42,6 +42,10 @@ Preserve source attribution, copyright notices, and applicable licence notices w
 
 Describe provenance accurately and support disputed authorship claims with specific source or history evidence. Credit both upstream work and original contributions made in forks.
 
+Contributions to this project are encouraged. Forks and renamed distributions are not endorsed or supported by this project. For distributed forks, clearly acknowledge homebridge-nest-accfactory as the source of inherited code, describe your own changes separately, and make clear that the fork is maintained independently.
+
+The [Apache 2.0 licence](LICENSE) permits forks and derivative distributions, subject to its terms. It requires preservation of relevant copyright and attribution notices and prominent notices in modified files stating that they have been changed. The guidance here does not add restrictions to the licence.
+
 ## Security
 
 Design security into the implementation. Enforce account and device boundaries, validate inputs at trust boundaries, minimise credential exposure, and ensure failure and recovery paths preserve those protections. Use regression tests to verify the affected behaviour.

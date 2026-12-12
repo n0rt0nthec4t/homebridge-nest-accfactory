@@ -464,9 +464,13 @@ Enable `supportDump` separately if requested for a Nest/Google account or device
 
 Feature requests and enhancements are welcome, but please keep in mind that this is a personal open source project maintained in spare time.
 
-## Development and Verification
+## Development and contributions
 
 Want to contribute code? See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, test commands and contribution guidelines, including what automated checks can and cannot verify.
+
+Contributions to this project are encouraged. Forks and renamed distributions are not endorsed or supported by this project. When distributing derived work, preserve applicable notices, clearly acknowledge its origin in homebridge-nest-accfactory, and distinguish inherited implementation from subsequent changes. Renaming or independently maintaining a project does not change the authorship of its existing code.
+
+See [Provenance and attribution](CONTRIBUTING.md#provenance-and-attribution) for further guidance.
 
 ## Disclaimer
 
