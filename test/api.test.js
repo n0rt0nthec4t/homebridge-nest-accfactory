@@ -3,8 +3,27 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { importSource } from './helpers/import-source.js';
 import { ACCOUNT_TYPE, DATA_SOURCE } from '../src/consts.js';
+import { getProtoRoot } from '../src/protobuf.js';
+
+const PROTO_ROOT = getProtoRoot(fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url)));
+const OBSERVE_RESPONSE_TYPE = PROTO_ROOT.lookupType('nestlabs.gateway.v2.ObserveResponse');
+const DEVICE_IDENTITY_TYPE = PROTO_ROOT.lookupType('weave.trait.description.DeviceIdentityTrait');
+const STRUCTURE_INFO_TYPE = PROTO_ROOT.lookupType('nest.trait.structure.StructureInfoTrait');
+
+function decodeObserveFrame(frame) {
+  let copy = structuredClone(frame);
+  for (let trait of copy.traitStates ?? []) {
+    let typeUrl = trait?.patch?.values?.type_url;
+    if (typeof typeUrl === 'string' && trait.patch.values.value !== undefined) {
+      let type = PROTO_ROOT.lookup(typeUrl.split('/')[1]);
+      trait.patch.values.value = type.encode(type.fromObject(trait.patch.values.value)).finish();
+    }
+  }
+  return OBSERVE_RESPONSE_TYPE.decode(OBSERVE_RESPONSE_TYPE.encode(OBSERVE_RESPONSE_TYPE.fromObject(copy)).finish()).toJSON();
+}
 
 let boundary =
   'data:text/javascript,' +
@@ -977,3 +996,210 @@ for (let replacement of [true, false]) {
     },
   );
 }
+
+test('Google Observe tracks proto3-decoded resourceMetas and sets discoveryComplete once declared traits arrive', async (context) => {
+  let flow = setup(context);
+  runtime.types = [DEVICE_IDENTITY_TYPE, STRUCTURE_INFO_TYPE];
+  await flow.api.connect();
+
+  // Paginated resourceMetas with an unobserved trait type and a USER resource, decoded via proto3.
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: true,
+      resourceMetas: [
+        {
+          resourceId: 'USER_ONE',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'ignored_user', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+        {
+          resourceId: 'DEVICE_A',
+          status: 'ADDED',
+          traitMetas: [
+            { traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' },
+            { traitLabel: 'unobserved', type: 'unrelated.UnobservedTrait' },
+          ],
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 0, 'pending resourceMetas alone must not emit an empty batch');
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [
+        {
+          resourceId: 'STRUCTURE_H',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'structure_info', type: 'nest.trait.structure.StructureInfoTrait' }],
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 0, 'discovery stays incomplete until declared traitStates arrive');
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_A', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'A1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 1);
+  assert.equal(flow.changed[0].discoveryComplete, undefined);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'STRUCTURE_H', traitLabel: 'structure_info' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/nest.trait.structure.StructureInfoTrait',
+              value: { name: 'Home' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 2);
+  assert.equal(flow.changed[1].discoveryComplete, true);
+
+  // Subsequent empty keepalive after completion passes through with discoveryComplete unset.
+  await flow.observations[0][4](decodeObserveFrame({}));
+  assert.equal(flow.changed.length, 3);
+  assert.equal(flow.changed[2].discoveryComplete, undefined);
+});
+
+test('Google Observe completes when traitStates arrive before final resourceMetas page', async (context) => {
+  let flow = setup(context);
+  runtime.types = [DEVICE_IDENTITY_TYPE, STRUCTURE_INFO_TYPE];
+  await flow.api.connect();
+
+  // Trait state arrives on an earlier frame before resourceMetas declares it.
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_A', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'A1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 1);
+  assert.equal(flow.changed[0].discoveryComplete, undefined);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [
+        {
+          resourceId: 'DEVICE_A',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 2);
+  assert.equal(flow.changed[1].discoveryComplete, true);
+});
+
+test('Google Observe clears pending traits for removed resources before completion', async (context) => {
+  let flow = setup(context);
+  runtime.types = [DEVICE_IDENTITY_TYPE];
+  await flow.api.connect();
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: true,
+      resourceMetas: [
+        {
+          resourceId: 'DEVICE_GONE',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 0);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [{ resourceId: 'DEVICE_GONE', status: 'REMOVED' }],
+    }),
+  );
+  assert.equal(flow.changed.length, 1);
+  assert.equal(flow.changed[0].discoveryComplete, true);
+});
+
+for (let currentTime of [undefined, { seconds: 1700000000 }]) {
+  test(
+    'Google Observe completes through proto3 decode for empty initial accounts: currentTime=' + Boolean(currentTime),
+    async (context) => {
+      let flow = setup(context);
+      await flow.api.connect();
+      let decoded = decodeObserveFrame({
+        initialResourceMetasContinue: false,
+        resourceMetas: [],
+        ...(currentTime !== undefined ? { currentTime } : {}),
+      });
+      await flow.observations[0][4](decoded);
+      assert.equal(flow.changed.length, 1);
+      assert.equal(flow.changed[0].discoveryComplete, true);
+      assert.deepEqual(flow.changed[0].changes, []);
+
+      await flow.observations[0][4](decodeObserveFrame({ currentTime: { seconds: 1700000001 } }));
+      assert.equal(flow.changed.length, 2);
+      assert.equal(flow.changed[1].discoveryComplete, undefined);
+    },
+  );
+}
+
+test('Google Observe streams without resourceMetas leave discoveryComplete unset across later keepalives', async (context) => {
+  let flow = setup(context);
+  runtime.types = [DEVICE_IDENTITY_TYPE];
+  await flow.api.connect();
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_NO_META', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'NM1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 1);
+  assert.equal(flow.changed[0].discoveryComplete, undefined);
+
+  await flow.observations[0][4](decodeObserveFrame({}));
+  assert.equal(flow.changed.length, 2);
+  assert.equal(flow.changed[1].discoveryComplete, undefined);
+});
