@@ -175,6 +175,7 @@ export default class GoogleProtobufAPI {
 
     // Observe expects each trait type once, even when schema discovery overlaps.
     observeTraitsList = [...new Map(observeTraitsList.map((entry) => [entry.traitType, entry])).values()];
+    let observedTraitTypes = new Set(observeTraitsList.map((entry) => entry.traitType));
 
     // If protobuf support is unavailable or no observable traits were found,
     // do not start the observe loop. Retrying every second would only create
@@ -184,6 +185,16 @@ export default class GoogleProtobufAPI {
 
       return;
     }
+
+    // Track declared initial (resourceId, traitLabel) pairs from resourceMetas until
+    // their initial traitStates arrive, so discovery does not settle prematurely.
+    let isFirstResponse = true;
+    let sawInitialSnapshot = false;
+    let initialResourceMetasComplete = false;
+    let pendingInitialTraits = new Set();
+    let receivedInitialTraits = new Set();
+    let discoveryComplete = false;
+    let discoveryNotified = false;
 
     grpcTransport
       .observe(
@@ -218,6 +229,46 @@ export default class GoogleProtobufAPI {
           // wait for trait data so device modules can check required fields before
           // System constructs an accessory.
           for (let observeResponse of observeResponses) {
+            let hasTraitPayload =
+              (Array.isArray(observeResponse?.traitStates) === true && observeResponse.traitStates.length > 0) ||
+              (Array.isArray(observeResponse?.traitOperationLists) === true && observeResponse.traitOperationLists.length > 0);
+            let hasMetaSignal =
+              Array.isArray(observeResponse?.resourceMetas) === true ||
+              typeof observeResponse?.initialResourceMetasContinue === 'boolean' ||
+              ((isFirstResponse === true || (sawInitialSnapshot === true && initialResourceMetasComplete === false)) &&
+                hasTraitPayload === false);
+            isFirstResponse = false;
+
+            // Track initial resourceMetas pages, including empty proto3 responses decoded as {}.
+            if (initialResourceMetasComplete === false && hasMetaSignal === true) {
+              sawInitialSnapshot = true;
+              if (Array.isArray(observeResponse?.resourceMetas) === true) {
+                for (let resource of observeResponse.resourceMetas) {
+                  if (
+                    resource.status !== 'REMOVED' &&
+                    (resource.resourceId?.startsWith('STRUCTURE_') === true || resource.resourceId?.startsWith('DEVICE_') === true) &&
+                    Array.isArray(resource.traitMetas) === true
+                  ) {
+                    for (let traitMeta of resource.traitMetas) {
+                      if (
+                        typeof traitMeta?.traitLabel === 'string' &&
+                        traitMeta.traitLabel !== '' &&
+                        observedTraitTypes.has(traitMeta.type) === true
+                      ) {
+                        let traitKey = resource.resourceId + '/' + traitMeta.traitLabel;
+                        if (receivedInitialTraits.has(traitKey) === false) {
+                          pendingInitialTraits.add(traitKey);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              if (observeResponse?.initialResourceMetasContinue !== true) {
+                initialResourceMetasComplete = true;
+              }
+            }
+
             // resourceMetas
             if (Array.isArray(observeResponse?.resourceMetas) === true) {
               for (let resource of observeResponse.resourceMetas) {
@@ -225,6 +276,13 @@ export default class GoogleProtobufAPI {
                   resource.status === 'REMOVED' &&
                   (resource.resourceId.startsWith('STRUCTURE_') === true || resource.resourceId.startsWith('DEVICE_') === true)
                 ) {
+                  if (discoveryNotified === false) {
+                    for (let pendingKey of pendingInitialTraits) {
+                      if (pendingKey.startsWith(resource.resourceId + '/') === true) {
+                        pendingInitialTraits.delete(pendingKey);
+                      }
+                    }
+                  }
                   changes.push({ resourceId: resource.resourceId, remove: true, notify: true });
                 }
               }
@@ -254,6 +312,11 @@ export default class GoogleProtobufAPI {
                 let resourceId = trait.traitId.resourceId;
                 let traitLabel = trait.traitId.traitLabel;
                 let patchValues = trait?.patch?.values ?? {};
+                if (discoveryNotified === false) {
+                  let traitKey = resourceId + '/' + traitLabel;
+                  receivedInitialTraits.add(traitKey);
+                  pendingInitialTraits.delete(traitKey);
+                }
 
                 // Preserve scalar injected fields; copy object traits before stripping metadata.
                 if (patchValues !== null && typeof patchValues === 'object') {
@@ -346,9 +409,33 @@ export default class GoogleProtobufAPI {
             }
           }
 
+          if (
+            discoveryComplete === false &&
+            sawInitialSnapshot === true &&
+            initialResourceMetasComplete === true &&
+            pendingInitialTraits.size === 0
+          ) {
+            discoveryComplete = true;
+            receivedInitialTraits.clear();
+          }
+
+          if (sawInitialSnapshot === true && discoveryComplete === false && changes.length === 0) {
+            if (isCurrent() === true) {
+              this.#retryDelay = undefined;
+            }
+            return;
+          }
+
+          let emitDiscoveryComplete = discoveryComplete === true && discoveryNotified === false;
+
           // A failed consumer keeps one notification for retry, independently
           // of the source cache and image requests that already accepted it.
-          let notification = { source: DATA_SOURCE.PROTOBUF, changes, isCurrent };
+          let notification = {
+            source: DATA_SOURCE.PROTOBUF,
+            changes,
+            ...(emitDiscoveryComplete === true ? { discoveryComplete: true } : {}),
+            isCurrent,
+          };
           try {
             let committed = await this.#options.onData?.(notification);
             if (committed === false && changes.length > 0) {
@@ -359,6 +446,9 @@ export default class GoogleProtobufAPI {
               observation.pending = notification;
             }
             throw error;
+          }
+          if (emitDiscoveryComplete === true) {
+            discoveryNotified = true;
           }
 
           if (isCurrent() === true) {
