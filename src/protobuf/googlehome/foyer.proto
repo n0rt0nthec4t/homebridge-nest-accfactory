@@ -154,7 +154,13 @@ message GetUserPreferencesRequest {
 // Preference pages provide identity details and settings links through a recursive item tree.
 message GetUserPreferencesResponse {
   message PrefsItemSelected {
-    int32 state = 1;
+    // APK baog: selection variants share a oneof; an absent number is not zero.
+    oneof value {
+      int32 state = 1;
+      int32 number = 2;
+      string text = 3;
+      bytes field4Proto = 4; // Opaque selection context.
+    }
   }
   message ItemRef {
     uint32 id = 2;
@@ -170,7 +176,7 @@ message GetUserPreferencesResponse {
     string appLink = 15;
   }
 
-  GetUserPreferencesResponse.PrefsItem item = 1;
+  repeated GetUserPreferencesResponse.PrefsItem item = 1;
 }
 
 // Subscribe discovered devices and renew the bounded server subscription.

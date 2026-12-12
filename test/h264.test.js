@@ -113,13 +113,19 @@ for (let [label, overrides, gap, expected] of [
   ['sequence gap', {}, true, false],
 ]) {
   test('fragment completeness: ' + label, () => {
-    assert.equal(H264.isTimestampGroupComplete({
-      hasFragmentedNal: true,
-      markerSeen: true,
-      hasFragmentStart: true,
-      hasFragmentEnd: true,
-      ...overrides,
-    }, gap), expected);
+    assert.equal(
+      H264.isTimestampGroupComplete(
+        {
+          hasFragmentedNal: true,
+          markerSeen: true,
+          hasFragmentStart: true,
+          hasFragmentEnd: true,
+          ...overrides,
+        },
+        gap,
+      ),
+      expected,
+    );
   });
 }
 test('non-fragmented groups require a marker and invalid groups cannot be complete', () => {

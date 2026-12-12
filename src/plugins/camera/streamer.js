@@ -16,7 +16,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.10
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -39,6 +39,7 @@ import { TIMERS, RESOURCE_FRAMES, RESOURCE_PATH, LOG_LEVELS, __dirname } from '.
 
 const MAX_BUFFERED_ITEMS_PER_OUTPUT_PER_TICK = 20; // Prevent one output starving others
 const STREAM_FRAME_INTERVAL = 1000 / 30; // 30fps approx
+const CAMERA_FRAME_CACHE = new Map(); // Read-only parsed fallback NALs shared across streamers.
 const OUTPUT_PLAYOUT_DELAY_MS = 300; // Fixed A/V headroom for bursty source delivery
 
 // Initial capacity is per track; the retained-item limit is shared across both.
@@ -143,17 +144,20 @@ export default class Streamer {
     this.audioEnabled = deviceData?.audio_enabled === true;
     this.nest_google_device_uuid = deviceData?.nest_google_device_uuid;
 
-    const loadFrameResource = (filename, label) => {
-      let buffer = undefined;
+    let loadFrameResource = (filename, label) => {
       let file = path.resolve(__dirname, RESOURCE_PATH, filename);
+      let buffer = CAMERA_FRAME_CACHE.get(file);
 
-      if (fs.existsSync(file) === true) {
+      if (buffer === undefined && fs.existsSync(file) === true) {
         buffer = fs.readFileSync(file);
 
         // Parse bundled access units once, retaining all SPS/PPS and picture NALs.
         // Removing only the first start code would hide their later boundaries.
         buffer = H264.getNALUnits(buffer).map((nal) => nal.data);
-      } else {
+        CAMERA_FRAME_CACHE.set(file, buffer);
+      }
+      // Leave missing files uncached so each streamer retains its warning and can retry.
+      if (buffer === undefined) {
         this.log?.warn?.('Failed to load %s video resource for "%s"', label, deviceData.description);
       }
 
@@ -421,7 +425,7 @@ export default class Streamer {
 
     // Queue transport teardown before awaiting muxer closure, so replacement
     // source acquisition cannot overtake shutdown of the previous owner.
-    const closingSource = this.#queueLifecycle(async () => {
+    let closingSource = this.#queueLifecycle(async () => {
       this.#resetSourceState();
       await this.#transport?.close?.();
       await this.#transport?.shutdown?.();

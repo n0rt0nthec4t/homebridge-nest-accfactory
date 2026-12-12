@@ -120,7 +120,14 @@ test('HomeGraph names, third-party IDs and compound room IDs stay private in ful
     output.lines.length = 0;
     output.dump(raw, 'account', delta);
     let text = output.lines.join('\n');
-    for (let privateValue of ['google-device', 'z.2.2.private-device', 'private-room-suffix', 'Private name', 'Private default', 'Private nickname']) {
+    for (let privateValue of [
+      'google-device',
+      'z.2.2.private-device',
+      'private-room-suffix',
+      'Private name',
+      'Private default',
+      'Private nickname',
+    ]) {
       assert.equal(text.includes(privateValue), false, privateValue);
     }
     assert.match(text, /nest-home-assistant-prod/);

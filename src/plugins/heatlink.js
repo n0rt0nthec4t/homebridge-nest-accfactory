@@ -18,7 +18,14 @@ import path from 'node:path';
 // Define our modules
 import { resolveDeviceOptions } from '../config.js';
 import HomeKitDevice from '../HomeKitDevice.js';
-import { getResourceKey, processSoftwareVersion, adjustTemperature, parseDurationToSeconds, buildDeviceDescription } from '../utils.js';
+import {
+  getResourceKey,
+  processSoftwareVersion,
+  isNumeric,
+  adjustTemperature,
+  parseDurationToSeconds,
+  buildDeviceDescription,
+} from '../utils.js';
 import { buildMappedObject, createMappingContext, hasRequiredFields, normaliseSourceContext } from '../translator.js';
 import { buildDeviceIdentity } from '../devices.js';
 import { getProtoType } from '../protobuf.js';
@@ -37,20 +44,28 @@ import {
 } from '../consts.js';
 
 const HOT_WATER_STATE = getProtoType(
-  path.join(__dirname, 'protobuf/googlehome/foyer.proto'), GOOGLE_HOME_FOYER_PREFIX + 'HotWaterState',
+  path.join(__dirname, 'protobuf/googlehome/foyer.proto'),
+  GOOGLE_HOME_FOYER_PREFIX + 'HotWaterState',
 ).values;
 
-// Shared model names for the codes and display names returned by either API.
+// Shared model names for reported Heat Link codes and paired thermostat families.
+// HomeGraph revision suffixes require a dot boundary to avoid unrelated families.
 const HEATLINK_MODELS = [
-  [/^Amber-2/, 'Heat Link for Learning Thermostat (3rd gen, EU/UK)'],
+  [
+    /^(?:Amber-2|nest\.resource\.(?:NestLearningThermostat3(?:v2)?Resource|NestAmber2DisplayResource)$|NEST_THERMOSTAT_3_DISPLAY(?:_WITH_HEAT_LINK)?(?:\.|$))/,
+    'Heat Link for Learning Thermostat (3rd gen, EU/UK)',
+  ],
   [/^Amber-1/, 'Heat Link for Learning Thermostat (2nd gen, EU/UK)'],
-  [/Agate|^heat[ _-]?link[ _-]?e$/i, 'Heat Link for Thermostat E (1st gen, EU/UK)'],
+  [
+    /Agate|^heat[ _-]?link[ _-]?e$|^nest\.resource\.NestOnyxResource$|^NEST_THERMOSTAT_E_DISPLAY(?:\.|$)/i,
+    'Heat Link for Thermostat E (1st gen, EU/UK)',
+  ],
   [/^heat[ _-]?link$/i, 'Heat Link'],
 ];
 
 export default class NestHeatlink extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HEATLINK;
-  static VERSION = '2026.12.10'; // Code version
+  static VERSION = '2026.12.12'; // Code version
 
   thermostatService = undefined; // Hotwater temperature control
   switchService = undefined; // Hotwater heating boost control
@@ -110,15 +125,20 @@ export default class NestHeatlink extends HomeKitDevice {
 
     if (deviceData.logHotWaterEvents === true) {
       // Only log known state transitions; boost does not establish boiler activity.
-      for (let [key, label] of [['hot_water_boost_active', 'Hot-water boost'], ['hot_water_active', 'Water heating']]) {
-        if (typeof this.deviceData[key] === 'boolean' && typeof deviceData[key] === 'boolean' &&
-            deviceData[key] !== this.deviceData[key]) {
+      for (let [key, label] of [
+        ['hot_water_boost_active', 'Hot-water boost'],
+        ['hot_water_active', 'Water heating'],
+      ]) {
+        if (typeof this.deviceData[key] === 'boolean' && typeof deviceData[key] === 'boolean' && deviceData[key] !== this.deviceData[key]) {
           this.log?.info?.('%s on "%s" changed to "%s"', label, deviceData.description, deviceData[key] === true ? 'On' : 'Off');
         }
       }
-      if (deviceData.has_hot_water_temperature === true && Number.isFinite(deviceData.hot_water_temperature) === true &&
-          Number.isFinite(this.deviceData.hot_water_temperature) === true &&
-          deviceData.hot_water_temperature !== this.deviceData.hot_water_temperature) {
+      if (
+        deviceData.has_hot_water_temperature === true &&
+        Number.isFinite(deviceData.hot_water_temperature) === true &&
+        Number.isFinite(this.deviceData.hot_water_temperature) === true &&
+        deviceData.hot_water_temperature !== this.deviceData.hot_water_temperature
+      ) {
         this.log?.info?.('Hot-water target on "%s" changed to "%s °C"', deviceData.description, deviceData.hot_water_temperature);
       }
     }
@@ -264,7 +284,9 @@ export default class NestHeatlink extends HomeKitDevice {
 
         if (this.deviceData.logHotWaterEvents === true) {
           this.log?.info?.(
-            'HomeKit requested hot-water temperature units "%s" on "%s"', unit === 'C' ? '°C' : '°F', this.deviceData.description,
+            'HomeKit requested hot-water temperature units "%s" on "%s"',
+            unit === 'C' ? '°C' : '°F',
+            this.deviceData.description,
           );
         }
       },
@@ -380,7 +402,10 @@ const HEATLINK_FIELD_MAP = {
       translate: ({ raw, identity }) =>
         (raw.value.googleHome?.type === 'action.devices.types.THERMOSTAT'
           ? raw.value.heatLinkInformation?.serialNumber
-          : raw.value.technicalInformation?.serialNumber)?.trim?.().toUpperCase() || identity?.serialNumber,
+          : raw.value.technicalInformation?.serialNumber
+        )
+          ?.trim?.()
+          .toUpperCase() || identity?.serialNumber,
     },
   },
 
@@ -412,37 +437,35 @@ const HEATLINK_FIELD_MAP = {
       fields: ['heat_link', 'device_identity'],
       translate: ({ raw, identity }) => {
         let model = raw?.value?.heat_link?.heatLinkModel?.value;
-        if (typeof model !== 'string' || model.trim() === '') {
-          if (identity?.serialNumber === undefined && identity?.softwareVersion === undefined) {
-            return;
-          }
-          let family = raw?.value?.device_info?.typeName;
-          model = ['nest.resource.NestLearningThermostat3Resource', 'nest.resource.NestLearningThermostat3v2Resource',
-            'nest.resource.NestAmber2DisplayResource'].includes(family) === true ? 'Amber-2'
-            : ['nest.resource.NestOnyxResource', 'nest.resource.NestAgateDisplayResource'].includes(family) === true
-                ? 'Agate' : 'Heat Link';
+        let reported = typeof model === 'string' && model.trim() !== '';
+        if (reported === false && identity?.serialNumber === undefined && identity?.softwareVersion === undefined) {
+          return;
         }
-        model = model.trim();
-        return HEATLINK_MODELS.find(([pattern, name]) => name === model || pattern.test(model) === true)?.[1] ||
-          'Heat Link (unknown - ' + model + ')';
+        // Only inferred families use the generic fallback; retain unknown reported model details.
+        model = reported === true ? model.trim() : (raw?.value?.device_info?.typeName ?? '');
+        return (
+          HEATLINK_MODELS.find(([pattern, name]) => name === model || pattern.test(model) === true)?.[1] ??
+          (reported === true ? 'Heat Link (unknown - ' + model + ')' : 'Heat Link')
+        );
       },
     },
     googlehome: {
       fields: ['googleHome', 'heatLinkInformation'],
       translate: ({ raw, identity }) => {
-        let model = raw.value.googleHome?.type === 'action.devices.types.THERMOSTAT'
-          ? raw.value.heatLinkInformation?.model : raw.value.googleHome?.hardware?.model;
-        if (typeof model !== 'string' || model.trim() === '') {
-          if (identity?.serialNumber === undefined && identity?.softwareVersion === undefined) {
-            return;
-          }
-          let family = raw.value.technicalInformation?.model ?? '';
-          model = /^NEST_THERMOSTAT_3_DISPLAY(?:_WITH_HEAT_LINK)?(?:\.|$)/.test(family) === true ? 'Amber-2'
-            : /^NEST_THERMOSTAT_E_DISPLAY(?:\.|$)/.test(family) === true ? 'Agate' : 'Heat Link';
+        let model =
+          raw.value.googleHome?.type === 'action.devices.types.THERMOSTAT'
+            ? raw.value.heatLinkInformation?.model
+            : raw.value.googleHome?.hardware?.model;
+        let reported = typeof model === 'string' && model.trim() !== '';
+        if (reported === false && identity?.serialNumber === undefined && identity?.softwareVersion === undefined) {
+          return;
         }
-        model = model.trim();
-        return HEATLINK_MODELS.find(([pattern, name]) => name === model || pattern.test(model) === true)?.[1] ||
-          'Heat Link (unknown - ' + model + ')';
+        // Only inferred families use the generic fallback; retain unknown reported model details.
+        model = reported === true ? model.trim() : (raw.value.technicalInformation?.model ?? '');
+        return (
+          HEATLINK_MODELS.find(([pattern, name]) => name === model || pattern.test(model) === true)?.[1] ??
+          (reported === true ? 'Heat Link (unknown - ' + model + ')' : 'Heat Link')
+        );
       },
     },
   },
@@ -460,9 +483,10 @@ const HEATLINK_FIELD_MAP = {
     googlehome: {
       fields: ['googleHome', 'heatLinkInformation'],
       translate: ({ raw, identity }) => {
-        let version = raw.value.googleHome?.type === 'action.devices.types.THERMOSTAT'
-          ? raw.value.heatLinkInformation?.softwareVersion
-          : raw.value.googleHome?.hardware?.softwareVersion;
+        let version =
+          raw.value.googleHome?.type === 'action.devices.types.THERMOSTAT'
+            ? raw.value.heatLinkInformation?.softwareVersion
+            : raw.value.googleHome?.hardware?.softwareVersion;
         return typeof version === 'string' && version.trim() !== '' ? processSoftwareVersion(version) : identity?.softwareVersion;
       },
     },
@@ -530,7 +554,10 @@ const HEATLINK_FIELD_MAP = {
         }
         let state = status.hotWater?.hotWaterState;
         return Number.isInteger(state) === true &&
-          state >= HOT_WATER_STATE.HOT_WATER_STATE_OFFLINE && state <= HOT_WATER_STATE.HOT_WATER_STATE_BOOSTING ? true : undefined;
+          state >= HOT_WATER_STATE.HOT_WATER_STATE_OFFLINE &&
+          state <= HOT_WATER_STATE.HOT_WATER_STATE_BOOSTING
+          ? true
+          : undefined;
       },
     },
   },
@@ -550,8 +577,34 @@ const HEATLINK_FIELD_MAP = {
           return true;
         }
         // Boost is a timer mode and does not establish whether the boiler is active.
-        return [HOT_WATER_STATE.HOT_WATER_STATE_OFF, HOT_WATER_STATE.HOT_WATER_STATE_IDLE, HOT_WATER_STATE.HOT_WATER_STATE_ECO]
-          .includes(state) === true ? false : undefined;
+        return [HOT_WATER_STATE.HOT_WATER_STATE_OFF, HOT_WATER_STATE.HOT_WATER_STATE_IDLE, HOT_WATER_STATE.HOT_WATER_STATE_ECO].includes(
+          state,
+        ) === true
+          ? false
+          : undefined;
+      },
+    },
+  },
+
+  hot_water_control_active: {
+    google: {
+      fields: ['hot_water_trait'],
+      translate: ({ raw }) => {
+        let trait = raw?.value?.hot_water_trait;
+        // Protobuf JSON omits default false scalars in a reported trait.
+        return trait?.constructor === Object && (trait.controlActive === undefined || typeof trait.controlActive === 'boolean')
+          ? trait.controlActive === true
+          : undefined;
+      },
+    },
+  },
+
+  hot_water_mode: {
+    google: {
+      fields: ['hot_water_settings'],
+      translate: ({ raw }) => {
+        let mode = raw?.value?.hot_water_settings?.mode;
+        return mode === 'HOT_WATER_MODE_SCHEDULE' ? 'schedule' : mode === 'HOT_WATER_MODE_OFF' ? 'off' : undefined;
       },
     },
   },
@@ -560,9 +613,20 @@ const HEATLINK_FIELD_MAP = {
     required: true,
     google: {
       fields: ['hot_water_settings'],
-      translate: ({ raw }) =>
-        Number.isFinite(Number(raw?.value?.hot_water_settings?.boostTimerEnd?.seconds)) === true &&
-        Number(raw.value.hot_water_settings.boostTimerEnd.seconds) > 0,
+      translate: ({ raw }) => {
+        let timer = raw?.value?.hot_water_settings?.boostTimerEnd;
+        if (timer?.constructor !== Object) {
+          return false;
+        }
+        let { seconds, nanos = 0 } = timer;
+        if (typeof seconds === 'string' && /^\d+$/.test(seconds) === true) {
+          seconds = Number(seconds);
+        }
+        return (
+          Number.isInteger(seconds) === true && seconds > 0 && seconds <= 253402300799 &&
+          Number.isInteger(nanos) === true && nanos >= 0 && nanos < 1000000000
+        );
+      },
     },
     prefer: 'googlehome',
     googlehome: {
@@ -576,10 +640,20 @@ const HEATLINK_FIELD_MAP = {
         if (status.hotWater === undefined) {
           return false;
         }
-        // The timer updates before the mode during boost start/cancel. An empty timestamp clears boost.
+        // The timer updates before the mode during boost start/cancel.
         let timer = status.hotWater?.boostTimerEnd;
-        let seconds = Number(timer?.seconds ?? 0);
-        return timer?.constructor === Object && Number.isSafeInteger(seconds) === true && seconds >= 0 ? seconds > 0 : undefined;
+        if (timer?.constructor !== Object) {
+          return;
+        }
+        // An empty timestamp clears boost. A missing or malformed timer is unknown.
+        let { seconds = 0, nanos = 0 } = timer;
+        if (typeof seconds === 'string' && /^\d+$/.test(seconds) === true) {
+          seconds = Number(seconds);
+        }
+        if (Number.isInteger(nanos) === false || nanos < 0 || nanos >= 1000000000) {
+          return;
+        }
+        return Number.isInteger(seconds) === true && seconds >= 0 && seconds <= 253402300799 ? seconds > 0 : undefined;
       },
     },
   },
@@ -594,7 +668,7 @@ const HEATLINK_FIELD_MAP = {
       fields: ['thermostatStatus'],
       related: ['thermostatStatus'],
       // Foyer exposes boost control, without a supported water-temperature control.
-      translate: ({ parent }) => parent?.value?.thermostatStatus !== undefined ? false : undefined,
+      translate: ({ parent }) => (parent?.value?.thermostatStatus !== undefined ? false : undefined),
     },
   },
 
@@ -692,11 +766,11 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           : value?.value?.configuration_done?.deviceReady !== true ||
             typeof rawData?.[value?.value?.device_info?.pairerId?.resourceId] !== 'object' ||
             (value?.value?.hvac_equipment_capabilities?.hasHotWaterControl !== true &&
-            ['HEAT_LINK_CONNECTION_TYPE_ON_OFF', 'HEAT_LINK_CONNECTION_TYPE_OPENTHERM'].some(
-              (type) =>
-                value?.value?.heat_link_settings?.heatConnectionType === type ||
-                value?.value?.heat_link_settings?.hotWaterConnectionType === type,
-            ) !== true)
+              ['HEAT_LINK_CONNECTION_TYPE_ON_OFF', 'HEAT_LINK_CONNECTION_TYPE_OPENTHERM'].some(
+                (type) =>
+                  value?.value?.heat_link_settings?.heatConnectionType === type ||
+                  value?.value?.heat_link_settings?.hotWaterConnectionType === type,
+              ) !== true)
       ) {
         return;
       }
@@ -749,8 +823,10 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         // Insert configuration options
         tempDevice.eveHistory = eveHistory;
 
-        tempDevice.logHotWaterEvents = deviceOptions?.logHotWaterEvents !== undefined
-          ? deviceOptions.logHotWaterEvents === true : config?.options?.logHotWaterEvents === true;
+        tempDevice.logHotWaterEvents =
+          deviceOptions?.logHotWaterEvents !== undefined
+            ? deviceOptions.logHotWaterEvents === true
+            : config?.options?.logHotWaterEvents === true;
 
         // Hot water boost duration allowed by Nest app presets
         tempDevice.hotwaterBoostTime = parseDurationToSeconds(deviceOptions?.hotwaterBoostTime, {
@@ -763,16 +839,16 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           Math.abs(tempDevice.hotwaterBoostTime - a) < Math.abs(tempDevice.hotwaterBoostTime - b) ? a : b,
         );
 
-        // Configurable temperature bounds
-        tempDevice.hotwaterMinTemp =
-          Number.isFinite(Number(deviceOptions?.hotwaterMinTemp)) === true
-            ? adjustTemperature(deviceOptions.hotwaterMinTemp, 'C', 'C', true)
-            : HOTWATER_MIN_TEMPERATURE;
-
-        tempDevice.hotwaterMaxTemp =
-          Number.isFinite(Number(deviceOptions?.hotwaterMaxTemp)) === true
-            ? adjustTemperature(deviceOptions.hotwaterMaxTemp, 'C', 'C', true)
-            : HOTWATER_MAX_TEMPERATURE;
+        // Compare the effective half-degree limits before passing them to HomeKit.
+        let minimum = isNumeric(deviceOptions?.hotwaterMinTemp) === true
+          ? adjustTemperature(deviceOptions.hotwaterMinTemp, 'C', 'C', true)
+          : HOTWATER_MIN_TEMPERATURE;
+        let maximum = isNumeric(deviceOptions?.hotwaterMaxTemp) === true
+          ? adjustTemperature(deviceOptions.hotwaterMaxTemp, 'C', 'C', true)
+          : HOTWATER_MAX_TEMPERATURE;
+        let valid = Number.isFinite(minimum) === true && Number.isFinite(maximum) === true && minimum < maximum;
+        tempDevice.hotwaterMinTemp = valid === true ? minimum : HOTWATER_MIN_TEMPERATURE;
+        tempDevice.hotwaterMaxTemp = valid === true ? maximum : HOTWATER_MAX_TEMPERATURE;
 
         tempDevice.excluded = excluded;
 
@@ -794,18 +870,29 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 // Operational readiness and related-device state remain in processRawData.
 export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEATLINK, config = undefined) {
   let raw = rawData?.[objectKey];
-  let parentSerial = raw?.source === DATA_SOURCE.PROTOBUF ? raw.value?.device_identity?.serialNumber
-    : raw?.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' ? raw.value.technicalInformation?.serialNumber : undefined;
+  let parentSerial =
+    raw?.source === DATA_SOURCE.PROTOBUF
+      ? raw.value?.device_identity?.serialNumber
+      : raw?.value?.googleHome?.type === 'action.devices.types.THERMOSTAT'
+        ? raw.value.technicalInformation?.serialNumber
+        : undefined;
   parentSerial = typeof parentSerial === 'string' ? parentSerial.trim().toUpperCase() : undefined;
   let overrides = Array.isArray(config?.devices) === true ? config.devices : [];
-  let deviceOptions = parentSerial === undefined || parentSerial === '' ? undefined
-    : overrides.find((device) => device?.serialNumber?.trim?.().toUpperCase() === parentSerial);
+  let deviceOptions =
+    parentSerial === undefined || parentSerial === ''
+      ? undefined
+      : overrides.find((device) => device?.serialNumber?.trim?.().toUpperCase() === parentSerial);
   // UI discovery receives unprocessed overrides; retain identity checks at this boundary.
   let heatLinkIdentity = {};
   let serial = deviceOptions?.heatLinkSerialNumber?.trim?.().toUpperCase();
-  if (/^[A-Z0-9]{1,128}$/.test(serial ?? '') === true && serial !== parentSerial &&
-      overrides.some((device) => device?.heatLinkSerialNumber?.trim?.().toUpperCase() === serial &&
-        device.serialNumber?.trim?.().toUpperCase() !== parentSerial) !== true) {
+  if (
+    /^[A-Z0-9]{1,128}$/.test(serial ?? '') === true &&
+    serial !== parentSerial &&
+    overrides.some(
+      (device) =>
+        device?.heatLinkSerialNumber?.trim?.().toUpperCase() === serial && device.serialNumber?.trim?.().toUpperCase() !== parentSerial,
+    ) !== true
+  ) {
     heatLinkIdentity.serialNumber = serial;
   }
   let version = deviceOptions?.heatLinkSoftwareVersion;
@@ -824,7 +911,9 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEAT
           ((raw.value.googleHome.type === 'action.devices.types.SENSOR' &&
             GOOGLE_HOME_HEATLINK_MODEL.test(raw.value.googleHome.hardware?.model ?? '') === true) ||
             (raw.value.googleHome.type === 'action.devices.types.THERMOSTAT' &&
-              typeof serial === 'string' && serial !== '' && serial !== parentSerial))) !== true)
+              typeof serial === 'string' &&
+              serial !== '' &&
+              serial !== parentSerial))) !== true)
   ) {
     return;
   }

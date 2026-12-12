@@ -58,10 +58,17 @@ export class Accounts {
   }
 }
 export async function loadDeviceModules() {
-  return new Map([['Camera', { identifyDevice: (raw, key, type, config) => {
-    runtime.identityConfig = config;
-    return raw[key].value.identity;
-  } }]]);
+  return new Map([
+    [
+      'Camera',
+      {
+        identifyDevice: (raw, key, type, config) => {
+          runtime.identityConfig = config;
+          return raw[key].value.identity;
+        },
+      },
+    ],
+  ]);
 }
 
 export function setTimeout(...args) {

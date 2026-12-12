@@ -18,7 +18,7 @@ import { DEVICE_TYPE, TIMERS } from '../consts.js';
 
 export default class NestDoorbell extends NestCamera {
   static TYPE = DEVICE_TYPE.DOORBELL;
-  static VERSION = '2026.12.02'; // Code version
+  static VERSION = '2026.12.12'; // Code version
 
   // Internal data only for this class
   #doorbellCooldownActive = false; // Flag to track if doorbell cooldown is active
@@ -57,7 +57,7 @@ export default class NestDoorbell extends NestCamera {
       presses.sort((a, b) => a - b);
     }
 
-    for (const eventTime of presses) {
+    for (let eventTime of presses) {
       // History can repeat or extend an event after cooldown. Its start identifies
       // the press; consume suppressed presses too so they cannot ring later.
       if (eventTime <= this.#lastDoorbellTime) {

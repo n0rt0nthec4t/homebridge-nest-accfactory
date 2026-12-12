@@ -14,7 +14,7 @@
 // enriched here before notifying consumers. Camera Foyer signalling
 // belongs to the WebRTC transport, not this account transport.
 //
-// Code version 2026.12.10
+// Code version 2026.12.12
 // Mark Hulskamp
 
 // Define node.js modules
@@ -582,7 +582,7 @@ export default class GoogleProtobufAPI {
     // invalid settings leave both requests empty and are rejected by set().
     // Clone committed traits or earlier accepted writes from this SET so changing
     // one field preserves its siblings without mutating the shared resource cache.
-    const timestamp = (milliseconds) => ({
+    let timestamp = (milliseconds) => ({
       // Derive both protobuf timestamp fields from the same millisecond value.
       seconds: Math.floor(milliseconds / 1000),
       nanos: (milliseconds % 1000) * 1e6,
@@ -1534,7 +1534,7 @@ export default class GoogleProtobufAPI {
 
     // Only continue if gRPC reports the camera history request completed successfully
     if (commandResponse?.traitOperations?.[0]?.progress === 'COMPLETE') {
-      const milliseconds = (timestamp) => {
+      let milliseconds = (timestamp) => {
         // Proto3 omits zero nanos. Missing/invalid seconds cannot identify an
         // episode; never substitute its advancing end as a new motion start.
         return isNumeric(timestamp?.seconds, { type: 'integer', min: 0, max: 253402300799 }) === true &&

@@ -180,8 +180,11 @@ import { importSource } from './helpers/import-source.js';
     });
   }
 
-  for (let type of ['nest.resource.NestLearningThermostat1Resource', 'nest.resource.NestLearningThermostat2Resource',
-    'nest.resource.NestAmber1DisplayResource']) {
+  for (let type of [
+    'nest.resource.NestLearningThermostat1Resource',
+    'nest.resource.NestLearningThermostat2Resource',
+    'nest.resource.NestAmber1DisplayResource',
+  ]) {
     test('retired thermostat resource is not discovered: ' + type, () => {
       let flow = setup(thermostat, { device_info: { ...thermostat.value.device_info, typeName: type } });
       assert.deepEqual(flow.run(), {});

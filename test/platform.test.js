@@ -89,6 +89,21 @@ import { createMappingContext } from '../src/translator.js';
     }
   });
 
+  test('shutdown during device module loading prevents account creation and session startup', async (context) => {
+    let { default: Accounts } = await importSource(new URL('../src/accounts.js', import.meta.url));
+    let start = context.mock.fn();
+    let create = context.mock.method(Accounts, 'fromConfig', () => ({ size: 1, entries: () => [['fixture']], start }));
+    let callbacks = new Map();
+    new Platform(log, {}, { on: (event, handler) => callbacks.set(event, handler) });
+
+    let startup = callbacks.get('didFinishLaunching')();
+    await callbacks.get('shutdown')();
+    await startup;
+
+    assert.equal(create.mock.callCount(), 0);
+    assert.equal(start.mock.callCount(), 0);
+  });
+
   test('platform restores valid cached identity, removes stale cache and shuts down without accounts', async (context) => {
     let callbacks = new Map();
     let removed = [];

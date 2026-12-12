@@ -16,7 +16,7 @@
 // after exit; requested stop may discard an incomplete tail. Camera owns the HKSV
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.05
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -153,7 +153,7 @@ export default class FFmpeg extends EventEmitter {
     }
 
     // Use the same capability queries for individual checks and minimum requirements, including aliases.
-    const hasAllRequired = (required, supports) => {
+    let hasAllRequired = (required, supports) => {
       return Array.isArray(required) === false || required.every((item) => supports.call(this, item) === true);
     };
 
@@ -714,7 +714,7 @@ export default class FFmpeg extends EventEmitter {
     let shutdownSignal = undefined;
     let completion = Promise.withResolvers();
 
-    const setState = (nextState) => {
+    let setState = (nextState) => {
       // Update before notifying listeners; repeated requests must not emit duplicate transitions.
       if (lifecycle.state !== nextState) {
         let previousState = lifecycle.state;
@@ -735,11 +735,11 @@ export default class FFmpeg extends EventEmitter {
     let diagnosticHistory = '';
     let stderrDecoder = new StringDecoder('utf8');
 
-    const appendDiagnostics = (text) => {
+    let appendDiagnostics = (text) => {
       diagnosticHistory = (diagnosticHistory + text).slice(-MAX_DIAGNOSTIC_CHARACTERS);
     };
 
-    const stop = (signal = 'SIGTERM', timeout = SHUTDOWN_TIMEOUT_MS, expected = true) => {
+    let stop = (signal = 'SIGTERM', timeout = SHUTDOWN_TIMEOUT_MS, expected = true) => {
       // Timeout is the grace period in milliseconds; repeated stops share the completion promise.
       // SIGKILL can still accelerate an existing graceful stop.
       if (lifecycle.state === FFmpeg.SESSION_STATE.EXITED || lifecycle.state === FFmpeg.SESSION_STATE.FAILED) {
@@ -1118,7 +1118,7 @@ export default class FFmpeg extends EventEmitter {
     let complete = true;
 
     // Helper function to parse feature lists with different regex patterns
-    const parseFeatures = (command, regex) => {
+    let parseFeatures = (command, regex) => {
       let output = child_process.spawnSync(this.#binary, [command], {
         env: process.env,
         timeout: BINARY_PROBE_TIMEOUT_MS,

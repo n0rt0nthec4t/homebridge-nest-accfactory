@@ -8,9 +8,43 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.17] - 2026-12-12
+
 ### Changed
 
-- Shared bundled camera fallback snapshot images across camera and doorbell instances to avoid repeated file reads.
+- Select a home or device tile to edit its settings. Tiles replace the selection dropdowns, and **Global defaults** now appears above the device gallery.
+- Dimmed artwork identifies disabled accounts, homes and devices. Account badges show the results of connection checks, while home and device tiles reflect inherited settings.
+- Tooltips show whether a setting comes from the home, global settings or a built-in default.
+- Select **Review setting** to jump to the field blocking Save. Navigation respects your system’s reduced motion preference.
+- Use the trash icon to remove an account or override. The **×** closes the editor and keeps your unsaved changes.
+- The settings UI loads home and device forms on demand and updates account rows in place as you type. Resizing the window no longer triggers validation.
+- Cameras and doorbells now share bundled fallback snapshots to avoid repeated file reads. Thanks to [@no1knows](https://github.com/no1knows) for contributing this in [#378](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/378).
+- Camera and doorbell streams reuse fallback video frames, avoiding repeated file reads and H.264 parsing.
+- Motion logs now say “detected at” followed by the camera name or location.
+- Heat Link model names and fallbacks based on the paired thermostat now use a single lookup table.
+- HomeGraph now shares preference requests and identity decoding across thermostats, cameras and Nest Protect devices. It also limits the number of preference items indexed. Read order, retries and refresh behaviour are unchanged.
+- Removed the unused public diagnostics method for reading raw HomeGraph preferences.
+- Updated [Werift to `0.29.4`](https://github.com/shinyoshiaki/werift-webrtc/releases/tag/v0.29.4) for stricter WebRTC session description validation and DTLS handshake fixes.
+- Updated ESLint to `10.17.0`, ESLint Stylistic to `6.1.0`, the TypeScript ESLint parser to `8.75.0`, Prettier to `3.10.2` and `@types/node` to `26.6.12`.
+
+### Fixed
+
+- Adding an account automatically discovers its homes and devices without refreshing other accounts.
+- You can refresh homes and devices while editing an account. Renaming the account no longer interrupts discovery.
+- **Add home** remains available when discovery finds no homes.
+- The UI flags duplicate home names and device serial numbers before saving. Correcting duplicates preserves unfinished edits on the original entry. For duplicates in JSON, the plugin warns at startup and uses the first match.
+- Device overrides now match serial numbers with leading or trailing spaces.
+- Homes with the same name in one account now share all configured home settings, including device exclusion. Devices without a home ID no longer inherit settings from an unrelated home.
+- Weather appears disabled until you enable **Weather station** under **Homes**. Existing device overrides are preserved.
+- The UI checks that the Heat Link hot water minimum is below the maximum after rounding to the nearest 0.5°C. Equal or reversed limits in JSON fall back to 30–70°C.
+- Invalid boost timestamps no longer make a hot water boost appear active.
+- Per-camera FFmpeg settings take precedence over global settings for logging, hardware acceleration and live transcoding, even when explicitly turned off. Unset options still inherit the global settings.
+- HomeGraph now reads camera speaker volume during discovery, even when the microphone is disabled. No additional polling is required.
+- Turning off HomeGraph Eco Mode restores the mode reported by the thermostat (Off, Heat, Cool or Heat/Cool). Active Eco Mode displays as On even when both temperature limits are disabled.
+- A delayed HomeGraph command to deactivate a temperature sensor no longer overrides a newer sensor selection.
+- HomeGraph commands that change multiple settings and incoming trait updates stay tied to the original device, home and device type.
+- Account sessions no longer start if Homebridge shuts down while device modules are loading.
+- Running the test suite no longer overwrites the last coverage report with synthetic results.
 
 ## [1.0.0-beta.16] - 2026-12-11
 
@@ -1675,7 +1709,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.16...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.17...HEAD
+[1.0.0-beta.17]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.16...v1.0.0-beta.17
 [1.0.0-beta.16]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.15...v1.0.0-beta.16
 [1.0.0-beta.15]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.14...v1.0.0-beta.15
 [1.0.0-beta.14]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.13...v1.0.0-beta.14

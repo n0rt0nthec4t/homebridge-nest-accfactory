@@ -254,7 +254,10 @@ test('disabling an active cooldown immediately delivers fresh presses and consum
   update(start + 2000, 0);
   assert.equal(device.controller.ringDoorbell.mock.callCount(), 2);
   assert.equal(device.addTimer.mock.callCount(), 1);
-  assert.deepEqual(device.removeTimer.mock.calls.map((call) => call.arguments[0]), [TIMERS.DOORBELL_COOLDOWN.name]);
+  assert.deepEqual(
+    device.removeTimer.mock.calls.map((call) => call.arguments[0]),
+    [TIMERS.DOORBELL_COOLDOWN.name],
+  );
   update(start + 3000);
   update(start + 4000);
   assert.equal(device.controller.ringDoorbell.mock.callCount(), 3);

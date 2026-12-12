@@ -4,6 +4,8 @@ Apply the `core-engineering-principles` skill to all code changes, reviews, refa
 
 These project instructions take precedence where they narrow or override a general rule from the skill.
 
+Prefer `let` for local JavaScript variables, including loop bindings, destructuring and local callbacks, even when assigned only once. Reserve `const` for named constants and fixed module-level bindings. Follow this convention in the plugin, settings UI, scripts and tests.
+
 ## Project
 
 `homebridge-nest-accfactory` provides HomeKit integration for Nest and Google Home devices through Homebridge.

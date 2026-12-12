@@ -104,7 +104,7 @@ export default class NestCamera extends HomeKitDevice {
     super(accessory, api, deviceData);
 
     // Load static support images once per resolved file path; missing files remain uncached.
-    const loadImageResource = (filename, label) => {
+    let loadImageResource = (filename, label) => {
       let file = path.resolve(__dirname, RESOURCE_PATH, filename);
       let buffer = CAMERA_IMAGE_CACHE.get(file);
       if (buffer === undefined && fs.existsSync(file) === true) {
@@ -443,8 +443,13 @@ export default class NestCamera extends HomeKitDevice {
       this.controller.setMicrophoneMuted(deviceData.audio_enabled === false ? true : false);
     }
     if (this.controller?.speakerService !== undefined) {
-      // Update speaker volume if specified
-      if (deviceData.audio_enabled === true && Number.isFinite(Number(deviceData.speaker_volume)) === true) {
+      // Output volume remains a reading even when microphone audio is disabled or unknown.
+      if (
+        typeof deviceData.speaker_volume === 'number' &&
+        Number.isFinite(deviceData.speaker_volume) === true &&
+        deviceData.speaker_volume >= 0 &&
+        deviceData.speaker_volume <= 100
+      ) {
         this.controller.speakerService.updateCharacteristic(this.hap.Characteristic.Volume, deviceData.speaker_volume);
       }
 
@@ -453,7 +458,7 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     // Process camera events, the most recent event is first
-    for (const event of deviceData.events || []) {
+    for (let event of deviceData.events || []) {
       if (
         deviceData.streaming_enabled === true &&
         deviceData.online === true &&
@@ -487,14 +492,14 @@ export default class NestCamera extends HomeKitDevice {
 
           // Report accepted extensions only; replayed history is filtered above.
           if (this.#motionCooldownActive === true) {
-            this.log?.debug?.('Continued motion detected in "%s"', deviceData.description);
+            this.log?.debug?.('Continued motion detected at "%s"', deviceData.description);
           }
 
           // Only set motion to true on first detection
           if (this.#motionCooldownActive === false) {
             if (typeof this.motionService === 'object') {
               if (this.deviceData?.logMotionEvents === true) {
-                this?.log?.info?.('Motion detected in "%s"', deviceData.description);
+                this?.log?.info?.('Motion detected at "%s"', deviceData.description);
               }
 
               // Trigger motion
@@ -796,7 +801,7 @@ export default class NestCamera extends HomeKitDevice {
 
     // Reuse the same route, availability and lifecycle checks before starting
     // work, falling back to the API and delivering each waiting response.
-    const isCurrent = () =>
+    let isCurrent = () =>
       this.#snapshotRead !== null &&
       this.controller !== undefined &&
       this.deviceData.migrating !== true &&
@@ -1618,6 +1623,14 @@ const CAMERA_FIELD_MAP = {
       fields: ['speaker_volume'],
       translate: ({ raw }) =>
         Number.isFinite(Number(raw?.value?.speaker_volume?.volume)) === true ? Number(raw.value.speaker_volume.volume) : undefined,
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['cameraSettings'],
+      translate: ({ raw }) => {
+        let volume = raw.value.cameraSettings?.speakerVolume;
+        return typeof volume === 'number' && Number.isFinite(volume) === true && volume >= 0 && volume <= 100 ? volume : undefined;
+      },
     },
   },
 

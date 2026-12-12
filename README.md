@@ -412,7 +412,7 @@ Device names shown in the settings are provided by Nest or Google. You can also 
 | name                 | Optional label to help identify this device entry                                              |                              |
 | serialNumber         | Device serial number this configuration applies to                                             |                              |
 
-Duration options accept strings such as `"60s"`, `"30m"` or `"1h"`. Plain numeric strings are interpreted as seconds. Camera motion and doorbell cooldowns are limited to 0–300 seconds. Hot water temperature limits are numeric values in °C, without a unit suffix (for example `"70"`).
+Duration options accept strings such as `"60s"`, `"30m"` or `"1h"`. Plain numeric strings are interpreted as seconds. Camera motion and doorbell cooldowns are limited to 0–300 seconds. Hot water temperature limits are numeric values in °C, without a unit suffix (for example `"70"`). After rounding to the nearest 0.5°C, the minimum must be lower than the maximum. If the limits in `config.json` are equal or reversed, Heat Link uses 30–70°C.
 
 ### Home Settings
 

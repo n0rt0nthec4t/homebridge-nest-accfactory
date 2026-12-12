@@ -12,7 +12,7 @@
 // buildDeviceIdentity() selects and validates identity fields from their maps.
 // getDeviceHKCategory() maps supported device types to HomeKit categories.
 //
-// Code version 2026.12.09
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -35,7 +35,7 @@ async function loadDeviceModules(log, pluginDir = '') {
 
   log?.debug?.('Base module - %s', HomeKitDevice.VERSION);
 
-  for (const file of files) {
+  for (let file of files) {
     if (file.endsWith('.js') === false) {
       continue;
     }
@@ -45,7 +45,7 @@ async function loadDeviceModules(log, pluginDir = '') {
       let module = await import(modulePath);
 
       // Check all exports for valid HomeKitDevice subclasses
-      for (const exported of Object.values(module)) {
+      for (let exported of Object.values(module)) {
         if (typeof exported !== 'function') {
           continue;
         }
@@ -66,7 +66,7 @@ async function loadDeviceModules(log, pluginDir = '') {
           let entry = { class: exported };
 
           // Add additional named functions (like processRawData)
-          for (const [key, value] of Object.entries(module)) {
+          for (let [key, value] of Object.entries(module)) {
             if (typeof value === 'function' && value !== exported) {
               entry[key] = value;
             }

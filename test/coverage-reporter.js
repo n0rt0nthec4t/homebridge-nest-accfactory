@@ -34,7 +34,7 @@ export function coverageFailures(files, measurements, minimums) {
   return failures;
 }
 
-export default async function* coverageScope(events) {
+export default async function* coverageScope(events, { output = fileURLToPath(new URL('../coverage/', import.meta.url)) } = {}) {
   for await (let event of events) {
     if (event.type !== 'test:coverage') {
       continue;
@@ -56,7 +56,6 @@ export default async function* coverageScope(events) {
         { lines: file.coveredLinePercent, branches: file.coveredBranchPercent, functions: file.coveredFunctionPercent },
       ]),
     );
-    let output = path.join(root, 'coverage');
     await mkdir(output, { recursive: true });
     await writeFile(path.join(output, 'summary.json'), JSON.stringify({ measurements, omitted }, null, 2) + '\n');
     yield '\nCoverage scope: ' + (files.length - omitted.length) + '/' + files.length + ' production source modules measured.\n';

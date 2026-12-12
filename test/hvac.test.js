@@ -384,9 +384,15 @@ import hap from './helpers/homebridge-hap.js';
   });
 
   test('unrecognised or missing HomeGraph technical model keeps the reported hardware name', () => {
-    for (let model of [undefined, 'NEST_FUTURE_THERMOSTAT.1', 'NEST_THERMOSTAT_2_DISPLAY.7',
-      'NEST_THERMOSTAT_E_DISPLAY_OTHER.8', 'NEST_THERMOSTAT_3_DISPLAY_OTHER.8',
-      'NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK_OTHER.8', 'NEST_THERMOSTAT_30_DISPLAY_WITH_HEAT_LINK.7']) {
+    for (let model of [
+      undefined,
+      'NEST_FUTURE_THERMOSTAT.1',
+      'NEST_THERMOSTAT_2_DISPLAY.7',
+      'NEST_THERMOSTAT_E_DISPLAY_OTHER.8',
+      'NEST_THERMOSTAT_3_DISPLAY_OTHER.8',
+      'NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK_OTHER.8',
+      'NEST_THERMOSTAT_30_DISPLAY_WITH_HEAT_LINK.7',
+    ]) {
       let raw = homeGraphThermostat();
       let id = getResourceKey('account', 'HomeGraph', 'thermostat');
       raw[id].value.technicalInformation.model = model;
@@ -856,6 +862,24 @@ import hap from './helpers/homebridge-hap.js';
     };
   }
 
+  test('Heat Link compares effective limits after applying defaults and rounding', () => {
+    for (let [hotwaterMinTemp, hotwaterMaxTemp, minimum, maximum] of [
+      ['20', '75', 20, 75],
+      [45.3, 80, 45.5, 80],
+      [65, 40, 30, 70],
+      [45, 45, 30, 70],
+      [45.1, 45.2, 30, 70],
+      [70, undefined, 30, 70],
+      [undefined, '25', 30, 70],
+      ['', 65, 30, 65],
+      [false, null, 30, 70],
+    ]) {
+      let devices = [{ serialNumber: 'HEATLINK_SERIAL', hotwaterMinTemp, hotwaterMaxTemp }];
+      let data = heatlink(undefined, rawData(), { options: {}, devices }).HEATLINK_SERIAL.data;
+      assert.deepEqual([data.hotwaterMinTemp, data.hotwaterMaxTemp], [minimum, maximum], JSON.stringify(devices));
+    }
+  });
+
   test('Heat Link uses protobuf thermostat identity and supports hot-water-only deltas', () => {
     let raw = rawData();
     let fields = new Set([...Object.keys(raw.DEVICE_THERMOSTAT.value), 'located_annotations']);
@@ -897,7 +921,11 @@ import hap from './helpers/homebridge-hap.js';
     delete value.hot_water_trait.controlActive;
     value.hot_water_settings.mode = 'HOT_WATER_MODE_OFF';
     value.hot_water_settings.boostTimerEnd = {};
-    data = heatlink(undefined, raw, { options: {} }, undefined,
+    data = heatlink(
+      undefined,
+      raw,
+      { options: {} },
+      undefined,
       new Map([['DEVICE_THERMOSTAT', { fields: new Set(['hot_water_settings', 'hot_water_trait']) }]]),
     ).HEATLINK_SERIAL.data;
     assert.equal(data.hot_water_control_active, false);
@@ -912,7 +940,9 @@ import hap from './helpers/homebridge-hap.js';
       value.hot_water_settings.mode = mode;
       assert.equal(heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data.hot_water_mode, undefined);
     }
-    for (let seconds of [-1, 'invalid', '', null]) {
+    value.hot_water_settings.boostTimerEnd = { seconds: 253402300799, nanos: 999999999 };
+    assert.equal(heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data.hot_water_boost_active, true);
+    for (let seconds of [-1, 'invalid', '', null, true, 1.5, '1.5', '1e2', '0x10', 253402300800, '9007199254740992', [1]]) {
       value.hot_water_settings.boostTimerEnd = { seconds };
       assert.equal(heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data.hot_water_boost_active, false);
     }
@@ -1245,10 +1275,13 @@ import hap from './helpers/homebridge-hap.js';
         delete value.heatLinkInformation;
         value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: 3, boostTimerEnd: {} } };
       }
-      let config = { options: {}, devices: [
-        { serialNumber: 'PARENT123', heatLinkSerialNumber: 'LINK123', heatLinkSoftwareVersion: '2.1.2-1' },
-        { serialNumber: 'LINK123', hotwaterBoostTime: '60m' },
-      ] };
+      let config = {
+        options: {},
+        devices: [
+          { serialNumber: 'PARENT123', heatLinkSerialNumber: 'LINK123', heatLinkSoftwareVersion: '2.1.2-1' },
+          { serialNumber: 'LINK123', hotwaterBoostTime: '60m' },
+        ],
+      };
       let before = structuredClone(raw);
       let inventory = discoverDevices(raw, new Map([[DEVICE_TYPE.HEATLINK, module]]), undefined, undefined, config);
       assert.equal(inventory.length, 1);
@@ -1290,12 +1323,13 @@ import hap from './helpers/homebridge-hap.js';
         let raw = source === 'protobuf' ? rawData() : cloud.raw;
         if (source === 'protobuf') {
           raw.DEVICE_THERMOSTAT.value.device_identity = { serialNumber: 'PARENT123' };
-          raw.DEVICE_THERMOSTAT.value.device_info.typeName = family === 'thermostat E'
-            ? 'nest.resource.NestAgateDisplayResource' : 'google.resource.GoogleZirconium1Resource';
+          raw.DEVICE_THERMOSTAT.value.device_info.typeName =
+            family === 'thermostat E' ? 'nest.resource.NestAgateDisplayResource' : 'google.resource.GoogleZirconium1Resource';
           delete raw.DEVICE_THERMOSTAT.value.heat_link;
         } else {
           raw[cloud.parent].value.technicalInformation = {
-            serialNumber: 'PARENT123', model: family === 'thermostat E' ? 'NEST_THERMOSTAT_E_DISPLAY.1' : 'UNKNOWN',
+            serialNumber: 'PARENT123',
+            model: family === 'thermostat E' ? 'NEST_THERMOSTAT_E_DISPLAY.1' : 'UNKNOWN',
           };
           delete raw[cloud.parent].value.heatLinkInformation;
         }
@@ -1409,7 +1443,11 @@ import hap from './helpers/homebridge-hap.js';
   }
 
   for (let [global, override, expected] of [
-    [undefined, undefined, false], [true, undefined, true], [true, false, false], [false, true, true], [false, false, false],
+    [undefined, undefined, false],
+    [true, undefined, true],
+    [true, false, false],
+    [false, true, true],
+    [false, false, false],
   ]) {
     test('Heat Link event logging inherits globally with a child override: ' + global + '/' + override, () => {
       let cloud = thermostatPairedHeatlink();
@@ -1458,7 +1496,8 @@ import hap from './helpers/homebridge-hap.js';
       test('HomeGraph boost timer takes precedence over a lagging state: ' + state + '/' + boost, () => {
         let cloud = thermostatPairedHeatlink();
         cloud.raw[cloud.parent].value.thermostatStatus = {
-          deviceId: 'thermostat', hotWater: { hotWaterState: state, boostTimerEnd: boost === true ? { seconds: '1796631557' } : {} },
+          deviceId: 'thermostat',
+          hotWater: { hotWaterState: state, boostTimerEnd: boost === true ? { seconds: '1796631557' } : {} },
         };
         let mapped = heatlink(undefined, cloud.raw, { options: {} }).HEATLINK_SERIAL;
         assert.equal(mapped.full, true);
@@ -1468,7 +1507,14 @@ import hap from './helpers/homebridge-hap.js';
       });
     }
   }
-  for (let timer of [undefined, null, { seconds: 'invalid' }, { seconds: -1 }, { seconds: 1.5 }]) {
+  for (let timer of [
+    undefined,
+    null,
+    { seconds: '253402300800' },
+    { seconds: 1, nanos: -1 },
+    { seconds: 1, nanos: 1000000000 },
+    ...['invalid', -1, 1.5, null, true, false, '', ' ', '1e2', '9007199254740992', [1]].map((seconds) => ({ seconds })),
+  ]) {
     test('invalid HomeGraph boost timestamp stays unavailable: ' + JSON.stringify(timer), () => {
       let cloud = thermostatPairedHeatlink();
       cloud.raw[cloud.parent].value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: 6, boostTimerEnd: timer } };
@@ -1498,7 +1544,10 @@ import hap from './helpers/homebridge-hap.js';
     let heatlinkModule = await importSource(new URL('../src/plugins/heatlink.js', import.meta.url));
     let cloud = thermostatPairedHeatlink();
     let before = structuredClone(cloud.raw);
-    let modules = new Map([[DEVICE_TYPE.THERMOSTAT, thermostatModule], [DEVICE_TYPE.HEATLINK, heatlinkModule]]);
+    let modules = new Map([
+      [DEVICE_TYPE.THERMOSTAT, thermostatModule],
+      [DEVICE_TYPE.HEATLINK, heatlinkModule],
+    ]);
     let discovered = discoverDevices(cloud.raw, modules);
     assert.equal(discovered.length, 2);
     let parent = discovered.find((device) => device.type === DEVICE_TYPE.THERMOSTAT);
@@ -1563,7 +1612,11 @@ import hap from './helpers/homebridge-hap.js';
       let cloud = homegraphHeatlink();
       let raw = { ...rawData(), ...cloud.raw };
       raw.DEVICE_THERMOSTAT.value.hot_water_trait.boilerActive = boiler;
-      for (let [state, expected] of [[6, boiler], [5, true], [3, false]]) {
+      for (let [state, expected] of [
+        [6, boiler],
+        [5, true],
+        [3, false],
+      ]) {
         raw[cloud.parent].value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: state, boostTimerEnd: {} } };
         let mapped = heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL;
         assert.equal(mapped.data.hot_water_active, expected);

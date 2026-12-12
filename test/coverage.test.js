@@ -1,6 +1,7 @@
 // Verify coverage cannot silently omit modules, lose a metric or accept a malformed floor.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +40,8 @@ test('coverage import helper refuses production body edits that would corrupt so
 });
 
 test('coverage report uses portable source keys when relative paths contain Windows separators', async (context) => {
+  let directory = await mkdtemp(path.join(tmpdir(), 'nest-coverage-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
   let relative = path.relative;
   context.mock.method(path, 'relative', (...args) => relative(...args).replaceAll('/', '\\'));
   let previousExitCode = process.exitCode;
@@ -53,11 +56,11 @@ test('coverage report uses portable source keys when relative paths contain Wind
     coveredFunctionPercent: 100,
   }));
   let output = '';
-  for await (let chunk of coverageScope([{ type: 'test:coverage', data: { summary: { files } } }])) {
+  for await (let chunk of coverageScope([{ type: 'test:coverage', data: { summary: { files } } }], { output: directory })) {
     output += chunk;
   }
   assert.match(output, /Coverage gate passed for every production module/);
-  let summary = JSON.parse(await readFile(new URL('../coverage/summary.json', import.meta.url), 'utf8'));
+  let summary = JSON.parse(await readFile(path.join(directory, 'summary.json'), 'utf8'));
   assert.deepEqual(summary.omitted, []);
   assert.equal(
     Object.keys(summary.measurements).some((file) => file.includes('\\')),

@@ -23,7 +23,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.10'; // Code version
+  static VERSION = '2026.12.12'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -342,7 +342,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
   let contexts = new Map();
 
   // Both APIs identify the same physical sensor; only relationship discovery differs.
-  const addSource = (objectKey, raw, identity, source, details, relatedIds) => {
+  let addSource = (objectKey, raw, identity, source, details, relatedIds) => {
     if (identity === undefined) {
       return;
     }

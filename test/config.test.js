@@ -196,9 +196,15 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
   test('duplicate overrides warn once per list without logging identities or merging entries', (context) => {
     context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
     let warnings = [];
-    let devices = [{ serialNumber: 'Private123', exclude: true }, { serialNumber: ' private123 ', exclude: false },
-      { serialNumber: 'PRIVATE123', custom: 'keep' }];
-    let homes = [{ name: 'Private Home', weather: true }, { name: ' PRIVATE HOME ', weather: false }];
+    let devices = [
+      { serialNumber: 'Private123', exclude: true },
+      { serialNumber: ' private123 ', exclude: false },
+      { serialNumber: 'PRIVATE123', custom: 'keep' },
+    ];
+    let homes = [
+      { name: 'Private Home', weather: true },
+      { name: ' PRIVATE HOME ', weather: false },
+    ];
     let result = processConfig(structuredClone({ devices, homes }), { warn: (...args) => warnings.push(args), info() {} });
     assert.deepEqual(result.devices, devices);
     assert.deepEqual(result.homes, homes);
@@ -618,7 +624,12 @@ test('missing home identity skips unrelated home settings and preserves device a
 });
 
 test('device override matching ignores surrounding whitespace but rejects blank or different serials', () => {
-  let config = { devices: [{ serialNumber: ' ', exclude: true }, { serialNumber: ' AbC ', exclude: true }] };
+  let config = {
+    devices: [
+      { serialNumber: ' ', exclude: true },
+      { serialNumber: ' AbC ', exclude: true },
+    ],
+  };
   assert.equal(resolveDeviceOptions(config, { serialNumber: ' ABC ' }).excluded, true);
   for (let serialNumber of [undefined, '', ' ', 'A BC', 'ABCD']) {
     assert.equal(resolveDeviceOptions(config, { serialNumber }).excluded, false);

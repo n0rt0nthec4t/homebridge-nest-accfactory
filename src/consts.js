@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.12.10
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -220,6 +220,7 @@ export const GOOGLE_HOME_PREFERENCE_PAGE = {
   THERMOSTAT_SETTINGS: 18,
   LOCK_DEVICE_INFORMATION: 11,
   PROTECT_SETTINGS: 198,
+  CAMERA_AUDIO_SETTINGS: 49,
 };
 
 // Item references inside preference pages; these are not page codes.
@@ -231,6 +232,9 @@ export const GOOGLE_HOME_PREFERENCE_ITEM = {
   FLOODLIGHT_SETTINGS: 1118,
   THERMOSTAT_HUMIDITY_SETTINGS: 441,
   PROTECT_NIGHTLY_PROMISE: 2101,
+  CAMERA_AUDIO_OUTPUT_VOLUME: 915,
+  SLIDER_MINIMUM: 983,
+  SLIDER_MAXIMUM: 984,
 };
 
 // Google Home browser requests use a Safari profile; Nest native requests retain NEST_USER_AGENT.

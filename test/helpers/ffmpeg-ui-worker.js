@@ -15,7 +15,7 @@ const pathRules = workerData.pathStyle === 'win32' ? path.win32 : path;
 // Match that identity, including Windows drive roots and directory separators.
 const executable = pathRules.resolve(workerData.path ?? '/usr/local/bin/ffmpeg');
 os.platform = () => 'darwin';
-fs.existsSync = (file) => file === executable ? workerData.scenario !== 'unavailable' : originalExists(file);
+fs.existsSync = (file) => (file === executable ? workerData.scenario !== 'unavailable' : originalExists(file));
 fs.statSync = (file) => {
   if (file !== executable) {
     return originalStat(file);
@@ -37,8 +37,10 @@ childProcess.spawnSync = (command, args, options) => {
   }
   let outputs = {
     '-version': 'ffmpeg version ' + (workerData.scenario === 'old' ? '7.1' : '8.0') + ' fixture',
-    '-encoders': ' V..... libx264\n A..... libopus\n' +
-      (workerData.scenario === 'missing' ? '' : ' A..... libfdk_aac\n') + ' V..... h264_videotoolbox\n',
+    '-encoders':
+      ' V..... libx264\n A..... libopus\n' +
+      (workerData.scenario === 'missing' ? '' : ' A..... libfdk_aac\n') +
+      ' V..... h264_videotoolbox\n',
     '-decoders': ' A..... libspeex\n',
     '-muxers': ' E mp4\n',
     '-demuxers': ' D rtsp\n D sdp\n',

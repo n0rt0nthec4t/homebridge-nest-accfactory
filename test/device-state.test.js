@@ -611,13 +611,18 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       await flow.device.thermostatService.getCharacteristic(C.TargetTemperature).handleSetRequest(60);
       await flow.device.update({ hot_water_temperature: 60 });
       await flow.device.update({ hot_water_temperature: 60 });
-      assert.deepEqual(entries.map((entry) => entry[0]), enabled === true ? [
-        'HomeKit requested hot-water boost "%s" on "%s"',
-        '%s on "%s" changed to "%s"',
-        '%s on "%s" changed to "%s"',
-        'HomeKit requested a hot-water target of "%s °C" on "%s"',
-        'Hot-water target on "%s" changed to "%s °C"',
-      ] : []);
+      assert.deepEqual(
+        entries.map((entry) => entry[0]),
+        enabled === true
+          ? [
+              'HomeKit requested hot-water boost "%s" on "%s"',
+              '%s on "%s" changed to "%s"',
+              '%s on "%s" changed to "%s"',
+              'HomeKit requested a hot-water target of "%s °C" on "%s"',
+              'Hot-water target on "%s" changed to "%s °C"',
+            ]
+          : [],
+      );
       if (enabled === true) {
         assert.equal(entries[1][1], 'Hot-water boost');
         assert.equal(entries[2][1], 'Water heating');
@@ -1428,7 +1433,11 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     for (let accepted of [false, true]) {
       test('thermostat HAP waits for ' + operation + ', accepted=' + accepted, async (context) => {
         let flow = await setup(context, 'thermostat', {
-          has_fan: true, has_humidifier: true, has_dehumidifier: true, hvac_mode: hvacMode, logThermostatEvents: true,
+          has_fan: true,
+          has_humidifier: true,
+          has_dehumidifier: true,
+          hvac_mode: hvacMode,
+          logThermostatEvents: true,
         });
         await flow.device.onUpdate(flow.device.deviceData);
         let service = flow.device[serviceName];
@@ -1788,13 +1797,19 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       await flow.device.thermostatService.getCharacteristic(C.EcoMode).handleSetRequest(true);
       assert.equal(info.length, enabled === true ? 3 : 0);
       if (enabled === true) {
-        assert.equal(info.every((entry) => entry[0].startsWith('HomeKit requested ')), true);
+        assert.equal(
+          info.every((entry) => entry[0].startsWith('HomeKit requested ')),
+          true,
+        );
       }
       info.length = 0;
       await flow.device.update({ hvac_mode: 'cool', target_temperature_high: 25 });
       assert.equal(info.length, enabled === true ? 2 : 0);
       if (enabled === true) {
-        assert.equal(info.every((entry) => (entry[0].includes(' was set on ') || entry[0].includes(' was changed to '))), true);
+        assert.equal(
+          info.every((entry) => entry[0].includes(' was set on ') || entry[0].includes(' was changed to ')),
+          true,
+        );
       }
       info.length = 0;
       await flow.device.update({ hvac_mode: 'cool', target_temperature_high: 25, current_temperature: 20.5 });
@@ -2323,7 +2338,10 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       await flow.device.update(update);
       await configuration.handleGetRequest();
       assert.equal(history.EveSmokePersist.statusled, state === 1);
-      assert.deepEqual(flow.device.accessory.services.map((service) => [service.UUID, service.subtype]), identities);
+      assert.deepEqual(
+        flow.device.accessory.services.map((service) => [service.UUID, service.subtype]),
+        identities,
+      );
     }
     assert.deepEqual(warnings, []);
     assert.deepEqual(flow.writes, []);

@@ -313,9 +313,7 @@ test('settings host checks both account types and edits Nest credentials using t
   let document = {
     getElementById: (id) => {
       if (elements.has(id) !== true) {
-        let dynamic = [...elements.values()]
-          .flatMap((root) => root.querySelectorAll('button,input,select'))
-          .find((item) => item.id === id);
+        let dynamic = [...elements.values()].flatMap((root) => root.querySelectorAll('button,input,select')).find((item) => item.id === id);
         if (dynamic !== undefined) {
           return dynamic;
         }
@@ -1307,7 +1305,9 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
 }
 
 async function openDevice(flow, name) {
-  let tile = flow.get('device-gallery').querySelectorAll('.device-tile')
+  let tile = flow
+    .get('device-gallery')
+    .querySelectorAll('.device-tile')
     .find((entry) => name === undefined || entry.querySelector('.device-tile-name').textContent === name);
   if (tile['aria-expanded'] !== 'true') {
     await tile.emit();
@@ -1315,13 +1315,20 @@ async function openDevice(flow, name) {
   return flow.get('devices-list').querySelector('.selected-device');
 }
 
-for (let [kind, field, original] of [['device', 'serialNumber', 'ABC123'], ['home', 'name', 'Main Home']]) {
+for (let [kind, field, original] of [
+  ['device', 'serialNumber', 'ABC123'],
+  ['home', 'name', 'Main Home'],
+]) {
   test('manual ' + kind + ' duplicates stay local until corrected', async () => {
     let saved = [{ [field]: original, custom: 'preserved' }];
     let flow = await deviceSettings(undefined, kind === 'device' ? saved : [], undefined, kind === 'home' ? { homes: saved } : {});
     await flow.get('add-' + kind).emit();
     let rows = flow.get(kind + 's-list').children;
-    let input = rows.at(-1).querySelectorAll('.field').find((row) => row['data-option'] === field).querySelector('input');
+    let input = rows
+      .at(-1)
+      .querySelectorAll('.field')
+      .find((row) => row['data-option'] === field)
+      .querySelector('input');
     input.value = '  ' + original.toLowerCase() + ' ';
     await input.emit('input');
     await setImmediate();
@@ -1340,12 +1347,20 @@ for (let [kind, field, original] of [['device', 'serialNumber', 'ABC123'], ['hom
 }
 
 test('discovery keeps both conflicting home and device rows accessible until individually resolved', async () => {
-  let devices = [{ serialNumber: 'AB12', custom: 'keep' }, { serialNumber: ' ab12 ', exclude: true }];
-  let homes = [{ name: 'Home', weather: true }, { name: ' HOME ', weather: false }];
+  let devices = [
+    { serialNumber: 'AB12', custom: 'keep' },
+    { serialNumber: ' ab12 ', exclude: true },
+  ];
+  let homes = [
+    { name: 'Home', weather: true },
+    { name: ' HOME ', weather: false },
+  ];
   let flow = await deviceSettings(undefined, devices, undefined, {
     homes,
     discover: async () => ({
-      status: 'success', homes: [{ name: 'Home' }], devices: [{ serialNumber: 'AB12', name: 'Entry', type: 'Camera' }],
+      status: 'success',
+      homes: [{ name: 'Home' }],
+      devices: [{ serialNumber: 'AB12', name: 'Entry', type: 'Camera' }],
     }),
   });
   for (let kind of ['home', 'device']) {
@@ -1374,10 +1389,17 @@ test('discovery keeps both conflicting home and device rows accessible until ind
 
 for (let action of ['rename', 'remove']) {
   test('unfinished elevation stays on the original home when resolving a duplicate by ' + action, async () => {
-    let homes = [{ name: 'Main', elevation: 23 }, { name: ' MAIN ', elevation: 78 }];
+    let homes = [
+      { name: 'Main', elevation: 23 },
+      { name: ' MAIN ', elevation: 78 },
+    ];
     let flow = await deviceSettings(undefined, [], undefined, { homes });
     let rows = () => flow.get('homes-list').children;
-    let field = (index, key) => rows()[index].querySelectorAll('.field').find((row) => row['data-option'] === key).querySelector('input');
+    let field = (index, key) =>
+      rows()
+        [index].querySelectorAll('.field')
+        .find((row) => row['data-option'] === key)
+        .querySelector('input');
     let elevation = field(0, 'elevation');
     elevation.value = '1.5';
     elevation.validity = { valid: false };
@@ -1427,7 +1449,10 @@ test('discovery and saved overrides match trimmed identities without rewriting t
   let editor = await openDevice(flow, 'Entry');
   assert.equal(editor.querySelector('.editor-inclusion').title, 'Using home setting');
   assert.equal(editor.querySelector('.editor-inclusion').querySelector('input').checked, false);
-  let limit = editor.querySelectorAll('.field').find((field) => field['data-option'] === 'maxStreams').querySelector('input');
+  let limit = editor
+    .querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'maxStreams')
+    .querySelector('input');
   assert.equal(limit.value, 3);
   limit.value = '4';
   await limit.emit('input');
@@ -1503,9 +1528,10 @@ test('adding the first account loads homes and devices in the background before 
 test('discovery timeout after Add keeps the account and allows a manual refresh', async () => {
   let attempts = 0;
   let flow = await deviceSettings(
-    async () => ++attempts === 1
-      ? { verification: 'success', status: 'timeout', devices: [] }
-      : { status: 'success', homes: [{ name: 'Family home' }], devices: [] },
+    async () =>
+      ++attempts === 1
+        ? { verification: 'success', status: 'timeout', devices: [] }
+        : { status: 'success', homes: [{ name: 'Family home' }], devices: [] },
     [],
     undefined,
     { accounts: [] },
@@ -1535,10 +1561,15 @@ test('settings with an existing disabled account keep the normal settings view',
 
 test('account name edits preserve open editors and device selection only builds the requested form', async () => {
   let devices = Array.from({ length: 10 }, (_, index) => ({ serialNumber: 'CAM' + index, name: 'Camera ' + index, type: 'Camera' }));
-  let flow = await deviceSettings(undefined, devices.map(({ serialNumber }) => ({ serialNumber })), undefined, {
-    homes: [{ name: 'Home' }],
-    discover: async () => ({ status: 'success', homes: [{ name: 'Home' }], devices }),
-  });
+  let flow = await deviceSettings(
+    undefined,
+    devices.map(({ serialNumber }) => ({ serialNumber })),
+    undefined,
+    {
+      homes: [{ name: 'Home' }],
+      discover: async () => ({ status: 'success', homes: [{ name: 'Home' }], devices }),
+    },
+  );
   let homes = flow.get('homes-list');
   let editors = flow.get('devices-list');
   assert.equal(homes.children.length, 0);
@@ -1650,26 +1681,40 @@ test('refresh uses the open account draft from another tab and directs incomplet
 });
 
 test('reduced motion applies to home and device navigation, including existing device overrides', async () => {
-  let flow = await deviceSettings(async () => ({
-    status: 'success',
-    homes: [{ name: 'Main' }],
-    devices: [{ serialNumber: 'CAM', type: 'Camera', name: 'Entry', homeName: 'Main' }],
-  }), [{ serialNumber: 'CAM', maxStreams: 3 }], undefined, { reducedMotion: true });
+  let flow = await deviceSettings(
+    async () => ({
+      status: 'success',
+      homes: [{ name: 'Main' }],
+      devices: [{ serialNumber: 'CAM', type: 'Camera', name: 'Entry', homeName: 'Main' }],
+    }),
+    [{ serialNumber: 'CAM', maxStreams: 3 }],
+    undefined,
+    { reducedMotion: true },
+  );
   await flow.get('discover-devices').emit();
   await flow.get('home-gallery').querySelector('.device-tile').emit();
-  let elevation = flow.get('homes-list').querySelectorAll('.field').find((field) => field['data-option'] === 'elevation');
+  let elevation = flow
+    .get('homes-list')
+    .querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'elevation');
   let input = elevation.querySelector('input');
   input.value = '1.5';
   input.validity = { valid: false };
   await input.emit('input');
   await flow.get('homes-list').querySelector('.close-home-settings').emit();
   await flow.get('review-setting').emit();
-  elevation = flow.get('homes-list').querySelectorAll('.field').find((field) => field['data-option'] === 'elevation');
+  elevation = flow
+    .get('homes-list')
+    .querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'elevation');
   assert.equal(elevation.querySelector('input').scrollOptions.behavior, 'instant');
   assert.equal(flow.config.homes, undefined);
   await flow.get('discard-invalid-settings').emit();
   let editor = await openDevice(flow, 'Entry');
-  let limit = editor.querySelectorAll('.field').find((field) => field['data-option'] === 'maxStreams').querySelector('input');
+  let limit = editor
+    .querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'maxStreams')
+    .querySelector('input');
   limit.value = '99';
   limit.validity = { valid: false };
   await limit.emit('input');
@@ -1678,7 +1723,10 @@ test('reduced motion applies to home and device navigation, including existing d
   group.open = false;
   await flow.get('review-setting').emit();
   assert.equal(group.open, true);
-  let restored = flow.get('devices-list').querySelectorAll('.field').find((field) => field['data-option'] === 'maxStreams');
+  let restored = flow
+    .get('devices-list')
+    .querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'maxStreams');
   assert.equal(restored.querySelector('input').scrollOptions.behavior, 'instant');
   assert.deepEqual(flow.config.devices, [{ serialNumber: 'CAM', maxStreams: 3 }]);
 });
@@ -1688,8 +1736,11 @@ test('device gallery preserves serial identity and descriptive names and exposes
     status: 'partial',
     devices: [
       {
-        serialNumber: 'CAMERA', name: 'Front door', type: 'Doorbell',
-        model: 'Doorbell (1st gen, wired)', softwareVersion: '1.2.3',
+        serialNumber: 'CAMERA',
+        name: 'Front door',
+        type: 'Doorbell',
+        model: 'Doorbell (1st gen, wired)',
+        softwareVersion: '1.2.3',
       },
       { serialNumber: 'THERMOSTAT', name: 'Kitchen', type: 'Thermostat' },
       { serialNumber: 'WEATHER', name: 'Weather', type: 'Weather' },
@@ -1747,7 +1798,8 @@ test('device gallery preserves serial identity and descriptive names and exposes
   assert.deepEqual(flow.config.devices[1], { serialNumber: 'CAMERA', name: 'Front door — Doorbell', doorbellCooldown: '30' });
   await openDevice(flow, 'Kitchen');
   assert.equal(labels(flow.get('devices-list').children[0]).includes('Fan duration'), true);
-  await openDevice(flow, 'Weather');
+  let weather = await openDevice(flow, 'Weather');
+  assert.equal(weather.querySelector('input').disabled, true, 'Weather without a matching home stays disabled');
   assert.equal(labels(flow.get('devices-list').children[0]).includes('Motion cooldown'), false);
   await openDevice(flow, 'Front door');
   assert.equal(flow.get('devices-list').querySelector('.device-meta').textContent, 'Serial CAMERA');
@@ -1773,8 +1825,12 @@ test('discovery failure preserves manual overrides and permits a later retry', a
   assert.equal(flow.get('device-discovery-status').textContent, 'No homes or devices found.');
   await flow.get('add-device').emit();
   assert.equal(flow.config.devices.length, 1, 'opening a manual editor does not create a blank override');
-  let serial = flow.get('devices-list').children.at(-1).querySelectorAll('.field')
-    .find((field) => field['data-option'] === 'serialNumber').querySelector('input');
+  let serial = flow
+    .get('devices-list')
+    .children.at(-1)
+    .querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'serialNumber')
+    .querySelector('input');
   serial.value = '  Added  ';
   await serial.emit('input');
   await setImmediate();
@@ -2100,7 +2156,10 @@ test('virtual overrides save typed descriptions while defaults remain inherited'
   let checkboxes = row.querySelectorAll('input');
   assert.equal(checkboxes[0].type, 'checkbox');
   assert.equal(checkboxes.length, 1, 'Home/Away exposes inclusion; logging is configured on its home');
-  assert.equal(row.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'eveHistory'), false);
+  assert.equal(
+    row.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'eveHistory'),
+    false,
+  );
   assert.equal(
     weather.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'eveHistory'),
     true,
@@ -2139,15 +2198,21 @@ test('virtual overrides save typed descriptions while defaults remain inherited'
     'editor-inclusion overridden-setting',
     'an edited switch remains explicit even when it matches the default',
   );
-  assert.equal(row.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'logHomeAwayEvents'), false);
+  assert.equal(
+    row.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'logHomeAwayEvents'),
+    false,
+  );
 });
 
 test('Home/Away logging is configured once per home, defaults on and never creates device or global overrides', async () => {
-  let flow = await deviceSettings(async () => ({
-    status: 'success',
-    homes: [{ name: 'Lawson' }, { name: 'Other home' }],
-    devices: [{ serialNumber: 'HOME', name: 'Lawson', type: 'HomeAway', homeName: 'Lawson' }],
-  }), [{ serialNumber: 'HOME' }]);
+  let flow = await deviceSettings(
+    async () => ({
+      status: 'success',
+      homes: [{ name: 'Lawson' }, { name: 'Other home' }],
+      devices: [{ serialNumber: 'HOME', name: 'Lawson', type: 'HomeAway', homeName: 'Lawson' }],
+    }),
+    [{ serialNumber: 'HOME' }],
+  );
   await flow.get('discover-devices').emit();
   let before = structuredClone(flow.config);
   let tiles = flow.get('home-gallery').querySelectorAll('.device-tile');
@@ -2165,13 +2230,21 @@ test('Home/Away logging is configured once per home, defaults on and never creat
   assert.equal(row.classList.contains('overridden-setting'), true);
   assert.deepEqual(flow.config.homes, [{ name: 'Lawson', logHomeAwayEvents: false }]);
   await tiles[1].emit();
-  let other = flow.get('homes-list').querySelector('.selected-home').querySelectorAll('.setting-row')
+  let other = flow
+    .get('homes-list')
+    .querySelector('.selected-home')
+    .querySelectorAll('.setting-row')
     .find((field) => field['data-option'] === 'logHomeAwayEvents');
   assert.equal(other.querySelector('input').checked, true, 'another home retains the default');
   assert.deepEqual(flow.config.devices, before.devices);
   assert.deepEqual(flow.config.options, before.options);
-  assert.equal(flow.get('global-device-settings').querySelectorAll('.setting-row')
-    .some((field) => field['data-option'] === 'logHomeAwayEvents'), false);
+  assert.equal(
+    flow
+      .get('global-device-settings')
+      .querySelectorAll('.setting-row')
+      .some((field) => field['data-option'] === 'logHomeAwayEvents'),
+    false,
+  );
   await flow.get('native-save').emit();
   assert.deepEqual(flow.persisted.homes, [{ name: 'Lawson', logHomeAwayEvents: false }]);
 });
@@ -2234,7 +2307,9 @@ test('disabling an account retires both inventories while preserving configured 
 test('discovered homes and devices replace manual add buttons with tiles', async () => {
   for (let status of ['success', 'partial']) {
     let flow = await deviceSettings(async () => ({
-      status, devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }], homes: [{ name: 'Lawson' }],
+      status,
+      devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }],
+      homes: [{ name: 'Lawson' }],
     }));
     assert.equal(flow.get('add-home').hidden === true, false);
     await flow.get('discover-devices').emit();
@@ -2288,7 +2363,11 @@ test('empty and failed discovery retain manual home and device entry', async () 
   await flow.get('discover-devices').emit();
   assert.equal(flow.get('add-home').hidden, false);
   await flow.get('add-home').emit();
-  let name = flow.get('homes-list').querySelectorAll('.field').find((field) => field['data-option'] === 'name').querySelector('input');
+  let name = flow
+    .get('homes-list')
+    .querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'name')
+    .querySelector('input');
   name.value = 'Manual';
   await name.emit('input');
   await setImmediate();
@@ -2305,6 +2384,48 @@ test('empty and failed discovery retain manual home and device entry', async () 
   failed = true;
   await flow.get('discover-devices').emit();
   assert.equal(flow.get('add-device').hidden, true, 'retained discovered devices still use tiles');
+});
+
+test('Heat Link rejects conflicting limits before staging and can reopen the editor to correct them', async () => {
+  let flow = await deviceSettings(
+    async () => ({ status: 'success', devices: [{ serialNumber: 'HEATLINK', name: 'Hot water', type: 'Heatlink' }] }),
+    [],
+  );
+  await flow.get('discover-devices').emit();
+  let limits = (row) => row.querySelectorAll('input').filter((input) => input.type === 'number');
+  let [minimum, maximum] = limits(await openDevice(flow));
+  minimum.value = '65';
+  await minimum.emit('input');
+  await setImmediate();
+  for (let value of ['40', '65']) {
+    maximum.value = value;
+    await maximum.emit('input');
+    await setImmediate();
+    assert.equal(flow.get('native-save').disabled, true);
+    assert.match(flow.get('save-status').textContent, /lower than the maximum/);
+    assert.equal(flow.config.devices[0].hotwaterMaxTemp, undefined);
+  }
+  await flow.get('device-gallery').querySelector('.device-tile').emit();
+  await flow.get('review-setting').emit();
+  [minimum, maximum] = limits(await openDevice(flow));
+  assert.deepEqual(minimum.focusOptions, { preventScroll: true });
+  minimum.value = '64.5';
+  await minimum.emit('input');
+  await setImmediate();
+  assert.equal(flow.get('native-save').disabled, false);
+  assert.equal(flow.config.devices[0].hotwaterMaxTemp, '65');
+});
+
+test('Review setting can fix an unmatched Heat Link limit that conflicts with the default minimum', async () => {
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }), [{ serialNumber: 'HEATLINK', hotwaterMaxTemp: '25' }]);
+  await flow.get('discover-devices').emit();
+  await flow.get('review-setting').emit();
+  let maximum = flow.get('devices-list').querySelectorAll('input').find((input) => input.placeholder === '70');
+  assert.deepEqual(maximum.focusOptions, { preventScroll: true });
+  maximum.value = '60';
+  await maximum.emit('input');
+  await setImmediate();
+  assert.equal(flow.get('native-save').disabled, false);
 });
 
 test('Heat Link overrides use runtime boost presets and numeric temperature limits', async () => {
@@ -2355,6 +2476,39 @@ test('Heat Link overrides use runtime boost presets and numeric temperature limi
   await setImmediate();
   assert.equal(Object.hasOwn(flow.config.devices[0], 'hotwaterMinTemp'), false);
   assert.equal(Object.hasOwn(flow.config.devices[0], 'hotwaterBoostTime'), false);
+});
+
+test('Weather requires home opt-in and keeps explicit device inclusion across home changes', async () => {
+  for (let exclude of [false, true]) {
+    let flow = await deviceSettings(
+      async () => ({
+        status: 'success',
+        homes: [{ name: 'Lawson' }],
+        devices: [{ serialNumber: 'WEATHER', name: 'Weather', type: 'Weather', homeName: 'Lawson' }],
+      }),
+      [{ serialNumber: 'WEATHER', exclude }],
+    );
+    await flow.get('discover-devices').emit();
+    let tile = flow.get('device-gallery').querySelector('.device-tile');
+    let row = await openDevice(flow);
+    assert.equal(tile['data-excluded'], 'true');
+    assert.match(tile.title, /Weather station under Homes/);
+    assert.match(row.querySelector('.form-text').textContent, /Weather station under Homes/);
+    assert.equal(row.querySelector('input').disabled, true);
+    assert.equal(row.querySelector('input').checked, false);
+    await flow.get('home-gallery').querySelector('.device-tile').emit();
+    let weather = flow.get('homes-list').children[0].querySelectorAll('input')[1];
+    for (let enabled of [true, false]) {
+      weather.checked = enabled;
+      await weather.emit('change');
+      await setImmediate();
+      let toggle = (await openDevice(flow)).querySelector('input');
+      assert.equal(toggle.disabled, !enabled);
+      assert.equal(toggle.checked, enabled && !exclude);
+      assert.equal(tile['data-excluded'], String(!enabled || exclude));
+      assert.equal(flow.config.devices[0].exclude, exclude);
+    }
+  }
 });
 
 test('discovered device exclusion follows device, home and global precedence without persisting inherited values', async () => {
@@ -2748,8 +2902,12 @@ test('global FFmpeg changes refresh inherited camera settings and preserve expli
   );
   await flow.get('discover-devices').emit();
   await openDevice(flow);
-  let input = (section, key) => flow.get(section).querySelectorAll('.setting-row')
-    .find((row) => row['data-option'] === key).querySelector('input');
+  let input = (section, key) =>
+    flow
+      .get(section)
+      .querySelectorAll('.setting-row')
+      .find((row) => row['data-option'] === key)
+      .querySelector('input');
   for (let key of ['ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']) {
     let global = input('options-fields', key);
     global.checked = true;
@@ -2781,7 +2939,11 @@ test('grouped Options switches retain defaults, accessible descriptions and stag
     }
   }
   for (let key of ['logMotionEvents', 'logHomeAwayEvents', 'logThermostatEvents', 'logHotWaterEvents']) {
-    assert.equal(rows.some((row) => row['data-option'] === key), false, 'event defaults have one location under Devices');
+    assert.equal(
+      rows.some((row) => row['data-option'] === key),
+      false,
+      'event defaults have one location under Devices',
+    );
   }
   let debug = rows.find((row) => row['data-option'] === 'debug').querySelector('input');
   assert.equal(debug.checked, false);
@@ -2796,10 +2958,16 @@ test('grouped Options switches retain defaults, accessible descriptions and stag
 });
 
 test('Heat Link event logging card edits are per-device and remain independent of thermostat settings', async () => {
-  let flow = await deviceSettings(async () => ({ status: 'success', devices: [
-    { serialNumber: 'LINK', name: 'Hot water', type: 'Heatlink' },
-    { serialNumber: 'PARENT', name: 'Thermostat', type: 'Thermostat' },
-  ] }), [{ serialNumber: 'LINK' }, { serialNumber: 'PARENT' }]);
+  let flow = await deviceSettings(
+    async () => ({
+      status: 'success',
+      devices: [
+        { serialNumber: 'LINK', name: 'Hot water', type: 'Heatlink' },
+        { serialNumber: 'PARENT', name: 'Thermostat', type: 'Thermostat' },
+      ],
+    }),
+    [{ serialNumber: 'LINK' }, { serialNumber: 'PARENT' }],
+  );
   await flow.get('discover-devices').emit();
   let parent = await openDevice(flow, 'Thermostat');
   let link = await openDevice(flow, 'Hot water');
@@ -2807,10 +2975,16 @@ test('Heat Link event logging card edits are per-device and remain independent o
   assert.notEqual(row, undefined);
   assert.equal(row.querySelector('input').checked, false);
   assert.equal(Object.hasOwn(flow.config.devices[0], 'logHotWaterEvents'), false);
-  assert.equal(parent.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'logHotWaterEvents'), false);
+  assert.equal(
+    parent.querySelectorAll('.setting-row').some((field) => field['data-option'] === 'logHotWaterEvents'),
+    false,
+  );
   for (let enabled of [true, false]) {
-    let input = flow.get('devices-list').children[0].querySelectorAll('.setting-row')
-      .find((field) => field['data-option'] === 'logHotWaterEvents').querySelector('input');
+    let input = flow
+      .get('devices-list')
+      .children[0].querySelectorAll('.setting-row')
+      .find((field) => field['data-option'] === 'logHotWaterEvents')
+      .querySelector('input');
     input.checked = enabled;
     await input.emit('change');
     assert.equal(flow.config.devices[0].logHotWaterEvents, enabled);
@@ -3243,15 +3417,9 @@ test('discovery sorts home and device icons naturally by name with unassigned de
   );
   let entries = groups[0].querySelectorAll('.device-tile');
   await entries[2].emit();
-  assert.equal(
-    flow.get('devices-list').querySelector('.selected-device').querySelector('.device-meta').textContent,
-    'Serial ENTRY1',
-  );
+  assert.equal(flow.get('devices-list').querySelector('.selected-device').querySelector('.device-meta').textContent, 'Serial ENTRY1');
   await entries[3].emit();
-  assert.equal(
-    flow.get('devices-list').querySelector('.selected-device').querySelector('.device-meta').textContent,
-    'Serial ENTRY2',
-  );
+  assert.equal(flow.get('devices-list').querySelector('.selected-device').querySelector('.device-meta').textContent, 'Serial ENTRY2');
   assert.deepEqual(flow.config, before);
 });
 
@@ -4049,7 +4217,10 @@ for (let automatic of [true, false]) {
     await refreshing;
     assert.equal(flow.get('open-connection').disabled, false);
     assert.equal(flow.get('device-gallery').querySelectorAll('.device-tile').length, 1);
-    assert.equal(flow.requests.every((request) => request.route === '/accounts/test' && request.payload.discover === true), true);
+    assert.equal(
+      flow.requests.every((request) => request.route === '/accounts/test' && request.payload.discover === true),
+      true,
+    );
   });
 }
 
@@ -5313,7 +5484,10 @@ test('discovery preserves an edited manual override and its missing-serial valid
   await setImmediate();
   await flow.get('add-device').emit();
   let row = flow.get('devices-list').children.at(-1);
-  let description = row.querySelectorAll('.field').find((field) => field['data-option'] === 'name').querySelector('input');
+  let description = row
+    .querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'name')
+    .querySelector('input');
   description.value = 'Unlisted camera';
   await description.emit('input');
   pending.resolve({ status: 'success', devices: [{ serialNumber: 'KNOWN', name: 'Kitchen', type: 'Thermostat' }] });
@@ -5323,8 +5497,11 @@ test('discovery preserves an edited manual override and its missing-serial valid
   assert.match(flow.get('save-status').textContent, /serial number/);
   assert.equal(flow.get('native-save').disabled, true);
   await flow.get('review-setting').emit();
-  let serial = flow.get('devices-list').children[0].querySelectorAll('.field')
-    .find((field) => field['data-option'] === 'serialNumber').querySelector('input');
+  let serial = flow
+    .get('devices-list')
+    .children[0].querySelectorAll('.field')
+    .find((field) => field['data-option'] === 'serialNumber')
+    .querySelector('input');
   assert.deepEqual(serial.focusOptions, { preventScroll: true });
   serial.value = 'MANUAL';
   await serial.emit('input');
@@ -5376,8 +5553,11 @@ for (let edit of ['weather', 'elevation', 'invalid-elevation', 'name']) {
     await setImmediate();
     await flow.get('add-home').emit();
     let key = edit === 'invalid-elevation' ? 'elevation' : edit;
-    let input = flow.get('homes-list').querySelectorAll('.field')
-      .find((field) => field['data-option'] === key).querySelector('input');
+    let input = flow
+      .get('homes-list')
+      .querySelectorAll('.field')
+      .find((field) => field['data-option'] === key)
+      .querySelector('input');
     if (edit === 'weather') {
       input.checked = true;
       await input.emit('change');
@@ -5396,7 +5576,10 @@ for (let edit of ['weather', 'elevation', 'invalid-elevation', 'name']) {
       assert.deepEqual(flow.config.homes, [{ name: 'Other home' }]);
       assert.equal(flow.get('save-status').textContent, '');
     } else if (edit === 'invalid-elevation') {
-      let restored = row.querySelectorAll('.field').find((field) => field['data-option'] === 'elevation').querySelector('input');
+      let restored = row
+        .querySelectorAll('.field')
+        .find((field) => field['data-option'] === 'elevation')
+        .querySelector('input');
       assert.equal(restored.value, '1.5');
       assert.equal(restored.validity.valid, false);
       assert.equal(flow.get('native-save').disabled, true);
@@ -5431,8 +5614,12 @@ for (let hardware of [false, true]) {
     );
     await flow.get('discover-devices').emit();
     await flow.get('device-gallery').querySelector('.device-tile').emit();
-    let camera = () => flow.get('devices-list').querySelectorAll('.setting-row')
-      .find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input');
+    let camera = () =>
+      flow
+        .get('devices-list')
+        .querySelectorAll('.setting-row')
+        .find((row) => row['data-option'] === 'ffmpegHWAccel')
+        .querySelector('input');
     let fields = ffmpegFields(flow);
     assert.equal(
       flow.requests.some((request) => request.route === '/ffmpeg/check'),

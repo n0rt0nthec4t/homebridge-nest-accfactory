@@ -183,7 +183,14 @@ for (let status of ['SELF_TEST_STATUS_COMPLETED', 'SELF_TEST_STATUS_UNSPECIFIED'
   });
 }
 
-for (let [state, expected] of [[1, true], [2, false], [0, undefined], [3, undefined], ['1', undefined], [undefined, undefined]]) {
+for (let [state, expected] of [
+  [1, true],
+  [2, false],
+  [0, undefined],
+  [3, undefined],
+  ['1', undefined],
+  [undefined, undefined],
+]) {
   test('HomeGraph Nightly Promise maps only verified selections: ' + state, () => {
     let raw = protectHomeGraphFixture();
     let id = getResourceKey('account', 'HomeGraph', 'protect');

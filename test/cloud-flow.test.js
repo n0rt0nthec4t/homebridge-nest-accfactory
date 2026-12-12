@@ -431,7 +431,10 @@ for (let [setpointType, mode, restored] of [
     assert.equal(await control.handleGetRequest(), true);
     let offset = flow.commands.length;
     await control.handleSetRequest(false);
-    assert.deepEqual(flow.commands.slice(offset).map((args) => args[2]), ['UpdateTraits']);
+    assert.deepEqual(
+      flow.commands.slice(offset).map((args) => args[2]),
+      ['UpdateTraits'],
+    );
     assert.deepEqual(flow.commands.at(-1)[3].request[0].categories[0].traits, [{ name: 'mode', value: { text: restored } }]);
     assert.equal(await control.handleGetRequest(), false);
     await flow.send({ thermostatStatus: { ...status, mode, heatSetpointC: { value: 20 }, coolSetpointC: { value: 24 } } });

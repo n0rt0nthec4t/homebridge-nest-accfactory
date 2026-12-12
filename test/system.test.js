@@ -1,6 +1,7 @@
 // Verify platform ingestion, accessory lifecycle, account ownership and fallback.
 // Fixture setup remains local to the contract it supports.
 import { getResourceKey } from '../src/utils.js';
+import { resolveDeviceOptions } from '../src/config.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
@@ -1066,6 +1067,54 @@ import { importSource } from './helpers/import-source.js';
   });
 
   for (let source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
+    for (let reverse of [false, true]) {
+      test('same-named homes share one override within an account: ' + source + ', reverse=' + reverse, async (context) => {
+        let settings = undefined;
+        let flow = await platformHarness(context, {
+          map: (raw, changed, config) => {
+            settings = config;
+            return {};
+          },
+        });
+        flow.platform.config.homes = [{ name: 'Home', exclude: true }];
+        flow.platform.config.devices = [{ serialNumber: 'INCLUDED', exclude: false }];
+        let changes = ['A', 'B'].map((id) => {
+          let resourceId = source === DATA_SOURCE.PROTOBUF ? 'STRUCTURE_' + id : id;
+          return {
+            resourceId,
+            kind: 'STRUCTURE',
+            value: {},
+            fields: new Set([source === DATA_SOURCE.PROTOBUF ? 'structure_info' : 'home']),
+            home: {
+              name: id === 'A' ? ' home ' : 'HOME',
+              values: source === DATA_SOURCE.PROTOBUF ? { protobuf_home_uuid: resourceId } : {},
+            },
+          };
+        });
+        if (reverse === true) {
+          changes.reverse();
+        }
+        for (let change of changes) {
+          await flow.sendBatch({ source, isCurrent: () => true, changes: [change] });
+        }
+        let ids = changes.map(({ resourceId }) =>
+          source === DATA_SOURCE.PROTOBUF ? resourceId : getResourceKey('account', source, resourceId, 'STRUCTURE'),
+        );
+        for (let homeId of ids) {
+          assert.equal(resolveDeviceOptions(settings, { nest_google_home_uuid: homeId }).excluded, true, homeId);
+          assert.equal(resolveDeviceOptions(settings, { nest_google_home_uuid: homeId, serialNumber: 'INCLUDED' }).excluded, false);
+        }
+        await flow.sendBatch({
+          source,
+          isCurrent: () => true,
+          changes: [{ resourceId: changes[0].resourceId, kind: 'STRUCTURE', remove: true, notify: true }],
+        });
+        assert.equal(resolveDeviceOptions(settings, { nest_google_home_uuid: ids[0] }).homeOptions, undefined);
+        assert.equal(resolveDeviceOptions(settings, { nest_google_home_uuid: ids[1] }).excluded, true);
+        assert.deepEqual(flow.platform.config.homes, [{ name: 'Home', exclude: true }]);
+      });
+    }
+
     for (let declared of [true, false]) {
       test(
         'accessory routes require both a declared relationship and the selected source: source=' + source + ', declared=' + declared,

@@ -11,7 +11,7 @@
 // across full/delta dumps until platform shutdown. Ordinary logs and streaming
 // diagnostics remain outside this writer's redaction boundary.
 //
-// Code version 2026.12.07
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -245,7 +245,7 @@ function createSupportDump(log) {
   let patternSize = 0; // Rebuild the matcher only when identifier discovery has extended the map.
 
   // Preserve resource prefixes and share the suffix alias with bare serials/IDs and related Nest buckets.
-  const registerIdentifier = (value) => {
+  let registerIdentifier = (value) => {
     if (typeof value !== 'string' || value === '') {
       return REDACTED;
     }
@@ -288,7 +288,7 @@ function createSupportDump(log) {
     let fieldCount = 0;
     try {
       // Discover identifiers before redaction so forward references receive the same alias as their definitions.
-      const collect = (value, key, depth) => {
+      let collect = (value, key, depth) => {
         if (++nodes > MAX_NODES || depth > MAX_DEPTH || key.length > MAX_STRING_LENGTH) {
           throw new RangeError('Support dump traversal limit');
         }
@@ -405,7 +405,7 @@ function createSupportDump(log) {
 
       // Apply a separate traversal budget to the copy-building pass as well as identifier discovery.
       nodes = 0;
-      const redact = (value, key, depth = 0) => {
+      let redact = (value, key, depth = 0) => {
         if (++nodes > MAX_NODES || depth > MAX_DEPTH) {
           throw new RangeError('Support dump traversal limit');
         }

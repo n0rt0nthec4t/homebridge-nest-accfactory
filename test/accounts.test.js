@@ -774,22 +774,19 @@ for (let [label, credentials] of [
   ],
   ['Google Home null device ID', { type: ACCOUNT_TYPE.GOOGLE_HOME, refreshToken: 'fixture', deviceId: null }],
 ]) {
-  test(
-    'setup, connection check and runtime share invalid credential rules: ' + label,
-    async (context) => {
-      let requests = context.mock.method(network, 'request', () => assert.fail('Invalid credentials reached HTTP'));
-      assert.throws(() => stageAccount([], { name: 'Fixture', type: credentials.type, credentials }));
-      assert.equal(await AccountSession.testConnection(credentials), 'failed');
-      let runtime = new AccountSession({ ...credentials, name: 'Fixture' });
-      try {
-        assert.equal(await runtime.connect(), false);
-        assert.equal(runtime.account.allowRetry, false);
-        assert.equal(requests.mock.callCount(), 0);
-      } finally {
-        runtime.disconnect();
-      }
-    },
-  );
+  test('setup, connection check and runtime share invalid credential rules: ' + label, async (context) => {
+    let requests = context.mock.method(network, 'request', () => assert.fail('Invalid credentials reached HTTP'));
+    assert.throws(() => stageAccount([], { name: 'Fixture', type: credentials.type, credentials }));
+    assert.equal(await AccountSession.testConnection(credentials), 'failed');
+    let runtime = new AccountSession({ ...credentials, name: 'Fixture' });
+    try {
+      assert.equal(await runtime.connect(), false);
+      assert.equal(runtime.account.allowRetry, false);
+      assert.equal(requests.mock.callCount(), 0);
+    } finally {
+      runtime.disconnect();
+    }
+  });
 }
 
 for (let url of [
@@ -1407,27 +1404,30 @@ for (let expiresIn of [undefined, 'invalid', 0, 60]) {
 }
 
 for (let failure of [{}, { jwt: 1 }, { jwt: ' ' }, { jwt: 'fake\r\nheader' }, new Error('fixture-secret-error')]) {
-  test('SSO Nest JWT failures remain private and do not fall back to HomeGraph: ' +
-      (failure instanceof Error ? failure.name : inspect(failure)), async (context) => {
-    let logs = [];
-    let { connection } = setup(context, [{ ...homeAccount, useHomeGraph: false }], {
-      log: { debug: (...args) => logs.push(args), error() {} },
-    });
-    let request = context.mock.method(network, 'request', async (_method, url) => {
-      if (url.endsWith('/issue_jwt') === true) {
-        if (failure instanceof Error) {
-          throw failure;
+  test(
+    'SSO Nest JWT failures remain private and do not fall back to HomeGraph: ' +
+      (failure instanceof Error ? failure.name : inspect(failure)),
+    async (context) => {
+      let logs = [];
+      let { connection } = setup(context, [{ ...homeAccount, useHomeGraph: false }], {
+        log: { debug: (...args) => logs.push(args), error() {} },
+      });
+      let request = context.mock.method(network, 'request', async (_method, url) => {
+        if (url.endsWith('/issue_jwt') === true) {
+          if (failure instanceof Error) {
+            throw failure;
+          }
+          return response(failure);
         }
-        return response(failure);
-      }
-      return response({ token: 'fixture-secret-oauth', expiresIn: 3600 });
-    });
-    assert.equal(await connection.session.connect(), false);
-    assert.equal(request.mock.callCount(), 2);
-    assert.equal(connection.token, undefined);
-    assert.equal(JSON.stringify(logs).includes('fixture-secret'), false);
-    assert.equal(connection.allowRetry, true);
-  });
+        return response({ token: 'fixture-secret-oauth', expiresIn: 3600 });
+      });
+      assert.equal(await connection.session.connect(), false);
+      assert.equal(request.mock.callCount(), 2);
+      assert.equal(connection.token, undefined);
+      assert.equal(JSON.stringify(logs).includes('fixture-secret'), false);
+      assert.equal(connection.allowRetry, true);
+    },
+  );
 }
 
 test('SSO Nest JWT shutdown ignores a late exchange response', async (context) => {
@@ -1492,7 +1492,10 @@ test('concurrent Google Home accounts keep Nest JWT and HomeGraph credentials se
 });
 
 test('Protobuf camera ID queries use their owning account HomeGraph client', async (context) => {
-  let { manager } = setup(context, [{ ...account, name: 'First' }, { ...account, name: 'Second' }]);
+  let { manager } = setup(context, [
+    { ...account, name: 'First' },
+    { ...account, name: 'Second' },
+  ]);
   for (let [uuid, connection] of manager.entries()) {
     connection.authorised = true;
     let ids = { googleDeviceId: uuid, streamingDeviceId: 'DEVICE_CAMERA' };

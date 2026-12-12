@@ -226,9 +226,10 @@ function processConfig(config, log) {
 function resolveDeviceOptions(config, deviceData) {
   // Match existing overrides using the same serial comparison as the settings UI.
   let serial = deviceData?.serialNumber?.trim?.().toUpperCase();
-  let deviceOptions = serial === undefined || serial === '' ? undefined : config?.devices?.find(
-    (device) => device?.serialNumber?.trim?.().toUpperCase() === serial,
-  );
+  let deviceOptions =
+    serial === undefined || serial === ''
+      ? undefined
+      : config?.devices?.find((device) => device?.serialNumber?.trim?.().toUpperCase() === serial);
   // A missing device home ID must never match an unset ID from the other API.
   let homeId = deviceData?.nest_google_home_uuid;
   let homeOptions = undefined;

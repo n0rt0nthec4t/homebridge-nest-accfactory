@@ -9,7 +9,7 @@
 // when no UUID is supplied. Different logical connections must remain isolated;
 // keepalive and release manage the lifetime of each shared HTTP/2 session.
 //
-// Code version 2026.12.07
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -891,7 +891,7 @@ export default class GrpcTransport {
     let messageChain = Promise.resolve();
     let handlerError = undefined;
 
-    const queueMessage = (message) => {
+    let queueMessage = (message) => {
       messageChain = messageChain.then(async () => {
         try {
           await onMessage?.(message);

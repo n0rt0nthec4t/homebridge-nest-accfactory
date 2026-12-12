@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.10
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -82,11 +82,16 @@ export default class NestAccfactory {
     this?.log?.debug?.('Memory: %d MB total', Math.round(os.totalmem() / 1024 / 1024));
     this?.log?.debug?.('Node.js: v%s', process.versions.node);
 
-    api?.on?.('didFinishLaunching', async () => {
-      // We got notified that Homebridge has finished loading
+    let shuttingDown = false;
 
-      // Load device support modules from the plugins folder if not already done
-      this.#deviceModules = await loadDeviceModules(this.log, 'plugins');
+    api?.on?.('didFinishLaunching', async () => {
+      let modules = await loadDeviceModules(this.log, 'plugins');
+
+      // Shutdown can finish while the device modules are loading.
+      if (shuttingDown === true) {
+        return;
+      }
+      this.#deviceModules = modules;
 
       // Build runtime account state now that cached accessories have been restored
       // and device modules are ready to receive cloud updates.
@@ -105,8 +110,8 @@ export default class NestAccfactory {
     });
 
     api?.on?.('shutdown', async () => {
-      // We got notified that Homebridge is shutting down
-      // Perform cleanup of internal state
+      shuttingDown = true;  // Flag to prevent further processing while shutting down
+
       this.#accounts?.shutdown?.();
 
       // Cleanup internal data
@@ -352,7 +357,7 @@ export default class NestAccfactory {
         raw: {},
         keys: new Map(),
         changed: removed.size > 0 ? undefined : new Map(),
-        config: { ...this.config, homes: this.config.homes?.map((home) => ({ ...home })) },
+        config: { ...this.config, homes: [] },
       });
     }
 
@@ -365,13 +370,13 @@ export default class NestAccfactory {
         view.raw[id] = raw;
         view.keys.set(id, key);
 
-        // Bind home options only inside this account's mapping configuration.
-        // Runtime discovery must never overwrite shared user configuration.
+        // Same-named homes share settings but each structure needs its own source ID.
         if (raw.home !== undefined) {
-          Object.assign(
-            view.config.homes?.find((home) => home?.name?.trim?.().toUpperCase() === raw.home.name?.trim?.().toUpperCase()) ?? {},
-            raw.home.values,
-          );
+          let name = raw.home.name?.trim?.().toUpperCase();
+          let home = this.config.homes?.find((entry) => entry.name.trim().toUpperCase() === name);
+          if (home !== undefined) {
+            view.config.homes.push({ ...home, ...raw.home.values });
+          }
         }
       }
     }

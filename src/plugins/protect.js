@@ -577,8 +577,8 @@ const PROTECT_FIELD_MAP = {
     prefer: 'googlehome',
     googlehome: {
       fields: ['protectSettings'],
-      translate: ({ raw }) => [1, 2].includes(raw.value.protectSettings?.nightlyPromise) === true
-        ? raw.value.protectSettings.nightlyPromise === 1 : undefined,
+      translate: ({ raw }) =>
+        [1, 2].includes(raw.value.protectSettings?.nightlyPromise) === true ? raw.value.protectSettings.nightlyPromise === 1 : undefined,
     },
   },
 

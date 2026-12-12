@@ -5,7 +5,7 @@
 // path/name. Callers choose the schemas; load and lookup failures can be logged.
 // Long support remains disabled to preserve plain number/object behaviour.
 //
-// Code version 2026.11.30
+// Code version 2026.12.12
 // Mark Hulskamp
 'use strict';
 
@@ -109,7 +109,7 @@ export function getProtoTypes(protoPath, log = undefined) {
 
   // Recursively walk protobuf nested objects collecting protobuf.Type instances.
   // protobufjs stores message types inside nestedArray trees rather than a flat structure.
-  const traverseTypes = (item) => {
+  let traverseTypes = (item) => {
     if (item instanceof protobuf.Type) {
       protoTypes.push(item);
     }
@@ -144,11 +144,4 @@ export function getProtoTypes(protoPath, log = undefined) {
   }
 
   return [];
-}
-
-// Clear cached protobuf roots and types.
-// Mostly useful for tests or controlled plugin reload paths.
-export function clearProtoCache() {
-  roots.clear();
-  types.clear();
 }
