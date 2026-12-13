@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Battery cameras and doorbells using protobuf now use Google Home’s numeric charge level when available, including when Nest reports a full battery incorrectly.
+
 ## [1.0.0-beta.17] - 2026-12-12
 
 ### Changed

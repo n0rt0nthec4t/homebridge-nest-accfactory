@@ -959,6 +959,37 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(flow.device.motionService.getCharacteristic(C.MotionDetected).value, Array.isArray(events));
     });
   }
+  for (let name of ['camera', 'doorbell']) {
+    test(name + ' keeps precise battery readings across protobuf updates and falls back after a failed read', async (context) => {
+      let { device } = await setup(context, name, { poll_camera_battery: true, battery_level: 100 });
+      let timer = TIMERS.CAMERA_BATTERY.name;
+      let service = device.batteryService;
+      let value = (characteristic) => service.getCharacteristic(characteristic).value;
+      let reading = { level: 66, charging: false };
+      device.get = async (request) => {
+        assert.deepEqual(request, { uuid: 'DEVICE_CAMERA', camera_battery: true });
+        return { camera_battery: reading };
+      };
+      assert.equal(device.hasTimer(timer), true);
+      await device.message(HomeKitDevice.TIMER, { timer });
+      assert.equal(value(C.BatteryLevel), 66);
+      assert.equal(value(C.ChargingState), C.ChargingState.NOT_CHARGING);
+      await device.update({ battery_level: 99 });
+      assert.equal(value(C.BatteryLevel), 66);
+      reading = { level: 0, charging: true };
+      await device.message(HomeKitDevice.TIMER, { timer });
+      assert.equal(value(C.BatteryLevel), 0);
+      assert.equal(value(C.StatusLowBattery), C.StatusLowBattery.BATTERY_LEVEL_LOW);
+      assert.equal(value(C.ChargingState), C.ChargingState.CHARGING);
+      reading = undefined;
+      await device.message(HomeKitDevice.TIMER, { timer });
+      assert.equal(value(C.BatteryLevel), 99);
+      assert.equal(value(C.StatusLowBattery), C.StatusLowBattery.BATTERY_LEVEL_NORMAL);
+      await device.shutdown();
+      assert.equal(device.hasTimer(timer), false);
+    });
+  }
+
   test('camera battery transitions distinguish charging and preserve the same service', async (context) => {
     let flow = await setup(context);
     let service = flow.device.batteryService;
@@ -1643,6 +1674,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     value['audioSettings.microphoneEnabled'] = { boolean: false };
     value['charging.capacityRemainingPercentage'] = { number: 48.5 };
     assert.equal(map(raw).data.audio_enabled, false);
+    assert.equal(map(raw).data.poll_camera_battery, false);
     assert.equal(map(raw).data.battery_level, 49);
     value['charging.capacityRemainingPercentage'] = { number: Infinity };
     value['charging.descriptiveCapacityRemaining'] = { text: 'low' };
@@ -1873,6 +1905,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       let value = structuredClone(fixtures.find((entry) => entry.name === 'camera').value);
       value.device_info.typeName = resource;
       let raw = { DEVICE_PROTO: { source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
+      assert.equal(processRawData(undefined, raw, config)?.TEST.data.poll_camera_battery, true);
       assert.equal(processRawData(undefined, raw, config)?.TEST.data.model, expected);
     });
   }

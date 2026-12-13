@@ -10,7 +10,7 @@
 // device ownership checks prevent retired work from updating a replacement.
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Code version 2026.12.11
+// Code version 2026.12.12
 // Mark Hulskamp
 
 // Define node.js modules
@@ -1915,6 +1915,47 @@ export default class HomeGraphAPI {
     }
 
     return { request, service, method, targetId, targetCurrent, beforeSend, mode };
+  }
+
+  // Reuse the owning protobuf account's camera lookup without starting a second subscription.
+  async getCameraBattery(resourceId) {
+    // Device messages are serialised. Stop waiting for shared discovery without
+    // cancelling it for a live viewer, and bound the single-device read too.
+    let timer = undefined;
+    let deadline = new Promise((resolve) => {
+      timer = setTimeout(resolve, 1500);
+    });
+    let ids = await Promise.race([this.getCameraIds(resourceId), deadline]).finally(() => clearTimeout(timer));
+    let id = ids?.googleDeviceId;
+    let read = this.#cameraLookup;
+    if (typeof id !== 'string' || id.trim() === '' || read === undefined || read.token !== this.#token()) {
+      return;
+    }
+    let response = undefined;
+    try {
+      response = await read.transport.command(
+        GOOGLE_HOME_FOYER_PREFIX,
+        'HomeControlService',
+        'GetTraits',
+        { deviceIds: [{ uuid: id }] },
+        { retry: 1, timeout: 1500 },
+      );
+    } catch {
+      throw new Error('Camera battery request failed');
+    }
+    if (read !== this.#cameraLookup || read.token !== this.#token() || response?.status !== 0) {
+      return;
+    }
+    let devices = response.data?.[0]?.device;
+    if (Array.isArray(devices) !== true || devices.length !== 1 || devices[0]?.uuid?.value !== id) {
+      return;
+    }
+    let traits = devices[0].category?.find((entry) => entry.name === 'charging')?.traits;
+    let level = traits?.find((trait) => trait.name === 'capacityRemainingPercentage')?.value?.number;
+    if (Number.isFinite(level) === true && level >= 0 && level <= 100) {
+      let charging = traits.find((trait) => trait.name === 'isCharging')?.value?.boolean;
+      return { level: Math.round(level), charging: typeof charging === 'boolean' ? charging : undefined };
+    }
   }
 
   // Protobuf cameras share a lightweight graph request; HomeGraph cameras reuse

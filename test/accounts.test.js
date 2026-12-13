@@ -1504,8 +1504,13 @@ test('Protobuf camera ID queries use their owning account HomeGraph client', asy
     await setImmediate();
     connection.googleProtobufAPI.resources.set('DEVICE_CAMERA', { value: { device_info: { typeName: PROTOBUF_RESOURCES.CAMERA[0] } } });
     assert.deepEqual(await connection.googleProtobufAPI.get('DEVICE_CAMERA', 'camera_ids'), ids);
+    let battery = context.mock.method(connection.homegraphAPI, 'getCameraBattery', async () => ({ level: 66, charging: false }));
+    assert.deepEqual(await connection.googleProtobufAPI.get('DEVICE_CAMERA', 'camera_battery'), { level: 66, charging: false });
+    assert.deepEqual(battery.mock.calls[0].arguments, ['DEVICE_CAMERA']);
     assert.deepEqual(resolve.mock.calls[0].arguments, ['DEVICE_CAMERA']);
     connection.googleProtobufAPI.resources.set('DEVICE_OTHER', { value: { device_info: { typeName: 'thermostat' } } });
+    assert.equal(await connection.googleProtobufAPI.get('DEVICE_OTHER', 'camera_battery'), undefined);
+    assert.equal(battery.mock.callCount(), 1);
     assert.equal(await connection.googleProtobufAPI.get('DEVICE_OTHER', 'camera_ids'), undefined);
     assert.equal(resolve.mock.callCount(), 1);
     await assert.rejects(connection.googleProtobufAPI.get('DEVICE_FOREIGN', 'camera_ids'), /available resource/);
