@@ -10,6 +10,7 @@ included.
 
 ## Requirements
 
+- A **v1.0.0 beta** of the Nest Accfactory plugin. Only these releases support Google Home sign-in.
 - macOS 14 or later.
 - An Apple Silicon or Intel Mac. The universal download includes both architectures;
   Intel sign-in is not yet hardware-verified.

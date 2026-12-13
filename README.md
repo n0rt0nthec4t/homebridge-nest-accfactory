@@ -66,11 +66,11 @@ One or more Nest and Google accounts can be configured together.
 
 Open the plugin settings in Homebridge to connect your accounts and configure your homes and devices.
 
-The plugin supports three account authentication methods:
+Choose an account type supported by your installed version of the plugin.
 
 | Account type | Authentication credentials |
 | --- | --- |
-| Google Home | Refresh Token and optional Device ID |
+| Google Home **(v1.0.0 betas only)** | Refresh Token and optional Device ID |
 | Google (Nest) | Issue Token URL and Cookie |
 | Nest | Access Token |
 
@@ -83,6 +83,8 @@ Advanced settings can also be configured directly in `config.json`. See the [con
 <a id="google-home-account"></a>
 
 ### Google Home
+
+> **Only the v1.0.0 beta releases of Nest Accfactory support Google Home sign-in.** This experimental option is unavailable in the current stable release.
 
 Google Home authentication uses a Google Single Sign On (SSO) Refresh Token to authenticate access to Google Home.
 
@@ -126,8 +128,6 @@ Although the Device ID is optional, it is recommended that you retain the origin
 If your authentication credentials become invalid, obtain new credentials using the sign in helper. Select **Edit** for the existing account, replace the credentials and select **Check connection** to verify them. Select **Apply account**, then **Save**.
 
 Google Home accounts also offer **Use HomeGraph API (experimental)**. Leave this unchecked to use the default protobuf connection, or enable it to use the experimental HomeGraph API.
-
-> **Note:** Google Home authentication is currently experimental.
 
 <a id="nest-account"></a>
 
@@ -200,7 +200,7 @@ Do not sign out of [home.nest.com](https://home.nest.com), as this will invalida
 
 ### Settings UI and connection checks
 
-The custom settings UI supports Google Home, Google (Nest) and unmigrated Nest accounts.
+The custom settings UI supports Google (Nest) and unmigrated Nest accounts. **Google Home** is available only in the **v1.0.0 betas**.
 
 Under **Accounts**, select **Connect Account**, choose your account type and enter the sign in details described above. Select **Check connection** to verify your credentials. A green check icon indicates a successful check. Select **Add account**, then **Save**.
 
