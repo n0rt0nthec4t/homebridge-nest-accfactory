@@ -1224,6 +1224,7 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
   let opening = true;
   let ready = startSettings(
     {
+      serverEnv: startup.serverEnv,
       userCurrentLightingMode: async () => {
         if (startup.appearanceError === true) {
           throw new Error('Appearance unavailable');
@@ -3073,6 +3074,19 @@ test('native Save stays disabled for invalid text on another tab until it is cor
   assert.equal(flow.get('native-save').disabled, false);
 });
 
+for (let temperatureUnits of ['c', 'f']) {
+  test('thermostat artwork follows Homebridge UI temperature units ' + temperatureUnits, async () => {
+    let discover = async () => ({
+      status: 'success',
+      devices: [{ serialNumber: 'THERMOSTAT', name: 'Kitchen', type: 'Thermostat' }],
+    });
+    let flow = await deviceSettings(discover, [], undefined, { serverEnv: { env: { temperatureUnits } } });
+    await flow.get('discover-devices').emit();
+    let tile = flow.get('device-gallery').querySelector('.device-tile');
+    assert.equal(tile.querySelector('img').src, 'icons/thermostat-' + temperatureUnits + '.png');
+  });
+}
+
 test('device tiles group inventory and stage an override only on an actual edit', async () => {
   let flow = await deviceSettings(async () => ({
     status: 'success',
@@ -3097,8 +3111,8 @@ test('device tiles group inventory and stage an override only on an actual edit'
   );
   gallery.querySelectorAll('.device-home')[1].open = false;
   let tiles = gallery.querySelectorAll('.device-tile');
-  assert.equal(tiles[0].querySelector('img').src, 'icons/thermostat.png');
-  assert.equal(tiles[0].querySelector('img')['data-artwork'], 'thermostat');
+  assert.equal(tiles[0].querySelector('img').src, 'icons/thermostat-c.png');
+  assert.equal(tiles[0].querySelector('img')['data-artwork'], 'thermostat-c');
   assert.equal(tiles[0].querySelector('.device-tile-name').textContent, '<Kitchen>');
   await tiles[0].emit();
   assert.deepEqual(flow.config, before, 'browsing inventory must not stage an override');

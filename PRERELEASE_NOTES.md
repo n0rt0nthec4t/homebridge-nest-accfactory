@@ -8,6 +8,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the project logo and Homebridge home and device icons to match the Nest Accfactory website.
+- Thermostat icons now follow the Homebridge UI temperature unit setting and default to Celsius when it is unavailable.
+
 ## [1.0.0-beta.17] - 2026-12-12
 
 ### Changed

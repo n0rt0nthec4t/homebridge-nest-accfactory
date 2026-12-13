@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.12
+// Code version 2026.12.13
 // Mark Hulskamp
 
 // Define our modules
@@ -110,6 +110,7 @@ function brandDialogHeader(document, appearance) {
 export async function startSettings(homebridge, document) {
   // Keep the host's Save unavailable until the draft and validation are ready.
   homebridge.disableSaveButton?.();
+  let temperatureUnit = homebridge.serverEnv?.env?.temperatureUnits;
   // Homebridge injects these body classes before ready. They describe the
   // visible host theme, including an explicit choice that differs from macOS.
   let classes = document.body?.classList;
@@ -1289,7 +1290,7 @@ export async function startSettings(homebridge, document) {
         });
         tile.setAttribute('aria-controls', 'devices-list');
         let artwork = {
-          [DEVICE_TYPE.THERMOSTAT]: 'thermostat',
+          [DEVICE_TYPE.THERMOSTAT]: temperatureUnit === 'f' ? 'thermostat-f' : 'thermostat-c',
           [DEVICE_TYPE.CAMERA]: 'camera',
           [DEVICE_TYPE.DOORBELL]: 'doorbell',
           [DEVICE_TYPE.PROTECT]: 'protect',
