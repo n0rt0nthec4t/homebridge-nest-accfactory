@@ -83,7 +83,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.12'; // Code version
+  static VERSION = '2026.12.13'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -364,12 +364,16 @@ export default class NestCamera extends HomeKitDevice {
           ? this.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL
           : this.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW,
       );
-      this.batteryService.updateCharacteristic(
-        this.hap.Characteristic.ChargingState,
-        (deviceData.battery_level > this.deviceData.battery_level && this.deviceData.battery_level !== 0 ? true : false)
-          ? this.hap.Characteristic.ChargingState.CHARGING
-          : this.hap.Characteristic.ChargingState.NOT_CHARGING,
-      );
+
+      // Keep the last estimate across unrelated updates. Only a level change gives new evidence of charging.
+      if (typeof deviceData.battery_charging === 'boolean' || deviceData.battery_level !== this.deviceData.battery_level) {
+        let charging =
+          deviceData.battery_charging ?? (deviceData.battery_level > this.deviceData.battery_level && this.deviceData.battery_level !== 0);
+        this.batteryService.updateCharacteristic(
+          this.hap.Characteristic.ChargingState,
+          charging === true ? this.hap.Characteristic.ChargingState.CHARGING : this.hap.Characteristic.ChargingState.NOT_CHARGING,
+        );
+      }
     }
 
     if (this.deviceData.migrating !== true && deviceData.migrating === true) {
@@ -1288,6 +1292,14 @@ export default class NestCamera extends HomeKitDevice {
       apiAccess: deviceData?.apiAccess,
       fieldTest: deviceData?.apiAccess?.fieldTest === true,
       host: protocol === STREAMING_PROTOCOL.NEXUSTALK ? deviceData.nexustalk_host : undefined,
+      resolveOliveToken:
+        protocol === STREAMING_PROTOCOL.NEXUSTALK
+          ? async (rejectedId) => {
+            let uuid = this.deviceData.nest_google_device_uuid;
+            let response = await this.get({ uuid, camera_olive_token: { rejectedId } });
+            return response?.camera_olive_token;
+          }
+          : undefined,
     });
 
     return new Streamer(this.uuid, deviceData, {
@@ -1736,6 +1748,16 @@ const CAMERA_FIELD_MAP = {
     },
   },
 
+  battery_charging: {
+    googlehome: {
+      fields: ['charging.isCharging'],
+      translate: ({ raw }) => {
+        let charging = raw.value['charging.isCharging']?.boolean;
+        return typeof charging === 'boolean' ? charging : undefined;
+      },
+    },
+  },
+
   battery_level: {
     google: {
       fields: ['battery_power_source'],
@@ -1863,6 +1885,8 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       }
       let tempDevice = { manufacturer: 'Nest', ...result.data };
       if (result.hasRequired === true) {
+        // A full snapshot can lose the flag or switch to protobuf. Undefined would retain the previous flag during UPDATE.
+        tempDevice.battery_charging ??= null;
         let { deviceOptions, eveHistory, excluded } = resolveDeviceOptions(config, tempDevice);
 
         // Insert any extra options we've read in from configuration file for this device

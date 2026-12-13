@@ -8,10 +8,31 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.18] - 2026-12-14
+
 ### Changed
 
-- Updated the project logo and Homebridge home and device icons to match the Nest Accfactory website.
-- Thermostat icons now follow the Homebridge UI temperature unit setting and default to Celsius when it is unavailable.
+- Settings use `/accounts/test` for sign-in checks and `/accounts/discover` to sign in and load homes and devices in one session.
+- Discovery updates reuse unchanged home and device tiles, keep their open editors in place, and update layout and Save validation once per inventory refresh.
+- Home and device editors now share how they create and remove overrides. Opening a tile still leaves saved settings untouched.
+- Settings show homes and their devices as they arrive during streamed discovery. Devices without a known home appear when the account finishes loading.
+- Account badges now show a verified connection as soon as sign-in succeeds. Discovery updates keep the account controls in place while homes and devices load.
+- Enabling a Weather device also turns on **Weather station** for its home without affecting other devices.
+- Refreshed the plugin logo and settings icons.
+- Settings now identify saved homes that discovery couldn’t match.
+
+### Fixed
+
+- Account badges and home icons now update immediately.
+- Discovery waits for all account checks to finish and avoids false warnings when protobuf and HomeGraph accounts find the same devices.
+- HomeGraph discovery and updates continue if Google omits a device from a response. As long as the device stays in the same home, the plugin keeps its last reported state until new data arrives.
+- Battery-powered cameras and doorbells, along with rechargeable thermostats, use HomeGraph’s reported charging status when available. Otherwise, the plugin updates its estimate only when the battery level changes.
+- The 2020 Nest Thermostat now reports its replaceable AAA batteries as non-rechargeable.
+- Nest cameras using NexusTalk can now stream and record through HomeGraph. Thanks to [@no1knows](https://github.com/no1knows) for identifying the Olive token requirement, contributing the original fix in [#380](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/380) and [testing the revised implementation on a live camera](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/380#issuecomment-7669234893).
+
+### Removed
+
+- Removed the internal `/devices/discover` route.
 
 ## [1.0.0-beta.17] - 2026-12-12
 
@@ -1714,7 +1735,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.17...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.18...HEAD
+[1.0.0-beta.18]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.17...v1.0.0-beta.18
 [1.0.0-beta.17]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.16...v1.0.0-beta.17
 [1.0.0-beta.16]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.15...v1.0.0-beta.16
 [1.0.0-beta.15]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.14...v1.0.0-beta.15

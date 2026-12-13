@@ -46,22 +46,49 @@ import {
   CUSTOM_CHARACTERISTIC_UUID,
 } from '../consts.js';
 
-// Shared model names for the resource types and technical model families returned by either API.
 // HomeGraph revision suffixes require a dot boundary to avoid matching unrelated families.
+// The 2020 thermostat uses replaceable AAA cells and a different voltage range.
 const THERMOSTAT_MODELS = [
-  [/^NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK(?:\.|$)/, 'Learning Thermostat (3rd gen, EU/UK)'],
-  [
-    /^(?:nest\.resource\.(?:NestLearningThermostat3(?:v2)?Resource|NestAmber2DisplayResource)$|NEST_THERMOSTAT_3_DISPLAY(?:\.|$))/,
-    'Learning Thermostat (3rd gen)',
-  ],
-  [/^google\.resource\.GoogleBismuth1Resource$/, 'Learning Thermostat (4th gen)'],
-  [/^(?:nest\.resource\.(?:NestOnyxResource|NestAgateDisplayResource)$|NEST_THERMOSTAT_E_DISPLAY(?:\.|$))/, 'Thermostat E (1st gen)'],
-  [/^google\.resource\.GoogleZirconium1Resource$/, 'Thermostat (2020)'],
+  {
+    pattern: /^NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK(?:\.|$)/,
+    name: 'Learning Thermostat (3rd gen, EU/UK)',
+    rechargeable: true,
+    voltage: [3.6, 4.0],
+  },
+  {
+    pattern: /^(?:nest\.resource\.(?:NestLearningThermostat3(?:v2)?Resource|NestAmber2DisplayResource)$|NEST_THERMOSTAT_3_DISPLAY(?:\.|$))/,
+    name: 'Learning Thermostat (3rd gen)',
+    rechargeable: true,
+    voltage: [3.6, 4.0],
+  },
+  {
+    pattern: /^google\.resource\.GoogleBismuth1Resource$/,
+    name: 'Learning Thermostat (4th gen)',
+    rechargeable: true,
+    voltage: [3.6, 4.0],
+  },
+  {
+    pattern: /^(?:nest\.resource\.(?:NestOnyxResource|NestAgateDisplayResource)$|NEST_THERMOSTAT_E_DISPLAY(?:\.|$))/,
+    name: 'Thermostat E (1st gen)',
+    rechargeable: true,
+    voltage: [3.6, 4.0],
+  },
+  {
+    pattern: /^google\.resource\.GoogleZirconium1Resource$/,
+    name: 'Thermostat (2020)',
+    rechargeable: false,
+    voltage: [2.9, 3.2],
+  },
 ];
+
+function thermostatModel(raw) {
+  let id = raw.source === DATA_SOURCE.HOMEGRAPH ? raw.value.technicalInformation?.model : raw.value.device_info?.typeName;
+  return THERMOSTAT_MODELS.find(({ pattern }) => pattern.test(id) === true);
+}
 
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.12.12'; // Code version
+  static VERSION = '2026.12.13'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;
@@ -437,11 +464,17 @@ export default class NestThermostat extends HomeKitDevice {
           ? this.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL
           : this.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW,
       );
+    }
+
+    if (deviceData.battery_rechargeable === false) {
+      this.batteryService.updateCharacteristic(this.hap.Characteristic.ChargingState, this.hap.Characteristic.ChargingState.NOT_CHARGEABLE);
+    } else if (typeof deviceData.battery_charging === 'boolean' || deviceData.battery_level !== this.deviceData.battery_level) {
+      // Infer charging only when the battery level changes.
+      let charging =
+        deviceData.battery_charging ?? (deviceData.battery_level > this.deviceData.battery_level && this.deviceData.battery_level !== 0);
       this.batteryService.updateCharacteristic(
         this.hap.Characteristic.ChargingState,
-        (deviceData.battery_level > this.deviceData.battery_level && this.deviceData.battery_level !== 0 ? true : false)
-          ? this.hap.Characteristic.ChargingState.CHARGING
-          : this.hap.Characteristic.ChargingState.NOT_CHARGING,
+        charging === true ? this.hap.Characteristic.ChargingState.CHARGING : this.hap.Characteristic.ChargingState.NOT_CHARGING,
       );
     }
 
@@ -1633,18 +1666,12 @@ const THERMOSTAT_FIELD_MAP = {
     required: true,
     google: {
       fields: ['device_info'],
-      translate: ({ raw }) => {
-        let model = raw?.value?.device_info?.typeName ?? '';
-        return THERMOSTAT_MODELS.find(([pattern]) => pattern.test(model) === true)?.[1] ?? 'Thermostat (unknown)';
-      },
+      translate: ({ model }) => model?.name ?? 'Thermostat (unknown)',
     },
     prefer: 'googlehome',
     googlehome: {
       fields: ['technicalInformation', 'googleHome'],
-      translate: ({ raw }) => {
-        let model = raw.value.technicalInformation?.model ?? '';
-        return THERMOSTAT_MODELS.find(([pattern]) => pattern.test(model) === true)?.[1] ?? raw.value.googleHome?.hardware?.model;
-      },
+      translate: ({ model, raw }) => model?.name ?? raw.value.googleHome?.hardware?.model,
     },
   },
 
@@ -1761,24 +1788,26 @@ const THERMOSTAT_FIELD_MAP = {
     },
   },
 
+  battery_charging: {
+    googlehome: {
+      fields: ['charging.isCharging'],
+      translate: ({ raw }) => {
+        let charging = raw.value['charging.isCharging']?.boolean;
+        return typeof charging === 'boolean' ? charging : undefined;
+      },
+    },
+  },
+
   battery_level: {
     google: {
       fields: ['battery_voltage', 'device_info'],
-      translate: ({ raw }) => {
-        let voltage =
-          Number.isFinite(Number(raw?.value?.battery_voltage?.batteryValue?.batteryVoltage?.value)) === true
-            ? Number(raw.value.battery_voltage.batteryValue.batteryVoltage.value)
-            : undefined;
-
-        if (voltage === undefined) {
+      translate: ({ model, raw }) => {
+        let voltage = Number(raw.value.battery_voltage?.batteryValue?.batteryVoltage?.value);
+        if (model === undefined || Number.isFinite(voltage) === false) {
           return undefined;
         }
-
-        if (raw?.value?.device_info?.typeName === 'google.resource.GoogleZirconium1Resource') {
-          return Math.round(scaleValue(voltage, 2.9, 3.2, 0, 100));
-        }
-
-        return Math.round(scaleValue(voltage, 3.6, 4.0, 0, 100));
+        let [empty, full] = model.voltage;
+        return Math.round(scaleValue(voltage, empty, full, 0, 100));
       },
     },
     prefer: 'googlehome',
@@ -2673,6 +2702,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 
       let source = isHomeGraph === true ? 'googlehome' : 'google';
       candidate.context.sources[source] = normaliseSourceContext(source, object_key, value, {
+        model: thermostatModel(value),
         homeId,
         temperatureSetting,
         modes,
@@ -2693,6 +2723,11 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       let mappedResult = buildMappedObject(THERMOSTAT_FIELD_MAP, candidate.context, candidate.fields);
       // Apply thermostat-specific post-map adjustments
       if (typeof mappedResult?.data === 'object' && mappedResult.data?.constructor === Object) {
+        // Use the hardware name only when neither source identifies the product.
+        let { googlehome, google } = candidate.context.sources;
+        let model = googlehome?.model ?? google?.model;
+        mappedResult.data.battery_rechargeable = model?.rechargeable ?? (mappedResult.data.model === 'Nest Thermostat' ? false : undefined);
+
         // If an active remote temperature sensor is selected, use its temperature as the thermostat current temperature
         if (Number.isFinite(Number(mappedResult.data.active_rcs_sensor_temperature)) === true) {
           mappedResult.data.current_temperature = mappedResult.data.active_rcs_sensor_temperature;
@@ -2706,6 +2741,10 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           manufacturer: 'Nest',
           ...mappedResult.data,
         };
+
+        // A full snapshot can lose charging or model information when the selected source changes.
+        tempDevice.battery_rechargeable ??= null;
+        tempDevice.battery_charging ??= null;
 
         // EU/UK thermostat variants with hot water control
         if (tempDevice.has_hot_water_control === true) {
@@ -2776,6 +2815,6 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.THER
   // account/source view. Discovery needs its name for inherited exclusions.
   let homeId =
     typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
-  let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeId });
+  let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeId, model: thermostatModel(raw) });
   return buildDeviceIdentity(THERMOSTAT_FIELD_MAP, context, deviceType);
 }

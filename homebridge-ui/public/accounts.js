@@ -8,7 +8,7 @@
 // createAccountSession() coordinates verification and discovery through the
 // host's request callback. The host stages and persists configuration changes.
 //
-// Code version 2026.12.12
+// Code version 2026.12.14
 // Mark Hulskamp
 
 // Define constants
@@ -127,6 +127,8 @@ export const fingerprint = (account) =>
 export function createAccountSession({ request, accounts, deviceOverrides, onChange }) {
   let connectionStates = new Map();
   let discoveryInventories = new Map();
+  let deviceTypes = new Set(Object.values(DEVICE_TYPE));
+  let collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
   let connectionChecks = 0;
   let discoveredHomes = new Map();
   let discoveredDevices = new Map();
@@ -154,7 +156,8 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
       verification: new Map(
         accounts().map((account, index) => {
           let checked = connectionStates.get(index);
-          return [index, checked?.fingerprint === fingerprint(account) ? checked.state : undefined];
+          let state = checked?.authorised === true ? 'success' : checked?.state;
+          return [index, checked?.fingerprint === fingerprint(account) ? state : undefined];
         }),
       ),
       outcome,
@@ -164,9 +167,9 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
 
   // Every publisher uses the same snapshot. Rendering cannot settle requests or
   // change the source precedence used by another account's inventory.
-  let notify = (editedIndex) => {
+  let notify = (change) => {
     if (closed === false) {
-      onChange(snapshot(), editedIndex);
+      onChange(snapshot(), change);
     }
   };
 
@@ -195,20 +198,24 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
     let current = discoverySnapshot();
     if (current === accountSnapshot) {
       if (editedIndex !== undefined) {
-        notify(editedIndex);
+        notify({ rowIndex: editedIndex });
       }
       return;
     }
     accountSnapshot = current;
+    let hadPreview = false;
     // Removing an account shifts indexes. Credential edits retire only that
     // account's result; toggling Enabled retires its pending operation.
-    if (accounts().length < accountCount) {
-      connectionStates.clear();
-    }
+    let removed = accounts().length < accountCount;
     accountCount = accounts().length;
     for (let [index, checked] of connectionStates) {
       let account = accounts()[index];
+      if (checked.preview !== undefined) {
+        checked.preview = undefined;
+        hadPreview = true;
+      }
       if (
+        removed === true ||
         checked.fingerprint !== fingerprint(account) ||
         (checked.state === 'pending' && checked.excluded !== (account?.exclude === true))
       ) {
@@ -224,123 +231,142 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
       discoveredDevices = new Map();
       discoveryAccounts = undefined;
       discoveryInventories.clear();
+    } else if (hadPreview === true) {
+      publishAccountInventories();
     }
-    notify(editedIndex);
+    notify({ rowIndex: editedIndex });
   }
 
-  // Cache inventory by the saved credential identity. A successful account
-  // check replaces only that account's inventory, leaving other accounts intact.
-  function acceptAccountInventory(account, result) {
+  // Every preview and partial reply starts from the last settled inventory.
+  // A withdrawn preview must never become part of the saved account cache.
+  function readInventory(key, result) {
     let status = result?.discoveryStatus ?? result?.status;
-    let key = fingerprint(account);
-    let previous = discoveryInventories.get(key);
     if (Array.isArray(result?.devices) !== true || ['success', 'partial'].includes(status) === false) {
-      // A failed refresh also cannot prove removal or confirm completeness.
-      if (previous !== undefined) {
-        previous.status = 'partial';
-      }
-      return false;
+      return;
     }
-    let devices = result.devices
-      .filter(
-        (device) =>
-          typeof device?.serialNumber === 'string' &&
-          device.serialNumber.trim() !== '' &&
-          typeof device.name === 'string' &&
-          device.name.trim() !== '' &&
-          Object.values(DEVICE_TYPE).includes(device.type) === true,
-      )
-      .map((device) => ({
-        serialNumber: overrideKey(device.serialNumber),
-        name: device.name,
-        type: device.type,
-        ...(typeof device.model === 'string' && device.model.trim() !== '' ? { model: device.model.trim() } : {}),
-        ...(typeof device.softwareVersion === 'string' && device.softwareVersion.trim() !== ''
-          ? { softwareVersion: device.softwareVersion.trim() }
-          : {}),
-        ...(typeof device.homeName === 'string' && device.homeName.trim() !== '' ? { homeName: device.homeName.trim() } : {}),
-      }));
-    let homes = (Array.isArray(result.homes) === true ? result.homes : [])
-      .filter((home) => typeof home?.name === 'string' && home.name.trim() !== '')
-      .map((home) => ({ name: home.name.trim() }));
-    // A partial read supplies no evidence that missing identities were removed.
-    // Keep last-known entries from this account while accepting its new values.
-    discoveryInventories.set(key, {
-      devices:
-        status === 'partial' && previous !== undefined
-          ? [...new Map([...previous.devices, ...devices].map((device) => [device.serialNumber, device])).values()]
-          : devices,
-      homes:
-        status === 'partial' && previous !== undefined
-          ? [...new Map([...previous.homes, ...homes].map((home) => [overrideKey(home.name), home])).values()]
-          : homes,
+    let previous = status === 'partial' ? discoveryInventories.get(key) : undefined;
+    let devices = new Map(previous?.devices);
+    let homes = new Map(previous?.homes);
+    let streamed = result.streamed === true && result.status === 'success' && result.devices.length > 0;
+    for (let device of result.devices) {
+      let serialNumber = overrideKey(device?.serialNumber);
+      if (
+        serialNumber === undefined ||
+        serialNumber === '' ||
+        typeof device.name !== 'string' ||
+        device.name.trim() === '' ||
+        deviceTypes.has(device.type) === false
+      ) {
+        streamed = false;
+        continue;
+      }
+      let identity = { serialNumber, name: device.name, type: device.type };
+      for (let field of ['model', 'softwareVersion', 'homeName']) {
+        if (typeof device[field] === 'string' && device[field].trim() !== '') {
+          identity[field] = device[field].trim();
+        }
+      }
+      devices.set(serialNumber, identity);
+    }
+    for (let home of Array.isArray(result.homes) === true ? result.homes : []) {
+      if (typeof home?.name === 'string' && home.name.trim() !== '') {
+        homes.set(overrideKey(home.name), { name: home.name.trim() });
+      }
+    }
+    return {
+      devices,
+      homes,
       priority: Number.isFinite(result.priority) === true ? result.priority : 0,
+      streamed,
       status,
-    });
-    return true;
+    };
   }
 
-  function publishAccountInventories() {
-    let devices = new Map();
-    let homes = new Map();
-    let suppliers = [];
-    let complete = true;
-    // Config order breaks equal source priorities, independently of which
-    // account's network reply arrived first or was most recently checked.
+  // Only settled results can establish completeness. One complete snapshot
+  // must cover every identity of a quiet stream, including known home links.
+  function inventoryComplete() {
+    let snapshots = [];
+    let streams = [];
     for (let account of accounts()) {
       if (account.exclude === true) {
         continue;
       }
       let inventory = discoveryInventories.get(fingerprint(account));
-      complete = complete === true && inventory?.status === 'success';
+      if (inventory?.status === 'success') {
+        snapshots.push(inventory);
+      } else if (inventory?.streamed === true) {
+        streams.push(inventory);
+      } else {
+        return false;
+      }
+    }
+    return streams.every((stream) =>
+      snapshots.some((snapshot) => {
+        for (let name of stream.homes.keys()) {
+          if (snapshot.homes.has(name) === false) {
+            return false;
+          }
+        }
+        for (let [serial, device] of stream.devices) {
+          let match = snapshot.devices.get(serial);
+          if (
+            match?.type !== device.type ||
+            (device.homeName !== undefined && overrideKey(device.homeName) !== overrideKey(match.homeName))
+          ) {
+            return false;
+          }
+        }
+        return true;
+      }),
+    );
+  }
+
+  function publishAccountInventories() {
+    let devices = new Map();
+    let homes = new Map();
+    let suppliers = new Set();
+    // Config order breaks equal priorities regardless of network reply order.
+    for (let [index, account] of accounts().entries()) {
+      if (account.exclude === true) {
+        continue;
+      }
+      let key = fingerprint(account);
+      let inventory = connectionStates.get(index)?.preview ?? discoveryInventories.get(key);
       if (inventory === undefined) {
         continue;
       }
-      suppliers.push(account);
-      for (let device of inventory.devices) {
-        let serial = device.serialNumber;
+      suppliers.add(key);
+      for (let [serial, device] of inventory.devices) {
         if (devices.has(serial) === false || inventory.priority > devices.get(serial).priority) {
           devices.set(serial, { device, priority: inventory.priority });
         }
       }
-      for (let home of inventory.homes) {
-        let key = overrideKey(home.name);
-        if (homes.has(key) === false) {
-          homes.set(key, home);
+      for (let [name, home] of inventory.homes) {
+        if (homes.has(name) === false) {
+          homes.set(name, home);
         }
       }
     }
-    let result = {
-      devices: [...devices.values()].map((entry) => entry.device),
-      homes: [...homes.values()],
-      status: suppliers.length === 0 ? 'failed' : complete === true ? 'success' : 'partial',
-    };
-    if (suppliers.length === 0) {
-      return result;
-    }
-    discoveredDevices = new Map(result.devices.map((device) => [device.serialNumber, device]));
-    // Sort each gallery once per discovery without changing saved overrides or identities.
-    let collator = new Intl.Collator(undefined, {
-      sensitivity: 'base',
-      numeric: true,
-    });
     discoveredHomes = new Map([...homes].sort(([, left], [, right]) => collator.compare(left.name, right.name)));
     discoveredDevices = new Map(
-      [...discoveredDevices].sort(([, left], [, right]) => {
-        if ((left.homeName === undefined) !== (right.homeName === undefined)) {
-          return left.homeName === undefined ? 1 : -1;
-        }
-        return (
-          collator.compare(left.homeName ?? '', right.homeName ?? '') ||
-          collator.compare(left.name, right.name) ||
-          collator.compare(left.serialNumber, right.serialNumber)
-        );
-      }),
+      [...devices.values()]
+        .sort(({ device: left }, { device: right }) => {
+          if ((left.homeName === undefined) !== (right.homeName === undefined)) {
+            return left.homeName === undefined ? 1 : -1;
+          }
+          return (
+            collator.compare(left.homeName ?? '', right.homeName ?? '') ||
+            collator.compare(left.name, right.name) ||
+            collator.compare(left.serialNumber, right.serialNumber)
+          );
+        })
+        .map(({ device }) => [device.serialNumber, device]),
     );
-    discoveryAccounts = [...new Set(suppliers.map(fingerprint))];
-    discoveryAvailable = true;
-    inventoryVersion += 1;
-    return result;
+    discoveryAvailable = suppliers.size > 0;
+    discoveryAccounts = discoveryAvailable === true ? [...suppliers] : undefined;
+    if (discoveryAvailable === true) {
+      inventoryVersion += 1;
+    }
   }
 
   // A discovery run scopes both worker admission and result publication. Its
@@ -375,43 +401,65 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
     }
     notify();
     try {
-      let result = await request({
-        type: account.type,
-        ...(run !== undefined || extendInventory === true
-          ? {
-              discover: true,
-              name: accounts()[accountIndex]?.name ?? account.name,
-              deviceOverrides: deviceOverrides(),
-            }
-          : {}),
-        ...(account.type === ACCOUNT_TYPE.GOOGLE_HOME
-          ? {
-              refreshToken: account.refreshToken,
-              deviceId: account.deviceId,
-              useHomeGraph: account.useHomeGraph === true,
-            }
-          : account.type === ACCOUNT_TYPE.GOOGLE
-            ? { issueToken: account.issueToken, cookie: account.cookie }
-            : { access_token: account.access_token }),
-        fieldTest: account.fieldTest === true,
-      });
-      // Check ownership once, before either a badge or inventory can accept the
-      // reply. An obsolete check cannot erase its replacement in finally.
+      // Send only the selected provider's credentials. Drafts and disabled
+      // accounts can verify sign-in without starting device discovery.
+      let payload = { type: account.type, fieldTest: account.fieldTest === true };
+      if (account.type === ACCOUNT_TYPE.GOOGLE_HOME) {
+        payload.refreshToken = account.refreshToken;
+        payload.deviceId = account.deviceId;
+        payload.useHomeGraph = account.useHomeGraph === true;
+      } else if (account.type === ACCOUNT_TYPE.GOOGLE) {
+        payload.issueToken = account.issueToken;
+        payload.cookie = account.cookie;
+      } else {
+        payload.access_token = account.access_token;
+      }
+      let discovery = run !== undefined || extendInventory === true;
+      if (discovery === true) {
+        payload.name = accounts()[accountIndex]?.name ?? account.name;
+        payload.deviceOverrides = deviceOverrides();
+      }
+      let onProgress = ({ stage, homes, devices, priority }) => {
+        if (current() !== true) {
+          return;
+        }
+        if (stage === 'authorised' && progress.authorised !== true) {
+          progress.authorised = true;
+          notify({ rowIndex: accountIndex });
+        } else if (stage === 'inventory') {
+          let preview = readInventory(expected, { homes, devices, priority, status: 'partial' });
+          if (preview !== undefined) {
+            progress.preview = preview;
+            publishAccountInventories();
+            notify({ inventoryOnly: true });
+          }
+        }
+      };
+      let result = discovery === true ? await request('/accounts/discover', payload, onProgress) : await request('/accounts/test', payload);
+      // A check may have been retired since its last progress event.
       if (current() !== true) {
         return;
       }
       if (run !== undefined || (extendInventory === true && generation === discoveryRequest && result.status === 'success')) {
-        let available = acceptAccountInventory(accounts()[accountIndex], result);
-        if (run !== undefined) {
-          run.complete = run.complete === true && available === true && result.discoveryStatus === 'success';
-          run.timedOut ||= result.discoveryStatus === 'timeout';
-          run.received ||= available;
+        let inventory = readInventory(expected, result);
+        if (inventory !== undefined) {
+          discoveryInventories.set(expected, inventory);
+          progress.preview = undefined;
+          publishAccountInventories();
+        } else {
+          // A failed refresh cannot confirm completeness or prove removal.
+          let previous = discoveryInventories.get(expected);
+          if (previous !== undefined) {
+            previous.status = 'partial';
+            previous.streamed = false;
+          }
         }
-        if (available === true) {
-          let merged = publishAccountInventories();
-          outcome = merged.status === 'partial' ? 'partial' : undefined;
-        } else if (run === undefined) {
-          outcome = 'unavailable';
+        if (run !== undefined) {
+          run.complete = run.complete === true && inventory !== undefined;
+          run.timedOut ||= result.discoveryStatus === 'timeout';
+          run.received ||= inventory !== undefined;
+        } else {
+          outcome = inventory === undefined ? 'unavailable' : inventoryComplete() === true ? undefined : 'partial';
         }
       }
       state = result.status === 'success' ? 'success' : result.status === 'timeout' ? 'timeout' : 'failed';
@@ -427,8 +475,16 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
           connectionStates.delete(accountIndex);
         }
       }
+      // Restore the settled view on failure, cancellation or an invalid reply.
+      if (progress.preview !== undefined && closed === false) {
+        publishAccountInventories();
+      }
       connectionChecks -= 1;
-      notify();
+      // The final check is published with the discovery outcome. A queued
+      // account also publishes immediately when its check starts.
+      if (run === undefined || connectionChecks > 0) {
+        notify();
+      }
     }
     return state;
   }
@@ -474,18 +530,17 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
           }
         }),
       );
-      outcome =
-        currentRun(run) === false
-          ? 'changed'
-          : run.received === true
-            ? run.complete === false
-              ? 'partial'
-              : discoveredDevices.size === 0 && discoveredHomes.size === 0
-                ? 'empty'
-                : undefined
-            : run.timedOut === true
-              ? 'timeout'
-              : 'failed';
+      if (currentRun(run) === false) {
+        outcome = 'changed';
+      } else if (run.received === false) {
+        outcome = run.timedOut === true ? 'timeout' : 'failed';
+      } else if (run.complete === false || inventoryComplete() === false) {
+        outcome = 'partial';
+      } else if (discoveredDevices.size === 0 && discoveredHomes.size === 0) {
+        outcome = 'empty';
+      } else {
+        outcome = undefined;
+      }
     } catch {
       outcome = 'failed';
     } finally {
@@ -506,7 +561,7 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
     async checkSetup(payload) {
       let check = { fingerprint: fingerprint(payload), state: 'pending' };
       setupVerification = check;
-      let result = await request(payload);
+      let result = await request('/accounts/test', payload);
       if (closed === false && setupVerification === check) {
         check.state = result.status;
       }

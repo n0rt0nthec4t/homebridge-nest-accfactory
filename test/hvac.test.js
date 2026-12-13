@@ -510,6 +510,30 @@ import hap from './helpers/homebridge-hap.js';
     assert.equal(mappedHomeGraph(raw).data.active_rcs_sensor, '');
   });
 
+  test('HomeGraph thermostat battery capability uses technical identity before the hardware name', () => {
+    let raw = homeGraphThermostat();
+    let value = raw[getResourceKey('account', 'HomeGraph', 'thermostat')].value;
+    value.googleHome.hardware.model = 'Nest Thermostat';
+    assert.equal(mappedHomeGraph(raw).data.battery_rechargeable, false);
+    value.technicalInformation.model = 'NEST_THERMOSTAT_E_DISPLAY.8';
+    assert.equal(mappedHomeGraph(raw).data.battery_rechargeable, true);
+    value.technicalInformation.model = 'unknown';
+    value.googleHome.hardware.model = 'Thermostat';
+    assert.equal(mappedHomeGraph(raw).data.battery_rechargeable, null);
+  });
+
+  test('HomeGraph thermostat charging accepts only boolean readings independently of battery level', () => {
+    let raw = homeGraphThermostat();
+    let id = getResourceKey('account', 'HomeGraph', 'thermostat');
+    let value = raw[id].value;
+    assert.equal(mappedHomeGraph(raw).data.battery_charging, null);
+    for (let flag of [true, false, 'false', 1, null]) {
+      value['charging.isCharging'] = { boolean: flag };
+      let result = mappedHomeGraph(raw, new Map([[id, { fields: new Set(['charging.isCharging']) }]]));
+      assert.equal(result.data.battery_charging, typeof flag === 'boolean' ? flag : null);
+    }
+  });
+
   test('HomeGraph thermostat missing identity stays partial and invalid values stay unknown', () => {
     let raw = homeGraphThermostat();
     let value = raw[getResourceKey('account', 'HomeGraph', 'thermostat')].value;
@@ -553,6 +577,8 @@ import hap from './helpers/homebridge-hap.js';
         getResourceKey('account', 'HomeGraph', 'thermostat'),
       );
       let preferred = raw[getResourceKey('account', 'HomeGraph', 'thermostat')].value;
+      preferred.googleHome.hardware.model = 'Nest Thermostat';
+      assert.equal(mappedHomeGraph(raw).data.battery_rechargeable, true);
       preferred['deviceStatus.online'].boolean = false;
       preferred['temperatureSetting.ambientAirTemperatureC'].number = 0;
       raw.DEVICE_PROTO.value.remote_comfort_sensing_settings = {

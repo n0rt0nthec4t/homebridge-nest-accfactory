@@ -171,12 +171,20 @@ import { importSource } from './helpers/import-source.js';
     ['nest.resource.NestAmber2DisplayResource', 'Learning Thermostat (3rd gen)'],
     ['google.resource.GoogleBismuth1Resource', 'Learning Thermostat (4th gen)'],
     ['nest.resource.NestOnyxResource', 'Thermostat E (1st gen)'],
+    ['nest.resource.NestAgateDisplayResource', 'Thermostat E (1st gen)'],
     ['google.resource.GoogleZirconium1Resource', 'Thermostat (2020)'],
   ]) {
     test('thermostat resource model ' + type, () => {
-      let flow = setup(thermostat, { device_info: { ...thermostat.value.device_info, typeName: type } });
+      let rechargeable = type !== 'google.resource.GoogleZirconium1Resource';
+      let flow = setup(thermostat, {
+        device_info: { ...thermostat.value.device_info, typeName: type },
+        battery_voltage: { batteryValue: { batteryVoltage: { value: rechargeable === true ? 3.8 : 3.05 } } },
+      });
       let data = Object.values(flow.run(DEVICE_TYPE.THERMOSTAT))[0].data;
+      assert.equal(modules.thermostat.identifyDevice(flow.raw, flow.id).model, expected);
       assert.equal(data.model, expected);
+      assert.equal(data.battery_rechargeable, rechargeable);
+      assert.equal(data.battery_level, 50);
     });
   }
 

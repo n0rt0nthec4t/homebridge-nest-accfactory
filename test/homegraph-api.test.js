@@ -269,7 +269,7 @@ for (let result of ['rejected', 'thrown']) {
   });
 }
 
-for (let failure of ['status', 'throw', 'missing', 'incomplete', 'foreign', 'duplicate']) {
+for (let failure of ['status', 'throw', 'missing', 'malformed', 'foreign', 'duplicate']) {
   test('failed or mismatched refresh retains previous state and sanitises failures: ' + failure, async (context) => {
     let flow = setup(context);
     await flow.client.connect();
@@ -288,8 +288,8 @@ for (let failure of ['status', 'throw', 'missing', 'incomplete', 'foreign', 'dup
       }
       if (args[2] === 'GetTraits') {
         let states = structuredClone(flow.traits);
-        if (failure === 'incomplete') {
-          states.pop();
+        if (failure === 'malformed') {
+          states = {};
         }
         if (failure === 'foreign') {
           states[0].uuid.value = 'foreign-account-device';
@@ -5637,4 +5637,125 @@ test('a multi-setting write stays bound to its original device identity', async 
   }
   assert.equal(writes, 1);
   assert.equal(failure instanceof AggregateError, true);
+});
+
+test('a missing trait record in another home allows discovery and later push updates without inventing online state', async (context) => {
+  let batches = [];
+  let flow = setup(context, { registerPush: pushRegistration, onData: (batch) => batches.push(batch) });
+  flow.graph.homes.push({ uuid: 'secondary', devices: [device('other', 'SENSOR')] });
+  await flow.client.connect();
+  assert.equal(flow.client.homes.size, 2);
+  assert.equal(flow.client.resources.size, 4);
+  assert.equal(flow.transports[0].command.mock.callCount(), 2);
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].discoveryComplete, true);
+  let other = batches[0].changes.find((change) => change.resourceId === 'other');
+  assert.equal(Object.hasOwn(other.value, 'deviceStatus.online'), false);
+  assert.deepEqual(flow.client.resources.get('other').traits, []);
+  assert.equal(traitValue(flow.client, 'thermostat', 'temperatureSetting', 'mode').text, 'cool');
+  await flow.pushes[0].options.onData(pushed('other', 'deviceStatus', { online: { boolean: true } }), () => true);
+  assert.deepEqual(batches[1].changes[0].value['deviceStatus.online'], { boolean: true });
+});
+
+test('an omitted device retains state while healthy changes and graph removals reconcile immediately', async (context) => {
+  let batches = [];
+  let flow = setup(context, { onData: (batch) => batches.push(batch) });
+  flow.traits[1].category = [
+    category('temperatureSetting', { ambientAirTemperatureC: { number: 19 } }),
+    category('deviceStatus', { online: { boolean: true } }),
+  ];
+  await flow.client.connect();
+  flow.graph.homes[0].devices = flow.graph.homes[0].devices.filter((entry) => entry.id.googleUuid !== 'lock');
+  flow.traits = [pushed('thermostat', 'temperatureSetting', { mode: { text: 'heat' } })];
+  await flow.client.refresh();
+  assert.equal(traitValue(flow.client, 'thermostat', 'temperatureSetting', 'mode').text, 'heat');
+  assert.equal(flow.client.resources.has('lock'), false);
+  assert.equal(batches[1].changes.some((change) => change.resourceId === 'lock' && change.remove === true), true);
+  assert.equal(batches[1].changes.some((change) => change.resourceId === 'sensor'), false);
+  assert.equal(traitValue(flow.client, 'sensor', 'temperatureSetting', 'ambientAirTemperatureC').number, 19);
+  assert.equal(traitValue(flow.client, 'sensor', 'deviceStatus', 'online').boolean, true);
+
+  flow.traits.push(pushed('sensor', 'deviceStatus', { online: { boolean: false } }));
+  await flow.client.refresh();
+  assert.equal(traitValue(flow.client, 'sensor', 'deviceStatus', 'online').boolean, false);
+  flow.traits = [];
+  await flow.client.refresh();
+  assert.equal(traitValue(flow.client, 'sensor', 'deviceStatus', 'online').boolean, false);
+  assert.equal(batches.length, 3);
+  flow.traits.push(pushed('sensor', 'temperatureSetting', { ambientAirTemperatureC: { number: 20 } }));
+  await flow.client.refresh();
+  assert.equal(traitValue(flow.client, 'sensor', 'temperatureSetting', 'ambientAirTemperatureC').number, 20);
+  assert.equal(traitValue(flow.client, 'sensor', 'deviceStatus', 'online'), undefined);
+});
+
+for (let change of ['home', 'provider identity', 'type']) {
+  test('an omitted trait record cannot transfer previous state after a change of ' + change, async (context) => {
+    let flow = setup(context);
+    await flow.client.connect();
+    let home = flow.graph.homes[0];
+    if (change === 'home') {
+      flow.graph.homes.push({ uuid: 'secondary', devices: [home.devices.shift()] });
+    } else if (change === 'provider identity') {
+      home.devices[0].id.thirdPartyId.id = 'replacement';
+    } else {
+      home.devices[0].type = 'action.devices.types.SENSOR';
+    }
+    flow.traits.shift();
+    await flow.client.refresh();
+    assert.deepEqual(flow.client.resources.get('thermostat').traits, []);
+    assert.deepEqual(flow.client.resources.get('thermostat').value.traits, []);
+  });
+}
+
+test('snapshots and cameras share one Olive refresh and a late rejection cannot evict its replacement', async (context) => {
+  let flow = await cameraSetup(context, { legacy: true });
+  let camera = structuredClone(flow.client.resources.get('camera'));
+  camera.value.googleHome = device('second', 'CAMERA');
+  camera.device = camera.value.googleHome;
+  flow.client.resources.set('second', camera);
+  let initial = await flow.client.get('camera', 'camera_olive_token');
+  let gate = Promise.withResolvers();
+  let requests = 0;
+  flow.transports[0].command.mock.mockImplementation(async (_prefix, _service, method) => {
+    if (method !== 'GetOliveToken') {
+      return { status: 12, data: [] };
+    }
+    requests++;
+    await gate.promise;
+    return { status: 0, data: [{ response: { token: 'replacement', validity: { seconds: 300 } } }] };
+  });
+  let rejected = { rejectedId: initial.id };
+  let first = flow.client.get('camera', 'camera_olive_token', rejected);
+  let second = flow.client.get('second', 'camera_olive_token', rejected);
+  let snapshot = flow.client.get('camera', 'camera_snapshot');
+  await setImmediate();
+  gate.resolve();
+  let [fresh, other] = await Promise.all([first, second, snapshot]);
+  assert.equal(fresh.token, 'replacement');
+  assert.notEqual(fresh.id, initial.id);
+  assert.deepEqual(other, fresh);
+  assert.equal(flow.fetch.mock.calls[0].arguments[1].headers.Authorization, 'Basic replacement');
+  assert.deepEqual(await flow.client.get('second', 'camera_olive_token', rejected), fresh);
+  assert.equal(requests, 1);
+});
+
+test('Olive lookup rejects unrelated devices, retries failures and discards removed camera replies', async (context) => {
+  let flow = await cameraSetup(context, { legacy: true });
+  let gate = Promise.withResolvers();
+  let calls = 0;
+  flow.transports[0].command.mock.mockImplementation(async () => {
+    if (++calls === 1) {
+      throw new Error('private-fixture');
+    }
+    await gate.promise;
+    return { status: 0, data: [flow.olive] };
+  });
+  assert.equal(await flow.client.get('thermostat', 'camera_olive_token'), undefined);
+  assert.equal(calls, 0);
+  await assert.rejects(flow.client.get('camera', 'camera_olive_token'), /^Error: HomeGraph GetOliveToken request failed$/);
+  let pending = flow.client.get('camera', 'camera_olive_token');
+  flow.client.resources.delete('camera');
+  gate.resolve();
+  assert.equal(await pending, undefined);
+  assert.equal(calls, 2);
 });

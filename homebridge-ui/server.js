@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.12.12
+// Code version 2026.12.14
 // Mark Hulskamp
 'use strict';
 
@@ -34,7 +34,7 @@ uiConsole.log = (...args) => {
   if (
     args.length === 2 &&
     args[0] === 'Incoming Request:' &&
-    ['/accounts/test', '/devices/discover', '/ffmpeg/check'].includes(args[1]) === true
+    ['/accounts/test', '/accounts/discover', '/ffmpeg/check'].includes(args[1]) === true
   ) {
     return;
   }
@@ -43,14 +43,13 @@ uiConsole.log = (...args) => {
 
 export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
   #checking = false;
-  #discovering = false;
   #inventoryReads = 0;
   #ffmpegCheck = undefined;
 
   constructor() {
     super();
-    this.onRequest('/accounts/test', (payload) => this.#testConnection(payload));
-    this.onRequest('/devices/discover', (payload) => this.#discoverDevices(payload));
+    this.onRequest('/accounts/test', (payload) => this.#checkAccount(payload, false));
+    this.onRequest('/accounts/discover', (payload) => this.#checkAccount(payload, true));
     this.onRequest('/ffmpeg/check', (payload) => this.#checkFFmpeg(payload));
     this.ready();
   }
@@ -96,238 +95,177 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
     }
   }
 
-  // The UI supplies its current accounts, never a device routing ID or backend URL.
-  // Return only projected identities; raw traits and credentials stay in this process.
-  async #discoverDevices(payload) {
-    if (this.#discovering === true || this.#inventoryReads > 0) {
-      throw new RequestError('Device discovery is already in progress.');
-    }
-    if (Array.isArray(payload?.accounts) !== true || payload.accounts.length > 20) {
-      return { status: 'failed', devices: [], homes: [] };
-    }
-    this.#discovering = true;
-    try {
-      let results = undefined;
-      if (payload.accountResults === true) {
-        // Correlate each projected result to its input position without sending
-        // credentials or runtime routing IDs back to the browser. Isolated
-        // registries keep skipped/invalid rows from shifting account ownership.
-        results = new Array(payload.accounts.length);
-        let next = 0;
-        await Promise.all(
-          Array.from({ length: Math.min(3, payload.accounts.length) }, async () => {
-            while (next < payload.accounts.length) {
-              let index = next++;
-              let [result = { status: 'failed', devices: [], homes: [] }] = await this.#readInventory(
-                [payload.accounts[index]],
-                payload.deviceOverrides,
-              );
-              results[index] = { ...result, index, priority: result.priority ?? 0 };
-            }
-          }),
-        );
-      } else {
-        results = await this.#readInventory(payload.accounts, payload.deviceOverrides);
-      }
-      // Serial identity is independent of the account that discovered it. Keep
-      // only one entry per serial without persisting account associations in overrides.
-      let identities = new Map();
-      let homeNames = new Map();
-      for (let result of results) {
-        for (let home of result.homes) {
-          let key = home.name.toUpperCase();
-          if (homeNames.has(key) !== true) {
-            homeNames.set(key, home);
-          }
-        }
-        for (let device of result.devices) {
-          let previous = identities.get(device.serialNumber);
-          if (previous === undefined || result.priority > previous.priority) {
-            identities.set(device.serialNumber, { priority: result.priority, device });
-          }
-        }
-      }
-      let devices = [...identities.values()].map((entry) => entry.device);
-      let homes = [...homeNames.values()];
-      let status =
-        results.length > 0 && results.every((result) => result.status === 'success') === true
-          ? 'success'
-          : devices.length > 0 || homes.length > 0 || results.some((result) => result.status === 'partial') === true
-            ? 'partial'
-            : results.some((result) => result.status === 'timeout') === true
-              ? 'timeout'
-              : 'failed';
-      return {
-        status,
-        devices,
-        homes,
-        ...(payload.accountResults === true
-          ? {
-              accounts: results.map((result) => ({
-                index: result.index,
-                status: result.status,
-                verification: result.verification,
-                devices: result.devices,
-                homes: result.homes,
-                priority: result.priority,
-              })),
-            }
-          : {}),
-        ...(payload.verifyConnection === true && results.length === 1
-          ? { verification: results[0].verification, priority: results[0].priority }
-          : {}),
-      };
-    } catch {
-      return { status: 'failed', devices: [], homes: [] };
-    } finally {
-      this.#discovering = false;
-    }
-  }
-
-  // Each read owns its temporary registry and cleanup. Request admission and
-  // multi-account presentation stay with the caller, never recurse into IPC routes.
-  async #readInventory(accounts, deviceOverrides = []) {
+  // Each request owns one temporary account. Only projected identities leave the server.
+  async #readInventory(payload, checkId) {
     let manager = undefined;
-    let pending = new Map();
+    let accept = undefined;
+    let finish = undefined;
+    let failed = { status: 'failed', devices: [], homes: [] };
+    let deviceOverrides = payload.deviceOverrides ?? [];
     try {
       let modules = await loadDeviceModules(undefined, 'plugins');
       manager = Accounts.fromConfig(
-        { accounts },
+        { accounts: [payload] },
         {
           discoveryOnly: true,
-          onData: (uuid, batch) => pending.get(uuid)?.accept(batch) ?? false,
+          onAuthorised: () => {
+            if (checkId !== undefined) {
+              this.pushEvent('account-progress', { checkId, stage: 'authorised' });
+            }
+          },
+          onData: (uuid, batch) => accept?.(uuid, batch) ?? false,
         },
       );
-      if (manager.size === 0) {
-        return [];
+      if (manager.size !== 1) {
+        return failed;
       }
-
-      // Each account owns its deadline and quiet interval. A complete snapshot
-      // finishes immediately; streamed identities remain explicitly partial.
-      return await Promise.all(
-        [...manager.entries()].map(
-          ([uuid, account]) =>
-            new Promise((resolve) => {
-              let raw = Object.create(null);
-              let inventory = { devices: new Map(), homes: new Map() };
-              let active = true;
-              let settle = undefined;
-              let deadline = undefined;
-              let finish = (status) => {
-                if (active !== true) {
-                  return;
-                }
-                active = false;
-                // Capture authentication before disconnect clears session state.
-                // A failed inventory read does not invalidate a successful login.
-                let verification = account.authorised === true ? 'success' : status === 'timeout' ? 'timeout' : 'failed';
-                clearTimeout(settle);
-                clearTimeout(deadline);
-                for (let source of account.sources.values()) {
-                  source.api.disconnect();
-                }
-                account.session.disconnect();
-                let devices = [...inventory.devices.values()];
-                let homes = [...inventory.homes.values()];
-                resolve({
-                  status: status !== 'success' && (devices.length > 0 || homes.length > 0) ? 'partial' : status,
-                  devices,
-                  homes,
-                  priority: account.sources.get(account.primarySource).priority,
-                  verification,
-                });
+      let [[uuid, account]] = manager.entries();
+      return await new Promise((resolve) => {
+        let raw = Object.create(null);
+        let inventory = { devices: new Map(), homes: new Map() };
+        let active = true;
+        let settle = undefined;
+        let deadline = undefined;
+        let previewTimer = undefined;
+        let previewCurrent = undefined;
+        let preview = undefined;
+        let publishPreview = () => {
+          previewTimer = undefined;
+          if (active !== true || previewCurrent() !== true || (inventory.homes.size === 0 && preview === undefined)) {
+            return;
+          }
+          // Only disclose projected identities linked to this account's
+          // known homes. The final reply also includes unassigned devices.
+          let next = {
+            homes: [...inventory.homes.values()],
+            devices: [...inventory.devices.values()].filter((device) => inventory.homes.has(device.homeName?.toUpperCase())),
+            priority: account.sources.get(account.primarySource).priority,
+          };
+          if (isDeepStrictEqual(preview, next) === false) {
+            try {
+              this.pushEvent('account-progress', { checkId, stage: 'inventory', ...next });
+              preview = next;
+            } catch {
+              // A lost progress channel must not interrupt the final reply.
+            }
+          }
+        };
+        finish = (status) => {
+          if (active !== true) {
+            return;
+          }
+          active = false;
+          // Capture authentication before disconnect clears session state.
+          // A failed inventory read does not invalidate a successful login.
+          let verification = account.authorised === true ? 'success' : status === 'timeout' ? 'timeout' : 'failed';
+          clearTimeout(settle);
+          clearTimeout(deadline);
+          clearTimeout(previewTimer);
+          for (let source of account.sources.values()) {
+            source.api.disconnect();
+          }
+          account.session.disconnect();
+          let devices = [...inventory.devices.values()];
+          let homes = [...inventory.homes.values()];
+          resolve({
+            status: status !== 'success' && (devices.length > 0 || homes.length > 0) ? 'partial' : status,
+            streamed: status === 'partial',
+            devices,
+            homes,
+            priority: account.sources.get(account.primarySource).priority,
+            verification,
+          });
+        };
+        accept = (owner, batch) => {
+          if (owner !== uuid || active !== true || batch.source !== account.primarySource || batch.isCurrent() !== true) {
+            return false;
+          }
+          let topologyChanged = false;
+          for (let change of batch.changes) {
+            let key = getResourceKey(uuid, batch.source, change.resourceId, change.kind);
+            topologyChanged ||= change.remove === true ? raw[key] !== undefined : raw[key] === undefined;
+            if (change.remove === true) {
+              delete raw[key];
+            } else {
+              raw[key] = {
+                connection: uuid,
+                source: batch.source,
+                mappingId: change.mappingId ?? key,
+                value: { ...raw[key]?.value, ...change.value },
+                home: change.home ?? raw[key]?.home,
               };
-              pending.set(uuid, {
-                finish,
-                accept: (batch) => {
-                  if (active !== true || batch.source !== account.primarySource || batch.isCurrent() !== true) {
-                    return false;
-                  }
-                  let topologyChanged = false;
-                  for (let change of batch.changes) {
-                    let key = getResourceKey(uuid, batch.source, change.resourceId, change.kind);
-                    topologyChanged ||= change.remove === true ? raw[key] !== undefined : raw[key] === undefined;
-                    if (change.remove === true) {
-                      delete raw[key];
-                    } else {
-                      raw[key] = {
-                        connection: uuid,
-                        source: batch.source,
-                        mappingId: change.mappingId ?? key,
-                        value: { ...raw[key]?.value, ...change.value },
-                        home: change.home ?? raw[key]?.home,
-                      };
-                    }
-                  }
-                  let identityChanged = false;
-                  if (batch.changes.length > 0) {
-                    // Only projected identities affect readiness. Live temperatures,
-                    // activity and repeated trait snapshots must not keep discovery
-                    // open until its deadline. Maps compare independent of arrival order.
-                    let next = {
-                      devices: new Map(
-                        discoverDevices(raw, modules, manager, undefined, { devices: deviceOverrides }).map((device) => [
-                          device.serialNumber,
-                          device,
-                        ]),
-                      ),
-                      homes: new Map(
-                        Object.values(raw)
-                          .filter((resource) => typeof resource.home?.name === 'string' && resource.home.name.trim() !== '')
-                          .map((resource) => [resource.home.name.trim().toUpperCase(), { name: resource.home.name.trim() }]),
-                      ),
-                    };
-                    identityChanged = isDeepStrictEqual(inventory, next) === false;
-                    inventory = next;
-                  }
-                  // New or removed resources retain their quiet interval even if
-                  // their identifying traits have not arrived. Streamed results are
-                  // still partial; only an explicit source snapshot confirms success.
-                  if (settle === undefined || topologyChanged === true || identityChanged === true || batch.discoveryComplete === true) {
-                    clearTimeout(settle);
-                    // Recheck source ownership when this callback runs; a retired read
-                    // cannot confirm completion or finish a newer subscription's result.
-                    settle = setTimeout(
-                      () => {
-                        if (batch.isCurrent() === true) {
-                          finish(batch.discoveryComplete === true ? 'success' : 'partial');
-                        }
-                      },
-                      batch.discoveryComplete === true ? 0 : 3000,
-                    );
-                  }
-                  return true;
-                },
-              });
-              // Allow the 30-second graph request plus bounded device identity reads.
-              deadline = setTimeout(() => finish('timeout'), 45000);
-              account.sources
-                .get(account.primarySource)
-                .api.connect()
-                .catch(() => finish('failed'));
-            }),
-        ),
-      );
+            }
+          }
+          let identityChanged = false;
+          if (batch.changes.length > 0) {
+            // Only projected identities affect readiness. Live temperatures,
+            // activity and repeated trait snapshots must not keep discovery
+            // open until its deadline. Maps compare independent of arrival order.
+            let next = {
+              devices: new Map(
+                discoverDevices(raw, modules, manager, undefined, { devices: deviceOverrides }).map((device) => [
+                  device.serialNumber,
+                  device,
+                ]),
+              ),
+              homes: new Map(
+                Object.values(raw)
+                  .filter((resource) => typeof resource.home?.name === 'string' && resource.home.name.trim() !== '')
+                  .map((resource) => [resource.home.name.trim().toUpperCase(), { name: resource.home.name.trim() }]),
+              ),
+            };
+            identityChanged = isDeepStrictEqual(inventory, next) === false;
+            inventory = next;
+          }
+          // Coalesce bursts of Observe traits independently of the quiet
+          // interval. Complete snapshots already return on the next tick.
+          if (batch.discoveryComplete === true) {
+            clearTimeout(previewTimer);
+            previewTimer = undefined;
+          } else if (checkId !== undefined && identityChanged === true) {
+            previewCurrent = batch.isCurrent;
+            if (previewTimer === undefined && (inventory.homes.size > 0 || preview !== undefined)) {
+              previewTimer = setTimeout(publishPreview, 100);
+            }
+          }
+          // New or removed resources retain their quiet interval even if
+          // their identifying traits have not arrived. Streamed results are
+          // still partial; only an explicit source snapshot confirms success.
+          if (settle === undefined || topologyChanged === true || identityChanged === true || batch.discoveryComplete === true) {
+            clearTimeout(settle);
+            // Recheck source ownership when this callback runs; a retired read
+            // cannot confirm completion or finish a newer subscription's result.
+            settle = setTimeout(
+              () => {
+                if (batch.isCurrent() === true) {
+                  finish(batch.discoveryComplete === true ? 'success' : 'partial');
+                }
+              },
+              batch.discoveryComplete === true ? 0 : 3000,
+            );
+          }
+          return true;
+        };
+        // Allow the 30-second graph request plus bounded device identity reads.
+        deadline = setTimeout(() => finish('timeout'), 45000);
+        account.sources
+          .get(account.primarySource)
+          .api.connect()
+          .catch(() => finish('failed'));
+      });
     } catch {
-      // Retire this registry before its caller proceeds to another account.
       // Failed imports or account setup must not leak credentials through IPC.
-      return [];
+      return failed;
     } finally {
-      for (let run of pending.values()) {
-        run.finish('failed');
-      }
+      finish?.('failed');
       manager?.shutdown();
     }
   }
 
-  async #testConnection(payload) {
-    let discovery = payload?.discover === true;
+  async #checkAccount(payload, discovery) {
     // Startup and refresh share up to three isolated inventory reads.
-    // Authentication-only checks and batch discovery cannot overlap those reads.
-    if (
-      this.#checking === true ||
-      (discovery === true ? this.#inventoryReads >= 3 || this.#discovering === true : this.#inventoryReads > 0)
-    ) {
+    // Authentication-only checks require exclusive access.
+    if (this.#checking === true || (discovery === true ? this.#inventoryReads >= 3 : this.#inventoryReads > 0)) {
       throw new RequestError('An account connection check is already in progress.');
     }
     if (discovery === true) {
@@ -336,13 +274,16 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
       this.#checking = true;
     }
     try {
-      if (payload?.discover === true) {
+      if (discovery === true) {
         // Saved enabled accounts verify and discover through one isolated session.
         // Disabled accounts and credential drafts retain authentication-only checks.
-        let [result = { status: 'failed', devices: [], homes: [] }] = await this.#readInventory([payload], payload.deviceOverrides);
+        // Only single-account requests with a valid correlation ID receive progress.
+        let checkId = typeof payload?.checkId === 'string' && /^[a-f0-9]{32}$/.test(payload.checkId) === true ? payload.checkId : undefined;
+        let result = await this.#readInventory(payload, checkId);
         return {
           status: result.verification ?? 'failed',
           discoveryStatus: result.status,
+          streamed: result.streamed === true,
           devices: result.devices,
           homes: result.homes,
           priority: result.priority ?? 0,

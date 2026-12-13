@@ -9,13 +9,26 @@
 // The settings host owns the draft and final Save/Cancel actions. The UI server
 // owns network requests and temporary account sessions; setup starts no discovery.
 //
-// Code version 2026.12.12
+// Code version 2026.12.14
 // Mark Hulskamp
 
 // Define our modules
 import { ACCOUNT_TYPE } from './constants.js';
 import { stageAccount } from './accounts.js';
 import { accountCredentials } from './credentials.js';
+
+// The wizard and saved account tiles use the same provider names and status styles.
+export const PROVIDER_NAMES = new Map([
+  [ACCOUNT_TYPE.GOOGLE_HOME, 'Google Home'],
+  [ACCOUNT_TYPE.GOOGLE, 'Google (Nest)'],
+  [ACCOUNT_TYPE.NEST, 'Nest'],
+]);
+export const CONNECTION_CLASSES = {
+  success: 'account-status account-verified text-success',
+  failed: 'account-status account-error text-danger',
+  timeout: 'account-status account-warning',
+  pending: 'account-status account-pending',
+};
 
 export function setConnectionButtonState(button, state) {
   let label =
@@ -46,39 +59,50 @@ export async function startSetup(homebridge, document) {
   let suggestedName = undefined;
   let typeButtons = [];
 
-  let status = (message, failed = false, successful = false, connectionState) => {
-    // All callers provide fixed messages; backend exception bodies are not shown.
-    element('connection-status').textContent = message;
-    element('connection-status').className =
-      successful === true
-        ? 'account-status account-verified text-success'
-        : message.startsWith('Connection timed out') === true
-          ? 'account-status account-warning'
-          : failed === true
-            ? 'account-status account-error text-danger'
-            : 'account-status';
-    if (connectionState !== undefined) {
-      element('connection-status').className += ' connection-feedback';
-      setConnectionButtonState(element('connect'), connectionState);
+  // Only connection results change the button. Form validation and staging
+  // errors leave the previous check available for correction or retry.
+  let status = (message, state) => {
+    let feedback = element('connection-status');
+    feedback.textContent = message;
+    feedback.className =
+      message === '' || state === 'pending' ? 'account-status' : (CONNECTION_CLASSES[state] ?? CONNECTION_CLASSES.failed);
+    if (state !== undefined) {
+      feedback.className += ' connection-feedback';
+      setConnectionButtonState(element('connect'), state);
     }
   };
 
-  let reset = () => {
-    // Closing or changing account type discards temporary credentials and status.
-    // The surrounding settings draft is unchanged.
-    pending = undefined;
-    for (let key of credentialFields) {
-      element(key).value = '';
+  let showProvider = (type) => {
+    for (let button of typeButtons) {
+      button.ariaPressed = String(button.value === type);
     }
+    element('google-fields').hidden = type !== ACCOUNT_TYPE.GOOGLE;
+    element('nest-fields').hidden = type !== ACCOUNT_TYPE.NEST;
+    element('google-home-fields').hidden = type !== ACCOUNT_TYPE.GOOGLE_HOME;
+    element('homegraph-option').hidden = type !== ACCOUNT_TYPE.GOOGLE_HOME;
+    return type === ACCOUNT_TYPE.GOOGLE ? 'Google' : PROVIDER_NAMES.get(type);
+  };
+
+  // Editing a credential retires pending replies. Closing or switching
+  // providers also clears the temporary credentials, leaving the draft intact.
+  let invalidate = () => {
+    generation++;
+    pending = undefined;
     element('use-account').disabled = true;
     setConnectionButtonState(element('connect'));
     status('');
   };
 
+  let reset = () => {
+    invalidate();
+    for (let key of credentialFields) {
+      element(key).value = '';
+    }
+  };
+
   let close = () => {
     // Retire the pending reply before restoring the settings form. Cancellation
     // can race a successful server response, so aborting the request alone is insufficient.
-    generation++;
     reset();
     element('connection-panel').hidden = true;
     element('connection-toolbar').hidden = false;
@@ -104,13 +128,10 @@ export async function startSetup(homebridge, document) {
         selected === undefined
           ? 'Check the sign-in details before adding a new account'
           : 'Update sign-in details for “' + selected.name + '”';
-      suggestedName = { googlehome: 'Google Home', google: 'Google', nest: 'Nest' }[type];
-      element('account-name').value = selected?.name ?? suggestedName;
       element('field-test').checked = selected?.fieldTest === true;
       element('use-homegraph').checked = selected?.useHomeGraph === true;
-      element('homegraph-option').hidden = type !== ACCOUNT_TYPE.GOOGLE_HOME;
       // New connections share one selector. An existing target retains its type.
-      allowedTypes = selected !== undefined ? [type] : [ACCOUNT_TYPE.GOOGLE_HOME, ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST];
+      allowedTypes = selected !== undefined ? [type] : [...PROVIDER_NAMES.keys()];
       let selector = element('account-type');
       selector.replaceChildren();
       element('account-type-tiles').replaceChildren();
@@ -118,23 +139,18 @@ export async function startSetup(homebridge, document) {
       for (let value of allowedTypes) {
         let option = document.createElement('option');
         option.value = value;
-        option.textContent = {
-          googlehome: 'Add Google Home account',
-          google: 'Add Google (Nest) account',
-          nest: 'Add Nest account',
-        }[value];
+        option.textContent = 'Add ' + PROVIDER_NAMES.get(value) + ' account';
         selector.append(option);
         let button = document.createElement('button');
         button.type = 'button';
         button.className = 'account-type-tile';
         button.value = value;
-        button.ariaPressed = String(value === type);
         let icon = document.createElement('img');
         icon.src = 'icons/provider-' + value + '.png';
         icon.className = 'provider-icon-' + value;
         icon.alt = '';
         let label = document.createElement('span');
-        label.textContent = { googlehome: 'Google Home', google: 'Google (Nest)', nest: 'Nest' }[value];
+        label.textContent = PROVIDER_NAMES.get(value);
         button.append(icon);
         button.append(label);
         button.addEventListener('click', () => {
@@ -151,9 +167,8 @@ export async function startSetup(homebridge, document) {
       element('account-type').disabled = allowedTypes.length === 1;
       element('account-type-field').hidden = allowedTypes.length === 1;
       element('connection-heading').hidden = allowedTypes.length > 1;
-      element('google-fields').hidden = type !== ACCOUNT_TYPE.GOOGLE;
-      element('nest-fields').hidden = type !== ACCOUNT_TYPE.NEST;
-      element('google-home-fields').hidden = type !== ACCOUNT_TYPE.GOOGLE_HOME;
+      suggestedName = showProvider(type);
+      element('account-name').value = selected?.name ?? suggestedName;
       reset();
       element('use-account').textContent = target === undefined ? 'Add account' : 'Apply account';
       homebridge.hideSchemaForm();
@@ -166,23 +181,15 @@ export async function startSetup(homebridge, document) {
 
   // Both the visible tiles and the internal selector share credential invalidation.
   let changeType = () => {
-    generation++;
     reset();
     if (allowedTypes.includes(element('account-type').value) !== true) {
       element('account-type').value = allowedTypes[0];
     }
-    for (let button of typeButtons) {
-      button.ariaPressed = String(button.value === element('account-type').value);
-    }
-    let nextName = { googlehome: 'Google Home', google: 'Google', nest: 'Nest' }[element('account-type').value];
+    let nextName = showProvider(element('account-type').value);
     if (element('account-name').value === suggestedName) {
       element('account-name').value = nextName;
     }
     suggestedName = nextName;
-    element('google-fields').hidden = element('account-type').value !== ACCOUNT_TYPE.GOOGLE;
-    element('nest-fields').hidden = element('account-type').value !== ACCOUNT_TYPE.NEST;
-    element('google-home-fields').hidden = element('account-type').value !== ACCOUNT_TYPE.GOOGLE_HOME;
-    element('homegraph-option').hidden = element('account-type').value !== ACCOUNT_TYPE.GOOGLE_HOME;
     element('use-homegraph').checked = false;
   };
   element('account-type').addEventListener('change', changeType);
@@ -194,10 +201,7 @@ export async function startSetup(homebridge, document) {
     return open();
   });
 
-  element('cancel-connection').addEventListener('click', () => {
-    // The bounded authentication check may still finish; ignore its reply after closing.
-    close();
-  });
+  element('cancel-connection').addEventListener('click', close);
 
   element('connect').addEventListener('click', async () => {
     if (busy === true) {
@@ -206,7 +210,7 @@ export async function startSetup(homebridge, document) {
 
     let type = element('account-type').value;
     if (allowedTypes.includes(type) !== true) {
-      status('Choose a supported account type.', true);
+      status('Choose a supported account type.');
       return;
     }
     let usingSso = type === ACCOUNT_TYPE.GOOGLE_HOME;
@@ -225,7 +229,7 @@ export async function startSetup(homebridge, document) {
     try {
       credentials = accountCredentials(type, credentials);
     } catch (error) {
-      status(error.message, true);
+      status(error.message);
       return;
     }
 
@@ -238,7 +242,7 @@ export async function startSetup(homebridge, document) {
     busy = true;
     element('connect').disabled = true;
     element('use-account').disabled = true;
-    status('Checking account connection…', false, false, 'pending');
+    status('Checking account connection…', 'pending');
     try {
       let payload = {
         type,
@@ -255,8 +259,6 @@ export async function startSetup(homebridge, document) {
       if (result.status !== 'success') {
         status(
           result.status === 'timeout' ? 'Connection timed out. Try again.' : 'Connection failed. Check the sign-in fields.',
-          true,
-          false,
           result.status === 'timeout' ? 'timeout' : 'failed',
         );
         return;
@@ -264,11 +266,10 @@ export async function startSetup(homebridge, document) {
       // The server returns status only. Keep supplied persistent credentials
       // locally until Add, and bind that result to the exact displayed input.
       pending = { type, credentials, inputSnapshot, fieldTest: payload.fieldTest, useHomeGraph: payload.useHomeGraph };
-      element('use-account').disabled = false;
-      status('Connection successful', false, true, 'success');
+      status('Connection successful', 'success');
     } catch {
       if (current === generation) {
-        status('Unable to check the connection. Try again.', true, false, 'failed');
+        status('Unable to check the connection. Try again.', 'failed');
       }
     } finally {
       busy = false;
@@ -291,12 +292,12 @@ export async function startSetup(homebridge, document) {
     ) {
       pending = undefined;
       element('use-account').disabled = true;
-      status('Check the changed sign-in details before adding this account.', true);
+      status('Check the changed sign-in details before adding this account.');
       return;
     }
 
     if (element('account-name').value.trim() === '') {
-      status('Enter an account name before finishing setup.', true);
+      status('Enter an account name before finishing setup.');
 
       return;
     }
@@ -340,7 +341,7 @@ export async function startSetup(homebridge, document) {
       element('settings-status').textContent =
         (target === undefined ? 'Account added' : 'Account updated') + ' in settings. Use Save below to apply your changes.';
     } catch {
-      status('Unable to update settings. The account may have changed; cancel and reopen setup to retry.', true);
+      status('Unable to update settings. The account may have changed; cancel and reopen setup to retry.');
     } finally {
       busy = false;
       for (let [index, input] of inputs.entries()) {
@@ -355,13 +356,6 @@ export async function startSetup(homebridge, document) {
   });
 
   for (let key of [...credentialFields, 'field-test', 'use-homegraph']) {
-    let invalidate = () => {
-      generation++;
-      pending = undefined;
-      element('use-account').disabled = true;
-      status('');
-      setConnectionButtonState(element('connect'));
-    };
     element(key).addEventListener('change', invalidate);
     if (['field-test', 'use-homegraph'].includes(key) !== true) {
       element(key).addEventListener('input', invalidate);

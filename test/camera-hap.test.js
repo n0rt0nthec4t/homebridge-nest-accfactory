@@ -31,7 +31,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         JSON.stringify(new URL('../src/plugins/camera/streamtransport.js', import.meta.url).href) +
         ';' +
         'export let latest; export default class extends StreamTransport {' +
-        'constructor(...args) { super(...args); latest = this; }' +
+        'constructor(...args) { super(...args); this.resolveOliveToken = args[0].resolveOliveToken; latest = this; }' +
         'async doOpen() { this.setState(StreamTransport.STATE.READY); }' +
         'async doClose() { this.setState(StreamTransport.STATE.CLOSED); } }',
     );
@@ -959,6 +959,25 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(flow.device.motionService.getCharacteristic(C.MotionDetected).value, Array.isArray(events));
     });
   }
+  for (let name of ['camera', 'doorbell']) {
+    test(name + ' prefers reported charging and resumes estimation when the flag disappears', async (context) => {
+      let { device } = await setup(context, name);
+      let state = device.batteryService.getCharacteristic(C.ChargingState);
+      await device.update({ battery_charging: true });
+      assert.equal(state.value, C.ChargingState.CHARGING);
+      await device.update({ events: [], audio_enabled: false });
+      assert.equal(state.value, C.ChargingState.CHARGING);
+      await device.update({ battery_charging: false, battery_level: 81 });
+      assert.equal(state.value, C.ChargingState.NOT_CHARGING);
+      await device.update({ battery_charging: null, battery_level: 82 });
+      assert.equal(state.value, C.ChargingState.CHARGING);
+      await device.update({ audio_enabled: true });
+      assert.equal(state.value, C.ChargingState.CHARGING);
+      await device.update({ battery_level: 81 });
+      assert.equal(state.value, C.ChargingState.NOT_CHARGING);
+    });
+  }
+
   test('camera battery transitions distinguish charging and preserve the same service', async (context) => {
     let flow = await setup(context);
     let service = flow.device.batteryService;
@@ -1436,6 +1455,23 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     }
   });
 
+  test('only NexusTalk requests Olive credentials through the selected camera route', async (context) => {
+    for (let protocol of ['PROTOCOL_NEXUSTALK', 'PROTOCOL_WEBRTC']) {
+      let { device } = await setup(context, 'camera', { streaming_protocols: [protocol] });
+      await classes.camera.prototype.onUpdate.call(device, device.deviceData);
+      let resolve = sourceTransport.latest.resolveOliveToken;
+      if (protocol === 'PROTOCOL_WEBRTC') {
+        assert.equal(resolve, undefined);
+        continue;
+      }
+      device.get = async (query) => {
+        assert.deepEqual(query, { uuid: 'DEVICE_CAMERA', camera_olive_token: { rejectedId: 'old-id' } });
+        return { camera_olive_token: { id: 'fresh', token: 'fixture' } };
+      };
+      assert.equal((await resolve('old-id')).id, 'fresh');
+    }
+  });
+
   test('snapshot sharing stays scoped to each camera', async (context) => {
     let first = (await setup(context)).device;
     let second = (await setup(context)).device;
@@ -1636,6 +1672,21 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(map(raw).data.model, expected);
     });
   }
+
+  test('HomeGraph charging accepts only booleans and clears unavailable readings on full updates', () => {
+    let raw = fixture();
+    let id = getResourceKey('account', 'HomeGraph', 'camera');
+    let value = raw[id].value;
+    value['audioSettings.microphoneEnabled'] = { boolean: true };
+    value['charging.capacityRemainingPercentage'] = { number: 66 };
+    assert.equal(map(raw).full, true);
+    assert.equal(map(raw).data.battery_charging, null);
+    for (let flag of [true, false, 'false', 1, null]) {
+      value['charging.isCharging'] = { boolean: flag };
+      let result = map(raw, new Map([[id, { fields: new Set(['charging.isCharging']) }]]));
+      assert.equal(result.data.battery_charging, typeof flag === 'boolean' ? flag : null);
+    }
+  });
 
   test('camera scalar limits and protocol fallback preserve unknown values', () => {
     let raw = fixture();

@@ -1257,3 +1257,101 @@ test('NexusTalk requires resolved IDs for a Protobuf camera and clears IDs on so
   let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(flow.sockets[0].writes[1]);
   assert.equal(hello.uuid, 'replacement-camera');
 });
+
+test('HomeGraph NexusTalk sends the Quartz ID and reports only the rejected credential ID on reconnect', async (context) => {
+  let rejected = [];
+  let flow = setup(context, {
+    uuid: 'DEVICE_CAMERA',
+    cameraIds: { legacyDeviceId: 'quartz' },
+    apiAccess: { oauth2: 'oauth', accountUUID: 'account', token: 'old-static' },
+    resolveOliveToken: async (id) => {
+      rejected.push(id);
+      return { token: 'fixture-' + rejected.length, id: 'id-' + rejected.length };
+    },
+  });
+  await flow.transport.update({ apiAccess: { oauth2: 'renewed', accountUUID: 'account' } });
+  let opening = flow.transport.open();
+  for (let index of [0, 1]) {
+    await setImmediate();
+    let socket = flow.sockets[index];
+    socket.handshake();
+    await opening;
+    await setImmediate();
+    let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(socket.writes[1]);
+    assert.equal(hello.uuid, 'quartz');
+    let auth = root.lookupType('nest.nexustalk.v1.AuthoriseRequest').decode(hello.authoriseRequest);
+    assert.equal(auth.oliveToken, 'fixture-' + (index + 1));
+    if (index === 0) {
+      socket.emit('data', packet(201, 'Error', { code: 'ERROR_AUTHORIZATION_FAILED' }));
+      socket.emit('close');
+    }
+  }
+  assert.deepEqual(rejected, [undefined, 'id-1']);
+});
+
+for (let change of [{ host: 'replacement.example' }, { apiAccess: { oauth2: 'renewed', accountUUID: 'account' } }]) {
+  test('NexusTalk retires the old socket on ' + Object.keys(change)[0] + ' change during authentication', async (context) => {
+    let gate = Promise.withResolvers();
+    let calls = 0;
+    let flow = setup(context, {
+      uuid: 'DEVICE_CAMERA',
+      cameraIds: { legacyDeviceId: 'quartz' },
+      apiAccess: { oauth2: 'oauth', accountUUID: 'account' },
+      resolveOliveToken: () => (++calls === 1 ? gate.promise : { token: 'new', id: 'new-id' }),
+    });
+    let original = await open(flow);
+    await flow.transport.update(change);
+    if (change.apiAccess !== undefined) {
+      gate.resolve({ token: 'stale', id: 'old' });
+      await setImmediate();
+    }
+    assert.equal(original.destroyed, true);
+    original.emit('close');
+    let replacement = flow.sockets[1];
+    replacement.handshake();
+    gate.resolve({ token: 'stale', id: 'old' });
+    await setImmediate();
+    assert.equal(original.writes.length, 0);
+    assert.equal(replacement.writes.length, 2);
+    assert.equal(replacement.settings.host, change.host ?? 'camera.example');
+    let hello = root.lookupType('nest.nexustalk.v1.Hello').decode(replacement.writes[1]);
+    assert.equal(root.lookupType('nest.nexustalk.v1.AuthoriseRequest').decode(hello.authoriseRequest).oliveToken, 'new');
+  });
+}
+
+test('Streamer shutdown closes TLS without waiting for Olive or sending a late Hello', async (context) => {
+  let { default: Streamer } = await import('../src/plugins/camera/streamer.js');
+  let gate = Promise.withResolvers();
+  let apiAccess = { oauth2: 'fixture', accountUUID: 'account' };
+  let flow = setup(context, { apiAccess, resolveOliveToken: () => gate.promise });
+  let streamer = new Streamer('test', { online: true, streaming_enabled: true, apiAccess }, { transport: flow.transport });
+  let opening = streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER, {});
+  await setImmediate();
+  let socket = flow.sockets[0];
+  socket.handshake();
+  await opening;
+  await streamer.stopEverything();
+  assert.equal(socket.destroyed, true);
+  gate.resolve({ id: 'late-id', token: 'late' });
+  await setImmediate();
+  socket.emit('close');
+  assert.equal(socket.writes.length, 0);
+  assert.equal(flow.sockets.length, 1);
+  assert.equal(flow.transport.closed, true);
+});
+
+test('a failed Olive lookup closes without sending an empty Hello or retrying in a loop', async (context) => {
+  let flow = setup(context, {
+    apiAccess: { oauth2: 'fixture' },
+    resolveOliveToken: async () => {
+      throw new Error('fixture');
+    },
+  });
+  let socket = await open(flow);
+  await setImmediate();
+  assert.equal(socket.destroyed, true);
+  socket.emit('close');
+  assert.equal(socket.writes.length, 0);
+  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.sockets.length, 1);
+});

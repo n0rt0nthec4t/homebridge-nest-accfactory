@@ -10,7 +10,7 @@
 // device ownership checks prevent retired work from updating a replacement.
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Code version 2026.12.11
+// Code version 2026.12.13
 // Mark Hulskamp
 
 // Define node.js modules
@@ -678,13 +678,15 @@ export default class HomeGraphAPI {
         }
 
         // Discovery supplies identity and topology; GetTraits supplies current device state.
-        // Require one state record per requested device before accepting the snapshot.
         if (resources.size > 0) {
           let response = await this.#request(connection, 'HomeControlService', 'GetTraits', {
             deviceIds: [...resources.keys()].map((uuid) => ({ uuid })),
           });
           if (response === undefined) {
             return;
+          }
+          if (response.device !== undefined && Array.isArray(response.device) !== true) {
+            throw new Error('Invalid HomeGraph trait response');
           }
           let seen = new Set();
           for (let state of response.device ?? []) {
@@ -707,7 +709,13 @@ export default class HomeGraphAPI {
             resources.get(id).traits = this.#mergeTraits(previous, categories, errorOnly === false);
           }
           if (seen.size !== resources.size) {
-            throw new Error('Incomplete HomeGraph trait response');
+            // An omitted record says nothing about availability. Only reuse
+            // traits for the same device in the same home, including its reported online state.
+            for (let [id, resource] of resources) {
+              if (seen.has(id) === false) {
+                resource.traits = this.#isDeviceCurrent(id, resource) === true ? this.resources.get(id).traits : [];
+              }
+            }
           }
         }
         if (isCurrent() !== true || this.#token() !== token) {
@@ -2009,14 +2017,14 @@ export default class HomeGraphAPI {
 
   // A graph GET may start discovery. Device queries use this account's discovered
   // resources; location_weather uses the shared virtual weather field names.
-  async get(resourceId = undefined, key = undefined) {
+  async get(resourceId = undefined, key = undefined, parameters = undefined) {
     if (resourceId === undefined) {
       if ((await this.connect()) !== true) {
         return;
       }
       return { source: DATA_SOURCE.HOMEGRAPH, value: structuredClone(this.#connection.graph) };
     }
-    if (key === 'camera_ids' && this.#connection?.pending !== undefined) {
+    if ((key === 'camera_ids' || key === 'camera_olive_token') && this.#connection?.pending !== undefined) {
       await this.#connection.pending;
     }
     if (key === 'location_weather') {
@@ -2057,13 +2065,14 @@ export default class HomeGraphAPI {
       resource.value.googleHome?.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
       this.#connection.transport !== undefined;
     if (
-      key === 'camera_ids' &&
+      (key === 'camera_ids' || key === 'camera_olive_token') &&
       cameraAvailable === true &&
       ['action.devices.types.CAMERA', 'action.devices.types.DOORBELL'].includes(resource.value.googleHome.type) === true
     ) {
       let connection = this.#connection;
-      let ids = await this.getCameraIds(id);
-      return this.#connection === connection && this.#isDeviceCurrent(id, resource) === true ? ids : undefined;
+      let token = this.#token();
+      let value = key === 'camera_ids' ? await this.getCameraIds(id) : await this.#getOliveToken(connection, token, parameters?.rejectedId);
+      return this.#connection === connection && this.#token() === token && this.#isDeviceCurrent(id, resource) === true ? value : undefined;
     }
 
     if (key === 'camera_snapshot') {
@@ -2289,13 +2298,13 @@ export default class HomeGraphAPI {
         throw new Error('Untrusted snapshot image reference');
       }
 
-      let authorization = legacy === true ? 'Basic ' + (await this.#getOliveToken(connection, token, isCurrent)) : 'Bearer ' + token;
-      if (isCurrent() !== true) {
+      let credential = legacy === true ? await this.#getOliveToken(connection, token) : undefined;
+      if (isCurrent() !== true || (legacy === true && credential === undefined)) {
         return;
       }
       let response = await fetchWrapper(fetchWrapper.GET, url.href, {
         headers: {
-          Authorization: authorization,
+          Authorization: legacy === true ? 'Basic ' + credential.token : 'Bearer ' + token,
           Referer: GOOGLE_HOME_REFERER + '/',
           Origin: GOOGLE_HOME_REFERER,
           'User-Agent': GOOGLE_HOME_USER_AGENT,
@@ -2322,24 +2331,39 @@ export default class HomeGraphAPI {
     }
   }
 
-  // Nexus images require a Foyer-issued Nest credential. Cache it only for this
-  // connection and OAuth identity, renewing before expiry and rejecting stale replies.
-  async #getOliveToken(connection, token, isCurrent) {
+  // Share the pending request and its result across snapshots and streams. Only
+  // invalidate the credential the server rejected, even if another camera renewed it.
+  #getOliveToken(connection, token, rejectedId) {
     let cached = connection.oliveToken;
-    if (cached?.oauth !== token || cached.expires <= Date.now()) {
-      let result = await this.#request(connection, 'ClientOliveTokenService', 'GetOliveToken', {}, isCurrent);
-      if (isCurrent() !== true) {
+    if (cached?.oauth === token && cached.id !== rejectedId && cached.expires > Date.now()) {
+      return cached.promise;
+    }
+
+    let entry = { oauth: token, id: crypto.randomUUID(), expires: Infinity };
+    connection.oliveToken = entry;
+    entry.promise = this.#mintOliveToken(connection, entry);
+    return entry.promise;
+  }
+
+  async #mintOliveToken(connection, entry) {
+    let current = () => connection.oliveToken === entry && this.#connection === connection && this.#token() === entry.oauth;
+    try {
+      let result = await this.#request(connection, 'ClientOliveTokenService', 'GetOliveToken', {}, current);
+      if (current() !== true) {
+        entry.expires = 0;
         return;
       }
       let duration = Number(result?.response?.validity?.seconds);
       let olive = result?.response?.token;
       if (typeof olive !== 'string' || olive.trim() === '' || Number.isFinite(duration) !== true || duration <= 0) {
-        throw new Error('Snapshot credential unavailable');
+        throw new Error('Camera credential unavailable');
       }
-      cached = { oauth: token, token: olive, expires: Date.now() + Math.min(duration, 3600) * 1000 - 10000 };
-      connection.oliveToken = cached;
+      entry.expires = Date.now() + Math.min(duration, 3600) * 1000 - 10000;
+      return Object.freeze({ id: entry.id, token: olive });
+    } catch (error) {
+      entry.expires = 0;
+      throw error;
     }
-    return cached.token;
   }
 
   // Share in-flight timeline reads only, matching protobuf camera history reads.

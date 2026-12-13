@@ -109,6 +109,36 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     return service.getCharacteristic(type).value;
   }
 
+  test('replaceable thermostat batteries never report charging after a level increase', async (context) => {
+    let { device } = await setup(context, 'thermostat', { battery_rechargeable: false, battery_level: 5 });
+    let service = device.batteryService;
+    await device.update({ battery_level: 100 });
+    assert.equal(value(service, C.BatteryLevel), 100);
+    assert.equal(value(service, C.StatusLowBattery), C.StatusLowBattery.BATTERY_LEVEL_NORMAL);
+    assert.equal(value(service, C.ChargingState), C.ChargingState.NOT_CHARGEABLE);
+    await device.update({ battery_charging: true });
+    assert.equal(value(service, C.ChargingState), C.ChargingState.NOT_CHARGEABLE);
+  });
+
+  test('rechargeable thermostat honours explicit charging and falls back to rising levels', async (context) => {
+    let { device } = await setup(context, 'thermostat', { model: 'Thermostat E (1st gen)' });
+    let state = device.batteryService.getCharacteristic(C.ChargingState);
+    await device.update({ battery_charging: true });
+    assert.equal(state.value, C.ChargingState.CHARGING);
+    await device.update({ current_temperature: 22 });
+    assert.equal(state.value, C.ChargingState.CHARGING);
+    await device.update({ battery_charging: false, battery_level: 81 });
+    assert.equal(state.value, C.ChargingState.NOT_CHARGING);
+    await device.update({ battery_charging: null, battery_level: 82 });
+    assert.equal(state.value, C.ChargingState.CHARGING);
+    await device.update({ current_temperature: 23 });
+    assert.equal(state.value, C.ChargingState.CHARGING);
+    await device.update({ battery_level: 0 });
+    assert.equal(state.value, C.ChargingState.NOT_CHARGING);
+    await device.update({ battery_level: 5 });
+    assert.equal(state.value, C.ChargingState.NOT_CHARGING);
+  });
+
   test('thermostat Eco characteristic retains its type and cached service without adding a switch', async (context) => {
     let flow = await setup(context, 'thermostat', { eco_mode: 'manual' });
     await flow.device.onUpdate(flow.device.deviceData);

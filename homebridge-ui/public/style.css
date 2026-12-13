@@ -267,7 +267,7 @@ html, body { color: var(--text); }
   color: var(--text); font: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
 .device-tile:hover { background: var(--elevated); }
 .device-tile[aria-pressed=true] { border-color: var(--accent); background: var(--selected); }
-.nest-ui .device-art { display: block; width: 72px; height: 72px; max-width: 72px; align-self: center; object-fit: contain; margin: 0 0 12px; transition: opacity 140ms ease; }
+.nest-ui .device-art { display: block; width: 72px; height: 72px; max-width: 72px; align-self: center; object-fit: contain; margin: 0 0 12px; }
 .device-tile-name { font-size: 16px; line-height: 1.25; font-weight: 500; }
 .device-tile .device-meta { margin: 0; font-size: 13px; }
 /* Keep status labels aligned at the bottom when names wrap onto extra lines. */
@@ -368,13 +368,21 @@ html, body { height: auto !important; min-height: 0 !important; }
 .nest-ui .account-header-status::before { display: none; }
 
 /* Only exclusion dims artwork. The tile itself stays editable and selection keeps its border. */
-.device-tile[data-excluded=true] .device-art { filter: grayscale(1); opacity: .45; }
-/* The muted account PNGs include a full-colour connection badge centred at (204,204) on a 256px canvas. */
-#account-gallery [data-excluded=true] .device-art[src$=".png"] {
-  filter: none; opacity: 1;
-  mask-image: radial-gradient(circle at 80% 80%, black 16%, rgb(0 0 0 / 45%) 16.5%);
+.device-tile[data-excluded=true] img.device-art { filter: grayscale(1); opacity: .45; }
+/* Switch layers on the loaded SVG so a status change repaints without waiting for hover. */
+#account-gallery .device-art { display: grid; }
+#account-gallery .device-art::before, #account-gallery .device-art::after {
+  content: ""; grid-area: 1 / 1; background: url("icons/account.svg") 0 0 / 400% 200% no-repeat;
 }
-@media (prefers-reduced-motion: reduce) { .nest-ui .device-art { transition: none; } }
+#account-gallery .device-art::after { display: none; z-index: 1; }
+#account-gallery [data-badge=success] { --avatar: 33.333%; --badge: 0%; }
+#account-gallery [data-badge=failed] { --avatar: 66.667%; --badge: 33.333%; }
+#account-gallery [data-badge=pending] { --avatar: 100%; --badge: 66.667%; }
+#account-gallery [data-badge=timeout] { --avatar: 100%; --badge: 100%; }
+#account-gallery [data-excluded=false] .device-art::before { background-position: var(--avatar, 0%) 0; }
+#account-gallery .device-art:not([data-badge=""])::after { display: block; background-position: var(--badge) 100%; }
+#account-gallery [data-excluded=true] .device-art::before { filter: grayscale(1); opacity: .45; }
+:root[data-appearance=light] #account-gallery [data-excluded=true] .device-art::before { opacity: .2; }
 
 
 /* Compact desktop cards; inline editor placement follows the same breakpoints. */
