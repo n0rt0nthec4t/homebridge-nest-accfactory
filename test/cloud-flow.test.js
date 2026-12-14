@@ -241,9 +241,17 @@ async function setup(context, options = {}, homegraph = false, withHeatLink = fa
     return accounts;
   });
   let original = Thermostat.prototype.onUpdate;
+  // Cloud ingestion can finish before the thermostat's external module loads.
+  // Its first update runs only after accessory setup has completed.
+  let thermostatReady = Promise.withResolvers();
   context.mock.method(Thermostat.prototype, 'onUpdate', function (data) {
+    let first = device === undefined;
     device = this;
-    return original.call(this, data);
+    let update = original.call(this, data);
+    if (first === true) {
+      thermostatReady.resolve(update);
+    }
+    return update;
   });
   if (withHeatLink === true) {
     let originalLinkUpdate = HeatLink.prototype.onUpdate;
@@ -316,6 +324,7 @@ async function setup(context, options = {}, homegraph = false, withHeatLink = fa
       await setImmediate();
     },
     consume,
+    thermostatReady: thermostatReady.promise,
     get device() {
       return device;
     },
@@ -473,6 +482,7 @@ test('Protobuf stops external cooling on an idle HVAC report after raising the H
   flow.values.current_temperature.temperatureValue.temperature.value = 24;
   flow.values.hvac_control = { hvacState: {} };
   await flow.send(Object.entries(flow.values).map(([label, values]) => trait('DEVICE_THERMOSTAT', label, values)));
+  await flow.thermostatReady;
   let C = hap.Characteristic;
   let service = flow.device.thermostatService;
   let control = (hvacState) => trait('DEVICE_THERMOSTAT', 'hvac_control', { hvacState }, 'CONFIRMED');
@@ -510,7 +520,7 @@ for (let [mode, characteristic, requested, later] of [
     let { calls, external } = await externalCooling(context);
     let devices = [{ serialNumber: 'FLOWHG' + nextSerial, external, logThermostatEvents: true }];
     let flow = await setup(context, { devices }, true);
-    await setImmediate();
+    await flow.thermostatReady;
     let C = hap.Characteristic;
     let service = flow.device.thermostatService;
     let status = {
@@ -557,7 +567,7 @@ for (let [mode, characteristic, requested, later] of [
 test('HomeGraph temperature traits update Kitchen and the external module after a typed snapshot', async (context) => {
   let { calls, external } = await externalCooling(context);
   let flow = await setup(context, { devices: [{ serialNumber: 'FLOWHG' + nextSerial, external }] }, true);
-  await setImmediate();
+  await flow.thermostatReady;
   let C = hap.Characteristic;
   let service = flow.device.thermostatService;
   await flow.send({
@@ -593,7 +603,7 @@ test('HomeGraph temperature traits update Kitchen and the external module after 
 test('HomeGraph idle push stops external cooling even when the last thermostat snapshot was cooling', async (context) => {
   let { calls, external } = await externalCooling(context);
   let flow = await setup(context, { devices: [{ serialNumber: 'FLOWHG' + nextSerial, external }] }, true);
-  await setImmediate();
+  await flow.thermostatReady;
   let C = hap.Characteristic;
   let service = flow.device.thermostatService;
   let status = {
