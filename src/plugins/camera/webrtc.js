@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.10
+// Code version 2026.12.14
 // Mark Hulskamp
 'use strict';
 
@@ -42,8 +42,8 @@ const RTP_PACKET_HEADER_SIZE = 12; // RTP packet header size in bytes
 const RTP_H264_VIDEO_PAYLOAD_TYPE = 98; // H.264 video payload type
 const RTP_H264_VIDEO_RTX_PAYLOAD_TYPE = 99; // H.264 RTX payload type for retransmissions
 const RTP_OPUS_AUDIO_PAYLOAD_TYPE = 111; // Opus audio payload type
-const KEYFRAME_MAX_ASSEMBLY_MS = 2500; // Expire incomplete keyframes during established playback
-const KEYFRAME_STARTUP_MAX_ASSEMBLY_MS = 4000; // First decodable keyframe may be slow while WebRTC starts
+const KEYFRAME_PLAYBACK_BASE_MS = 2500; // Initial incomplete keyframe deadline during playback
+const KEYFRAME_MAX_ASSEMBLY_MS = 4000; // Startup allowance and absolute cap for progressing playback keyframes
 const KEYFRAME_BLOCKING_MAX_ASSEMBLY_MS = 900; // Inactivity limit when an incomplete IDR blocks newer groups
 const KEYFRAME_DEFAULT_BYTES = 2 * 1024 * 1024; // Startup allowance before source resolution/bitrate is known
 const KEYFRAME_MAX_BYTES = 4 * 1024 * 1024; // Absolute bound for unusually large high-resolution keyframes
@@ -1102,7 +1102,7 @@ export default class WebRTC extends StreamTransport {
     let now = Date.now();
     let group = undefined;
     let groupAgeMs = 0;
-    let keyframeAssemblyLimitMs = KEYFRAME_MAX_ASSEMBLY_MS;
+    let keyframeAssemblyLimitMs = KEYFRAME_PLAYBACK_BASE_MS;
     let keyframeTimedOut = false;
     let packetCount = 0;
     let groupCount = 0;
@@ -1148,7 +1148,7 @@ export default class WebRTC extends StreamTransport {
           return false;
         }
 
-        keyframeAssemblyLimitMs = this.ready === true ? KEYFRAME_MAX_ASSEMBLY_MS : KEYFRAME_STARTUP_MAX_ASSEMBLY_MS;
+        keyframeAssemblyLimitMs = this.ready === true ? (entry.assemblyLimitMs ?? KEYFRAME_PLAYBACK_BASE_MS) : KEYFRAME_MAX_ASSEMBLY_MS;
         keyframeTimedOut = entry?.hasKeyFrame === true && groupAgeMs >= keyframeAssemblyLimitMs;
 
         // Continuing fragment progress may outlive the shorter blocking deadline,
@@ -1159,6 +1159,14 @@ export default class WebRTC extends StreamTransport {
         }
 
         if (entry?.hasKeyFrame === true && keyframeTimedOut !== true) {
+          // Extend only after checking the previous deadline. A lone late fragment
+          // cannot revive an expired IDR, and queued deltas cannot renew its wait.
+          if (this.ready === true && entry.hasFragmentStart === true) {
+            entry.assemblyLimitMs = Math.min(
+              KEYFRAME_MAX_ASSEMBLY_MS,
+              Math.max(KEYFRAME_PLAYBACK_BASE_MS, entry.lastReceivedAt - entry.firstReceivedAt + KEYFRAME_BLOCKING_MAX_ASSEMBLY_MS),
+            );
+          }
           return true;
         }
 
@@ -1513,12 +1521,15 @@ export default class WebRTC extends StreamTransport {
     if (pendingKeyFrame !== true && deltaAudit.hasAcceptedKeyframe !== true) {
       this.recordVideoDrop('pre-keyframe-delta');
 
-      this?.log?.debug?.(
-        'Dropping pre-keyframe WebRTC video frame for uuid "%s": bytes="%s" rtpTs="%s"',
-        this.uuid,
-        frame.bytes,
-        pendingRtpTimestamp,
-      );
+      if (deltaAudit.loggedSkippedDelta !== true) {
+        deltaAudit.loggedSkippedDelta = true;
+        this?.log?.debug?.(
+          'Dropping pre-keyframe WebRTC video frame for uuid "%s": bytes="%s" rtpTs="%s"',
+          this.uuid,
+          frame.bytes,
+          pendingRtpTimestamp,
+        );
+      }
 
       return;
     }
@@ -1583,6 +1594,7 @@ export default class WebRTC extends StreamTransport {
     // A good keyframe means startup is complete and any startup PLI loop can stop
     if (pendingKeyFrame === true) {
       deltaAudit.hasAcceptedKeyframe = true;
+      deltaAudit.loggedSkippedDelta = false;
       this.#stopStartupKeyframeTimer();
     }
 
@@ -1646,7 +1658,7 @@ export default class WebRTC extends StreamTransport {
         let packetStalled = now - this.#lastPacketAt > STALLED_TIMEOUT;
         // Audio and rejected video can keep packets flowing without a usable
         // picture. Allow initial keyframe retries and assembly before reconnecting.
-        let videoTimeout = this.ready === true ? STALLED_TIMEOUT : STARTUP_KEYFRAME_REQUEST_MAX_MS + KEYFRAME_STARTUP_MAX_ASSEMBLY_MS;
+        let videoTimeout = this.ready === true ? STALLED_TIMEOUT : STARTUP_KEYFRAME_REQUEST_MAX_MS + KEYFRAME_MAX_ASSEMBLY_MS;
         let videoStalled = now - this.#lastVideoFrameAt > videoTimeout;
         if (packetStalled !== true && videoStalled !== true) {
           return;

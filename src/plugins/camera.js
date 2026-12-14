@@ -83,7 +83,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.13'; // Code version
+  static VERSION = '2026.12.14'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -98,7 +98,7 @@ export default class NestCamera extends HomeKitDevice {
   #cameraImages = {}; // Snapshot resource images
   #snapshotRead = undefined; // Pending shared snapshot; null blocks acquisition during removal/shutdown
   #motionCooldownActive = false; // Flag to track if motion cooldown is active
-  #lastMotionEvent = { start: 0, end: 0 }; // Stable episode start and latest continuation; survives cooldown and empty polls.
+  #lastMotionEvent = { start: 0, end: 0, holdFrom: 0 }; // Retain episode identity across empty polls and cooldown expiry.
 
   constructor(accessory, api, deviceData) {
     super(accessory, api, deviceData);
@@ -461,14 +461,16 @@ export default class NestCamera extends HomeKitDevice {
       this.controller.setSpeakerMuted(deviceData.audio_enabled === false ? true : false);
     }
 
-    // Process camera events, the most recent event is first
+    // Without FFmpeg the motion sensor still exists, but HAP omits the recording controller and its privacy switch.
+    let recording = this.controller.recordingManagement;
     for (let event of deviceData.events || []) {
       if (
         deviceData.streaming_enabled === true &&
         deviceData.online === true &&
         deviceData.migrating !== true &&
-        this.controller?.recordingManagement?.operatingModeService?.getCharacteristic?.(this.hap.Characteristic.HomeKitCameraActive)
-          .value === this.hap.Characteristic.HomeKitCameraActive.ON
+        (recording === undefined ||
+          recording.operatingModeService?.getCharacteristic?.(this.hap.Characteristic.HomeKitCameraActive).value ===
+            this.hap.Characteristic.HomeKitCameraActive.ON)
       ) {
         // We're configured to handle camera events
         // https://github.com/Supereg/secure-video-specification?tab=readme-ov-file#33-homekitcameraactive
@@ -492,11 +494,29 @@ export default class NestCamera extends HomeKitDevice {
           ) {
             continue;
           }
-          this.#lastMotionEvent = { start, end };
-
-          // Report accepted extensions only; replayed history is filtered above.
-          if (this.#motionCooldownActive === true) {
-            this.log?.debug?.('Continued motion detected at "%s"', deviceData.description);
+          let now = Date.now();
+          let delay = this.deviceData.motionCooldown * 1000;
+          let homeGraph =
+            deviceData.nest_google_device_uuid ===
+            getResourceKey(deviceData.apiAccess?.accountUUID, DATA_SOURCE.HOMEGRAPH, deviceData.apiAccess?.resourceId);
+          if (homeGraph === true && start === this.#lastMotionEvent.start) {
+            // Timeline replies can finalise an earlier detection seconds later.
+            // Only additional time actually covered by motion extends the hold.
+            this.#lastMotionEvent.end = end;
+            let holdFrom = Math.min(end, now);
+            delay -= now - holdFrom;
+            if (holdFrom <= this.#lastMotionEvent.holdFrom || delay <= 0) {
+              continue;
+            }
+            this.#lastMotionEvent.holdFrom = holdFrom;
+          } else {
+            this.#lastMotionEvent = { start, end, holdFrom: now };
+            if (this.#motionCooldownActive === true) {
+              this.log?.debug?.(
+                homeGraph === true ? 'New motion detected during cooldown at "%s"' : 'Continued motion detected at "%s"',
+                deviceData.description,
+              );
+            }
           }
 
           // Only set motion to true on first detection
@@ -520,7 +540,7 @@ export default class NestCamera extends HomeKitDevice {
 
           // Start or extend motion cooldown timer (reset: true extends existing timer)
           this.addTimer(TIMERS.MOTION_COOLDOWN.name, {
-            delay: this.deviceData.motionCooldown * 1000,
+            delay,
             reset: true,
           });
         }

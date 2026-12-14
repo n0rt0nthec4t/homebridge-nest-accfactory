@@ -21,8 +21,7 @@
 // - Optional "modes=" filter to expose only selected functions
 //
 // Notes:
-// - Per command state with no read-back from the Daikin system
-// - off() requires a previously established operating state
+// - After a restart, off() reads the unit settings if no command has been accepted yet
 // - Intended for use via thermostat external module configuration
 // - Returns a set of control functions dynamically based on configuration
 //
@@ -31,7 +30,7 @@
 // - default(logger, [url, deviceDescription])
 // - default(logger, [url, deviceDescription, 'modes=cool,fan,off'])
 //
-// Code version 2026.11.23
+// Code version 2026.12.14
 // Mark Hulskamp
 'use strict';
 
@@ -87,15 +86,43 @@ export default (logger, options) => {
   let logPrefix = '[External]';
   let lastSettings = undefined; // Only parameters acknowledged by the unit are safe to reuse for power-off.
 
-  // The thermostat awaits external calls; this module only sends a command and retains accepted settings.
   async function sendCommand(settings) {
-    if (systemURL === undefined || (settings === undefined && lastSettings === undefined)) {
+    if (systemURL === undefined) {
       return;
+    }
+
+    // If the last settings are unknown, read them from the unit before sending the off command.
+    let current = lastSettings;
+    if (settings === undefined && current === undefined) {
+      try {
+        let response = await fetchWrapper(fetchWrapper.GET, systemURL + '/aircon/get_control_info', {
+          timeout: 4000,
+          retry: 2,
+          maxResponseBytes: 16384,
+          redirect: 'error',
+        });
+        let data = await response.text();
+        let { ret, mode, stemp, shum, f_rate, f_dir } = Object.fromEntries(data.split(',').map((field) => field.trim().split('=')));
+        if (
+          ret !== 'OK' ||
+          /^[0-467]$/.test(mode) === false ||
+          /^(?:\d{1,2}(?:\.\d+)?|M|--)$/.test(stemp) === false ||
+          /^(?:\d{1,3}|--)$/.test(shum) === false ||
+          Object.values(FAN_RATE).includes(f_rate) === false ||
+          /^[0-3]$/.test(f_dir) === false
+        ) {
+          throw new Error('Invalid Daikin control settings');
+        }
+        current = { mode, stemp, shum, f_rate, f_dir };
+      } catch {
+        log?.error?.('%s Could not read Daikin settings from "%s". Power-off was not sent.', logPrefix, systemURL);
+        return;
+      }
     }
 
     let control =
       settings === undefined
-        ? { ...lastSettings, pow: POWER.OFF }
+        ? { ...current, pow: POWER.OFF }
         : { pow: POWER.ON, f_rate: FAN_RATE.AUTO, f_dir: FAN_DIRECTION.SWING, ...settings };
     try {
       let url = systemURL + '/aircon/set_control_info?' + new URLSearchParams(control).toString();

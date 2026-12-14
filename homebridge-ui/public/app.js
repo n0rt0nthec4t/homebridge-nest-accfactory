@@ -23,7 +23,7 @@ import {
 } from './constants.js';
 import { createAccountSession, fingerprint, overrideKey } from './accounts.js';
 import { CONNECTION_CLASSES, PROVIDER_NAMES, startSetup, setConnectionButtonState } from './main.js';
-import { accountCredentials } from './credentials.js';
+import { accountCredentials, hasRequiredCredentials } from './credentials.js';
 import { parseDurationToSeconds } from './duration.js';
 
 // Homebridge exposes no header-content API. Limit this optional integration to
@@ -1643,6 +1643,10 @@ export async function startSettings(homebridge, document) {
     }
   }
 
+  function canCheckAccount(account) {
+    return accountState.busy === false && hasRequiredCredentials(account.type, account) === true;
+  }
+
   function editAccount(accountIndex, row) {
     // Account fields share the surrounding draft with homes and devices. Closing
     // an editor changes presentation only; native Save owns persistence.
@@ -1691,10 +1695,16 @@ export async function startSettings(homebridge, document) {
         return;
       }
       let next = typeof value === 'string' ? value.trim() : value;
-      setValue(account, key, next === '' ? undefined : next);
+      if (next === '') {
+        next = undefined;
+      }
+      if (account[key] === next) {
+        return;
+      }
+      setValue(account, key, next);
       if (key !== 'name') {
         feedback.textContent = '';
-        feedback.className = 'account-status';
+        feedback.className = 'account-status connection-feedback';
         setConnectionButtonState(check);
       }
       accountChanged(accountIndex);
@@ -1733,19 +1743,20 @@ export async function startSettings(homebridge, document) {
         panel.append(guidance);
       }
     }
-    let feedback = node('p', 'account-status');
+    let feedback = node('p', 'account-status connection-feedback');
     feedback.setAttribute('role', 'status');
     feedback.setAttribute('aria-live', 'polite');
     panel.append(feedback);
-    let check = button('Check connection', async () => {
-      if (accountState.busy === true) {
+    let check = button('', async () => {
+      if (canCheckAccount(account) === false) {
         return;
       }
       let candidate = undefined;
       try {
         candidate = { ...account, ...accountCredentials(account.type, account) };
       } catch (error) {
-        feedback.className = 'account-status text-danger';
+        setConnectionButtonState(check, 'failed', error.message);
+        feedback.className = CONNECTION_CLASSES.failed + ' connection-feedback';
         feedback.textContent = error.message;
         return;
       }
@@ -1760,7 +1771,7 @@ export async function startSettings(homebridge, document) {
       if (settingsClosed === true || open !== true || fingerprint(account) !== expected || state === undefined) {
         return;
       }
-      check.disabled = false;
+      check.disabled = canCheckAccount(account) === false;
       setConnectionButtonState(check, state);
       feedback.className = (CONNECTION_CLASSES[state] ?? CONNECTION_CLASSES.failed) + ' connection-feedback';
       feedback.textContent =
@@ -1772,7 +1783,7 @@ export async function startSettings(homebridge, document) {
     });
     setConnectionButtonState(check, accountState.verification.get(accountIndex));
     check.className += ' account-check';
-    check.disabled = accountState.busy;
+    check.disabled = canCheckAccount(account) === false;
     let actions = node('div', 'button-row');
     actions.append(check);
     panel.append(actions);
@@ -1895,6 +1906,7 @@ export async function startSettings(homebridge, document) {
     let check = row.querySelector('.account-check') ?? row.querySelector('.account-connection')?.querySelector('button');
     if (check !== undefined && check !== null) {
       setConnectionButtonState(check, state);
+      check.disabled = canCheckAccount(account) === false;
     }
   }
 
@@ -1992,9 +2004,13 @@ export async function startSettings(homebridge, document) {
       confirmation.append(question, choices);
       if (PROVIDER_NAMES.has(account.type) === true) {
         let connection = node('div', 'account-connection');
-        let check = button(state === 'pending' ? 'Checking…' : 'Check connection', () => accountSession.verify(accountIndex));
+        let check = button('', () => {
+          if (canCheckAccount(account) === true) {
+            return accountSession.verify(accountIndex);
+          }
+        });
         setConnectionButtonState(check, state);
-        check.disabled = accountState.busy;
+        check.disabled = canCheckAccount(account) === false;
         connection.append(check);
         actionGroups.append(connection);
       }
@@ -2022,7 +2038,7 @@ export async function startSettings(homebridge, document) {
         let check = accountEditor.querySelector('.account-check');
         if (check !== null) {
           setConnectionButtonState(check, state);
-          check.disabled = accountState.busy;
+          check.disabled = canCheckAccount(account) === false;
         }
       }
       list.append(entry);

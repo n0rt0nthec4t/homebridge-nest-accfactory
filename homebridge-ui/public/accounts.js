@@ -245,8 +245,8 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
       return;
     }
     let previous = status === 'partial' ? discoveryInventories.get(key) : undefined;
-    let devices = new Map(previous?.devices);
-    let homes = new Map(previous?.homes);
+    let devices = new Map();
+    let homes = new Map();
     let streamed = result.streamed === true && result.status === 'success' && result.devices.length > 0;
     for (let device of result.devices) {
       let serialNumber = overrideKey(device?.serialNumber);
@@ -273,18 +273,34 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
         homes.set(overrideKey(home.name), { name: home.name.trim() });
       }
     }
+    // Partial replies cannot remove settled entries. Remember whether the
+    // current stream actually reported everything we are about to display.
+    let retained = false;
+    if (previous !== undefined) {
+      for (let [current, settled] of [
+        [devices, previous.devices],
+        [homes, previous.homes],
+      ]) {
+        for (let [id, identity] of settled) {
+          if (current.has(id) === false) {
+            current.set(id, identity);
+            retained = true;
+          }
+        }
+      }
+    }
     return {
       devices,
       homes,
+      retained,
       priority: Number.isFinite(result.priority) === true ? result.priority : 0,
       streamed,
       status,
     };
   }
 
-  // Only settled results can establish completeness. One complete snapshot
-  // must cover every identity of a quiet stream, including known home links.
-  function inventoryComplete() {
+  // Decide whether to warn without promoting a stream to a complete snapshot.
+  function inventoryConsistent() {
     let snapshots = [];
     let streams = [];
     for (let account of accounts()) {
@@ -294,12 +310,18 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
       let inventory = discoveryInventories.get(fingerprint(account));
       if (inventory?.status === 'success') {
         snapshots.push(inventory);
-      } else if (inventory?.streamed === true) {
+      } else if (inventory?.streamed === true && (account.type !== ACCOUNT_TYPE.GOOGLE_HOME || account.useHomeGraph !== true)) {
         streams.push(inventory);
       } else {
         return false;
       }
     }
+    // Protobuf Observe normally settles after a quiet interval. With no
+    // snapshot source, warn if a refresh omitted a previously seen identity.
+    if (snapshots.length === 0) {
+      return streams.every((stream) => stream.retained === false);
+    }
+    // In mixed discovery one snapshot must cover the stream and its home links.
     return streams.every((stream) =>
       snapshots.some((snapshot) => {
         for (let name of stream.homes.keys()) {
@@ -459,7 +481,7 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
           run.timedOut ||= result.discoveryStatus === 'timeout';
           run.received ||= inventory !== undefined;
         } else {
-          outcome = inventory === undefined ? 'unavailable' : inventoryComplete() === true ? undefined : 'partial';
+          outcome = inventory === undefined ? 'unavailable' : inventoryConsistent() === true ? undefined : 'partial';
         }
       }
       state = result.status === 'success' ? 'success' : result.status === 'timeout' ? 'timeout' : 'failed';
@@ -534,7 +556,7 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
         outcome = 'changed';
       } else if (run.received === false) {
         outcome = run.timedOut === true ? 'timeout' : 'failed';
-      } else if (run.complete === false || inventoryComplete() === false) {
+      } else if (run.complete === false || inventoryConsistent() === false) {
         outcome = 'partial';
       } else if (discoveredDevices.size === 0 && discoveredHomes.size === 0) {
         outcome = 'empty';

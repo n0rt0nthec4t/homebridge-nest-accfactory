@@ -1,7 +1,6 @@
 // Test-only ESM loader: preserve source URLs and resolve the shared modules flattened by the build.
-let target = undefined;
-let replacements = undefined;
-let shared = new Map(
+const redirects = new Map();
+const shared = new Map(
   ['HomeKitDevice', 'HomeKitHistory', 'fetchWrapper'].map((name) => [
     new URL('../../src/' + name + '.js', import.meta.url).href,
     new URL('../../src/' + name + '/' + name + '.js', import.meta.url).href,
@@ -9,14 +8,13 @@ let shared = new Map(
 );
 
 export function initialize(options) {
-  target = options.target;
-  replacements = new Map(options.replacements);
+  if (options.replacements.length > 0) {
+    redirects.set(options.target, new Map(options.replacements));
+  }
 }
 
-export async function resolve(specifier, context, nextResolve) {
-  if (context.parentURL === target && replacements.has(specifier) === true) {
-    specifier = replacements.get(specifier);
-  }
+export function resolve(specifier, context, nextResolve) {
+  specifier = redirects.get(context.parentURL)?.get(specifier) ?? specifier;
   let resolved =
     specifier.startsWith('.') === true && context.parentURL?.startsWith('file:') === true
       ? new URL(specifier, context.parentURL).href

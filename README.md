@@ -5,7 +5,7 @@
 <h1 align="center">Nest Accfactory</h1>
 
 <p align="center">
-  <b>Your Nest devices. At home in Apple Home.</b>
+  <b>Your Nest devices. In Apple Home.</b>
 </p>
 
 <p align="center">
@@ -127,7 +127,7 @@ Although the Device ID is optional, it is recommended that you retain the origin
 
 If your authentication credentials become invalid, obtain new credentials using the sign in helper. Select **Edit** for the existing account, replace the credentials and select **Check connection** to verify them. Select **Apply account**, then **Save**.
 
-Google Home accounts also offer **Use HomeGraph API (experimental)**. Leave this unchecked to use the default protobuf connection, or enable it to use the experimental HomeGraph API.
+For Google Home accounts, leave **Use Google Home API (experimental)** off unless you want to try a different way to find and control your devices. Some features may be unavailable when this setting is on.
 
 <a id="nest-account"></a>
 
@@ -444,18 +444,21 @@ If you encounter a problem, please [raise an issue](https://github.com/n0rt0nthe
 
 Before submitting an issue, please confirm that you are using the official **`homebridge-nest-accfactory`** package in a supported Homebridge environment.
 
-Include:
+Bug reports require relevant, redacted logs. Reports without them may be closed. Please include the following details.
 
 - Your plugin and Homebridge versions, Node.js version and operating system.
+- The affected account type (Nest, Google (Nest) or Google Home). For Google Home, indicate whether **Use Google Home API (experimental)** was enabled when the problem occurred.
 - The affected device model and what you expected to happen.
 - What happened instead and the steps needed to repeat the problem.
-- Relevant logs, with sign in details and any personal information removed.
+- Original log lines showing the problem and any errors. Remove credentials, cookies, tokens, sign-in URLs, personal details and device identifiers before posting. A summary alone is insufficient.
 
 For camera problems, also include your FFmpeg version and whether the problem affects live view, recordings or two way audio.
 
 <details>
 
 <summary>Collecting extra logs for troubleshooting</summary>
+
+Enable **Options → Diagnostics and Troubleshooting → Verbose logging**, restart Homebridge and reproduce the problem. For discovery issues, include the plugin logs from startup through discovery. If the plugin cannot start, include the Homebridge startup error.
 
 For camera timing problems:
 

@@ -741,6 +741,34 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal(motion.value, true, 'returning to seconds must still accept a newer episode');
   });
 
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    test(name + ' reports and logs motion without FFmpeg', async (context) => {
+      let { device } = await setup(context, name, { ffmpeg: {}, logMotionEvents: true });
+      let info = context.mock.fn();
+      device.log = { info };
+      assert.equal(device.controller.recordingManagement, undefined);
+      let motion = device.motionService.getCharacteristic(C.MotionDetected);
+      let events = [{ start_time: 1700000000000, types: ['motion'] }];
+      await device.update({ events });
+      assert.equal(motion.value, true);
+      assert.deepEqual(info.mock.calls[0].arguments, ['Motion detected at "%s"', name]);
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+      await device.update({ events });
+      assert.equal(motion.value, false);
+      assert.equal(info.mock.callCount(), 1);
+    });
+  }
+
+  test('HomeKit camera privacy still suppresses motion and logging when the source is online', async (context) => {
+    let { device } = await setup(context, 'camera', { logMotionEvents: true });
+    let info = context.mock.fn();
+    device.log = { info };
+    device.controller.recordingManagement.operatingModeService.updateCharacteristic(C.HomeKitCameraActive, C.HomeKitCameraActive.OFF);
+    await device.update({ events: [{ start_time: 1700000000, types: ['motion'] }] });
+    assert.equal(device.motionService.getCharacteristic(C.MotionDetected).value, false);
+    assert.equal(info.mock.callCount(), 0);
+  });
+
   test('motion events, cooldown and shutdown retain the same HomeKit service', async (context) => {
     let flow = await setup(context);
     let device = flow.device;
@@ -1079,6 +1107,51 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         device.accessory.services.some((service) => service.UUID === hap.Service.EveHomeHistory.UUID),
         true,
       );
+    });
+  }
+
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    test(name + ' distinguishes HomeGraph end revisions from a new detection during cooldown', async (context) => {
+      let { device } = await setup(context, name, {
+        apiAccess: { accountUUID: 'account', resourceId: 'front' },
+        nest_google_device_uuid: getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'front'),
+        logMotionEvents: true,
+      });
+      let now = 1797227403000;
+      context.mock.method(Date, 'now', () => now);
+      let timer = context.mock.method(device, 'addTimer');
+      let delays = () =>
+        timer.mock.calls.filter((call) => call.arguments[0] === TIMERS.MOTION_COOLDOWN.name).map((call) => call.arguments[1].delay);
+      let info = context.mock.fn();
+      let debug = context.mock.fn();
+      device.log = { info, debug };
+      // The first Front Door event began at 16:57:59.418. Its final end arrived at 16:58:07.
+      let event = { id: 'first', start_time: 1797227399418, end_time: 1797227401000, types: ['motion'] };
+      await device.update({ events: [event] });
+      assert.deepEqual(delays(), [30000]);
+      now += 4000;
+      await device.update({ events: [{ ...event, end_time: 1797227403485 }] });
+      assert.equal(debug.mock.callCount(), 0);
+      assert.deepEqual(delays(), [30000, 26485]);
+      now += 8000;
+      let second = { ...event, start_time: 1797227411485, end_time: 1797227414752 };
+      await device.update({ events: [second, event] });
+      assert.equal(info.mock.callCount(), 1);
+      assert.equal(debug.mock.callCount(), 1);
+      assert.deepEqual(debug.mock.calls[0].arguments, ['New motion detected during cooldown at "%s"', name]);
+      assert.deepEqual(delays(), [30000, 26485, 30000]);
+      // A late correction ending before the current hold began adds no time.
+      now += 2000;
+      await device.update({ events: [{ ...second, end_time: 1797227414900 }] });
+      assert.deepEqual(delays(), [30000, 26485, 30000]);
+      // A long track can still hold the sensor active beyond the initial cooldown.
+      now += 25000;
+      await device.update({ events: [{ ...second, end_time: now - 1000 }] });
+      assert.deepEqual(delays(), [30000, 26485, 30000, 29000]);
+      assert.equal(debug.mock.callCount(), 1);
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+      await device.update({ events: [{ ...second, end_time: now }] });
+      assert.equal(device.motionService.getCharacteristic(C.MotionDetected).value, false);
     });
   }
 

@@ -88,7 +88,7 @@ function thermostatModel(raw) {
 
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.12.13'; // Code version
+  static VERSION = '2026.12.14'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;
@@ -710,17 +710,17 @@ export default class NestThermostat extends HomeKitDevice {
       historyEntry.target = { low: 0, high: 0 };
     }
 
+    // SET updates HomeKit's requested thresholds before the thermostat confirms them.
+    // Compare the equipment's reported target independently of those optimistic values.
     // Await external controls in order; HomeKitDevice already serializes updates for this thermostat.
     if (hvacState === 'HEATING') {
       if (previousHvacState === 'COOLING' && typeof this.#external?.off === 'function') {
         await this.#external.off();
       }
-      if (
-        (previousHvacState !== 'HEATING' || deviceData.target_temperature_low !== this.deviceData.target_temperature_low) &&
-        typeof this.#external?.heat === 'function' &&
-        deviceData.target_temperature_low !== undefined
-      ) {
-        await this.#external.heat(deviceData.target_temperature_low);
+      let target = deviceData.external_target ?? deviceData.target_temperature_low;
+      let previous = this.deviceData.external_target ?? this.deviceData.target_temperature_low;
+      if ((previousHvacState !== 'HEATING' || target !== previous) && typeof this.#external?.heat === 'function' && target !== undefined) {
+        await this.#external.heat(target);
       }
       this.thermostatService.updateCharacteristic(
         this.hap.Characteristic.CurrentHeatingCoolingState,
@@ -733,12 +733,10 @@ export default class NestThermostat extends HomeKitDevice {
       if (previousHvacState === 'HEATING' && typeof this.#external?.off === 'function') {
         await this.#external.off();
       }
-      if (
-        (previousHvacState !== 'COOLING' || deviceData.target_temperature_high !== this.deviceData.target_temperature_high) &&
-        typeof this.#external?.cool === 'function' &&
-        deviceData.target_temperature_high !== undefined
-      ) {
-        await this.#external.cool(deviceData.target_temperature_high);
+      let target = deviceData.external_target ?? deviceData.target_temperature_high;
+      let previous = this.deviceData.external_target ?? this.deviceData.target_temperature_high;
+      if ((previousHvacState !== 'COOLING' || target !== previous) && typeof this.#external?.cool === 'function' && target !== undefined) {
+        await this.#external.cool(target);
       }
       this.thermostatService.updateCharacteristic(
         this.hap.Characteristic.CurrentHeatingCoolingState,
@@ -1212,11 +1210,14 @@ export default class NestThermostat extends HomeKitDevice {
       return null;
     }
 
+    // Read the same side that a single-mode HomeKit write updates. The
+    // combined target can still hold the previous value until the cloud echo.
+    let mode = this.deviceData.hvac_mode?.toLowerCase();
+    let target =
+      mode === 'cool' ? this.deviceData.target_temperature_high : mode === 'heat' ? this.deviceData.target_temperature_low : undefined;
     let currentTemperature = {
-      // HomeKit TargetTemperature is used in HEAT or COOL modes.
-      // If not present, fallback to either threshold temperature.
       [this.hap.Characteristic.TargetTemperature.UUID]:
-        this.deviceData.target_temperature ?? this.deviceData.target_temperature_low ?? this.deviceData.target_temperature_high,
+        target ?? this.deviceData.target_temperature ?? this.deviceData.target_temperature_low ?? this.deviceData.target_temperature_high,
 
       // Heating threshold used in AUTO/RANGE mode.
       // Fallback to target_temperature if Nest did not provide a low value.
@@ -1557,9 +1558,20 @@ export default class NestThermostat extends HomeKitDevice {
 
       if (typeof externalModule?.default === 'function') {
         let moduleExports = externalModule.default(this.log, [values[1], this.deviceData.description, ...values.slice(2)]);
-        loadedModule = Object.fromEntries(
-          expectedFunctions.filter((fn) => typeof moduleExports?.[fn] === 'function').map((fn) => [fn, moduleExports[fn]]),
-        );
+        loadedModule = {};
+        for (let name of expectedFunctions) {
+          let command = moduleExports?.[name];
+          if (typeof command !== 'function') {
+            continue;
+          }
+          loadedModule[name] = (...args) => {
+            // Log the attempt before dispatch, including calls that throw or never resolve.
+            // Only the numeric control value is public, never module paths or setup arguments.
+            let value = Number.isFinite(args[0]) === true ? args[0] : '';
+            this.log?.debug?.('Calling external module for "%s" - %s(%s)', this.deviceData.description, name, value);
+            return command.apply(loadedModule, args);
+          };
+        }
 
         if (Object.keys(loadedModule).length === 0) {
           loadedModule = undefined;
@@ -2780,11 +2792,35 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         tempDevice.external =
           typeof deviceOptions?.external === 'string' && deviceOptions.external !== '' ? deviceOptions.external : undefined;
 
+        if (tempDevice.external !== undefined) {
+          tempDevice.external_target =
+            tempDevice.hvac_state === 'cooling'
+              ? tempDevice.target_temperature_high
+              : tempDevice.hvac_state === 'heating'
+                ? tempDevice.target_temperature_low
+                : null;
+        }
         tempDevice.excluded = excluded;
 
         devices[serialNumber] = { full: true, data: tempDevice };
       } else if (mappedResult.data.serialNumber !== undefined) {
         devices[serialNumber] = { full: false, data: mappedResult.data };
+      }
+
+      // Mapping needs the full cache for discovery. For an existing owner, an
+      // unrelated update must not replay old targets over an accepted HomeKit SET.
+      let result = devices[serialNumber];
+      if (result !== undefined && changedData instanceof Map) {
+        let fields = changedData.get(result.data.nest_google_device_uuid)?.fields;
+        let source = candidate.context.sources.googlehome !== undefined ? 'googlehome' : 'google';
+        let changed = (key) => THERMOSTAT_FIELD_MAP[key][source].fields.some((field) => fields?.has(field) === true);
+        // Equipment transitions must use the source targets, including when
+        // cooling starts again before a requested target was ever confirmed.
+        if (changed('hvac_state') === false) {
+          result.unchangedFields = ['hvac_mode', 'eco_mode', 'target_temperature_low', 'target_temperature_high'].filter(
+            (key) => changed(key) === false,
+          );
+        }
       }
     } catch (error) {
       log?.error?.('Error processing thermostat data for "%s": %s', serialNumber, String(error));

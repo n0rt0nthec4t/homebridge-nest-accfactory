@@ -1,7 +1,10 @@
 // Follow Google Observe -> cache -> mapper -> accessory -> HAP, and HomeKit SET -> cloud -> commit.
 // Only account authorisation and remote gRPC are replaced; platform and device code stay file-backed.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import hap from './helpers/homebridge-hap.js';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
@@ -449,6 +452,178 @@ for (let [setpointType, mode, restored] of [
   });
 }
 
+async function externalCooling(context) {
+  let directory = await mkdtemp(path.join(tmpdir(), 'nest-cooling-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  let file = path.join(directory, 'control.mjs');
+  await writeFile(
+    file,
+    'export let calls = []; export default () => ({ cool: value => calls.push(value), off: () => calls.push("off") });',
+  );
+  let { calls } = await import(pathToFileURL(file).href);
+  return { calls, external: '"' + file + '"' };
+}
+
+test('Protobuf stops external cooling on an idle HVAC report after raising the HomeKit target', async (context) => {
+  let { calls, external } = await externalCooling(context);
+  let flow = await setup(context, { devices: [{ serialNumber: 'FLOW-' + nextSerial, external }] });
+  let settings = flow.values.target_temperature_settings;
+  settings.targetTemperature.setpointType = 'SET_POINT_TYPE_COOL';
+  settings.targetTemperature.coolingTarget.value = 22;
+  flow.values.current_temperature.temperatureValue.temperature.value = 24;
+  flow.values.hvac_control = { hvacState: {} };
+  await flow.send(Object.entries(flow.values).map(([label, values]) => trait('DEVICE_THERMOSTAT', label, values)));
+  let C = hap.Characteristic;
+  let service = flow.device.thermostatService;
+  let control = (hvacState) => trait('DEVICE_THERMOSTAT', 'hvac_control', { hvacState }, 'CONFIRMED');
+  await flow.send([control({ coolStage1Active: true })]);
+  assert.deepEqual(calls, [22]);
+  await service.getCharacteristic(C.TargetTemperature).handleSetRequest(26);
+  assert.equal(flow.commands.at(-1)[2], 'BatchUpdateState');
+  await flow.send([trait('DEVICE_THERMOSTAT', 'current_temperature', { temperatureValue: { temperature: { value: 24.5 } } })]);
+  assert.deepEqual(calls, [22]);
+  assert.equal(await service.getCharacteristic(C.TargetTemperature).handleGetRequest(), 26);
+  settings.targetTemperature.coolingTarget.value = 26;
+  await flow.send([trait('DEVICE_THERMOSTAT', 'target_temperature_settings', settings)]);
+  assert.equal(service.getCharacteristic(C.CurrentHeatingCoolingState).value, C.CurrentHeatingCoolingState.COOL);
+  assert.deepEqual(calls, [22, 26]);
+  await flow.send([control({})]);
+  assert.deepEqual(calls, [22, 26, 'off']);
+  assert.equal(service.getCharacteristic(C.CurrentHeatingCoolingState).value, C.CurrentHeatingCoolingState.OFF);
+  assert.equal(service.getCharacteristic(C.TargetHeatingCoolingState).value, C.TargetHeatingCoolingState.COOL);
+  await flow.send([control({ coolStage1Active: false })]);
+  assert.deepEqual(calls, [22, 26, 'off']);
+});
+
+for (let [mode, characteristic, requested, later] of [
+  [2, hap.Characteristic.TargetTemperature, 24.5, 25],
+  [3, hap.Characteristic.CoolingThresholdTemperature, 24.5, 25],
+  [3, hap.Characteristic.HeatingThresholdTemperature, 19.5, 18],
+  [
+    2,
+    hap.Characteristic.TargetHeatingCoolingState,
+    hap.Characteristic.TargetHeatingCoolingState.HEAT,
+    hap.Characteristic.TargetHeatingCoolingState.COOL,
+  ],
+]) {
+  test('HomeGraph ambient updates preserve a HomeKit write to ' + characteristic.name, async (context) => {
+    let { calls, external } = await externalCooling(context);
+    let devices = [{ serialNumber: 'FLOWHG' + nextSerial, external, logThermostatEvents: true }];
+    let flow = await setup(context, { devices }, true);
+    await setImmediate();
+    let C = hap.Characteristic;
+    let service = flow.device.thermostatService;
+    let status = {
+      deviceId: 'thermostat',
+      mode,
+      availableModes: [1, 2, 3, 4, 5],
+      ambientTemperatureC: { value: 23 },
+      heatSetpointC: { value: 19 },
+      coolSetpointC: { value: 24 },
+      cooling: true,
+    };
+    await flow.send({ thermostatStatus: status });
+    assert.deepEqual(calls, [24]);
+    let events = [];
+    flow.device.log = { info: (...args) => events.push(args), debug() {} };
+    let target = service.getCharacteristic(characteristic);
+    await target.handleSetRequest(requested);
+    let count = flow.commands.length;
+    await flow.send({ thermostatStatus: { ...status, ambientTemperatureC: { value: 23.5 } } });
+    assert.equal(service.getCharacteristic(C.CurrentTemperature).value, 23.5);
+    assert.deepEqual(calls, [24], 'the old target must not be sent to the external module again');
+    assert.equal(target.value, requested);
+    assert.equal(await target.handleGetRequest(), requested);
+    assert.equal(events.length, 1);
+    if (characteristic === C.TargetHeatingCoolingState) {
+      status.mode = 1;
+    } else if (characteristic === C.HeatingThresholdTemperature) {
+      status.heatSetpointC.value = requested;
+    } else {
+      status.coolSetpointC.value = requested;
+    }
+    await flow.send({ thermostatStatus: status });
+    await flow.send({ thermostatStatus: { ...status, cooling: false } });
+    let coolingTarget = characteristic === C.TargetTemperature || characteristic === C.CoolingThresholdTemperature;
+    assert.deepEqual(calls, coolingTarget === true ? [24, requested, 'off'] : [24, 'off']);
+    assert.equal(flow.commands.length, count);
+    assert.equal(await target.handleGetRequest(), requested);
+    // Later genuine changes at the thermostat still reach HomeKit.
+    await flow.send({ thermostatStatus: { ...status, mode, heatSetpointC: { value: 18 }, coolSetpointC: { value: 25 } } });
+    assert.equal(await target.handleGetRequest(), later);
+  });
+}
+
+test('HomeGraph temperature traits update Kitchen and the external module after a typed snapshot', async (context) => {
+  let { calls, external } = await externalCooling(context);
+  let flow = await setup(context, { devices: [{ serialNumber: 'FLOWHG' + nextSerial, external }] }, true);
+  await setImmediate();
+  let C = hap.Characteristic;
+  let service = flow.device.thermostatService;
+  await flow.send({
+    thermostatStatus: {
+      deviceId: 'thermostat',
+      mode: 2,
+      ambientTemperatureC: { value: 24.5 },
+      coolSetpointC: { value: 24.5 },
+    },
+  });
+  let push = (values) =>
+    flow.send({
+      uuid: { value: 'thermostat' },
+      category: [{ name: 'temperatureSetting', traits: Object.entries(values).map(([name, value]) => ({ name, value })) }],
+    });
+  await push({
+    ambientAirTemperatureC: { number: 25 },
+    thermostatTemperatureSetpointC: { number: 24 },
+    activeThermostatMode: { text: 'cool' },
+  });
+  assert.equal(service.getCharacteristic(C.CurrentTemperature).value, 25);
+  assert.equal(service.getCharacteristic(C.TargetTemperature).value, 24);
+  assert.equal(service.getCharacteristic(C.CurrentHeatingCoolingState).value, C.CurrentHeatingCoolingState.COOL);
+  assert.deepEqual(calls, [24]);
+  await service.getCharacteristic(C.TargetTemperature).handleSetRequest(23);
+  await push({ ambientAirTemperatureC: { number: 25.5 } });
+  assert.deepEqual(calls, [24]);
+  await push({ thermostatTemperatureSetpointC: { number: 23 } });
+  await push({ thermostatTemperatureSetpointC: { number: 23 } });
+  assert.deepEqual(calls, [24, 23]);
+});
+
+test('HomeGraph idle push stops external cooling even when the last thermostat snapshot was cooling', async (context) => {
+  let { calls, external } = await externalCooling(context);
+  let flow = await setup(context, { devices: [{ serialNumber: 'FLOWHG' + nextSerial, external }] }, true);
+  await setImmediate();
+  let C = hap.Characteristic;
+  let service = flow.device.thermostatService;
+  let status = {
+    deviceId: 'thermostat',
+    mode: 2,
+    availableModes: [1, 2, 3, 4, 5],
+    ambientTemperatureC: { value: 24 },
+    coolSetpointC: { value: 22 },
+    cooling: true,
+  };
+  await flow.send({ thermostatStatus: status });
+  assert.deepEqual(calls, [22]);
+  await service.getCharacteristic(C.TargetTemperature).handleSetRequest(26);
+  assert.deepEqual(calls, [22], 'a requested setpoint alone cannot confirm idle');
+  let idle = {
+    uuid: { value: 'thermostat' },
+    category: [{ name: 'temperatureSetting', traits: [{ name: 'activeThermostatMode', value: { text: 'none' } }] }],
+  };
+  await flow.send(idle);
+  assert.deepEqual(calls, [22, 'off']);
+  assert.equal(service.getCharacteristic(C.CurrentHeatingCoolingState).value, C.CurrentHeatingCoolingState.OFF);
+  assert.equal(service.getCharacteristic(C.TargetHeatingCoolingState).value, C.TargetHeatingCoolingState.COOL);
+  await flow.send(idle);
+  await flow.connection.homegraphAPI.refresh();
+  await setImmediate();
+  assert.deepEqual(calls, [22, 'off']);
+  await flow.send({ thermostatStatus: status });
+  assert.deepEqual(calls, [22, 'off', 22]);
+});
+
 test('HomeGraph typed snapshots follow API cache, System and real HAP while preserving thermostat identity', async (context) => {
   let flow = await setup(context, {}, true);
   await setImmediate();
@@ -476,9 +651,10 @@ test('HomeGraph typed snapshots follow API cache, System and real HAP while pres
     assert.equal(service.getCharacteristic(C.CurrentHeatingCoolingState).value, C.CurrentHeatingCoolingState.OFF);
   }
   await service.getCharacteristic(C.TargetTemperature).handleSetRequest(26);
-  assert.equal(flow.commands.at(-1)[2], 'UpdateTraits');
-  assert.deepEqual(flow.commands.at(-1)[3].request[0].categories[0].traits, [
-    { name: 'thermostatTemperatureSetpoint', value: { number: 26 } },
+  assert.deepEqual(flow.commands.at(-1).slice(1, 4), [
+    'EnergyService',
+    'UpdateTargetTemperature',
+    { deviceId: 'thermostat', mode: 'THERMOSTAT_MODE_COOL', temperature: { value: 26 }, hvacActor: 'HVAC_ACTOR_IOS' },
   ]);
   await flow.send({
     thermostatStatus: {

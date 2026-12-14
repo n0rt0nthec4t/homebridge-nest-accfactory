@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.12
+// Code version 2026.12.14
 // Mark Hulskamp
 'use strict';
 
@@ -565,6 +565,12 @@ export default class NestAccfactory {
           // Source selection changes routing and credentials, never accessory identity.
           trackedDevice.source = newSource;
           trackedDevice.nest_google_device_uuid = resourceId;
+        } else if (trackedDevice.ready === true && result.unchangedFields !== undefined) {
+          // Only same-owner updates can reuse existing values. New accessories
+          // and source replacements always receive the complete mapping.
+          for (let field of result.unchangedFields) {
+            delete deviceData[field];
+          }
         }
 
         // UPDATE hooks may issue requests, so install the selected routes before

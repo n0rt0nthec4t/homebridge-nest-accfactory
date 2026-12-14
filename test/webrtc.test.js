@@ -1109,6 +1109,51 @@ for (let delay of [850, 950]) {
   });
 }
 
+test('WebRTC keeps receiving a fragmented keyframe across the playback deadline', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe(0);
+  flow.emit(Buffer.from([0x7c, 0x85, 1]), 3000, false, { sequenceNumber: 1 });
+  for (let sequence = 2; sequence <= 58; sequence++) {
+    context.mock.timers.tick(44);
+    flow.emit(Buffer.from([0x7c, 0x05, sequence]), 3000, false, { sequenceNumber: sequence });
+  }
+  flow.emit(Buffer.from([0x41, 9]), 6000, true, { sequenceNumber: 60 });
+  context.mock.timers.tick(100);
+  flow.emit(Buffer.from([0x7c, 0x45, 59]), 3000, true, { sequenceNumber: 59 });
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], undefined);
+  assert.deepEqual(
+    flow.media.map((frame) => frame.keyFrame),
+    [true, true, false],
+  );
+});
+
+test('WebRTC caps continuous incomplete keyframe assembly at four seconds', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe(0);
+  flow.emit(Buffer.from([0x7c, 0x85, 1]), 3000, false, { sequenceNumber: 1 });
+  for (let sequence = 2; sequence <= 9; sequence++) {
+    assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], undefined);
+    context.mock.timers.tick(500);
+    flow.emit(Buffer.from([0x7c, 0x05, sequence]), 3000, false, { sequenceNumber: sequence });
+  }
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 1);
+});
+
+test('WebRTC counts every skipped delta but logs only once per keyframe wait', async (context) => {
+  let flow = await videoFlow(context);
+  let logs = [];
+  flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
+  for (let timestamp of [0, 12000]) {
+    flow.keyframe(timestamp);
+    flow.emit(Buffer.from([0x7c, 0x85, 1]), timestamp + 3000, false);
+    context.mock.timers.tick(1000);
+    flow.emit(Buffer.from([0x41, 2]), timestamp + 6000);
+    flow.emit(Buffer.from([0x41, 3]), timestamp + 9000);
+  }
+  assert.equal(flow.transport.stats.media.videoDrops['pre-keyframe-delta'], 4);
+  assert.equal(logs.filter((line) => line.startsWith('Dropping pre-keyframe')).length, 2);
+});
+
 test('WebRTC keyframe expiry logs recent fragment progress without changing the deadline', async (context) => {
   let flow = await videoFlow(context);
   let logs = [];

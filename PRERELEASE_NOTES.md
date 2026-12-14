@@ -8,6 +8,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.19] - 2026-12-15
+
+### Changed
+
+- The test loader uses synchronous module hooks where available, removing the Node.js 26 deprecation warning while retaining Node.js 22.13 support.
+- With **Use Google Home API (experimental)** enabled, supported Nest thermostats use dedicated commands to switch between Heat, Cool, Auto and Off or adjust a single Heat or Cool target. These commands skip the extra status check.
+- When a Google Home device change fails, the plugin reports the reason when available, including timeouts, permission errors and resource limits.
+
+### Fixed
+
+- Protobuf discovery in Homebridge settings now waits for the initial device details before reporting success, avoiding premature incomplete discovery warnings. Thanks to @no1knows for [#379](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/379).
+- When the experimental Google Home API revises a motion end time, the plugin extends the cooldown only for the additional motion and no longer logs a new detection. It ignores invalid detection timestamps.
+- Cameras and doorbells report motion to HomeKit and log it when enabled even without FFmpeg. Streaming and recording still require FFmpeg.
+- If Google limits snapshot requests, the plugin waits one minute before requesting another capture from that camera. It uses the existing image when available.
+- WebRTC cameras now allow up to four seconds to assemble a keyframe while video fragments are still arriving. Debug logs report only the first skipped frame while waiting for a replacement keyframe.
+- With the experimental Google Home API enabled, room temperature updates no longer undo a mode or target just set in HomeKit or resend the previous target to an external module.
+- With the experimental Google Home API enabled, older thermostat readings no longer override newer room temperatures, targets or heating and cooling activity. External cooling now stops when the thermostat reports it is idle.
+- External thermostat modules now receive confirmed target changes during heating or cooling even if HomeKit already displays the new target.
+- In account settings, **Check connection** becomes available when all required sign-in fields are filled in. It responds to the first click and displays the result without moving the buttons.
+- Adding an account using the default connection no longer triggers a false missing-device warning. If a refresh omits a previously discovered home or device, settings keep it listed and show a warning.
+
 ## [1.0.0-beta.18] - 2026-12-14
 
 ### Changed
@@ -1735,7 +1756,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.18...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.19...HEAD
+[1.0.0-beta.19]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.18...v1.0.0-beta.19
 [1.0.0-beta.18]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.17...v1.0.0-beta.18
 [1.0.0-beta.17]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.16...v1.0.0-beta.17
 [1.0.0-beta.16]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.15...v1.0.0-beta.16

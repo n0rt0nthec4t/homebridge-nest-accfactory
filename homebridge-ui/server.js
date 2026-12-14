@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.12.14
+// Code version 2026.12.15
 // Mark Hulskamp
 'use strict';
 

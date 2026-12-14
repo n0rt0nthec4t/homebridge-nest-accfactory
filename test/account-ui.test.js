@@ -324,6 +324,7 @@ test('settings host checks both account types and edits Nest credentials using t
   assert.ok(markup.indexOf('id="account-name"') < markup.indexOf('id="google-home-refresh"'));
   assert.ok(markup.indexOf('id="access-token"') < markup.indexOf('id="field-test"'));
   assert.ok(markup.indexOf('id="field-test"') < markup.indexOf('id="connection-status"'));
+  assert.match(markup, /<div id="homegraph-option" class="field setting-row" hidden>/, 'the last switch uses standard row spacing');
   let elements = new Map();
   let document = {
     getElementById: (id) => {
@@ -420,7 +421,7 @@ test('settings host checks both account types and edits Nest credentials using t
       cards()
         [index].querySelectorAll('button')
         .map((entry) => entry.textContent),
-      ['Check connection'],
+      [before.exclude === true ? 'Check connection' : 'Connected'],
     );
     assert.equal(get('accounts-list').inert === true, false, 'editor must remain interactive');
     assert.equal(cards()[index].inert, false);
@@ -491,10 +492,10 @@ test('settings host checks both account types and edits Nest credentials using t
     true,
   );
   assert.equal(cards().length, 3);
-  for (let card of cards()) {
+  for (let [index, card] of cards().entries()) {
     assert.deepEqual(
       card.querySelectorAll('button').map((button) => button.textContent),
-      ['Check connection'],
+      [index === 2 ? 'Check connection' : 'Connected'],
     );
   }
   assert.deepEqual(
@@ -522,7 +523,7 @@ test('settings host checks both account types and edits Nest credentials using t
     checkedStatus = result;
     let check = cards()[2]
       .querySelectorAll('button')
-      .find((button) => button.textContent === 'Check connection');
+      .find((button) => button['data-connection-state'] !== undefined);
     await check.handlers.get('click')();
     assert.deepEqual(requests.at(-1).payload, {
       type: 'googlehome',
@@ -597,7 +598,7 @@ test('settings host checks both account types and edits Nest credentials using t
     checkedStatus = status;
     let check = cards()[1]
       .querySelectorAll('button')
-      .find((button) => button.textContent === 'Check connection');
+      .find((button) => button['data-connection-state'] !== undefined);
     await check.handlers.get('click')();
     let text = cards()[1].querySelector('.account-status');
     assert.equal(text.className.includes(status === 'timeout' ? 'account-warning' : 'account-error'), true);
@@ -607,7 +608,7 @@ test('settings host checks both account types and edits Nest credentials using t
   deferredCheck = pending.promise;
   let check = cards()[1]
     .querySelectorAll('button')
-    .find((button) => button.textContent === 'Check connection');
+    .find((button) => button['data-connection-state'] !== undefined);
   let checking = check.handlers.get('click')();
   let nestCard = cards()[1];
   assert.equal(nestCard.querySelector('.account-status').title, 'Checking connection');
@@ -756,6 +757,104 @@ for (let changedField of ['refreshToken', 'deviceId', undefined]) {
     assert.equal(button(entries()[0], 'Check connection').disabled, false);
   });
 }
+
+for (let [type, fields] of [
+  ['googlehome', { 'google-home-refresh': 'fabricated-refresh' }],
+  ['google', { 'issue-token': credentials.issueToken, 'account-cookie': credentials.cookie }],
+  ['nest', { 'access-token': 'fabricated-token' }],
+]) {
+  test('guided ' + type + ' accepts the first click when the last field commits on blur', async () => {
+    let pending = Promise.withResolvers();
+    let flow = await ui(() => pending.promise);
+    await flow.controls.open(type);
+    let last = undefined;
+    for (let [id, value] of Object.entries(fields)) {
+      last = flow.get(id);
+      last.value = value;
+      await last.emit('input');
+    }
+    let check = flow.get('connect');
+    assert.equal(check.disabled, false);
+    let checking = check.emit();
+    await last.emit('change');
+    assert.equal(check.textContent, 'Checking…');
+    assert.equal(flow.calls.length, 1);
+    pending.resolve({ status: 'success' });
+    await checking;
+    assert.equal(check.textContent, 'Connected');
+    assert.equal(flow.get('use-account').disabled, false);
+  });
+
+  test('guided ' + type + ' requires every sign-in field before checking and after a late reply', async () => {
+    let pending = Promise.withResolvers();
+    let flow = await ui(() => pending.promise);
+    await flow.controls.open(type);
+    let check = flow.get('connect');
+    assert.equal(check.disabled, true);
+    await check.emit();
+    assert.equal(flow.calls.length, 0);
+    for (let [id, value] of Object.entries(fields)) {
+      assert.equal(check.disabled, true);
+      flow.get(id).value = value;
+      await flow.get(id).emit('input');
+    }
+    for (let [id, value] of Object.entries(fields)) {
+      assert.equal(check.disabled, false);
+      flow.get(id).value = '   ';
+      await flow.get(id).emit('input');
+      assert.equal(check.disabled, true);
+      await check.emit();
+      assert.equal(flow.calls.length, 0);
+      flow.get(id).value = value;
+      await flow.get(id).emit('change');
+    }
+    assert.equal(check.disabled, false);
+    let checking = check.emit();
+    assert.equal(flow.calls.length, 1);
+    let field = flow.get(Object.keys(fields)[0]);
+    field.value = '';
+    await field.emit('input');
+    pending.resolve({ status: 'success' });
+    await checking;
+    assert.equal(check.disabled, true);
+    assert.equal(flow.get('use-account').disabled, true);
+    assert.equal(check.textContent, 'Check connection');
+  });
+}
+
+test('Google Home checks show invalid input and clear the feedback on correction', async () => {
+  let requests = 0;
+  let flow = await ui(async () => {
+    requests++;
+    return { status: 'success' };
+  });
+  await flow.get('open-connection').emit();
+  let feedback = flow.get('connection-status');
+  let check = flow.get('connect');
+  assert.equal(feedback.className, 'account-status connection-feedback');
+  flow.get('google-home-refresh').value = 'invalid token';
+  await flow.get('google-home-refresh').emit('input');
+  assert.equal(check.disabled, false);
+  await check.emit();
+  assert.equal(requests, 0);
+  assert.equal(check['data-connection-state'], 'failed');
+  assert.equal(check.textContent, 'Sign-in failed');
+  assert.equal(feedback.textContent, 'Invalid Google Home sign-in result');
+  assert.equal(feedback.className, 'account-status account-error text-danger connection-feedback');
+  assert.equal(check.title, feedback.textContent);
+  assert.equal(flow.get('use-account').disabled, true);
+
+  flow.get('google-home-refresh').value = homeCredentials.refreshToken;
+  await flow.get('google-home-refresh').emit('input');
+  assert.equal(check['data-connection-state'], 'idle');
+  assert.equal(check.textContent, 'Check connection');
+  assert.equal(feedback.textContent, '');
+  assert.equal(feedback.className, 'account-status connection-feedback');
+  await check.emit();
+  assert.equal(requests, 1);
+  assert.equal(check['data-connection-state'], 'success');
+  assert.equal(check.textContent, 'Connected');
+});
 
 for (let status of ['failed', 'timeout', 'unexpected']) {
   test('guided connection never stages failed or unknown check status: ' + status, async () => {
@@ -1026,9 +1125,30 @@ for (let [type, field, initial] of [
     assert.equal(token.type, 'text');
     assert.equal(token.autocomplete, 'off');
     assert.equal(token.spellcheck, false);
-    token.value = 'fabricated-edited';
-    await token.handlers.get('change')();
     let check = editor.querySelector('.account-check');
+    assert.equal(editor.querySelector('.account-status').className, 'account-status connection-feedback');
+    assert.equal(check.disabled, false);
+    let before = requests.length;
+    for (let value of ['', '   ']) {
+      token.value = value;
+      await token.emit('input');
+      assert.equal(check.disabled, true);
+      await check.emit();
+      assert.equal(requests.length, before);
+      assert.equal(check['data-connection-state'], 'idle');
+    }
+    token.value = 'invalid\nvalue';
+    await token.emit('input');
+    assert.equal(check.disabled, false);
+    await check.emit();
+    assert.equal(check['data-connection-state'], 'failed');
+    assert.equal(editor.querySelector('.account-status').className, 'account-status account-error text-danger connection-feedback');
+    assert.equal(check.title, editor.querySelector('.account-status').textContent);
+
+    token.value = 'fabricated-edited';
+    await token.emit('input');
+    assert.equal(check['data-connection-state'], 'idle');
+    assert.equal(editor.querySelector('.account-status').className, 'account-status connection-feedback');
     await check.handlers.get('click')();
     assert.equal(requests.at(-1).route, '/accounts/test');
     assert.equal(requests.at(-1).payload[field], 'fabricated-edited');
@@ -1037,6 +1157,7 @@ for (let [type, field, initial] of [
       assert.equal(requests.at(-1).payload.useHomeGraph, true);
     }
     assert.equal(configs[0].accounts[0][field], 'fabricated-edited', 'editing stages the input independently of checking');
+    await token.emit('change');
     assert.equal(editor.querySelector('.account-status').textContent, 'Connection successful');
     assert.equal(editor.querySelector('.account-status').className.includes('account-verified'), true);
     assert.equal(editor.querySelector('.account-status').className.includes('text-success'), true);
@@ -1115,6 +1236,11 @@ for (let changed of ['google-home-refresh', 'google-home-device', 'field-test', 
 
     deferred = Promise.withResolvers();
     let checking = flow.get('connect').emit();
+    if (['field-test', 'use-homegraph'].includes(changed) === true) {
+      flow.get(changed).checked = false;
+    } else {
+      flow.get(changed).value = '';
+    }
     flow.get(changed).emit('change');
     deferred.resolve({ status: 'success' });
     await checking;
@@ -2670,7 +2796,7 @@ test('Google Home Edit exposes HomeGraph below Field Test and saves the changed 
   await homegraph.emit('change');
   await panel
     .querySelectorAll('button')
-    .find((button) => button.textContent === 'Check connection')
+    .find((button) => button['data-connection-state'] !== undefined)
     .emit();
   assert.equal(flow.requests.at(-1).payload.useHomeGraph, true);
   homegraph.checked = false;
@@ -3744,7 +3870,7 @@ test('account avatar badges reflect pending, failed and timed-out checks with ac
     let check = flow
       .get('accounts-list')
       .children[0].querySelectorAll('button')
-      .find((button) => button.textContent === 'Check connection');
+      .find((button) => button['data-connection-state'] !== undefined);
     let checking = check.emit();
     assert.equal(icon['data-badge'], 'pending');
     assert.equal(tile['aria-busy'], 'true');
@@ -3774,7 +3900,7 @@ test('unchecked accounts share a plain avatar and retain badges after verificati
   let check = flow
     .get('accounts-list')
     .children[1].querySelectorAll('button')
-    .find((button) => button.textContent === 'Check connection');
+    .find((button) => button['data-connection-state'] !== undefined);
   await check.emit();
   assert.equal(icon['data-badge'], 'success');
   enabled = flow.get('accounts-list').children[1].querySelector('input');
@@ -3827,7 +3953,7 @@ test('account tile sorting uses names without reordering saved accounts or misro
   let check = flow
     .get('accounts-list')
     .children[0].querySelectorAll('button')
-    .find((button) => button.textContent === 'Check connection');
+    .find((button) => button['data-connection-state'] !== undefined);
   await check.emit();
   assert.equal(flow.requests.at(-1).payload.type, 'googlehome');
   assert.equal(flow.requests.at(-1).payload.refreshToken, 'fabricated-refresh');
@@ -3914,6 +4040,7 @@ test('explicit checks on disabled accounts show progress and results without ena
     let icon = tile.querySelector('.device-art');
     pending = Promise.withResolvers();
     let checking = editor.querySelector('.account-check').emit();
+    assert.equal(editor.querySelector('.account-check').textContent, 'Checking…');
     assert.equal(icon['data-badge'], 'pending');
     assert.equal(tile['aria-busy'], 'true');
     assert.equal(editor.querySelector('.account-status').textContent, 'Checking…');
@@ -3923,6 +4050,10 @@ test('explicit checks on disabled accounts show progress and results without ena
     assert.equal(icon['data-badge'], result);
     assert.equal(tile['aria-busy'], 'false');
     assert.equal(editor.querySelector('.account-status').textContent, message);
+    assert.equal(
+      editor.querySelector('.account-check').textContent,
+      { success: 'Connected', failed: 'Sign-in failed', timeout: 'Timed out' }[result],
+    );
     assert.equal(flow.get('accounts-list').children[1].querySelector('.account-enabled').querySelector('input').checked, false);
     assert.deepEqual(flow.config, before, 'authentication checks never enable the account or persist credentials');
     await tile.emit();
@@ -4123,6 +4254,54 @@ test('manual discovery during startup cannot start a duplicate session', async (
   await flow.ready;
   assert.deepEqual(flow.requests.map((request) => request.route), ['/accounts/discover']);
   assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'Manual home');
+});
+
+test('adding a Protobuf account settles without a warning and preserves optional Weather on incomplete refresh', async () => {
+  let camera = { serialNumber: 'CAM', name: 'Camera', type: 'Camera', homeName: 'House' };
+  let weather = { serialNumber: 'WEATHER', name: 'Weather', type: 'Weather', homeName: 'House' };
+  let result = {
+    status: 'success',
+    discoveryStatus: 'partial',
+    streamed: true,
+    homes: [{ name: 'House' }],
+    devices: [camera, weather],
+  };
+  let flow = await deviceSettings(undefined, [], (route) => (route === '/accounts/discover' ? result : { status: 'success' }), {
+    accounts: [],
+  });
+  await flow.get('open-connection').emit();
+  flow.get('google-home-refresh').value = 'fabricated-protobuf';
+  await flow.get('google-home-refresh').emit('input');
+  await flow.get('connect').emit();
+  await flow.get('use-account').emit();
+  await setImmediate();
+  assert.equal(flow.requests.at(-1).payload.useHomeGraph, false);
+  let warning = flow.get('device-discovery-status');
+  let gallery = flow.get('device-gallery');
+  assert.equal(warning.textContent, '');
+  assert.deepEqual(gallery.querySelectorAll('.device-tile-name').map((item) => item.textContent), ['Camera', 'Weather']);
+  assert.equal(gallery.querySelectorAll('.device-tile')[1]['data-excluded'], 'true');
+  assert.equal(flow.config.homes, undefined);
+
+  for (let [homes, devices] of [
+    [result.homes, [camera]],
+    [[], result.devices],
+    [[], []],
+  ]) {
+    let previous = { ...result };
+    result.homes = homes;
+    result.devices = devices;
+    await flow.get('discover-devices').emit();
+    assert.match(warning.textContent, /may be missing/);
+    assert.equal(gallery.querySelectorAll('.device-tile').length, 2);
+    assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'House');
+    result = previous;
+    await flow.get('discover-devices').emit();
+    assert.equal(warning.textContent, '');
+  }
+  result.streamed = false;
+  await flow.get('discover-devices').emit();
+  assert.match(warning.textContent, /may be missing/);
 });
 
 for (let reverse of [false, true]) {
@@ -5593,7 +5772,7 @@ for (let failure of [false, true]) {
     await adding;
     assert.equal(flow.get('account-type').disabled, false);
     assert.notEqual(flow.get('account-cookie').disabled, true);
-    assert.notEqual(flow.get('connect').disabled, true);
+    assert.equal(flow.get('connect').disabled, failure === false, 'successful staging clears the form and disables checking');
     assert.equal(flow.get('cancel-connection').disabled, false);
     if (failure === true) {
       assert.equal(flow.updates.length, 0);

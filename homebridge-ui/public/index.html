@@ -121,19 +121,17 @@
           <input id="field-test" type="checkbox" role="switch">
         </div>
       </div>
-      <div id="homegraph-option" class="field" hidden>
-        <div class="field setting-row">
-          <div class="setting-description">
-            <label class="setting-label" for="use-homegraph">Use Google Home API (experimental)</label>
-            <p class="form-text">Use the Google Home API for device discovery and control. Support is experimental and some features may be unavailable</p>
-          </div>
-          <input id="use-homegraph" type="checkbox" role="switch">
+      <div id="homegraph-option" class="field setting-row" hidden>
+        <div class="setting-description">
+          <label class="setting-label" for="use-homegraph">Use Google Home API (experimental)</label>
+          <p class="form-text">Use the Google Home API for device discovery and control. Support is experimental and some features may be unavailable</p>
         </div>
+        <input id="use-homegraph" type="checkbox" role="switch">
       </div>
       <p id="connection-status" role="status" aria-live="polite"></p>
       <div class="button-row">
         <button id="cancel-connection" type="button" class="btn btn-secondary">Cancel</button>
-        <button id="connect" type="button" class="btn btn-secondary">Check connection</button>
+        <button id="connect" type="button" disabled class="btn btn-secondary">Check connection</button>
         <button id="use-account" type="button" class="btn btn-primary" disabled>Add account</button>
       </div>
     </div>

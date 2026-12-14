@@ -14,7 +14,7 @@
 // enriched here before notifying consumers. Camera Foyer signalling
 // belongs to the WebRTC transport, not this account transport.
 //
-// Code version 2026.12.12
+// Code version 2026.12.15
 // Mark Hulskamp
 
 // Define node.js modules

@@ -122,12 +122,13 @@ test('a failed first command does not invent power-off state and a later command
   let unit = createDaikin(undefined, ['http://unit.invalid']);
   await unit.cool(19);
   await unit.off();
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].pathname, '/aircon/get_control_info');
   await unit.fan(50);
   await unit.off();
-  assert.equal(requests.length, 3);
-  assert.equal(requests[2].searchParams.get('pow'), '0');
-  assert.equal(requests[2].searchParams.get('stemp'), '--');
+  assert.equal(requests.length, 4);
+  assert.equal(requests[3].searchParams.get('pow'), '0');
+  assert.equal(requests[3].searchParams.get('stemp'), '--');
 });
 
 test('two thermostats keep their unit URL, logs, mode filters and last command state isolated', async (t) => {
@@ -179,7 +180,82 @@ test('an invalid later unit cannot disable existing controls or borrow an earlie
   await first.off();
   assert.deepEqual(
     requests.map((url) => url.hostname),
-    ['unit-a.invalid', 'unit-a.invalid'],
+    ['unit-a.invalid', 'unit-b.invalid', 'unit-a.invalid'],
   );
-  assert.equal(requests[1].searchParams.get('stemp'), '19');
+  assert.equal(requests[1].pathname, '/aircon/get_control_info');
+  assert.equal(requests[2].searchParams.get('stemp'), '19');
 });
+
+test('off after a bridge restart reads the unit and preserves its current settings', async (t) => {
+  let requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    let request = new URL(url);
+    requests.push(request);
+    if (request.pathname === '/aircon/get_control_info') {
+      assert.equal(options.redirect, 'error');
+      return new Response('ret=OK,pow=1,mode=3,stemp=24.5,shum=0,f_rate=5,f_dir=1,dt3=21,b_mode=4');
+    }
+    return new Response('ret=OK');
+  });
+  let options = ['http://unit.invalid', 'Kitchen', 'modes=cool,off'];
+  await createDaikin(undefined, options).cool(21);
+  let restarted = createDaikin(undefined, options);
+  await restarted.off();
+  await restarted.off();
+  assert.deepEqual(requests.map((url) => url.pathname), [
+    '/aircon/set_control_info',
+    '/aircon/get_control_info',
+    '/aircon/set_control_info',
+    '/aircon/set_control_info',
+  ]);
+  for (let request of requests.slice(2)) {
+    assert.deepEqual(Object.fromEntries(request.searchParams), { pow: '0', mode: '3', stemp: '24.5', shum: '0', f_rate: '5', f_dir: '1' });
+  }
+});
+
+test('off reports failed or malformed reads without sending invented settings and recovers on a later call', async (t) => {
+  let requests = [];
+  let errors = [];
+  let logger = Object.fromEntries(['info', 'success', 'warn', 'debug'].map((level) => [level, () => {}]));
+  logger.error = (...args) => errors.push(args);
+  let state = 'pow=1,mode=6,stemp=--,shum=--,f_rate=A,f_dir=3';
+  let replies = [undefined, 'ret=NG,' + state, 'ret=OK,pow=1', 'ret=OK,' + state + '&pow=1', 'ret=OK,' + state, 'ret=OK'];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    requests.push(new URL(url));
+    let reply = replies.shift();
+    if (reply === undefined) {
+      throw new Error('private network detail');
+    }
+    return new Response(reply);
+  });
+  let unit = createDaikin(logger, ['http://unit.invalid']);
+  for (let i = 0; i < 5; i++) {
+    await unit.off();
+  }
+  assert.equal(errors.length, 4);
+  assert.doesNotMatch(JSON.stringify(errors), /private network detail/);
+  assert.equal(requests.length, 6);
+  assert.equal(requests.slice(0, 5).every((url) => url.pathname === '/aircon/get_control_info'), true);
+  assert.equal(requests[5].searchParams.get('pow'), '0');
+  assert.equal(requests[5].searchParams.get('mode'), '6');
+});
+
+for (let recover of [true, false]) {
+  test('off retries a timed-out settings read once and never retries the write, recovery=' + recover, async (t) => {
+    let requests = [];
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      requests.push(new URL(url));
+      if (recover === true && requests.length === 2) {
+        return new Response('ret=OK,pow=1,mode=3,stemp=24.5,shum=0,f_rate=A,f_dir=3');
+      }
+      throw new DOMException('Request timed out', 'TimeoutError');
+    });
+    await createDaikin(undefined, ['http://unit.invalid']).off();
+    let expected = ['/aircon/get_control_info', '/aircon/get_control_info'];
+    if (recover === true) {
+      expected.push('/aircon/set_control_info');
+      assert.equal(requests[2]?.searchParams.get('pow'), '0');
+    }
+    assert.deepEqual(requests.map((url) => url.pathname), expected);
+  });
+}

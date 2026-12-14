@@ -2,7 +2,7 @@
 // Fixture setup remains local to the contract it supports.
 import { getResourceKey } from '../src/utils.js';
 import assert from 'node:assert/strict';
-import { inspect } from 'node:util';
+import { format, inspect } from 'node:util';
 import hap from './helpers/homebridge-hap.js';
 import test from 'node:test';
 import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
@@ -2026,9 +2026,14 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       let flow = await setup(context, 'thermostat', {
         external: '"' + file + '"',
         hvac_state: previous,
+        logThermostatEvents: true,
         target_temperature_low: 20,
         target_temperature_high: 26,
       });
+      let logs = [];
+      let info = context.mock.fn();
+      flow.device.log = { info, debug: (...args) => logs.push(format(...args)) };
+      let prefix = 'Calling external module for "' + flow.device.deviceData.description + '"';
       let finished = false;
       let update = flow.device.update({ hvac_state: next }).then(() => {
         finished = true;
@@ -2036,6 +2041,7 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       try {
         await nextTurn();
         assert.deepEqual(state.calls, ['off']);
+        assert.deepEqual(logs, [prefix + ' - off()']);
         assert.equal(finished, false);
         state.stopping.resolve();
         await nextTurn();
@@ -2052,6 +2058,16 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       // A failed stop must never start its replacement.
       await assert.rejects(flow.device.update({ hvac_state: previous }), (error) => error === failure);
       assert.deepEqual(state.calls, ['off', [control, target], 'off']);
+      assert.match(logs.pop(), /External off failed/);
+      assert.deepEqual(logs, [prefix + ' - off()', prefix + ' - ' + control + '(' + target + ')', prefix + ' - off()']);
+      state.failure = undefined;
+      await flow.device.update({ hvac_state: 'off', logThermostatEvents: false });
+      logs.length = 0;
+      await flow.device.update({ hvac_state: next });
+      await flow.device.update({ hvac_state: 'off' });
+      assert.deepEqual(state.calls.slice(-2), [[control, target], 'off']);
+      assert.equal(info.mock.callCount(), 0);
+      assert.deepEqual(logs, [prefix + ' - ' + control + '(' + target + ')', prefix + ' - off()']);
     });
   }
 

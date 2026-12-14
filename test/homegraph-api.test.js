@@ -1,5 +1,6 @@
 // Exercise native Foyer ingestion and commands through a fabricated, account-scoped boundary.
 import assert from 'node:assert/strict';
+import GrpcTransport from '../src/grpctransport.js';
 import { getResourceKey } from '../src/utils.js';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
@@ -30,7 +31,8 @@ let pushBoundary =
       'export default class { constructor(options) { return runtime.create(options); } }',
   );
 let { runtime: pushRuntime } = await import(pushBoundary);
-let { runtime } = await import(boundary);
+let { runtime, default: MockTransport } = await import(boundary);
+MockTransport.STATUS = GrpcTransport.STATUS;
 let location = new URL('../src/api/homegraph.js', import.meta.url);
 let source = (await readFile(location, 'utf8'))
   .replace('from \'../grpctransport.js\'', 'from ' + JSON.stringify(boundary))
@@ -815,6 +817,31 @@ for (let response of [
   });
 }
 
+for (let [status, reason] of [
+  [8, 'resource limit reached (8)'],
+  [4, 'request timed out (4)'],
+  [7, 'permission denied (7)'],
+  [3, 'invalid argument (3)'],
+  [0, 'missing response data'],
+]) {
+  test('Google Home cooling write reports ' + reason + ' without retrying or exposing backend details', async (context) => {
+    let flow = setup(context);
+    await flow.client.connect();
+    let before = structuredClone(flow.client.resources);
+    let transport = flow.transports[0];
+    transport.command = context.mock.fn(async () => ({ status, data: [], message: 'secret-backend', code: 'secret-code' }));
+    await assert.rejects(flow.client.set('thermostat', { target_temperature_high: 24.5 }), (error) => {
+      assert.equal(error instanceof AggregateError, true);
+      assert.equal(error.errors[0].status, status);
+      assert.equal(error.message, 'One or more Google Home API settings failed: HomeGraph UpdateTraits request failed - ' + reason);
+      return true;
+    });
+    assert.equal(transport.command.mock.callCount(), 1);
+    assert.deepEqual(transport.command.mock.calls[0].arguments[3], temperatureRequest({ thermostatTemperatureSetpoint: { number: 24.5 } }));
+    assert.deepEqual(flow.client.resources, before);
+  });
+}
+
 test('failed mode change prevents dependent temperatures while independent commands continue', async (context) => {
   let flow = setup(context);
   await flow.client.connect();
@@ -1446,6 +1473,26 @@ async function cameraSetup(
   return flow;
 }
 
+test('a camera capture limit reuses the image for one minute without blocking thermostat writes', async (context) => {
+  let flow = await cameraSetup(context);
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  let command = flow.transports[0].command;
+  command.mock.mockImplementation(async (_prefix, _service, _method, values) =>
+    values.request[0].categories[0].name === 'cameraStream' ? { status: 8 } : { status: 0, data: [{}] },
+  );
+  let start = command.mock.callCount();
+  assert.deepEqual(await flow.client.get('camera', 'camera_snapshot'), snapshotJpeg);
+  now += 59000;
+  assert.deepEqual(await flow.client.get('camera', 'camera_snapshot'), snapshotJpeg);
+  assert.equal(command.mock.callCount(), start + 1);
+  await flow.client.set('thermostat', { hvac_mode: 'heat' });
+  assert.equal(command.mock.callCount(), start + 2);
+  now += 1000;
+  assert.deepEqual(await flow.client.get('camera', 'camera_snapshot'), snapshotJpeg);
+  assert.equal(command.mock.callCount(), start + 3);
+});
+
 test('HomeGraph camera_snapshot downloads the device image using its current OAuth without changing the cache', async (context) => {
   let flow = await cameraSetup(context);
   let callsBefore = flow.transports[0].command.mock.callCount();
@@ -1726,6 +1773,59 @@ async function typedThermostat(context, options = {}) {
   return flow;
 }
 
+test('explicit thermostat modes each send one dedicated command without a status read', async (context) => {
+  let flow = await typedThermostat(context);
+  let command = flow.transports[0].command;
+  for (let [mode, expected] of [
+    ['cool', 'THERMOSTAT_MODE_COOL'],
+    ['range', 'THERMOSTAT_MODE_RANGE'],
+    ['off', 'THERMOSTAT_MODE_OFF'],
+    ['heat', 'THERMOSTAT_MODE_HEAT'],
+  ]) {
+    let start = command.mock.callCount();
+    await flow.client.set('thermostat', { hvac_mode: mode });
+    assert.equal(command.mock.callCount(), start + 1);
+    assert.deepEqual(command.mock.calls.at(-1).arguments.slice(1, 4), [
+      'EnergyService',
+      'UpdateThermostatMode',
+      { deviceId: 'thermostat', mode: expected, hvacActor: 'HVAC_ACTOR_IOS' },
+    ]);
+  }
+});
+
+test('a rejected thermostat mode blocks dependent targets without retrying', async (context) => {
+  let flow = await typedThermostat(context);
+  let transport = flow.transports[0];
+  transport.command = context.mock.fn(async () => ({ status: 8 }));
+  await assert.rejects(flow.client.set('thermostat', { hvac_mode: 'cool', target_temperature_high: 24 }), /resource limit reached/);
+  assert.equal(transport.command.mock.callCount(), 1);
+  assert.equal(transport.command.mock.calls[0].arguments[2], 'UpdateThermostatMode');
+});
+
+test('single Heat target sends one write without a status read or retry', async (context) => {
+  let flow = await typedThermostat(context);
+  let transport = flow.transports[0];
+  transport.command = context.mock.fn(async () => ({ status: 8 }));
+  await assert.rejects(flow.client.set('thermostat', { target_temperature_low: 21 }), /resource limit reached/);
+  assert.equal(transport.command.mock.callCount(), 1);
+  assert.deepEqual(transport.command.mock.calls[0].arguments.slice(1, 4), [
+    'EnergyService',
+    'UpdateTargetTemperature',
+    { deviceId: 'thermostat', mode: 'THERMOSTAT_MODE_HEAT', temperature: { value: 21 }, hvacActor: 'HVAC_ACTOR_IOS' },
+  ]);
+});
+
+test('a newer cached mode prevents a stale single target write before dispatch', async (context) => {
+  let flow = await typedThermostat(context);
+  let command = flow.transports[0].command;
+  let start = command.mock.callCount();
+  let pending = flow.client.set('thermostat', { target_temperature_low: 21 });
+  // Replace the observed snapshot between request construction and dispatch.
+  flow.client.resources.get('thermostat').value.thermostatStatus = { ...flow.status, mode: 2 };
+  await assert.rejects(pending, /precondition changed/);
+  assert.equal(command.mock.callCount(), start);
+});
+
 test('typed thermostat baseline and pushes publish one canonical view without another polling loop', async (context) => {
   let flow = await typedThermostat(context);
   let changed = flow.batches[0].changes.find((change) => change.resourceId === 'thermostat').value;
@@ -1763,18 +1863,71 @@ test('typed thermostat baseline and pushes publish one canonical view without an
   await flow.pushes[0].options.onData({ thermostatStatus: status }, () => true);
   assert.equal(flow.batches.length, notifications, 'duplicate snapshots do not repeat device updates');
   assert.equal(count(), 1);
+  let start = transport.command.mock.callCount();
   await flow.client.set('thermostat', { target_temperature: 25.5 });
-  assert.deepEqual(
-    transport.command.mock.calls.at(-1).arguments[3].request[0].categories[0].traits,
-    [{ name: 'thermostatTemperatureSetpoint', value: { number: 77.9 } }],
-    'commands use the pushed mode and Fahrenheit unit',
-  );
+  assert.equal(transport.command.mock.callCount(), start + 1);
+  assert.deepEqual(transport.command.mock.calls.at(-1).arguments.slice(1, 4), [
+    'EnergyService',
+    'UpdateTargetTemperature',
+    { deviceId: 'thermostat', mode: 'THERMOSTAT_MODE_COOL', temperature: { value: 25.5 }, hvacActor: 'HVAC_ACTOR_IOS' },
+  ]);
   await flow.pushes[0].options.onData({ thermostatStatus: { deviceId: 'thermostat', mode: 4 } }, () => true);
   changed = flow.batches.at(-1).changes[0].value;
   assert.deepEqual(changed['temperatureSetting.mode'], { text: 'off' });
   assert.equal(changed['temperatureSetting.thermostatTemperatureSetpointC'], undefined);
   assert.equal(changed['temperatureSetting.thermostatTemperatureSetpointHighC'], undefined);
   await assert.rejects(flow.client.set('thermostat', { target_temperature: 23 }), AggregateError);
+});
+
+for (let order of ['activity only', 'snapshot first', 'activity first']) {
+  test('thermostat activity and full pushes retain arrival order during a baseline read: ' + order, async (context) => {
+    let flow = await typedThermostat(context);
+    let pending = Promise.withResolvers();
+    let transport = flow.transports[0];
+    let original = transport.command;
+    transport.command = (...args) => (args[2] === 'GetThermostatStatus' ? pending.promise : original(...args));
+    let push = flow.pushes[0].options;
+    push.onRefresh(() => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    let snapshot = { thermostatStatus: { deviceId: 'thermostat', mode: 2, cooling: true, coolSetpointC: { value: 22 } } };
+    let idle = {
+      uuid: { value: 'thermostat' },
+      category: [{ name: 'temperatureSetting', traits: [{ name: 'activeThermostatMode', value: { text: 'none' } }] }],
+    };
+    if (order === 'snapshot first') {
+      await push.onData(snapshot, () => true);
+    }
+    await push.onData(idle, () => true);
+    if (order === 'activity first') {
+      await push.onData(snapshot, () => true);
+    }
+    pending.resolve({ status: 0, data: [{ thermostatStatus: { ...flow.status, heatSetpointC: { value: 19 } } }] });
+    await flow.client.refresh();
+    let status = flow.client.resources.get('thermostat').value.thermostatStatus;
+    assert.equal(status.heating === true, false);
+    assert.equal(status.cooling === true, order === 'activity first');
+    assert.equal(status.coolSetpointC?.value ?? status.heatSetpointC.value, order === 'activity only' ? 19 : 22);
+  });
+}
+
+test('partial temperature pushes respect the reported mode and preserve the other threshold', async (context) => {
+  let flow = await typedThermostat(context);
+  let push = (values) => flow.pushes[0].options.onData(pushed('thermostat', 'temperatureSetting', values), () => true);
+  let status = () => flow.client.resources.get('thermostat').value.thermostatStatus;
+  await push({ thermostatTemperatureSetpointC: { number: 21 } });
+  assert.equal(status().heatSetpointC.value, 21);
+  await push({ mode: { text: 'cool' }, thermostatTemperatureSetpointC: { number: 25 } });
+  await push({ ambientAirTemperatureC: { number: -9999 }, thermostatTemperatureSetpointC: { number: 999 } });
+  assert.equal(status().heatSetpointC.value, 21);
+  assert.equal(status().ambientTemperatureC.value, 21);
+  await flow.pushes[0].options.onData({ thermostatStatus: { ...flow.status, mode: 3, coolSetpointC: { value: 25 } } }, () => true);
+  await push({ thermostatTemperatureSetpointLowC: { number: 19 } });
+  assert.equal(status().heatSetpointC.value, 19);
+  assert.equal(status().coolSetpointC.value, 25);
+  await push({ thermostatTemperatureSetpointHighC: { number: 24 } });
+  assert.equal(status().heatSetpointC.value, 19);
+  assert.equal(status().coolSetpointC.value, 24);
 });
 
 test('typed thermostat push accepted during a baseline read wins the late RPC reply', async (context) => {
@@ -3415,6 +3568,59 @@ test('camera event GET uses one camera-scoped timeline RPC and returns the proto
   assert.equal(flow.eventCalls().length, 3, 'completed reads must not be reused');
   await assert.rejects(flow.client.get('foreign-camera', 'camera_events'), /discovered device/);
   assert.equal(flow.eventCalls().length, 3);
+});
+
+test('an invalid press timestamp is ignored until the timeline supplies a valid press', async (context) => {
+  let flow = await cameraEventSetup(context);
+  let track = flow.timelines.bell.periods[0].recorded.session.tracks[0];
+  let read = () => flow.client.get('bell', 'camera_events');
+  track.startTime.nanos = 1000000000;
+  assert.deepEqual(await read(), []);
+  flow.now += 2000;
+  track.startTime.nanos = 0;
+  assert.equal((await read())[0].id, 'bell-track');
+});
+
+test('removing a doorbell retires its pending timeline without interrupting the other camera', async (context) => {
+  let flow = await cameraEventSetup(context);
+  let transport = flow.transports[0];
+  let original = transport.command;
+  let pending = Promise.withResolvers();
+  transport.command = (...args) => args[2] === 'ListTimelinePeriods' ? pending.promise : original(...args);
+  let read = flow.client.get('bell', 'camera_events');
+  await setImmediate();
+  flow.graph.homes[0].devices.pop();
+  flow.traits.pop();
+  await flow.client.refresh();
+  await flushPush();
+  pending.resolve({ status: 0, data: [flow.timelines.bell] });
+  assert.deepEqual(await read, []);
+  await assert.rejects(flow.client.get('bell', 'camera_events'), /discovered device/);
+  transport.command = original;
+  assert.equal((await flow.client.get('camera', 'camera_events'))[0].id, 'track');
+});
+
+test('independent camera polls find a late second press even when the first press is still on the timeline', async (context) => {
+  let flow = await cameraEventSetup(context);
+  flow.timelines.camera.periods = [];
+  let poll = () => Promise.all(['camera', 'bell'].map((id) => flow.client.get(id, 'camera_events')));
+  let [idle, first] = await poll();
+  assert.deepEqual(idle, []);
+  assert.deepEqual(first.map((event) => event.id), ['bell-track']);
+  flow.now += 2000;
+  assert.deepEqual(await poll(), [idle, first]);
+
+  flow.now += 2000;
+  flow.timelines.bell.periods[0].recorded.session.tracks.push(
+    flow.track('bell-track', { eventTypes: ['EVENT_TYPE_DOORBELL'], startTime: flow.time(-500), endTime: flow.time(0) }),
+  );
+  let [camera, presses] = await poll();
+  assert.deepEqual(camera, []);
+  assert.deepEqual(presses.map((event) => event.start_time), [flow.now - 500, first[0].start_time]);
+  assert.deepEqual(
+    flow.eventCalls().map((call) => [call[2], call[3].request.deviceId]),
+    Array(3).fill([['ListTimelinePeriods', 'camera'], ['ListTimelinePeriods', 'bell']]).flat(),
+  );
 });
 
 test('timeline preserves separate doorbell presses with a reused track ID and merges revisions of the same press', async (context) => {

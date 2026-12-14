@@ -10,7 +10,7 @@
 // device ownership checks prevent retired work from updating a replacement.
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Code version 2026.12.13
+// Code version 2026.12.14
 // Mark Hulskamp
 
 // Define node.js modules
@@ -61,6 +61,7 @@ const HUMIDITY_SETTINGS = ['humidifier_enabled', 'dehumidifier_enabled', 'target
 const PREFERENCE_ITEM_LIMIT = 4096;
 const PREFERENCE_SUBTITLE_LIMIT = 65536;
 const PUSH_REFRESH_DELAY = 250;
+const SNAPSHOT_RETRY_INTERVAL = 60000; // Reuse the existing image after a capture resource limit.
 const CAMERA_LOOKUP_REFRESH_INTERVAL = 5000; // Bound graph downloads when a camera ID is still absent.
 const PREFERENCE_RETRY_INTERVAL = 60000; // Retry failed preference reads during reconciliation, at most once a minute.
 const THERMOSTAT_STATUS_MODES = { 1: 'heat', 2: 'cool', 3: 'heatcool', 4: 'off', 5: 'eco' };
@@ -100,6 +101,43 @@ function readThermostatStatus(status, deviceId) {
   return structuredClone(
     Object.fromEntries(THERMOSTAT_STATUS_FIELDS.filter((key) => Object.hasOwn(status, key) === true).map((key) => [key, status[key]])),
   );
+}
+
+// Only explicit push fields supersede the last full snapshot. A cached trait
+// may be older than that snapshot, even when it belongs to the same category.
+function applyThermostatTraits(value, categories) {
+  let status = value.thermostatStatus;
+  let traits = categories.find((category) => category.name === 'temperatureSetting')?.traits;
+  if (status === undefined || traits === undefined) {
+    return;
+  }
+  let fields = Object.fromEntries(traits.map((trait) => [trait.name, trait.value]));
+  let mode = THERMOSTAT_STATUS_MODES[status.mode];
+  let ambient = fields.ambientAirTemperatureC?.number;
+  if (Number.isFinite(ambient) === true && ambient !== -9999) {
+    status = { ...status, ambientTemperatureC: { value: ambient } };
+  }
+  // A single setpoint belongs only to its matching mode. Never infer a mode
+  // change from a temperature or replace Eco limits with normal setpoints.
+  if (fields.mode === undefined || fields.mode?.text === mode) {
+    let single = fields.thermostatTemperatureSetpointC?.number;
+    let heat = mode === 'heat' ? single : mode === 'heatcool' ? fields.thermostatTemperatureSetpointLowC?.number : undefined;
+    let cool = mode === 'cool' ? single : mode === 'heatcool' ? fields.thermostatTemperatureSetpointHighC?.number : undefined;
+    if (Number.isFinite(heat) === true && heat >= THERMOSTAT_MIN_TEMPERATURE && heat <= THERMOSTAT_MAX_TEMPERATURE) {
+      status = { ...status, heatSetpointC: { value: heat } };
+    }
+    if (Number.isFinite(cool) === true && cool >= THERMOSTAT_MIN_TEMPERATURE && cool <= THERMOSTAT_MAX_TEMPERATURE) {
+      status = { ...status, coolSetpointC: { value: cool } };
+    }
+  }
+  let activity = fields.activeThermostatMode?.text;
+  if (
+    ['none', 'heat', 'cool'].includes(activity) === true &&
+    ((status.heating === true) !== (activity === 'heat') || (status.cooling === true) !== (activity === 'cool'))
+  ) {
+    status = { ...status, heating: activity === 'heat', cooling: activity === 'cool' };
+  }
+  value.thermostatStatus = status;
 }
 
 // Technical-information HTML uses the same labels for a device and its paired
@@ -571,7 +609,7 @@ export default class HomeGraphAPI {
       }
       let token = this.#token();
       let updates = new Map();
-      let statusUpdates = new Map();
+      let statusUpdates = new Set();
       let protectSettingsUpdates = new Map();
       connection.readUpdates = updates;
       connection.statusUpdates = statusUpdates;
@@ -739,6 +777,11 @@ export default class HomeGraphAPI {
         }
 
         // Retire per-device read bookkeeping before carrying cached details forward.
+        for (let id of connection.snapshotRetry?.keys() ?? []) {
+          if (this.#isDeviceCurrent(id, resources.get(id)) !== true) {
+            connection.snapshotRetry.delete(id);
+          }
+        }
         for (let id of connection.technicalRetry?.keys() ?? []) {
           if (resources.has(id) !== true) {
             connection.technicalRetry.delete(id);
@@ -834,15 +877,17 @@ export default class HomeGraphAPI {
               if (this.#isDeviceCurrent(id, resource) === true) {
                 resource.traits = this.#mergeTraits(resource.traits, categories);
                 resource.value.traits = resource.traits;
+                applyThermostatTraits(resource.value, categories);
               }
             }
-            for (let [id, status] of statusUpdates) {
+            for (let id of statusUpdates) {
               let resource = resources.get(id);
 
               // A push for the old device/home must not attach to a replacement
               // with the same routing UUID discovered by this read.
               if (this.#isDeviceCurrent(id, resource) === true) {
-                resource.value.thermostatStatus = status;
+                // Keep trait pushes accepted after the full snapshot as well.
+                resource.value.thermostatStatus = this.resources.get(id).value.thermostatStatus;
               }
             }
             for (let [id, settings] of protectSettingsUpdates) {
@@ -1041,7 +1086,7 @@ export default class HomeGraphAPI {
           connection.readUpdates.set(id, this.#mergeTraits(connection.readUpdates.get(id) ?? [], categories));
         }
         if (next.thermostatStatus !== undefined && connection.statusUpdates !== undefined) {
-          connection.statusUpdates.set(next.id, next.thermostatStatus);
+          connection.statusUpdates.add(next.id);
         }
         if (next.protectSettings !== undefined && connection.protectSettingsUpdates !== undefined) {
           connection.protectSettingsUpdates.set(next.id, next.protectSettings);
@@ -1236,6 +1281,7 @@ export default class HomeGraphAPI {
             let categories = this.#mergeTraits([], state.category);
             let traits = this.#mergeTraits(resource.traits, categories);
             let value = { ...resource.value, traits };
+            applyThermostatTraits(value, categories);
             let resources = new Map(this.resources);
             resources.set(id, { ...resource, traits, value });
             let acceptedCategories = categories.map((category) => {
@@ -1424,10 +1470,25 @@ export default class HomeGraphAPI {
       }
     }
     if (failures.length > 0) {
-      throw new AggregateError(
-        failures,
-        'One or more Google Home API settings failed: ' + failures.map((error) => error.message).join('; '),
-      );
+      // HomeKit logs the aggregate message only. Describe known statuses locally
+      // so backend messages, response bodies and credentials stay out of the log.
+      let messages = failures.map((error) => {
+        if (error.status === GrpcTransport.STATUS.OK) {
+          return error.message + ' - missing response data';
+        }
+        let name = Object.keys(GrpcTransport.STATUS).find((key) => GrpcTransport.STATUS[key] === error.status);
+        if (name === undefined) {
+          return error.message;
+        }
+        let reason = name.toLowerCase().replaceAll('_', ' ');
+        if (error.status === GrpcTransport.STATUS.RESOURCE_EXHAUSTED) {
+          reason = 'resource limit reached';
+        } else if (error.status === GrpcTransport.STATUS.DEADLINE_EXCEEDED) {
+          reason = 'request timed out';
+        }
+        return error.message + ' - ' + reason + ' (' + error.status + ')';
+      });
+      throw new AggregateError(failures, 'One or more Google Home API settings failed: ' + messages.join('; '));
     }
   }
 
@@ -1738,7 +1799,21 @@ export default class HomeGraphAPI {
           break;
         }
         mode = requested;
-        thermostatTraits = [{ name: 'mode', value: { text: mode } }];
+        if (key === 'hvac_mode' && mode !== 'eco' && resource.value.thermostatStatus !== undefined) {
+          let source = resource.device.id.thirdPartyId?.idType;
+          if (typeof source !== 'string' || source.trim() === '') {
+            break;
+          }
+          service = 'EnergyService';
+          method = 'UpdateThermostatMode';
+          request = {
+            deviceId: resourceId,
+            mode: mode === 'heatcool' ? 'THERMOSTAT_MODE_RANGE' : 'THERMOSTAT_MODE_' + mode.toUpperCase(),
+            hvacActor: 'HVAC_ACTOR_IOS',
+          };
+        } else {
+          thermostatTraits = [{ name: 'mode', value: { text: mode } }];
+        }
         break;
       }
       case 'target_temperature':
@@ -1790,9 +1865,25 @@ export default class HomeGraphAPI {
             break;
           }
 
-          // The generic setpoint applies to the device's current mode without
-          // reasserting a mode from our potentially stale observed state.
-          thermostatTraits = [{ name: 'thermostatTemperatureSetpoint', value: { number: value } }];
+          let source = resource.device.id.thirdPartyId?.idType;
+          if (typeof source !== 'string' || source.trim() === '') {
+            break;
+          }
+          if (resource.value.thermostatStatus !== undefined && appliedMode === undefined) {
+            service = 'EnergyService';
+            // The Celsius command includes a mode. Reject it if a newer observation changed that mode before dispatch.
+            beforeSend = () => THERMOSTAT_STATUS_MODES[this.resources.get(resourceId)?.value.thermostatStatus?.mode] === mode;
+            method = 'UpdateTargetTemperature';
+            request = {
+              deviceId: resourceId,
+              mode: mode === 'heat' ? 'THERMOSTAT_MODE_HEAT' : 'THERMOSTAT_MODE_COOL',
+              temperature: { value },
+              hvacActor: 'HVAC_ACTOR_IOS',
+            };
+          } else {
+            // Trait-only devices and combined mode changes keep the mode-neutral write.
+            thermostatTraits = [{ name: 'thermostatTemperatureSetpoint', value: { number: value } }];
+          }
         }
         break;
       }
@@ -2222,7 +2313,7 @@ export default class HomeGraphAPI {
               },
             ],
           },
-          isCurrent,
+          () => isCurrent() === true && (connection.snapshotRetry?.get(id) ?? 0) <= Date.now(),
           { timeout: 2000, retry: 1 },
         );
         if (response !== undefined && isCurrent() === true) {
@@ -2246,8 +2337,12 @@ export default class HomeGraphAPI {
             waiter(refreshed?.device?.find((entry) => entry.uuid?.value === id)?.category);
           }
         }
-      } catch {
+      } catch (error) {
         // A failed capture can still use the camera's existing image reference.
+        if (error.status === GrpcTransport.STATUS.RESOURCE_EXHAUSTED && isCurrent() === true) {
+          (connection.snapshotRetry ??= new Map()).set(id, Date.now() + SNAPSHOT_RETRY_INTERVAL);
+          this.#options.log?.debug?.('HomeGraph camera snapshot resource limit reached. Reusing the available image for 60 seconds.');
+        }
       } finally {
         clearTimeout(waitTimer);
         signal.removeEventListener('abort', cancelWait);
@@ -2341,29 +2436,26 @@ export default class HomeGraphAPI {
 
     let entry = { oauth: token, id: crypto.randomUUID(), expires: Infinity };
     connection.oliveToken = entry;
-    entry.promise = this.#mintOliveToken(connection, entry);
-    return entry.promise;
-  }
-
-  async #mintOliveToken(connection, entry) {
-    let current = () => connection.oliveToken === entry && this.#connection === connection && this.#token() === entry.oauth;
-    try {
-      let result = await this.#request(connection, 'ClientOliveTokenService', 'GetOliveToken', {}, current);
-      if (current() !== true) {
+    let current = () => connection.oliveToken === entry && this.#connection === connection && this.#token() === token;
+    entry.promise = this.#request(connection, 'ClientOliveTokenService', 'GetOliveToken', {}, current)
+      .then((result) => {
+        if (current() !== true) {
+          entry.expires = 0;
+          return;
+        }
+        let duration = Number(result?.response?.validity?.seconds);
+        let olive = result?.response?.token;
+        if (typeof olive !== 'string' || olive.trim() === '' || Number.isFinite(duration) !== true || duration <= 0) {
+          throw new Error('Camera credential unavailable');
+        }
+        entry.expires = Date.now() + Math.min(duration, 3600) * 1000 - 10000;
+        return Object.freeze({ id: entry.id, token: olive });
+      })
+      .catch((error) => {
         entry.expires = 0;
-        return;
-      }
-      let duration = Number(result?.response?.validity?.seconds);
-      let olive = result?.response?.token;
-      if (typeof olive !== 'string' || olive.trim() === '' || Number.isFinite(duration) !== true || duration <= 0) {
-        throw new Error('Camera credential unavailable');
-      }
-      entry.expires = Date.now() + Math.min(duration, 3600) * 1000 - 10000;
-      return Object.freeze({ id: entry.id, token: olive });
-    } catch (error) {
-      entry.expires = 0;
-      throw error;
-    }
+        throw error;
+      });
+    return entry.promise;
   }
 
   // Share in-flight timeline reads only, matching protobuf camera history reads.
@@ -2430,15 +2522,15 @@ export default class HomeGraphAPI {
     for (let period of (response.periods ?? []).slice(0, CAMERA_HISTORY_LIMIT)) {
       let session = period.recorded?.session ?? period.noVideo?.session ?? period.unknown?.session;
       for (let track of (session?.tracks ?? []).slice(0, CAMERA_HISTORY_LIMIT)) {
-        let start = Number(track.startTime?.seconds) * 1000 + Number(track.startTime?.nanos ?? 0) / 1e6;
-        let end = track.endTime === undefined ? start : Number(track.endTime.seconds) * 1000 + Number(track.endTime.nanos ?? 0) / 1e6;
+        let start = cameraMilliseconds(track.startTime);
+        let end = track.endTime === undefined ? start : cameraMilliseconds(track.endTime);
         if (
           typeof track.trackId !== 'string' ||
           track.trackId === '' ||
           track.trackId.length > 512 ||
           Number.isFinite(start) !== true ||
           Number.isFinite(end) !== true ||
-          start < 0 ||
+          start <= 0 ||
           end < start ||
           end < now - CAMERA_EVENT_WINDOW ||
           end > now + CAMERA_EVENT_WINDOW
@@ -2809,6 +2901,15 @@ function createFoyerTransport(options) {
     // Resolve credentials when sending, including retries, rather than freezing them here.
     getAuthHeader: options.getAuthHeader,
   });
+}
+
+// Timeline timestamps require seconds and a valid fractional part.
+function cameraMilliseconds(value) {
+  let nanos = value?.nanos ?? 0;
+  if (Number.isInteger(nanos) === false || nanos < 0 || nanos >= 1e9) {
+    return NaN;
+  }
+  return Number(value?.seconds) * 1000 + nanos / 1e6;
 }
 
 // Index one account's accepted inventory once; camera startup only reads this map.

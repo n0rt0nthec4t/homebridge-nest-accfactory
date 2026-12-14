@@ -6,27 +6,27 @@
 // Errors contain fixed messages/codes only; validation does not establish that
 // Google or Nest accepts the credential. Request owners still reject redirects.
 //
-// Code version 2026.12.12
+// Code version 2026.12.14
 // Mark Hulskamp
 
 // Define constants
 import { ACCOUNT_TYPE } from './consts.js';
 
-// Google requires issueToken/cookie; Nest requires access_token; Google Home
-// requires refreshToken and accepts an optional UUID deviceId. Account metadata
-// and any short-lived tokens are excluded from the returned credential record.
-export function accountCredentials(type, value) {
-  // Select persistent credentials for this login flow. Optional device context
-  // is validated separately; unrelated account settings must not be returned.
-  let fields =
-    type === ACCOUNT_TYPE.GOOGLE
-      ? ['issueToken', 'cookie']
-      : type === ACCOUNT_TYPE.NEST
-        ? ['access_token']
-        : type === ACCOUNT_TYPE.GOOGLE_HOME
-          ? ['refreshToken']
-          : undefined;
+const REQUIRED_FIELDS = new Map([
+  [ACCOUNT_TYPE.GOOGLE, ['issueToken', 'cookie']],
+  [ACCOUNT_TYPE.NEST, ['access_token']],
+  [ACCOUNT_TYPE.GOOGLE_HOME, ['refreshToken']],
+]);
 
+// Check field presence only. Call accountCredentials before submitting sign-in details.
+export function hasRequiredCredentials(type, value) {
+  return REQUIRED_FIELDS.get(type)?.every((field) => typeof value?.[field] === 'string' && value[field].trim() !== '') === true;
+}
+
+// Optional device context is validated separately. Account metadata and
+// short-lived tokens are excluded from the returned credential record.
+export function accountCredentials(type, value) {
+  let fields = REQUIRED_FIELDS.get(type);
   // Fixed errors are safe for UI feedback and runtime failure classification.
   // Never include supplied fields or their values in a validation error.
   let failure = () =>
@@ -37,12 +37,12 @@ export function accountCredentials(type, value) {
   // Reject malformed records and embedded header line breaks before callers
   // can construct requests. Trim into a new record, leaving configuration intact.
   if (
-    fields === undefined ||
     value === null ||
     typeof value !== 'object' ||
     Array.isArray(value) === true ||
     (value.type !== undefined && value.type !== type) ||
-    fields.some((field) => typeof value[field] !== 'string' || value[field].trim() === '' || /[\r\n]/u.test(value[field].trim()) === true)
+    hasRequiredCredentials(type, value) === false ||
+    fields.some((field) => /[\r\n]/u.test(value[field].trim()) === true)
   ) {
     throw failure();
   }

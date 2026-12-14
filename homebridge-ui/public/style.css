@@ -138,14 +138,13 @@ body { margin: 0; }
 .nest-ui .text-danger { color: var(--danger) !important; }
 .nest-ui .text-success { color: var(--success) !important; }
 .nest-ui #connection-panel .card-body { padding: 20px; }
-/* Account forms reserve their status line even before a connection check. */
 #settings-status:empty, #device-discovery-status:empty, #save-status:empty { display: none; }
 #settings-status, #save-status { margin: 0 0 16px; color: var(--muted); overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .section-actions .btn { flex: 1; }
   .project-title { grid-column: 2; }
 }
-#connection-panel #connect { min-width: 13em; }
+#connection-panel #connect, #accounts-settings .account-check, #accounts-settings .account-connection button { width: 13em; }
 
 .override-row { position: relative; }
 .override-actions { position: absolute; top: 8px; right: 10px; }
