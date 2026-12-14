@@ -125,6 +125,7 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
         let inventory = { devices: new Map(), homes: new Map() };
         let active = true;
         let settle = undefined;
+        let completedCurrent = undefined;
         let deadline = undefined;
         let previewTimer = undefined;
         let previewCurrent = undefined;
@@ -217,9 +218,17 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
             identityChanged = isDeepStrictEqual(inventory, next) === false;
             inventory = next;
           }
+          // A confirmed discovery snapshot stays pending while its owning
+          // subscription remains current; a replacement subscription starts fresh.
+          let completed = completedCurrent?.() === true;
+          if (completedCurrent !== undefined && completed === false) {
+            completedCurrent = undefined;
+            clearTimeout(settle);
+            settle = undefined;
+          }
           // Coalesce bursts of Observe traits independently of the quiet
           // interval. Complete snapshots already return on the next tick.
-          if (batch.discoveryComplete === true) {
+          if (completed === true || batch.discoveryComplete === true) {
             clearTimeout(previewTimer);
             previewTimer = undefined;
           } else if (checkId !== undefined && identityChanged === true) {
@@ -228,11 +237,19 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
               previewTimer = setTimeout(publishPreview, 100);
             }
           }
-          // New or removed resources retain their quiet interval even if
-          // their identifying traits have not arrived. Streamed results are
-          // still partial; only an explicit source snapshot confirms success.
-          if (settle === undefined || topologyChanged === true || identityChanged === true || batch.discoveryComplete === true) {
+          if (completed === true) {
+            return true;
+          }
+          // Defer settlement while the active source reports an incomplete initial
+          // discovery snapshot; the 45-second hard deadline still bounds stalled streams.
+          if (batch.discoveryPending === true && batch.discoveryComplete !== true) {
             clearTimeout(settle);
+            settle = undefined;
+          } else if (settle === undefined || topologyChanged === true || identityChanged === true || batch.discoveryComplete === true) {
+            clearTimeout(settle);
+            if (batch.discoveryComplete === true) {
+              completedCurrent = batch.isCurrent;
+            }
             // Recheck source ownership when this callback runs; a retired read
             // cannot confirm completion or finish a newer subscription's result.
             settle = setTimeout(

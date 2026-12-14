@@ -232,6 +232,180 @@ import { Worker } from 'node:worker_threads';
     assert.deepEqual(await result, { status: 'failed', discoveryStatus: 'partial', streamed: true, priority: 0, devices: [], homes: [] });
   });
 
+  test('discovery defers quiet settlement across slow pending batches before completing', async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    let fixture = discoveryFixture(context);
+    let settled = false;
+    fake.runtime.start = async (uuid) =>
+      fake.runtime.options.onData(uuid, {
+        source: 'Fixture',
+        changes: [],
+        discoveryPending: true,
+        isCurrent: () => true,
+      });
+    let result = discover().then((reply) => {
+      settled = true;
+      return reply;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    context.mock.timers.tick(4000);
+    assert.equal(settled, false);
+
+    await fake.runtime.options.onData('account-0', {
+      source: 'Fixture',
+      changes: [{ ...identityChange('SER-1', 'Cam One'), resourceId: 'device-1' }],
+      discoveryPending: true,
+      isCurrent: () => true,
+    });
+    context.mock.timers.tick(6000);
+    assert.equal(settled, false);
+
+    await fake.runtime.options.onData('account-0', {
+      source: 'Fixture',
+      changes: [{ ...identityChange('SER-2', 'Cam Two'), resourceId: 'device-2' }],
+      discoveryComplete: true,
+      isCurrent: () => true,
+    });
+    assert.equal(settled, false);
+    context.mock.timers.tick(0);
+    let reply = await result;
+    assert.equal(settled, true);
+    assert.deepEqual(reply, {
+      status: 'failed',
+      discoveryStatus: 'success',
+      streamed: false,
+      priority: 0,
+      devices: [
+        { serialNumber: 'SER-1', name: 'Cam One', type: 'Camera' },
+        { serialNumber: 'SER-2', name: 'Cam Two', type: 'Camera' },
+      ],
+      homes: [],
+    });
+    assert.equal(fixture.closed, 1);
+  });
+
+  test('stalled discoveryPending stream still settles as partial at the 45-second hard deadline', async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    let fixture = discoveryFixture(context);
+    let settled = false;
+    fake.runtime.start = async (uuid) =>
+      fake.runtime.options.onData(uuid, {
+        source: 'Fixture',
+        changes: [{ ...identityChange('SER-PARTIAL', 'Cam Partial'), resourceId: 'device-partial' }],
+        discoveryPending: true,
+        isCurrent: () => true,
+      });
+    let result = discover().then((reply) => {
+      settled = true;
+      return reply;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    context.mock.timers.tick(10000);
+    assert.equal(settled, false);
+    context.mock.timers.tick(34999);
+    assert.equal(settled, false);
+    context.mock.timers.tick(1);
+    let reply = await result;
+    assert.deepEqual(reply, {
+      status: 'timeout',
+      discoveryStatus: 'partial',
+      streamed: false,
+      priority: 0,
+      devices: [{ serialNumber: 'SER-PARTIAL', name: 'Cam Partial', type: 'Camera' }],
+      homes: [],
+    });
+    assert.equal(fixture.closed, 1);
+    assert.equal(fixture.stopped, 1);
+  });
+
+  test('completed discovery keeps success settlement when an identity-changing batch arrives before the timer fires', async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    let fixture = discoveryFixture(context);
+    let settled = false;
+    fake.runtime.start = async (uuid) => {
+      await fake.runtime.options.onData(uuid, {
+        source: 'Fixture',
+        changes: [{ ...identityChange('SER-1', 'Cam One'), resourceId: 'device-1' }],
+        discoveryComplete: true,
+        isCurrent: () => true,
+      });
+      await fake.runtime.options.onData(uuid, {
+        source: 'Fixture',
+        changes: [{ ...identityChange('SER-2', 'Cam Two'), resourceId: 'device-2' }],
+        discoveryComplete: false,
+        isCurrent: () => true,
+      });
+    };
+    let result = discover().then((reply) => {
+      settled = true;
+      return reply;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false);
+    context.mock.timers.tick(0);
+    let reply = await result;
+    assert.equal(settled, true);
+    assert.deepEqual(reply, {
+      status: 'failed',
+      discoveryStatus: 'success',
+      streamed: false,
+      priority: 0,
+      devices: [
+        { serialNumber: 'SER-1', name: 'Cam One', type: 'Camera' },
+        { serialNumber: 'SER-2', name: 'Cam Two', type: 'Camera' },
+      ],
+      homes: [],
+    });
+    assert.equal(fixture.closed, 1);
+  });
+
+  test('superseded completed subscription cannot finish discovery on behalf of its replacement', async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    let fixture = discoveryFixture(context);
+    let settled = false;
+    let firstCurrent = true;
+    fake.runtime.start = async (uuid) => {
+      await fake.runtime.options.onData(uuid, {
+        source: 'Fixture',
+        changes: [{ ...identityChange('SER-1', 'Cam One'), resourceId: 'device-1' }],
+        discoveryComplete: true,
+        isCurrent: () => firstCurrent,
+      });
+      firstCurrent = false;
+    };
+    let result = discover().then((reply) => {
+      settled = true;
+      return reply;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    context.mock.timers.tick(0);
+    assert.equal(settled, false);
+
+    await fake.runtime.options.onData('account-0', {
+      source: 'Fixture',
+      changes: [{ ...identityChange('SER-2', 'Cam Two'), resourceId: 'device-2' }],
+      discoveryComplete: false,
+      isCurrent: () => true,
+    });
+    context.mock.timers.tick(2999);
+    assert.equal(settled, false);
+    context.mock.timers.tick(1);
+    let reply = await result;
+    assert.equal(settled, true);
+    assert.deepEqual(reply, {
+      status: 'failed',
+      discoveryStatus: 'partial',
+      streamed: true,
+      priority: 0,
+      devices: [
+        { serialNumber: 'SER-1', name: 'Cam One', type: 'Camera' },
+        { serialNumber: 'SER-2', name: 'Cam Two', type: 'Camera' },
+      ],
+      homes: [],
+    });
+    assert.equal(fixture.closed, 1);
+  });
+
   test('shared discovery projects home names and honours removal and stale batches', async (context) => {
     context.mock.timers.enable({ apis: ['setTimeout'] });
     let fixture = discoveryFixture(context);
