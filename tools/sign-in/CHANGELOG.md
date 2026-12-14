@@ -13,6 +13,11 @@ and this tool follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - `createSignInSession` public API with single-use, TTL-bound attempt state and
   fixed-code errors that never carry URLs, codes or tokens.
+- Standalone `cli.mjs` with interactive sign-in, `--url-only` and offline
+  `--check` modes; failure output is limited to fixed codes.
+- Offline contract tests under `test/` covering the session lifecycle, TTL
+  expiry, single-use attempts, error-code mapping and credential redaction
+  using fabricated fixtures at the injected `post` boundary.
 - Ported SSO challenge engine, unchanged from the archived
   `tools/macos-sign-in` Node implementation removed in `6273e9e`. The engine
   and its bundled reflection context are inherited implementation from this
