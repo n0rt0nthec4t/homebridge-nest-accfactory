@@ -41,6 +41,20 @@ const API_STREAM_LOOP_INTERVAL = 1000;
 const API_STREAM_RETRY_INITIAL = 5000;
 const API_STREAM_RETRY_MAX = 60000;
 
+// Traits required by settings UI discovery for structure topology, naming and device identity.
+const DISCOVERY_TRAIT_TYPES = new Set([
+  'nest.trait.structure.StructureInfoTrait',
+  'nest.trait.structure.StructureLocationTrait',
+  'nest.trait.located.LocatedAnnotationsTrait',
+  'nest.trait.service.DeviceInfoTrait',
+  'weave.trait.description.DeviceIdentityTrait',
+  'weave.trait.description.LabelSettingsTrait',
+  'nest.trait.located.DeviceLocatedSettingsTrait',
+  'nest.trait.resourcedirectory.RelatedResourcesTrait',
+  'nest.trait.hvac.HeatLinkTrait',
+  'nest.trait.hvac.RemoteComfortSensingSettingsTrait',
+]);
+
 export default class GoogleProtobufAPI {
   resources = new Map(); // Source resource records maintained by this client.
   #options = {}; // Shared authentication, logging and optional change notification
@@ -52,7 +66,7 @@ export default class GoogleProtobufAPI {
   // Authentication is shared; resource state and observation identity are local.
   // onData is optional. Consumers may return false or reject to retry delivery;
   // source data remains available through resources and get() independently.
-  // discoveryOnly skips forecast enrichment for a short-lived identity consumer.
+  // discoveryOnly restricts Observe to discovery traits and skips forecast enrichment.
   constructor(options = {}) {
     this.#options = {
       session: options.session,
@@ -175,6 +189,9 @@ export default class GoogleProtobufAPI {
 
     // Observe expects each trait type once, even when schema discovery overlaps.
     observeTraitsList = [...new Map(observeTraitsList.map((entry) => [entry.traitType, entry])).values()];
+    if (this.#options.discoveryOnly === true) {
+      observeTraitsList = observeTraitsList.filter((entry) => DISCOVERY_TRAIT_TYPES.has(entry.traitType) === true);
+    }
 
     // If protobuf support is unavailable or no observable traits were found,
     // do not start the observe loop. Retrying every second would only create
@@ -184,6 +201,9 @@ export default class GoogleProtobufAPI {
 
       return;
     }
+
+    // Track initial discovery completion only on discovery-only UI connections.
+    let discovery = this.#options.discoveryOnly === true ? { stage: 'initial', traits: new Map() } : undefined;
 
     grpcTransport
       .observe(
@@ -218,6 +238,18 @@ export default class GoogleProtobufAPI {
           // wait for trait data so device modules can check required fields before
           // System constructs an accessory.
           for (let observeResponse of observeResponses) {
+            if (discovery !== undefined) {
+              let hasMetas =
+                Array.isArray(observeResponse?.resourceMetas) === true || observeResponse?.initialResourceMetasContinue === true;
+              let hasTraits =
+                Array.isArray(observeResponse?.traitStates) === true || Array.isArray(observeResponse?.traitOperationLists) === true;
+              // Proto3 omits empty repeated fields and false booleans, so an empty first frame
+              // before any trait state represents a completed empty metadata snapshot.
+              if (hasMetas === true || (discovery.stage === 'initial' && hasTraits === false && discovery.traits.size === 0)) {
+                discovery.stage = observeResponse?.initialResourceMetasContinue === true ? 'paging' : 'complete';
+              }
+            }
+
             // resourceMetas
             if (Array.isArray(observeResponse?.resourceMetas) === true) {
               for (let resource of observeResponse.resourceMetas) {
@@ -226,6 +258,31 @@ export default class GoogleProtobufAPI {
                   (resource.resourceId.startsWith('STRUCTURE_') === true || resource.resourceId.startsWith('DEVICE_') === true)
                 ) {
                   changes.push({ resourceId: resource.resourceId, remove: true, notify: true });
+                  if (discovery !== undefined) {
+                    let prefix = resource.resourceId + '/';
+                    for (let key of discovery.traits.keys()) {
+                      if (key.startsWith(prefix) === true) {
+                        discovery.traits.delete(key);
+                      }
+                    }
+                  }
+                } else if (
+                  discovery !== undefined &&
+                  (resource.resourceId.startsWith('STRUCTURE_') === true || resource.resourceId.startsWith('DEVICE_') === true) &&
+                  Array.isArray(resource.traitMetas) === true
+                ) {
+                  for (let traitMeta of resource.traitMetas) {
+                    if (
+                      DISCOVERY_TRAIT_TYPES.has(traitMeta.type) === true &&
+                      typeof traitMeta.traitLabel === 'string' &&
+                      traitMeta.traitLabel !== ''
+                    ) {
+                      let key = resource.resourceId + '/' + traitMeta.traitLabel;
+                      if (discovery.traits.has(key) === false) {
+                        discovery.traits.set(key, true);
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -254,6 +311,13 @@ export default class GoogleProtobufAPI {
                 let resourceId = trait.traitId.resourceId;
                 let traitLabel = trait.traitId.traitLabel;
                 let patchValues = trait?.patch?.values ?? {};
+
+                if (
+                  discovery !== undefined &&
+                  (resourceId.startsWith('STRUCTURE_') === true || resourceId.startsWith('DEVICE_') === true)
+                ) {
+                  discovery.traits.set(resourceId + '/' + traitLabel, false);
+                }
 
                 // Preserve scalar injected fields; copy object traits before stripping metadata.
                 if (patchValues !== null && typeof patchValues === 'object') {
@@ -346,9 +410,33 @@ export default class GoogleProtobufAPI {
             }
           }
 
+          let discoveryComplete = false;
+          let discoveryPending = false;
+          if (discovery !== undefined && discovery.stage !== 'initial') {
+            let hasPending = false;
+            for (let pending of discovery.traits.values()) {
+              if (pending === true) {
+                hasPending = true;
+                break;
+              }
+            }
+            if (discovery.stage === 'complete' && hasPending === false) {
+              discoveryComplete = true;
+              discovery = undefined;
+            } else {
+              discoveryPending = true;
+            }
+          }
+
           // A failed consumer keeps one notification for retry, independently
           // of the source cache and image requests that already accepted it.
-          let notification = { source: DATA_SOURCE.PROTOBUF, changes, isCurrent };
+          let notification = {
+            source: DATA_SOURCE.PROTOBUF,
+            changes,
+            ...(discoveryComplete === true ? { discoveryComplete: true } : {}),
+            ...(discoveryPending === true ? { discoveryPending: true } : {}),
+            isCurrent,
+          };
           try {
             let committed = await this.#options.onData?.(notification);
             if (committed === false && changes.length > 0) {

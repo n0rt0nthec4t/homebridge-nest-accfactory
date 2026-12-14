@@ -3,8 +3,30 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { importSource } from './helpers/import-source.js';
-import { ACCOUNT_TYPE, DATA_SOURCE } from '../src/consts.js';
+import { ACCOUNT_TYPE, DATA_SOURCE, DEVICE_TYPE } from '../src/consts.js';
+import { getProtoRoot, getProtoTypes } from '../src/protobuf.js';
+import { getResourceKey } from '../src/utils.js';
+
+const PROTO_ROOT_PATH = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+const PROTO_ROOT = getProtoRoot(PROTO_ROOT_PATH);
+const OBSERVE_RESPONSE_TYPE = PROTO_ROOT.lookupType('nestlabs.gateway.v2.ObserveResponse');
+const DEVICE_IDENTITY_TYPE = PROTO_ROOT.lookupType('weave.trait.description.DeviceIdentityTrait');
+const STRUCTURE_INFO_TYPE = PROTO_ROOT.lookupType('nest.trait.structure.StructureInfoTrait');
+const OPERATIONAL_TEMP_TYPE = { fullName: '.nest.trait.hvac.TargetTemperatureSettingsTrait' };
+
+function decodeObserveFrame(frame) {
+  let copy = structuredClone(frame);
+  for (let trait of copy.traitStates ?? []) {
+    let typeUrl = trait?.patch?.values?.type_url;
+    if (typeof typeUrl === 'string' && trait.patch.values.value !== undefined) {
+      let type = PROTO_ROOT.lookup(typeUrl.split('/')[1]);
+      trait.patch.values.value = type.encode(type.fromObject(trait.patch.values.value)).finish();
+    }
+  }
+  return OBSERVE_RESPONSE_TYPE.decode(OBSERVE_RESPONSE_TYPE.encode(OBSERVE_RESPONSE_TYPE.fromObject(copy)).finish()).toJSON();
+}
 
 let boundary =
   'data:text/javascript,' +
@@ -977,3 +999,574 @@ for (let replacement of [true, false]) {
     },
   );
 }
+
+test('Google Observe discoveryOnly filters traits and handles paginated/repeated metas', async (context) => {
+  let flow = setup(context, { discoveryOnly: true });
+  runtime.types = [DEVICE_IDENTITY_TYPE, STRUCTURE_INFO_TYPE, OPERATIONAL_TEMP_TYPE];
+  await flow.api.connect();
+
+  let subscribed = flow.observations[0][3].traitTypeParams.map((entry) => entry.traitType);
+  assert.deepEqual(subscribed, ['weave.trait.description.DeviceIdentityTrait', 'nest.trait.structure.StructureInfoTrait']);
+
+  // Page 1 declares DEVICE_A and DEVICE_B, plus ignored USER_ONE and unobserved traits.
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: true,
+      resourceMetas: [
+        {
+          resourceId: 'USER_ONE',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'ignored_user', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+        {
+          resourceId: 'DEVICE_A',
+          status: 'ADDED',
+          traitMetas: [
+            { traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' },
+            { traitLabel: '', type: 'weave.trait.description.DeviceIdentityTrait' },
+            { traitLabel: 'unobserved', type: 'nest.trait.hvac.TargetTemperatureSettingsTrait' },
+          ],
+        },
+        {
+          resourceId: 'DEVICE_B',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 1);
+  assert.equal(flow.changed[0].discoveryPending, true);
+  assert.equal(flow.changed[0].discoveryComplete, undefined);
+
+  // Satisfy DEVICE_A before page 2 repeats its declaration.
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_A', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'A1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 2);
+  assert.equal(flow.changed[1].discoveryPending, true);
+  assert.equal(flow.changed[1].discoveryComplete, undefined);
+
+  // Page 2 repeats DEVICE_A/device_identity (idempotent) and declares STRUCTURE_H.
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [
+        {
+          resourceId: 'DEVICE_A',
+          status: 'NORMAL',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+        {
+          resourceId: 'STRUCTURE_H',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'structure_info', type: 'nest.trait.structure.StructureInfoTrait' }],
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 3);
+  assert.equal(flow.changed[2].discoveryPending, true);
+  assert.equal(flow.changed[2].discoveryComplete, undefined);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_B', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'B1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 4);
+  assert.equal(flow.changed[3].discoveryPending, true);
+  assert.equal(flow.changed[3].discoveryComplete, undefined);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'STRUCTURE_H', traitLabel: 'structure_info' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/nest.trait.structure.StructureInfoTrait',
+              value: { name: 'Home' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 5);
+  assert.equal(flow.changed[4].discoveryComplete, true);
+  assert.equal(flow.changed[4].discoveryPending, undefined);
+
+  // Subsequent empty keepalive after completion passes through with discovery flags unset.
+  await flow.observations[0][4](decodeObserveFrame({}));
+  assert.equal(flow.changed.length, 6);
+  assert.equal(flow.changed[5].discoveryComplete, undefined);
+  assert.equal(flow.changed[5].discoveryPending, undefined);
+});
+
+test('Google Observe discoveryOnly stays pending when a declared trait is missing', async (context) => {
+  let flow = setup(context, { discoveryOnly: true });
+  runtime.types = [DEVICE_IDENTITY_TYPE];
+  await flow.api.connect();
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [
+        {
+          resourceId: 'DEVICE_A',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+        {
+          resourceId: 'DEVICE_MISSING',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+      ],
+    }),
+  );
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_A', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'A1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  await flow.observations[0][4](decodeObserveFrame({}));
+
+  assert.equal(flow.changed.length, 3);
+  for (let batch of flow.changed) {
+    assert.equal(batch.discoveryPending, true);
+    assert.equal(batch.discoveryComplete, undefined);
+  }
+});
+
+test('Google Observe discoveryOnly handles out-of-order traitStates before resourceMetas', async (context) => {
+  let flow = setup(context, { discoveryOnly: true });
+  runtime.types = [DEVICE_IDENTITY_TYPE];
+  await flow.api.connect();
+
+  // Without resourceMetas, early traitStates leave both discoveryPending and discoveryComplete unset.
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_A', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'A1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 1);
+  assert.equal(flow.changed[0].discoveryPending, undefined);
+  assert.equal(flow.changed[0].discoveryComplete, undefined);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [
+        {
+          resourceId: 'DEVICE_A',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 2);
+  assert.equal(flow.changed[1].discoveryComplete, true);
+  assert.equal(flow.changed[1].discoveryPending, undefined);
+});
+
+test('Google Observe clears pending traits for removed resources before completion on discoveryOnly', async (context) => {
+  let flow = setup(context, { discoveryOnly: true });
+  runtime.types = [DEVICE_IDENTITY_TYPE];
+  await flow.api.connect();
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: true,
+      resourceMetas: [
+        {
+          resourceId: 'DEVICE_GONE',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+        {
+          resourceId: 'DEVICE_KEEP',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 1);
+  assert.equal(flow.changed[0].discoveryPending, true);
+  assert.equal(flow.changed[0].discoveryComplete, undefined);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [{ resourceId: 'DEVICE_GONE', status: 'REMOVED' }],
+    }),
+  );
+  assert.equal(flow.changed.length, 2);
+  assert.equal(flow.changed[1].discoveryPending, true);
+  assert.equal(flow.changed[1].discoveryComplete, undefined);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_KEEP', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'K1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 3);
+  assert.equal(flow.changed[2].discoveryComplete, true);
+  assert.equal(flow.changed[2].discoveryPending, undefined);
+});
+
+for (let currentTime of [undefined, { seconds: 1700000000 }]) {
+  test('Google Observe completes empty initial accounts on discoveryOnly: currentTime=' + Boolean(currentTime), async (context) => {
+    let flow = setup(context, { discoveryOnly: true });
+    runtime.types = [DEVICE_IDENTITY_TYPE];
+    await flow.api.connect();
+    let decoded = decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [],
+      ...(currentTime !== undefined ? { currentTime } : {}),
+    });
+    await flow.observations[0][4](decoded);
+    assert.equal(flow.changed.length, 1);
+    assert.equal(flow.changed[0].discoveryComplete, true);
+    assert.equal(flow.changed[0].discoveryPending, undefined);
+    assert.deepEqual(flow.changed[0].changes, []);
+
+    await flow.observations[0][4](decodeObserveFrame({ currentTime: { seconds: 1700000001 } }));
+    assert.equal(flow.changed.length, 2);
+    assert.equal(flow.changed[1].discoveryComplete, undefined);
+    assert.equal(flow.changed[1].discoveryPending, undefined);
+  });
+}
+
+test('Google Observe discoveryOnly without resourceMetas preserves quiet fallback semantics', async (context) => {
+  let flow = setup(context, { discoveryOnly: true });
+  runtime.types = [DEVICE_IDENTITY_TYPE];
+  await flow.api.connect();
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_NO_META', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'NM1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  await flow.observations[0][4](
+    decodeObserveFrame({ traitOperationLists: [{ traitId: { resourceId: 'DEVICE_NO_META', traitLabel: 'device_identity' } }] }),
+  );
+  await flow.observations[0][4](decodeObserveFrame({}));
+
+  assert.equal(flow.changed.length, 3);
+  for (let batch of flow.changed) {
+    assert.equal(batch.discoveryComplete, undefined);
+    assert.equal(batch.discoveryPending, undefined);
+  }
+});
+
+test('Google Observe preserves runtime subscriptions and omits discovery flags when discoveryOnly is unset', async (context) => {
+  let flow = setup(context);
+  runtime.types = [DEVICE_IDENTITY_TYPE, OPERATIONAL_TEMP_TYPE];
+  await flow.api.connect();
+
+  let subscribed = flow.observations[0][3].traitTypeParams.map((entry) => entry.traitType);
+  assert.deepEqual(subscribed, ['weave.trait.description.DeviceIdentityTrait', 'nest.trait.hvac.TargetTemperatureSettingsTrait']);
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [
+        {
+          resourceId: 'DEVICE_A',
+          status: 'ADDED',
+          traitMetas: [{ traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' }],
+        },
+      ],
+    }),
+  );
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        {
+          traitId: { resourceId: 'DEVICE_A', traitLabel: 'device_identity' },
+          stateTypes: ['ACCEPTED'],
+          patch: {
+            values: {
+              type_url: 'type.googleapis.com/weave.trait.description.DeviceIdentityTrait',
+              value: { serialNumber: 'A1' },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  await flow.observations[0][4](decodeObserveFrame({}));
+
+  assert.equal(flow.changed.length, 3);
+  for (let batch of flow.changed) {
+    assert.equal('discoveryComplete' in batch, false);
+    assert.equal('discoveryPending' in batch, false);
+  }
+});
+
+test('Google Observe discoveryOnly subscription identifies all supported protobuf device types and home links', async (context) => {
+  let { discoverDevices } = await importSource(new URL('../src/devices.js', import.meta.url));
+  let modules = new Map();
+  for (let name of ['camera', 'doorbell', 'floodlight', 'thermostat', 'protect', 'lock', 'tempsensor', 'heatlink', 'homeaway', 'weather']) {
+    let module = await importSource(new URL('../src/plugins/' + name + '.js', import.meta.url));
+    modules.set(module.default.TYPE, module);
+  }
+  let flow = setup(context, { discoveryOnly: true });
+  runtime.types = getProtoTypes(PROTO_ROOT_PATH);
+  await flow.api.connect();
+
+  let subscribed = flow.observations[0][3].traitTypeParams.map((entry) => entry.traitType).sort();
+  assert.deepEqual(subscribed, [
+    'nest.trait.hvac.HeatLinkTrait',
+    'nest.trait.hvac.RemoteComfortSensingSettingsTrait',
+    'nest.trait.located.DeviceLocatedSettingsTrait',
+    'nest.trait.located.LocatedAnnotationsTrait',
+    'nest.trait.resourcedirectory.RelatedResourcesTrait',
+    'nest.trait.service.DeviceInfoTrait',
+    'nest.trait.structure.StructureInfoTrait',
+    'nest.trait.structure.StructureLocationTrait',
+    'weave.trait.description.DeviceIdentityTrait',
+    'weave.trait.description.LabelSettingsTrait',
+  ]);
+
+  let makeTrait = (resourceId, traitLabel, typeName, value) => ({
+    traitId: { resourceId, traitLabel },
+    stateTypes: ['ACCEPTED'],
+    patch: { values: { type_url: 'type.googleapis.com/' + typeName, value } },
+  });
+  let makeDeviceMetas = (resourceId, extras = []) => ({
+    resourceId,
+    status: 'ADDED',
+    traitMetas: [
+      { traitLabel: 'device_info', type: 'nest.trait.service.DeviceInfoTrait' },
+      { traitLabel: 'device_identity', type: 'weave.trait.description.DeviceIdentityTrait' },
+      { traitLabel: 'label', type: 'weave.trait.description.LabelSettingsTrait' },
+      { traitLabel: 'device_located_settings', type: 'nest.trait.located.DeviceLocatedSettingsTrait' },
+      ...extras,
+    ],
+  });
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      initialResourceMetasContinue: false,
+      resourceMetas: [
+        {
+          resourceId: 'STRUCTURE_HOME',
+          status: 'ADDED',
+          traitMetas: [
+            { traitLabel: 'structure_info', type: 'nest.trait.structure.StructureInfoTrait' },
+            { traitLabel: 'structure_location', type: 'nest.trait.structure.StructureLocationTrait' },
+            { traitLabel: 'located_annotations', type: 'nest.trait.located.LocatedAnnotationsTrait' },
+          ],
+        },
+        makeDeviceMetas('DEVICE_CAM'),
+        makeDeviceMetas('DEVICE_DB'),
+        makeDeviceMetas('DEVICE_FL', [{ traitLabel: 'related_resources', type: 'nest.trait.resourcedirectory.RelatedResourcesTrait' }]),
+        makeDeviceMetas('DEVICE_THERM', [
+          { traitLabel: 'heat_link', type: 'nest.trait.hvac.HeatLinkTrait' },
+          { traitLabel: 'remote_comfort_sensing_settings', type: 'nest.trait.hvac.RemoteComfortSensingSettingsTrait' },
+        ]),
+        makeDeviceMetas('DEVICE_SENS'),
+        makeDeviceMetas('DEVICE_PROT'),
+        makeDeviceMetas('DEVICE_LOCK'),
+      ],
+    }),
+  );
+  assert.equal(flow.changed.length, 1);
+  assert.equal(flow.changed[0].discoveryPending, true);
+
+  let deviceStates = (resourceId, typeName, serial, sw, name, whereRid) => [
+    makeTrait(resourceId, 'device_info', 'nest.trait.service.DeviceInfoTrait', {
+      typeName,
+      pairerId: { resourceId: 'STRUCTURE_HOME' },
+    }),
+    makeTrait(resourceId, 'device_identity', 'weave.trait.description.DeviceIdentityTrait', {
+      serialNumber: serial,
+      softwareVersion: sw,
+    }),
+    makeTrait(resourceId, 'label', 'weave.trait.description.LabelSettingsTrait', { label: name }),
+    makeTrait(resourceId, 'device_located_settings', 'nest.trait.located.DeviceLocatedSettingsTrait', {
+      whereAnnotationRid: { resourceId: whereRid },
+    }),
+  ];
+
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        makeTrait('STRUCTURE_HOME', 'structure_info', 'nest.trait.structure.StructureInfoTrait', {
+          name: 'Sample Home',
+          hgId: { value: 'hg-home-1' },
+        }),
+        makeTrait('STRUCTURE_HOME', 'structure_location', 'nest.trait.structure.StructureLocationTrait', {
+          city: { value: 'London' },
+          state: { value: 'UK' },
+        }),
+        makeTrait('STRUCTURE_HOME', 'located_annotations', 'nest.trait.located.LocatedAnnotationsTrait', {
+          predefinedWheres: {
+            1: { whereId: { resourceId: 'WHERE_HALL' }, label: { literal: 'Hallway' } },
+          },
+        }),
+        ...deviceStates('DEVICE_CAM', 'nest.resource.NestCamIndoorResource', 'CAM001', '1.2.3', 'Studio', 'WHERE_HALL'),
+        ...deviceStates('DEVICE_DB', 'nest.resource.NestHelloResource', 'DB001', '2.3.4', 'Porch', 'WHERE_HALL'),
+        ...deviceStates('DEVICE_FL', 'google.resource.NeonQuartzResource', 'FL001', '3.4.5', 'Garden', 'WHERE_HALL'),
+        makeTrait('DEVICE_FL', 'related_resources', 'nest.trait.resourcedirectory.RelatedResourcesTrait', {
+          relatedResources: {
+            1: {
+              resourceId: { resourceId: 'SERVICE_FL_1' },
+              resourceTypeName: { resourceName: 'google.resource.NeonQuartzResource' },
+            },
+          },
+        }),
+        ...deviceStates('DEVICE_THERM', 'nest.resource.NestLearningThermostat3Resource', 'TH001', '6.5.15', 'Main', 'WHERE_HALL'),
+        makeTrait('DEVICE_THERM', 'heat_link', 'nest.trait.hvac.HeatLinkTrait', {
+          connectionStatus: 'HVAC_CONNECTION_STATE_WIRED_AND_WIRELESS',
+          heatLinkSerialNumber: { value: 'HL001' },
+          heatLinkModel: { value: 'Amber-2.5' },
+          heatLinkSwVersion: { value: '2.1.2-1' },
+        }),
+        makeTrait('DEVICE_THERM', 'remote_comfort_sensing_settings', 'nest.trait.hvac.RemoteComfortSensingSettingsTrait', {
+          associatedRcsSensors: [{ deviceId: { resourceId: 'DEVICE_SENS' } }],
+        }),
+      ],
+    }),
+  );
+
+  // Supply remaining TempSensor, Protect and Lock traits in a subsequent frame.
+  await flow.observations[0][4](
+    decodeObserveFrame({
+      traitStates: [
+        makeTrait('DEVICE_SENS', 'device_info', 'nest.trait.service.DeviceInfoTrait', {
+          typeName: 'nest.resource.NestKryptoniteResource',
+          pairerId: { resourceId: 'STRUCTURE_HOME' },
+        }),
+        makeTrait('DEVICE_SENS', 'device_identity', 'weave.trait.description.DeviceIdentityTrait', {
+          serialNumber: 'TS001',
+          softwareVersion: '1.0.2',
+          productIdDescription: { literal: 'KR1' },
+        }),
+        makeTrait('DEVICE_SENS', 'label', 'weave.trait.description.LabelSettingsTrait', { label: 'Bedroom' }),
+        makeTrait('DEVICE_SENS', 'device_located_settings', 'nest.trait.located.DeviceLocatedSettingsTrait', {
+          whereLabel: { literal: 'Bedroom' },
+        }),
+        ...deviceStates('DEVICE_PROT', 'nest.resource.NestProtect2LinePoweredResource', 'PR001', '3.1.4', 'Landing', 'WHERE_HALL'),
+        ...deviceStates('DEVICE_LOCK', 'yale.resource.LinusLockResource', 'LK001', '1.5.0', 'Door', 'WHERE_HALL'),
+      ],
+    }),
+  );
+
+  assert.equal(flow.changed.length, 3);
+  assert.equal(flow.changed[1].discoveryPending, true);
+  assert.equal(flow.changed[2].discoveryComplete, true);
+  assert.equal(flow.changed[2].discoveryPending, undefined);
+
+  let raw = Object.create(null);
+  for (let batch of flow.changed) {
+    for (let change of batch.changes) {
+      let key = getResourceKey('account', batch.source, change.resourceId, change.kind);
+      raw[key] = {
+        connection: 'account',
+        source: batch.source,
+        mappingId: change.mappingId,
+        value: { ...raw[key]?.value, ...change.value },
+        home: change.home ?? raw[key]?.home,
+      };
+    }
+  }
+  let discovered = discoverDevices(raw, modules);
+  let byType = new Map(discovered.map((device) => [device.type, device]));
+  for (let type of [
+    DEVICE_TYPE.CAMERA,
+    DEVICE_TYPE.DOORBELL,
+    DEVICE_TYPE.FLOODLIGHT,
+    DEVICE_TYPE.THERMOSTAT,
+    DEVICE_TYPE.HEATLINK,
+    DEVICE_TYPE.PROTECT,
+    DEVICE_TYPE.LOCK,
+    DEVICE_TYPE.TEMPSENSOR,
+    DEVICE_TYPE.HOMEAWAY,
+    DEVICE_TYPE.WEATHER,
+  ]) {
+    let device = byType.get(type);
+    assert.ok(device, 'expected discovered device for ' + type);
+    assert.equal(typeof device.serialNumber, 'string');
+    assert.notEqual(device.serialNumber, '');
+    assert.equal(typeof device.name, 'string');
+    assert.notEqual(device.name, '');
+    assert.equal(device.homeName, 'Sample Home');
+  }
+  assert.equal(byType.get(DEVICE_TYPE.TEMPSENSOR).name, 'Bedroom');
+  assert.equal(byType.get(DEVICE_TYPE.HEATLINK).serialNumber, 'HL001');
+  assert.equal(byType.get(DEVICE_TYPE.FLOODLIGHT).serialNumber, 'FL001');
+});
