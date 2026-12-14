@@ -1,10 +1,8 @@
 # homebridge-nest-accfactory — Agent Instructions
 
-Apply the `core-engineering-principles` skill to all code changes, reviews, refactors, and bug fixes in this repository.
+Apply these engineering standards to all code changes, reviews, refactors and bug fixes in this repository.
 
-These project instructions take precedence where they narrow or override a general rule from the skill.
-
-Prefer `let` for local JavaScript variables, including loop bindings, destructuring and local callbacks, even when assigned only once. Reserve `const` for named constants and fixed module-level bindings. Follow this convention in the plugin, settings UI, scripts and tests.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and contribution requirements. Apply the general principles below and the sections covering the paths you change. Specific project and device requirements take precedence over general guidance.
 
 ## Project
 
@@ -13,6 +11,92 @@ Prefer `let` for local JavaScript variables, including loop bindings, destructur
 Supported devices include cameras, doorbells, floodlight cameras, thermostats, Heat Links, Nest Protect, temperature sensors, Nest × Yale locks, weather accessories, and Home/Away accessories.
 
 Preserve existing device support and compatibility unless the change intentionally modifies it.
+
+## Planning and Reviewing Changes
+
+1. Establish the expected behaviour from the request, callers, tests and protocol contracts. For a bug, identify the failing input or sequence and the observable result.
+2. Trace the affected flow before editing. Include state ownership, asynchronous callbacks, persistence and failure paths where relevant. Check sibling implementations for the same failure.
+3. Fix the cause at the narrowest boundary that owns the behaviour. For example, a transport-specific decoding error belongs in that transport. A scheduling error affecting both transports belongs in the shared streaming layer.
+4. Preserve public interfaces, configuration defaults, persisted data, protocol behaviour, logging and errors that callers rely on. State any intentional compatibility change and what existing users need to do.
+5. Keep the diff focused. Leave unrelated formatting, renaming, file moves and refactoring out of the change.
+
+### Evidence Over Speculation
+
+Base new guards, retries, fallbacks and compatibility branches on a credible failure mode supported by code, tests, protocol documentation or observed behaviour. For example, before retrying a timed-out device command, establish whether the device could already have applied it and whether repeating it is safe.
+
+For reviews, explain how each finding can occur, which users or callers it affects and how to verify it. Distinguish observed failures from risks that still need confirmation.
+
+## JavaScript Conventions
+
+Apply these conventions to the plugin, settings UI, scripts and tests.
+
+- Prefer `let` for local variables, including loop bindings, destructuring and local callbacks, even when assigned only once. Reserve `const` for named constants and fixed module-level bindings.
+- Use explicit string concatenation for dynamic strings. Do not use template literals.
+- For boolean values and boolean-returning calls, use explicit comparisons such as `enabled === true` or `isReady() === false`. Preserve the distinction between an absent value and an explicit `false`.
+- Use predicates such as `queue.length > 0` directly. Return or pass the comparison when a boolean is required instead of branching just to return `true` or `false`.
+- Give new modules a short header explaining their purpose and responsibilities. Keep existing comments accurate when behaviour changes.
+
+## Design and Refactoring
+
+### SOLID Principles
+
+#### SRP — Single Responsibility
+
+Give each module, class and function one coherent responsibility and one primary reason to change. Separate responsibilities that evolve independently. Keep a cohesive sequence together when splitting it would obscure control flow, especially during startup, resource replacement and teardown. Length alone is a poor reason to split a function.
+
+#### OCP — Open/Closed
+
+When behaviour varies by device or protocol, extend the existing plugin, handler or adapter that owns the variation. Keep shared orchestration stable when its contract still fits. For example, implement protocol-specific startup and teardown in `doOpen()` and `doClose()`, leaving the public `StreamTransport` wrappers intact.
+
+#### LSP — Liskov Substitution
+
+Every implementation must honour the inputs, results, failure behaviour and lifecycle guarantees of its shared interface. If only a subset of inputs is valid, make that restriction explicit at the boundary. For example, `Streamer` must be able to close an already closed WebRTC or NexusTalk transport safely without checking which implementation it received.
+
+#### ISP — Interface Segregation
+
+Give each consumer only the data, methods and capabilities it needs. A settings UI component that displays a device name and model should be able to do so without receiving the full account record or its credentials.
+
+#### DIP — Dependency Inversion
+
+Keep device rules and UI decisions independent of concrete network, storage, filesystem, clock and process APIs. Use narrow interfaces where they improve isolation or testing. For example, keep HTTP/2 connection management in the transport layer so device plugins can work with device operations. Reuse existing boundaries before introducing another abstraction.
+
+### DRY — Don't Repeat Yourself
+
+Keep each shared rule in one authoritative place. Confirm that similar operations have the same meaning before combining them. Two APIs can use the same field name with different units or missing-value semantics. Keep their interpretations separate until the common rule is clear.
+
+### KISS — Keep It Simple
+
+Prefer Node.js and Homebridge primitives, existing project helpers and established local patterns. Choose code whose behaviour and failure paths a reader can follow locally. Avoid chains of wrappers that make a simple operation difficult to trace.
+
+### YAGNI — You Aren't Gonna Need It
+
+Require a current use case for new configuration, schemas, services, compatibility layers and extension points. Avoid building a general framework for a hypothetical future device or protocol.
+
+### Helper Discipline
+
+Check for an existing helper first. Extract logic when it clarifies a complex operation, encapsulates shared domain knowledge, isolates a meaningful boundary or materially improves testing.
+
+- Keep simple one-off transformations near the caller. Avoid helpers that only forward arguments or rename a language or framework operation.
+- Keep device-specific helpers with the device plugin. Move them into shared code only when callers share the same rule.
+- Re-read the caller after extraction. Keep ownership, early returns and error handling visible where they affect the surrounding flow.
+
+### Convention over Configuration
+
+Follow existing defaults and inheritance rules. Prefer reliable capability detection over a new user setting. Add an option only when users genuinely need different behaviour, and preserve existing behaviour when the option is absent.
+
+### Law of Demeter
+
+Interpret complex external payloads in the layer that understands their schema. Expose the normalised values consumers need so an API layout change does not require edits throughout the plugin. Leave simple property access inline.
+
+### Immutability
+
+Create new state references where change detection depends on identity. Avoid mutating shared objects or arrays when callers expect a stable snapshot. Prefer controlled local mutation where it is unobservable and avoids unnecessary copies, particularly in media processing.
+
+## Failure Handling and Resource Ownership
+
+Treat parsing, imports, persistence, network requests, filesystem access and external commands as fallible. Handle errors where the caller can recover or report them meaningfully. Preserve valid state after a failed read or write and surface actionable failures without exposing sensitive data.
+
+Identify the owner of each asynchronous operation, timer, listener, connection and child process. Bound externally driven work, including retries and concurrency. On cancellation, replacement or shutdown, release resources owned by that operation. Check ownership before applying late results or running cleanup that could affect a newer operation.
 
 ## Provenance and Attribution
 
@@ -27,23 +111,29 @@ Support provenance statements with specific evidence and identify uncertainty wh
 ## Runtime and Homebridge Support
 
 - Use `engines.node` and `engines.homebridge` in `package.json` for the declared runtime ranges.
-- The plugin supports Homebridge 2.x with Node.js 22.13.0 or later within Node 22, Node 24 and Node 26, as declared in `package.json`. Retain Node.js 22 support until 30 April 2027. Homebridge 1.x compatibility is no longer required for the plugin. Preserve independently supported standalone HAP environments in shared modules.
+- The plugin supports Homebridge 2.4.0 or later within 2.x with Node.js 22.13.0 or later within Node 22, Node 24 and Node 26. Retain Node.js 22 support until 30 April 2027. Preserve independently supported standalone HAP environments in shared modules.
 - Use Node.js APIs available across the declared range. When validating Node.js 26, check the specific Homebridge version in use and report the pairing tested.
 
 ## Repository Map
 
 | Area | Path |
 | --- | --- |
+| Plugin entry point and configuration | `src/index.js`, `src/config.js`, `config.schema.json` |
+| Account registration, authentication and credentials | `src/accounts.js`, `src/accountsession.js`, `src/credentials.js` |
+| API clients, push receiver and gRPC transport | `src/api/protobuf.js`, `src/api/homegraph.js`, `src/api/homegraphpush.js`, `src/grpctransport.js` |
+| Resource routing, device discovery and accessory reconciliation | `src/system.js`, `src/devices.js`, `src/plugins/` |
 | Shared accessory lifecycle | `src/HomeKitDevice/HomeKitDevice.js` |
 | Shared streaming and transport interface | `src/plugins/camera/streamer.js`, `src/plugins/camera/streamtransport.js` |
 | Camera transports | `src/plugins/camera/webrtc.js`, `src/plugins/camera/nexustalk.js` |
 | FFmpeg probing and capabilities | `src/plugins/camera/ffmpeg.js` |
-| Nest and Google API clients and gRPC transport | `src/api/protobuf.js`, `src/api/homegraph.js`, `src/grpctransport.js` |
+| Settings UI, account workflow and request handlers | `homebridge-ui/public/app.js`, `homebridge-ui/public/accounts.js`, `homebridge-ui/server.js` |
 | Support dumps | `src/supportdump.js` |
 
 ## Documentation and JSDoc
 
-Do not add JSDoc solely because existing code is undocumented. Update existing JSDoc when a change makes it inaccurate. Add new JSDoc only when the task requests documentation, a new public or shared API needs a documented contract, or the surrounding documented interface requires it. Do not add JSDoc merely to satisfy the core skill.
+Update existing JSDoc when a change makes it inaccurate. Add new JSDoc only when the task requests documentation, a new public or shared API needs a documented contract, or the surrounding documented interface requires it.
+
+Document the actual parameters, return values and callback contracts. Reuse existing types and describe meaningful object shapes, optional fields, defaults and units where known. Avoid inventing fields or repeating obvious syntax.
 
 Use ordinary comments for non-obvious implementation reasoning, protocol behaviour, lifecycle decisions, compatibility requirements, workarounds, and failure handling.
 
@@ -68,19 +158,12 @@ Fix genuinely shared lifecycle behaviour in `HomeKitDevice`. Keep device-specifi
 
 ## Nest and Google APIs
 
-The same physical device may be represented through both Nest and Google data sources.
+`Accounts` selects Protobuf by default, including for unmigrated Nest accounts. Only Google Home accounts with `useHomeGraph === true` select HomeGraph as their primary API. The legacy Nest REST device API has been removed. Preserve supported Nest sign-in and the account-scoped HomeGraph camera ID lookup used by Protobuf.
 
-Where both sources are available:
-
-- Preserve the established preference for Google data where applicable.
-- Check each source's schema and semantics before treating properties as equivalent.
-- Normalise equivalent states at an appropriate shared boundary.
-- Retain source-specific handling where behaviour genuinely differs.
-- Preserve required fallback behaviour.
-
-Nest REST and Google Observe/gRPC connections are long-running infrastructure. Preserve established authentication refresh, retry, backoff, reconnect, and shutdown semantics unless the change specifically addresses them.
-
-Before removing a Nest fallback, establish that supported devices and accounts no longer require it.
+- `AccountSession` owns authentication and refresh. API clients own source caches, subscriptions and retries. Preserve Protobuf Observe recovery, HomeGraph push delivery and reconciliation polling, including backoff, reconnect and shutdown. Check that superseded sessions cannot commit updates.
+- `Accounts` serialises notifications per account. `System` acknowledges source batches when it commits them to the cache, independently of HomeKit delivery. Propagate a rejected batch to the producing client so it can recover.
+- Compare Protobuf and HomeGraph schemas, units, absent values and update semantics before normalising equivalent states. Keep source-specific interpretation and fallback in the device mapper. Establish which supported devices rely on a fallback before removing it.
+- When multiple resources represent one accessory, preserve the selection rules in `src/system.js`. A partial update can refresh the current owner. Replacing it requires a complete mapping and, across accounts, higher source priority. Route reads and writes through the selected account and source, including only related resources declared by the mapper.
 
 ## Cameras and Doorbells
 
@@ -99,8 +182,6 @@ When changing streaming lifecycle behaviour, identify and verify the affected tr
 - Application shutdown
 
 A stale or stopping stream must not tear down its replacement.
-
-Ownership of transports, FFmpeg processes, timers, listeners, and gRPC connections must remain clear.
 
 ## HomeKit Secure Video
 
@@ -170,11 +251,16 @@ Device plugins own interpretation and behaviour specific to their Nest or Google
 
 ## Configuration
 
-Preserve existing configuration compatibility unless a breaking change is explicitly intended.
+Preserve the meaning, defaults and precedence of plugin, account, home and device settings, including per-device overrides. Keep `src/config.js`, `config.schema.json`, the settings UI and user documentation consistent. Check both inherited and explicitly overridden values when changing an option.
 
-The project supports plugin-level options, account configuration, per-home configuration, device configuration, and per-device overrides.
+## Homebridge Settings UI
 
-Preserve the meaning and default of existing options unless the change explicitly updates them. Prefer reliable automatic detection over adding a configuration option. Keep Homebridge UI configuration consistent with the schema and documented behaviour.
+- Keep the configuration draft and ordered writes in `homebridge-ui/public/app.js`. Homebridge owns persistence and dismissal. Preserve unknown fields, unrelated accounts and existing overrides. Opening settings or discovering a device must not create an override.
+- Keep account verification and discovery coordination in `homebridge-ui/public/accounts.js`. Discard stale replies after an account changes or is removed. Before applying a reconnect, check that its target still matches the account the user reviewed.
+- Keep server checks isolated and bounded. Use the shared credential validator and send only the fields needed for the selected account type. Distinguish valid input from successful authentication. Keep credentials and sign-in URLs out of error messages and diagnostics.
+- Preserve saved entries when discovery is partial or fails. Verify that refreshing one account leaves other accounts' results intact. Exercise exclusions, failed checks, retries and out-of-order replies when changing discovery.
+- For editing or persistence changes, test invalid input, rapid edits, failed writes and recovery. Save and reopen settings to verify that explicit values such as `false`, inherited defaults and unrelated fields survive.
+- `scripts/build.js` generates `constants.js`, `credentials.js` and `duration.js` in `homebridge-ui/public/`. Edit the source or generator and run `npm run build` before checking the generated UI. The settings server also imports built modules from `dist/`.
 
 ## Logging and Support Dumps
 
@@ -188,7 +274,9 @@ When suppressing expected errors or warnings, preserve visibility of unexpected 
 
 ## Security
 
-Apply the core skill's security-by-design principles to this plugin's account, device, network, and process boundaries. Preserve these protections in failure and recovery paths as well as successful operations. Follow the [security guidance in CONTRIBUTING.md](CONTRIBUTING.md#security).
+Follow the [security guidance in CONTRIBUTING.md](CONTRIBUTING.md#security). Identify where external data, credentials or privileges enter the changed flow. Validate inputs before they affect routing, storage, commands or state. Enforce ownership and authorisation where the operation runs. An account or device identifier alone does not establish permission.
+
+Limit privileges and credential access to what each operation needs. Minimise collection, copying and retention of secrets. Keep untrusted input separate from executable syntax. Preserve these protections during failure, cancellation, retry and recovery. Test relevant invalid inputs, ownership violations and failure paths.
 
 When changing security-sensitive code, verify the affected paths:
 
@@ -206,10 +294,23 @@ Reuse the runtime or an existing dependency where it meets the requirement. When
 
 ## Project Documentation
 
-- During alpha or beta development, record meaningful changes under the current pre-release heading in `PRERELEASE_NOTES.md`. Each heading covers that release only. If no heading is established, flag the missing target and leave version assignment to release preparation.
+- During alpha or beta development, record meaningful changes under the current pre-release heading in `PRERELEASE_NOTES.md`. Each heading covers that release only. After publication, use `[Unreleased]` until the next version is assigned. If no target heading exists, flag it and leave version assignment to release preparation.
+- Describe the outcome for users or maintainers, including any compatibility impact or migration steps. Follow existing categories and avoid empty sections, duplicate entries and lists of edited files. Skip routine formatting, typo and comment-only changes.
 - When preparing a final release, consolidate meaningful outcomes into `CHANGELOG.md`.
-- Shared modules such as `HomeKitDevice` may maintain a separate code-date changelog. Follow the module's existing convention.
-- Update existing code-version dates in modified source files using the task environment's current date in `YYYY.MM.DD` format. Use the local date as a fallback. Find source files with these dates using `rg -n -i 'code version' src`.
+- Shared modules such as `HomeKitDevice` may maintain a separate code-date changelog. Follow the module's existing convention and reuse the current date heading where present.
+- Update existing code-version dates in modified source files using the task environment's current date in `YYYY.MM.DD` format. Use the local date as a fallback. Find these dates with `rg -n -i 'code version' src homebridge-ui scripts test`. Leave generated copies to the build.
+
+### Changelog Accuracy
+
+Check each entry against the implementation, tests and documented behaviour. Distinguish automated coverage from live verification. Avoid claims about performance, compatibility or security that the evidence does not establish.
+
+Keep changes under the version that shipped them. Correct historical facts or links only with supporting evidence, preserving the original version, release date and outcome. Record a later fix in the release that delivers it.
+
+### Release Preparation
+
+Change versions only when release work is requested. Follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and assess compatibility against the public contract, including configuration and persisted data. For stable releases, use the highest applicable increment across the release. Breaking changes require a major increment, compatible features and deprecations a minor increment, and compatible fixes a patch increment.
+
+Keep version metadata, applicable lockfiles, changelog headings and intended tags consistent. Move only the confirmed release's entries out of `[Unreleased]`, retaining that heading for future work. Use the actual release date in `YYYY-MM-DD` format and verify comparison or tag links where present. Ship corrections to published code in a new version. Preparing a release does not authorise tagging or publishing it.
 
 ## Repository-Specific Verification
 
@@ -221,8 +322,16 @@ Reuse the runtime or an existing dependency where it meets the requirement. When
 | Build | `npm run build` |
 | Lint, coverage, and build | `npm run check` |
 
-Follow the coverage requirements in [CONTRIBUTING.md](CONTRIBUTING.md). New production modules require test coverage and an entry in `test/coverage-baseline.json`.
+Start with the smallest check that exercises the change. Add regression tests for observable behaviour, including relevant failure and recovery paths. Use unit tests for deterministic logic and flow tests for interactions across layers. For device controls, exercise both incoming updates and outgoing HomeKit writes. Isolate external dependencies at their boundaries without rewriting production code in tests.
 
-Choose checks that cover the changed behaviour. For streaming and HKSV, follow affected behaviour across the transport, `Streamer`, FFmpeg, and HomeKit boundaries. For shared `HomeKitDevice` changes, check the affected lifecycle paths and HAP environments. For Nest and Google data processing, check both sources where either can produce the affected input.
+Broaden testing for shared or critical changes. Run `npm run check` before submitting a change. Follow the [coverage requirements](CONTRIBUTING.md#making-changes). New production modules require test coverage and an entry in `test/coverage-baseline.json`. Preserve per-module coverage floors.
+
+For streaming and HKSV, follow affected behaviour across the transport, `Streamer`, FFmpeg and HomeKit boundaries. For shared `HomeKitDevice` changes, check the affected lifecycle paths and HAP environments. Exercise both Protobuf and HomeGraph when either can produce the affected input. For source selection changes, verify accessory identity and command routing after switching APIs and restarting.
 
 Report which affected paths were exercised and identify any relevant paths that could not be checked. Hardware-specific behaviour that cannot be exercised locally must be identified as **not hardware-verified**. Do not treat successful unit tests as evidence that camera hardware, FFmpeg hardware acceleration, Google or Nest backend behaviour, or physical HomeKit devices have been verified.
+
+## Final Review
+
+- Re-read the diff alongside the affected callers. Check that it addresses the cause, preserves unrelated behaviour and leaves no accidental changes, stale comments or debugging output.
+- Check that tests exercise the intended outcome and that documentation, version dates and release notes agree with the implementation.
+- Summarise what changed and why. List the checks actually run and their results. Identify skipped or blocked checks separately and explain any remaining uncertainty.

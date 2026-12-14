@@ -2,7 +2,7 @@
 
 ## Development setup
 
-Use Node.js 22.13.0 or later within Node 22, Node 24 or Node 26 with Homebridge 2.x. Node 22 support is retained until 30 April 2027. The declared compatibility ranges in `package.json` are authoritative. Homebridge 1.x is no longer supported by the plugin; preserve independently supported standalone HAP environments in shared modules.
+Use Node.js 22.13.0 or later within Node 22, Node 24 or Node 26 with Homebridge 2.4.0 or later within 2.x. Node 22 support is retained until 30 April 2027. The declared compatibility ranges in `package.json` are authoritative. Preserve independently supported standalone HAP environments in shared modules.
 
 Clone the repository with its shared submodules and install dependencies:
 
@@ -119,7 +119,7 @@ This is an intentional project design constraint, not a missing feature to work 
 - Preserve supported devices, configuration compatibility, accessory identity and protobuf/HomeGraph source handling.
 - Add regression tests that assert observable state, commands or lifecycle outcomes. Cover failure paths relevant to the change.
 - For device controls, test both upstream updates and HomeKit writes. For camera changes, consider live streaming, HKSV recording, talkback, reconnect and asynchronous teardown.
-- Follow the repository's `AGENTS.md` instructions when using coding agents.
+- See [AGENTS.md](AGENTS.md) for the project's engineering principles, JavaScript conventions and device-specific checks. Follow these instructions when using coding agents.
 
 Every production `.js` and `.mjs` module under `src/` must appear in the coverage report, including the shared submodules. New modules need tests and an explicit entry in `test/coverage-baseline.json`.
 
