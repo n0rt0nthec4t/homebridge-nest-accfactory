@@ -159,6 +159,28 @@ export class ChallengeProcessingError extends Error {
   }
 }
 
+// The challenge worker executes untrusted guest JS received from Google.
+// Node's Permission Model confines the worker process itself: file reads are
+// limited to the module runtime files it must import, and child-process
+// access is withheld. Network permissions are enforced automatically on Node
+// versions where the Permission Model covers net; on Node 22 it does not, and
+// isolation there rests on the guest realm exposing no host bindings. The
+// guest realm itself has no host globals; this boundary covers the worker
+// host around it.
+// Exported so contract tests assert against the real flag set.
+export function workerExecArgv() {
+  let moduleDir = fileURLToPath(new URL('.', import.meta.url));
+  let repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+  return [
+    '--experimental-permission',
+    '--allow-fs-read=' + moduleDir + '**',
+    '--allow-fs-read=' + repoRoot + 'package.json',
+    '--allow-fs-read=' + repoRoot + 'src/**',
+    '--allow-fs-read=' + repoRoot + 'node_modules',
+    '--allow-fs-read=' + repoRoot + 'node_modules/**',
+  ];
+}
+
 export function createChallengeRuntime({ database, appInfo, receipt, jsValueOffsets, deviceId, bundleInstanceId }) {
   // Each execution owns a worker so timeouts and failures retire its guest state.
   return {
@@ -170,7 +192,7 @@ export function createChallengeRuntime({ database, appInfo, receipt, jsValueOffs
       // A VM timeout can disturb Node async hooks. The worker owns its VM and all
       // callbacks; its watchdog also covers initialization and native bridge work.
       const worker = new Worker(new URL(import.meta.url), {
-        execArgv: [],
+        execArgv: workerExecArgv(),
         env: {},
         resourceLimits: { maxOldGenerationSizeMb: 128 },
         workerData: {

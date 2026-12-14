@@ -18,6 +18,12 @@ and this tool follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Offline contract tests under `test/` covering the session lifecycle, TTL
   expiry, single-use attempts, error-code mapping and credential redaction
   using fabricated fixtures at the injected `post` boundary.
+- Challenge worker now runs under Node's Permission Model: file reads are
+  confined to the module runtime files and child-process access is denied;
+  contract tests probe a worker with the real flag set. Network enforcement
+  applies automatically on Node versions where the Permission Model covers
+  net (not Node 22, where isolation rests on the guest realm's absent host
+  bindings).
 - Ported SSO challenge engine, unchanged from the archived
   `tools/macos-sign-in` Node implementation removed in `6273e9e`. The engine
   and its bundled reflection context are inherited implementation from this
