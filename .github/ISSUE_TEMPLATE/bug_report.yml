@@ -13,7 +13,7 @@ body:
         Please reproduce the issue on the latest beta before submitting a bug report.
 
         ⚠️ **Before submitting**
-        - Issues without enough detail cannot be investigated
+        - We cannot investigate bug reports without relevant, redacted logs. Reports missing these logs may be closed.
         - If follow-up information is requested and not provided, the issue may be closed
 
   - type: checkboxes
@@ -33,7 +33,7 @@ body:
     id: description
     attributes:
       label: What is happening?
-      description: Describe the issue clearly
+      description: Describe what you observed and where you saw it (plugin logs, Homebridge, Apple Home, Nest or Google Home). Include the affected device models.
     validations:
       required: true
 
@@ -56,12 +56,37 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: account_api
+    attributes:
+      label: Account type and device API
+      description: |
+        Select each affected account setup. For Google Home accounts, check **Use Google Home API (experimental)** in account settings.
+        Leave the setting as it was when the problem occurred.
+      multiple: true
+      options:
+        - "Nest — Protobuf"
+        - "Google (Nest) — Protobuf"
+        - "Google Home — Protobuf (option off, default)"
+        - "Google Home — HomeGraph (option on, experimental)"
+        - "Not applicable (problem occurs before account setup or is unrelated to accounts)"
+    validations:
+      required: true
+
   - type: textarea
     id: logs
     attributes:
-      label: Logs
-      description: Include relevant logs (please redact sensitive information)
+      label: Redacted logs
+      description: |
+        Enable **Options → Diagnostics and Troubleshooting → Verbose logging**, restart Homebridge and reproduce the problem. Turn verbose logging off afterwards.
+        Paste the relevant original log lines, including the exact errors and surrounding context. For discovery issues, include plugin startup through discovery. If the plugin cannot start, include the Homebridge startup error.
+        Summaries, including AI-generated summaries, cannot replace the logs.
+
+        **These logs will be public.** Remove credentials, cookies, tokens, sign-in URLs, personal details and device identifiers. Use consistent replacements so we can follow each device.
+        Leave support dumps off unless requested.
       render: shell
+    validations:
+      required: true
 
   - type: input
     id: plugin_version
