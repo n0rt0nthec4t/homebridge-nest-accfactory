@@ -46,8 +46,16 @@ export class SignInError extends Error {
 }
 
 // Translate engine failures to fixed codes after construction; engine errors
-// already exclude response bodies and credentials by design.
-function toSignInError(error) {
+// already exclude response bodies and credentials by design. The fallback
+// differs per stage: advice-stage unknowns are request failures, exchange-stage
+// unknowns are exchange failures.
+function toSignInError(error, fallback) {
+  let mapped = mapError(error, fallback);
+  mapped.cause = error;
+  return mapped;
+}
+
+function mapError(error, fallback) {
   if (error instanceof SignInError) {
     return error;
   }
@@ -60,7 +68,7 @@ function toSignInError(error) {
   if (error instanceof GoogleRequestError) {
     return new SignInError(SignInErrorCode.REQUEST);
   }
-  return new SignInError(SignInErrorCode.EXCHANGE);
+  return new SignInError(fallback);
 }
 
 /**
@@ -115,9 +123,9 @@ export function createSignInSession({ post = googlePost, clock = Date.now, ttlMs
       try {
         advice = await loadRuntime({ post }).advice();
       } catch (error) {
-        throw toSignInError(error);
+        throw toSignInError(error, SignInErrorCode.REQUEST);
       }
-      const sessionId = crypto.randomUUID();
+      let sessionId = crypto.randomUUID();
       pending = { sessionId, advice, expiresAt: clock() + ttlMs };
       return { sessionId, authUrl: advice.url, expiresAt: pending.expiresAt };
     },
@@ -133,10 +141,10 @@ export function createSignInSession({ post = googlePost, clock = Date.now, ttlMs
       const attempt = takePending(undefined);
       clearPending();
       try {
-        const account = await exchangeCode(attempt.advice, pasted, post);
+        let account = await exchangeCode(attempt.advice, pasted, post);
         return { refreshToken: account.refreshToken, deviceId: account.deviceId };
       } catch (error) {
-        throw toSignInError(error);
+        throw toSignInError(error, SignInErrorCode.EXCHANGE);
       }
     },
 
