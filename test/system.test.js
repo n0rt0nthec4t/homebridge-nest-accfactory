@@ -185,7 +185,7 @@ import { importSource } from './helpers/import-source.js';
   for (let source of [DATA_SOURCE.HOMEGRAPH, DATA_SOURCE.PROTOBUF]) {
     test('support dumps retain unmapped device updates without a HomeKit accessory: ' + source, async (context) => {
       let flow = await platformHarness(context, { config: { supportDump: true }, map: () => ({}) });
-      let nativeId = source === DATA_SOURCE.HOMEGRAPH ? 'unmapped' : 'DEVICE_UNMAPPED';
+      let nativeId = source === DATA_SOURCE.HOMEGRAPH ? '06974417-97e5-4e9a-b016-3454ed3c58b0' : 'DEVICE_UNMAPPED';
       let id = source === DATA_SOURCE.HOMEGRAPH ? getResourceKey('account', source, nativeId) : nativeId;
       let field = source === DATA_SOURCE.HOMEGRAPH ? 'unmappedDiagnostic.motionEnabled' : 'unmapped_diagnostic';
       let first = { [field]: { boolean: true }, retainedValue: { number: 21.25 } };
@@ -200,6 +200,7 @@ import { importSource } from './helpers/import-source.js';
       assert.deepEqual(flow.raw[id].value, first);
       let initial = flow.logs.map((entry) => entry.slice(1).join(' ')).join('\n');
       assert.match(initial, /unmappedDiagnostic|unmapped_diagnostic/);
+      assert.equal(initial.includes(nativeId), false);
       assert.match(initial, /21.25/);
       flow.logs.length = 0;
       await flow.sendBatch({
@@ -209,6 +210,7 @@ import { importSource } from './helpers/import-source.js';
       });
       let changed = flow.logs.map((entry) => entry.slice(1).join(' ')).join('\n');
       assert.match(changed, /unmappedDiagnostic|unmapped_diagnostic/);
+      assert.equal(changed.includes(nativeId), false);
       assert.match(changed, /false/);
       assert.equal(changed.includes('retainedValue'), false, 'unchanged sibling fields are not dumped again');
       assert.equal(flow.raw[id].value.retainedValue.number, 21.25);
@@ -642,6 +644,9 @@ import { importSource } from './helpers/import-source.js';
     await flow.sendBatch(batch(), 'other');
     await flow.sendBatch(batch('STRUCTURE'));
     assert.equal(flow.raw.DEVICE_TEST.source, DATA_SOURCE.PROTOBUF);
+    assert.equal(flow.raw.DEVICE_TEST.kind, 'DEVICE');
+    assert.equal(flow.raw[primary].kind, 'DEVICE');
+    assert.equal(flow.raw[home].kind, 'STRUCTURE');
     assert.equal(flow.raw[primary].connection, 'account');
     assert.equal(flow.raw[foreign], undefined, 'another account is absent from the selected mapping view');
     assert.equal(flow.raw[home].source, DATA_SOURCE.HOMEGRAPH);

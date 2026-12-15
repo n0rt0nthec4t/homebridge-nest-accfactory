@@ -16,7 +16,7 @@
         </div>
         <button id="discover-devices" type="button" class="discovery-refresh" aria-label="Refresh homes and devices" title="Refresh homes and devices" aria-busy="false"><span class="refresh-icon" aria-hidden="true">↻</span></button>
       </nav>
-      <p id="device-discovery-status" class="section-description" role="status" aria-live="polite"></p>
+      <p id="device-discovery-status" class="discovery-hint" role="status" aria-live="polite"></p>
       <section id="accounts-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-accounts">
         <div id="connection-toolbar" class="section-actions">
           <button id="open-connection" type="button" class="btn btn-secondary"><img class="toolbar-icon" src="icons/add-account.png" alt="" width="22" height="22"><span>Connect account</span></button>
@@ -30,7 +30,7 @@
       <section id="homes-settings" class="settings-card settings-panel" role="tabpanel" aria-labelledby="tab-homes" hidden>
         <div class="card-content">
           <p class="section-description">Manage device inclusion and weather settings for each home</p>
-          <p id="home-discovery-progress" class="section-description" role="status" hidden>Loading homes…</p>
+          <p id="home-discovery-progress" class="discovery-hint" role="status" hidden>Loading homes…</p>
           <div id="home-gallery" class="device-grid"></div>
           <div id="home-list-host"><div id="homes-list"></div></div>
           <div class="section-actions"><button id="add-home" type="button" class="btn btn-secondary"><svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg><span>Add home</span></button></div>
@@ -46,7 +46,7 @@
           </section>
           <p class="section-description">To override these defaults, select a device below.</p>
         </details>
-        <p id="device-discovery-progress" class="section-description" role="status" hidden>Loading devices…</p>
+        <p id="device-discovery-progress" class="discovery-hint" role="status" hidden>Loading devices…</p>
         <div id="device-gallery"></div>
         <details id="unmatched-overrides" class="device-tools" hidden>
           <summary>Unmatched overrides</summary>

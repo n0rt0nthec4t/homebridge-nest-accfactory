@@ -38,6 +38,7 @@ import hap from './helpers/homebridge-hap.js';
     test('protobuf humidifier mapping: ' + label, () => {
       let raw = {
         DEVICE_TEST: {
+          kind: 'DEVICE',
           source: DATA_SOURCE.PROTOBUF,
           value: {
             device_identity: { serialNumber: 'HUMIDITY_FIXTURE' },
@@ -48,7 +49,7 @@ import hap from './helpers/homebridge-hap.js';
             hvac_control: { hvacState: {} },
           },
         },
-        STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, value: {} },
+        STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} },
       };
       let before = structuredClone(raw);
       let data = processRawData(undefined, raw, { options: {} }).HUMIDITY_FIXTURE.data;
@@ -102,6 +103,7 @@ import hap from './helpers/homebridge-hap.js';
     test('protobuf humidity control selection: ' + JSON.stringify(settings) + JSON.stringify(capabilities), () => {
       let raw = {
         DEVICE_TEST: {
+          kind: 'DEVICE',
           source: DATA_SOURCE.PROTOBUF,
           value: {
             device_identity: { serialNumber: 'HUMIDITY_FIXTURE' },
@@ -112,7 +114,7 @@ import hap from './helpers/homebridge-hap.js';
             hvac_control: { hvacState: {} },
           },
         },
-        STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, value: {} },
+        STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} },
       };
       let before = structuredClone(raw);
       let data = processRawData(undefined, raw, { options: {} }).HUMIDITY_FIXTURE.data;
@@ -155,7 +157,7 @@ import hap from './helpers/homebridge-hap.js';
           },
         };
         let raw = {
-          [id]: { source: DATA_SOURCE.PROTOBUF, value },
+          [id]: { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value },
           STRUCTURE_HOME: { value: {} },
         };
         let field = 'eco_mode_state';
@@ -222,6 +224,7 @@ import hap from './helpers/homebridge-hap.js';
       let google = [
         'DEVICE_GOOGLE',
         {
+          kind: 'DEVICE',
           source: DATA_SOURCE.PROTOBUF,
           value: {
             device_identity: { serialNumber: 'SERIAL' },
@@ -278,11 +281,13 @@ import hap from './helpers/homebridge-hap.js';
   function homeGraphThermostat(mode = 'cool') {
     return {
       [getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE')]: {
+        kind: 'STRUCTURE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: { home: { uuid: 'home', name: 'Home', rooms: [{ uuid: 'room', name: 'Kitchen' }] } },
       },
       [getResourceKey('account', 'HomeGraph', 'thermostat')]: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: {
@@ -488,6 +493,7 @@ import hap from './helpers/homebridge-hap.js';
     };
     value['temperatureSetting.activeThermostatTemperatureSensors'] = { array: { values: [{ text: 'sensor' }] } };
     raw[getResourceKey('account', 'HomeGraph', 'sensor')] = {
+      kind: 'DEVICE',
       source: DATA_SOURCE.HOMEGRAPH,
       connection: 'account',
       value: {
@@ -558,6 +564,7 @@ import hap from './helpers/homebridge-hap.js';
       let homeGraph = homeGraphThermostat();
       let protobuf = {
         DEVICE_PROTO: {
+          kind: 'DEVICE',
           source: DATA_SOURCE.PROTOBUF,
           value: {
             device_identity: { serialNumber: 'THERMOSTAT', softwareVersion: '1.0' },
@@ -638,11 +645,13 @@ import hap from './helpers/homebridge-hap.js';
   function fixture() {
     return {
       [homeId]: {
+        kind: 'STRUCTURE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: { home: { uuid: 'home', rooms: [{ uuid: 'room', name: 'Bedroom' }] } },
       },
       [sensorId]: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: {
@@ -662,6 +671,7 @@ import hap from './helpers/homebridge-hap.js';
         },
       },
       [parentId]: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: {
@@ -780,8 +790,9 @@ import hap from './helpers/homebridge-hap.js';
   for (let reverse of [false, true]) {
     test('sensor field preference, scoped relationships and protobuf-only updates: reverse=' + reverse, () => {
       let raw = fixture();
-      raw.STRUCTURE_PROTO = { source: DATA_SOURCE.PROTOBUF, connection: 'proto-account', value: {} };
+      raw.STRUCTURE_PROTO = { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, connection: 'proto-account', value: {} };
       raw.DEVICE_PROTO_PARENT = {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         connection: 'proto-account',
         value: {
@@ -791,6 +802,7 @@ import hap from './helpers/homebridge-hap.js';
         },
       };
       raw.DEVICE_PROTO_SENSOR = {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         connection: 'proto-account',
         value: {
@@ -844,8 +856,9 @@ import hap from './helpers/homebridge-hap.js';
 
   function rawData() {
     return {
-      STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, value: {} },
+      STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} },
       DEVICE_THERMOSTAT: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         value: {
           device_info: { typeName: 'nest.resource.NestLearningThermostat3Resource', pairerId: { resourceId: 'STRUCTURE_HOME' } },
@@ -869,6 +882,7 @@ import hap from './helpers/homebridge-hap.js';
         },
       },
       DEVICE_SENSOR: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         value: {
           device_identity: { serialNumber: 'SENSOR_SERIAL', productIdDescription: { literal: 'KRX' } },
@@ -1239,9 +1253,15 @@ import hap from './helpers/homebridge-hap.js';
       parent,
       device,
       raw: {
-        [home]: { connection: 'account', source: DATA_SOURCE.HOMEGRAPH, value: { home: { uuid: 'home', name: 'Home' } } },
+        [home]: {
+          connection: 'account',
+          kind: 'STRUCTURE',
+          source: DATA_SOURCE.HOMEGRAPH,
+          value: { home: { uuid: 'home', name: 'Home' } },
+        },
         [parent]: {
           connection: 'account',
+          kind: 'DEVICE',
           source: DATA_SOURCE.HOMEGRAPH,
           value: {
             structureId: 'home',
@@ -1254,6 +1274,7 @@ import hap from './helpers/homebridge-hap.js';
         },
         [device]: {
           connection: 'account',
+          kind: 'DEVICE',
           source: DATA_SOURCE.HOMEGRAPH,
           value: {
             structureId: 'home',

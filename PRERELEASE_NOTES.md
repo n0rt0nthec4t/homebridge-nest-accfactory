@@ -8,6 +8,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.20] - 2026-12-15
+
+### Changed
+
+- The Foyer schema now describes optional preference parameters. Existing device reads send the same request bytes.
+- HomeGraph compares native Google IDs directly. Runtime and settings discovery now distinguish devices from homes using explicit resource metadata. Shared cache keys include the account, API, resource kind and native ID. HomeKit accessory identities are unchanged.
+- HomeGraph discovery now reads Nest Temperature Sensor identity from the sensor settings page and includes the Google Home client profile in preference requests. Debug logs identify the device type, page and available gRPC status when technical information requests fail.
+
+### Fixed
+
+- Support dump headings now share redaction numbers with the device and home IDs they represent, making references easier to follow across full dumps and later updates.
+- The refresh button now shows an amber dot for account changes or incomplete discovery and a red dot for failures or timeouts. Status updates keep the editor in place on every tab.
+
 ## [1.0.0-beta.19] - 2026-12-15
 
 ### Changed
@@ -1756,7 +1769,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.19...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.20...HEAD
+[1.0.0-beta.20]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.19...v1.0.0-beta.20
 [1.0.0-beta.19]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.18...v1.0.0-beta.19
 [1.0.0-beta.18]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.17...v1.0.0-beta.18
 [1.0.0-beta.17]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.16...v1.0.0-beta.17

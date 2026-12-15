@@ -8,13 +8,16 @@
 // Camera UDP allocation rejects socket failures. Endpoint owners must release
 // port reservations during teardown.
 //
-// Code version 2026.11.30
+// Code version 2026.12.15
 // Mark Hulskamp
 'use strict';
 
 // Define node.js modules
 import { Buffer } from 'node:buffer';
 import dgram from 'node:dgram';
+
+// Define constants
+import { RESOURCE_KIND } from './consts.js';
 
 // Define constants
 const RESERVED_UDP_PORTS = new Set(); // Shared across Camera and RTPMuxer instances
@@ -370,10 +373,9 @@ function isNumeric(input, { type = 'number', min = -Infinity, max = Infinity } =
 }
 
 // Composite keys belong to the combined cache, never to a cloud request.
-// JSON preserves account/source/native-ID boundaries even when values contain separators.
-// Identify a resource in the shared cache without changing its native cloud ID.
-function getResourceKey(connection, source, resourceId, kind = 'DEVICE') {
-  return kind + '_' + JSON.stringify([connection, source, resourceId]);
+// Keep account, source, kind and native ID distinct even when values contain separators.
+function getResourceKey(connection, source, resourceId, kind = RESOURCE_KIND.DEVICE) {
+  return JSON.stringify([connection, source, kind, resourceId]);
 }
 
 // Define exports

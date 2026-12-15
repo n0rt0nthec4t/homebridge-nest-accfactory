@@ -18,6 +18,7 @@ let changed = new Map([['STRUCTURE_HOME', { fields: new Set(['structure_info', '
 
 function structure(mode) {
   return {
+    kind: 'STRUCTURE',
     source: DATA_SOURCE.PROTOBUF,
     value: {
       structure_info: { rtsStructureId: 'structure.home', hgId: { value: 'foyer-home' }, name: 'Home' },
@@ -107,6 +108,7 @@ const homegraphId = getResourceKey('account', 'HomeGraph', 'foyer-home', 'STRUCT
 const homegraphSerial = NESTLABS_MAC_PREFIX + crc24(DEVICE_TYPE.HOMEAWAY.toUpperCase() + ':FOYER-HOME').toUpperCase();
 function homegraphStructure(state) {
   return {
+    kind: 'STRUCTURE',
     source: DATA_SOURCE.HOMEGRAPH,
     value: {
       home: {

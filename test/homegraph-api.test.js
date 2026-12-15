@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import GrpcTransport from '../src/grpctransport.js';
 import { getResourceKey } from '../src/utils.js';
+import { format } from 'node:util';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
@@ -10,6 +11,7 @@ import { importSource } from './helpers/import-source.js';
 import {
   ACCOUNT_TYPE,
   DATA_SOURCE,
+  GOOGLE_HOME_CLIENT_ENVIRONMENT,
   GOOGLE_HOME_FOYER_ENDPOINTS,
   GOOGLE_HOME_PREFERENCE_PAGE,
   GOOGLE_HOME_PREFERENCE_ITEM,
@@ -1227,7 +1229,17 @@ test('humidity target writes preserve enabled state without sending unrelated se
   await flow.client.set('thermostat', { target_humidity_humidifier: 40 });
   let calls = flow.transports[0].command.mock.calls.map((call) => call.arguments.slice(1));
   assert.deepEqual(calls, [
-    ['UsersService', 'GetUserPreferences', { structureId: 'home', pageCode: [18], uuid: { value: 'thermostat' }, field5Proto: '' }, {}],
+    [
+      'UsersService',
+      'GetUserPreferences',
+      {
+        structureId: 'home',
+        pageCode: [18],
+        uuid: { value: 'thermostat' },
+        clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT,
+      },
+      {},
+    ],
     [
       'EnergyService',
       'SetHumidity',
@@ -2560,6 +2572,40 @@ test('a queued commit recovers when the preceding consumer rejects', async (cont
   assert.equal(traitValue(flow.client, 'sensor', 'temperatureSetting', 'ambientAirTemperatureC').number, 21);
 });
 
+test('HomeGraph keeps a home and device with the same native ID distinct across pushes, polls and removals', async (context) => {
+  let batches = [];
+  let flow = setup(context, { registerPush: pushRegistration, onData: (batch) => batches.push(batch) });
+  let home = flow.graph.homes[0];
+  home.uuid = 'thermostat';
+  await flow.client.connect();
+  let shared = batches[0].changes.filter((change) => change.resourceId === home.uuid);
+  assert.deepEqual(shared.map((change) => change.kind), ['STRUCTURE', 'DEVICE']);
+  assert.equal(shared[0].home.values.homegraph_home_uuid, getResourceKey('account', DATA_SOURCE.HOMEGRAPH, home.uuid, 'STRUCTURE'));
+  assert.equal(shared[1].value.structureId, home.uuid);
+
+  await flow.pushes[0].options.onData(pushed('thermostat', 'temperatureSetting', { mode: { text: 'heat' } }), () => true);
+  assert.equal(batches[1].discoveryComplete, false);
+  assert.equal(batches[1].changes.length, 1);
+  assert.equal(batches[1].changes[0].kind, 'DEVICE');
+  assert.equal(batches[1].changes[0].resourceId, home.uuid);
+  assert.deepEqual(batches[1].changes[0].value, { 'temperatureSetting.mode': { text: 'heat' } });
+
+  home.name = 'Renamed';
+  home.devices.shift();
+  flow.traits.shift();
+  await flow.client.refresh();
+  assert.equal(batches[2].changes.length, 2);
+  assert.equal(batches[2].changes[0].kind, 'STRUCTURE');
+  assert.equal(batches[2].changes[0].home.name, 'Renamed');
+  assert.deepEqual(batches[2].changes[1], { resourceId: home.uuid, kind: 'DEVICE', remove: true, notify: true });
+  assert.equal(flow.client.homes.has(home.uuid), true);
+  assert.equal(flow.client.resources.has(home.uuid), false);
+
+  flow.graph.homes = [];
+  await flow.client.refresh();
+  assert.deepEqual(batches[3].changes[0], { resourceId: home.uuid, kind: 'STRUCTURE', remove: true, notify: true });
+});
+
 test('full polling reads produce named trait deltas and ignore array reordering', async (context) => {
   let batches = [];
   let flow = setup(context, { onData: (batch) => batches.push(batch) });
@@ -2828,8 +2874,8 @@ test('HomeGraph home notifications resolve configured home identity through the 
   assert.equal(batches[1].changes[0].value.home.traits[0].fields.presenceState.stringValue, 'PRESENCE_STATE_VACANT');
 });
 
-function sensorPreferences(context, response) {
-  let flow = setup(context);
+function sensorPreferences(context, response, options) {
+  let flow = setup(context, options);
   flow.graph.homes[0].devices[1].hardware = { manufacturer: 'NEST', model: 'Nest Temperature Sensor' };
   let create = runtime.create;
   runtime.create = (options) => {
@@ -2894,7 +2940,12 @@ test('sensor technical identity is read once, published without opaque settings,
   await flow.client.connect();
   await flushPush();
   assert.equal(reads.length, 1);
-  assert.deepEqual(reads[0][3], { structureId: 'home', pageCode: [25], uuid: { value: 'sensor' }, field5Proto: '' });
+  assert.deepEqual(reads[0][3], {
+    structureId: 'home',
+    pageCode: [172],
+    uuid: { value: 'sensor' },
+    clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT,
+  });
   assert.deepEqual(flow.client.resources.get('sensor').value.technicalInformation, { serialNumber: '22AATEST123' });
   assert.equal(JSON.stringify(flow.client.resources.get('sensor').value).includes('private-settings-link'), false);
   await flow.client.refresh();
@@ -2904,6 +2955,44 @@ test('sensor technical identity is read once, published without opaque settings,
   await flow.client.refresh();
   await flushPush();
   assert.equal(reads.length, 2);
+});
+
+test('identity failures report only device type, page and numeric status for each preference read', async (context) => {
+  let debug = context.mock.fn();
+  let flow = sensorPreferences(
+    context,
+    async (prefix, service, method, request) => ({
+      status: request.pageCode[0] === 172 ? 3 : 5,
+      message: 'private-backend-token',
+    }),
+    { log: { debug } },
+  );
+  flow.graph.homes[0].devices[0].hardware = { model: 'Nest Learning Thermostat (3rd gen)' };
+  await flow.client.connect();
+  await flushPush();
+  await flow.client.refresh();
+  await flushPush();
+  assert.deepEqual(debug.mock.calls.map((call) => format(...call.arguments)).sort(), [
+    'HomeGraph technical information unavailable for TemperatureSensor (page 172, gRPC status 3); retrying later',
+    'HomeGraph technical information unavailable for Thermostat (page 18, gRPC status 5); retrying later',
+  ]);
+});
+
+test('identity failures without a gRPC status keep transport details private', async (context) => {
+  let debug = context.mock.fn();
+  let flow = sensorPreferences(
+    context,
+    async () => {
+      throw new Error('private-transport-token');
+    },
+    { log: { debug } },
+  );
+  await flow.client.connect();
+  await flushPush();
+  assert.deepEqual(
+    debug.mock.calls.map((call) => format(...call.arguments)),
+    ['HomeGraph technical information unavailable for TemperatureSensor (page 172, gRPC status unknown); retrying later'],
+  );
 });
 
 test('technical information failures back off independently while normal discovery continues', async (context) => {
@@ -3016,7 +3105,7 @@ test('thermostat discovery reads page 18 physical identity and caches only the s
       structureId: 'home',
       pageCode: [page],
       uuid: { value: 'thermostat' },
-      field5Proto: '',
+      clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT,
     })),
   );
   assert.deepEqual(flow.client.resources.get('thermostat').value.technicalInformation, { serialNumber: 'THERMO123' });
@@ -3173,8 +3262,8 @@ test('Protect discovery reads page 25 serial and technical model without exposin
   await flow.client.connect();
   await flushPush();
   assert.deepEqual(reads, [
-    { structureId: 'home', pageCode: [25], uuid: { value: 'protect' }, field5Proto: '' },
-    { structureId: 'home', pageCode: [198], uuid: { value: 'protect' }, field5Proto: '' },
+    { structureId: 'home', pageCode: [25], uuid: { value: 'protect' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
+    { structureId: 'home', pageCode: [198], uuid: { value: 'protect' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
   ]);
   assert.deepEqual(flow.client.resources.get('protect').value.technicalInformation, {
     serialNumber: '06PROTECTTEST',
@@ -3201,7 +3290,9 @@ test('lock discovery reads only physical identity from device settings page 11',
   flow.graph.homes[0].devices[2].hardware = { model: 'Nest x Yale Lock' };
   await flow.client.connect();
   await flushPush();
-  assert.deepEqual(reads, [{ structureId: 'home', pageCode: [11], uuid: { value: 'lock' }, field5Proto: '' }]);
+  assert.deepEqual(reads, [
+    { structureId: 'home', pageCode: [11], uuid: { value: 'lock' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
+  ]);
   assert.deepEqual(flow.client.resources.get('lock').value.technicalInformation, { serialNumber: 'LOCKTEST123' });
   assert.equal(JSON.stringify(flow.client.resources.get('lock').value).includes('private-address'), false);
   await flow.client.refresh();
@@ -3231,8 +3322,8 @@ test('camera discovery reads physical serial and technical model from page 25', 
   await flow.client.connect();
   await flushPush();
   assert.deepEqual(reads, [
-    { structureId: 'home', pageCode: [25], uuid: { value: 'camera' }, field5Proto: '' },
-    { structureId: 'home', pageCode: [49], uuid: { value: 'camera' }, field5Proto: '' },
+    { structureId: 'home', pageCode: [25], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
+    { structureId: 'home', pageCode: [49], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
   ]);
   assert.deepEqual(flow.client.resources.get('camera').value.technicalInformation, {
     serialNumber: 'CAMERATEST123',
@@ -3280,8 +3371,8 @@ for (let kind of ['CAMERA', 'DOORBELL']) {
     assert.deepEqual(
       readCalls().map((call) => call.arguments[3]),
       [
-        { structureId: 'home', pageCode: [25], uuid: { value: 'camera' }, field5Proto: '' },
-        { structureId: 'home', pageCode: [49], uuid: { value: 'camera' }, field5Proto: '' },
+        { structureId: 'home', pageCode: [25], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
+        { structureId: 'home', pageCode: [49], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
       ],
     );
     assert.deepEqual(flow.client.resources.get('camera').value.cameraSettings, { speakerVolume: 80 });
@@ -4326,7 +4417,12 @@ for (let model of ['Heat Link E', 'HEAT_LINK', 'Nest Heat-Link', 'HeatLink']) {
     assert.deepEqual(resource.value.googleHome.parentDevice, { googleUuid: 'thermostat' });
     assert.deepEqual(resource.value.technicalInformation, { serialNumber: 'HEATLINK123' });
     assert.equal(reads.length, 1);
-    assert.deepEqual(reads[0][3], { structureId: 'home', pageCode: [25], uuid: { value: 'sensor' }, field5Proto: '' });
+    assert.deepEqual(reads[0][3], {
+      structureId: 'home',
+      pageCode: [25],
+      uuid: { value: 'sensor' },
+      clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT,
+    });
     assert.equal(JSON.stringify(resource.value).includes('private-settings-link'), false);
   });
 }
@@ -4570,7 +4666,12 @@ test('Protect preferences collect once per connection without polling or exposin
   assert.equal(await flow.client.connect(), true);
   let readCalls = () => flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences');
   assert.equal(readCalls().length, 1);
-  assert.deepEqual(readCalls()[0].arguments[3], { structureId: 'home', uuid: { value: 'protect' }, pageCode: [198], field5Proto: '' });
+  assert.deepEqual(readCalls()[0].arguments[3], {
+    structureId: 'home',
+    uuid: { value: 'protect' },
+    pageCode: [198],
+    clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT,
+  });
   assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
   assert.equal(JSON.stringify(flow.client.resources.get('protect').value).includes('PRIVATE_PAGE_TEXT'), false);
   assert.equal(JSON.stringify(flow.client.resources.get('protect').value).includes('FABRICATED_TOKEN'), false);
@@ -4827,7 +4928,7 @@ test('Protect preference updates accepted during reconciliation survive the olde
   let command = transport.command;
   let resolve = undefined;
   transport.command = context.mock.fn((...args) =>
-    args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 25
+    args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 172
       ? new Promise((done) => {
           resolve = done;
         })

@@ -219,11 +219,30 @@ import { fileURLToPath } from 'node:url';
       '0a030a01610a030a0162',
     );
     let prefs = getProtoType(schema, 'google.internal.home.foyer.v1.GetUserPreferencesRequest');
-    let encoded = prefs.encode({ structureId: 'h', pageCode: [18, 25], uuid: { value: 'd' }, field5Proto: '' }).finish();
-    // Proto3 omits the empty default string in field 5.
+    let encoded = prefs.encode({ structureId: 'h', pageCode: [18, 25], uuid: { value: 'd' } }).finish();
     assert.equal(Buffer.from(encoded).toString('hex'), '0a0168120212191a030a0164');
+    // Pages without extra parameters omit field 5. Field 4 carries the same Android profile as the Foyer header.
+    let read = prefs.fromObject({
+      structureId: 'h',
+      pageCode: [172],
+      uuid: { value: 'd' },
+      clientContext: { platform: 1, androidClientInfo: { appReleaseVersion: '1' } },
+    });
+    assert.equal(Buffer.from(prefs.encode(read).finish()).toString('hex'), '0a01681202ac011a030a0164220708011203120131');
     // Proto repeated numeric fields accept both packed and unpacked wire forms.
     assert.deepEqual(prefs.decode(Buffer.from('10121019', 'hex')).pageCode, [18, 25]);
+  });
+
+  test('Foyer preference reads preserve repeated parameters and their value tags', () => {
+    let prefs = getProtoType(schema, 'google.internal.home.foyer.v1.GetUserPreferencesRequest');
+    let otherParameters = [
+      { key: 1, scalar: { boolValue: true } },
+      { key: 2, data: 'AQI=' },
+      { key: 3, alternate: { stringValue: 'x' } },
+    ];
+    let encoded = prefs.encode(prefs.fromObject({ otherParameters })).finish();
+    assert.equal(Buffer.from(encoded).toString('hex'), '2a060801120220012a0608021a0201022a07080322031a0178');
+    assert.deepEqual(prefs.decode(encoded).toJSON().otherParameters, otherParameters);
   });
 
   test('Foyer trait reads decode all scalar kinds, recursive values and category attributes', () => {

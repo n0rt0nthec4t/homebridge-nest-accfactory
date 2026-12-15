@@ -33,6 +33,7 @@ import { getProtoType } from '../protobuf.js';
 // Define constants
 import {
   DATA_SOURCE,
+  RESOURCE_KIND,
   DEVICE_TYPE,
   HOTWATER_MAX_TEMPERATURE,
   HOTWATER_MIN_TEMPERATURE,
@@ -65,7 +66,7 @@ const HEATLINK_MODELS = [
 
 export default class NestHeatlink extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HEATLINK;
-  static VERSION = '2026.12.12'; // Code version
+  static VERSION = '2026.12.15'; // Code version
 
   thermostatService = undefined; // Hotwater temperature control
   switchService = undefined; // Hotwater heating boost control
@@ -735,7 +736,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       let homegraph = value.source === DATA_SOURCE.HOMEGRAPH;
       let homeId =
         homegraph === true
-          ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
+          ? getResourceKey(value.connection, value.source, value.value.structureId, RESOURCE_KIND.STRUCTURE)
           : value.value?.device_info?.pairerId?.resourceId;
       let parentId =
         homegraph === true && value.value.googleHome.type === 'action.devices.types.THERMOSTAT'
@@ -903,7 +904,7 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEAT
   if (
     deviceType !== DEVICE_TYPE.HEATLINK ||
     typeof objectKey !== 'string' ||
-    objectKey.startsWith('DEVICE_') !== true ||
+    raw?.kind !== RESOURCE_KIND.DEVICE ||
     (raw?.source === DATA_SOURCE.PROTOBUF
       ? PROTOBUF_RESOURCES.THERMOSTAT.includes(raw?.value?.device_info?.typeName) !== true
       : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
@@ -921,7 +922,9 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEAT
   // Resolve the same home relationship used by runtime mapping, within this
   // account/source view. Discovery needs its name for inherited exclusions.
   let homeUUID =
-    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+    typeof raw.value.structureId === 'string'
+      ? getResourceKey(raw.connection, raw.source, raw.value.structureId, RESOURCE_KIND.STRUCTURE)
+      : undefined;
   let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeUUID });
   context.sources[source].identity = heatLinkIdentity;
   return buildDeviceIdentity(HEATLINK_FIELD_MAP, context, deviceType);

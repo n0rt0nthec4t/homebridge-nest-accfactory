@@ -5,6 +5,7 @@ import { DATA_SOURCE } from '../../src/consts.js';
 export function protectHomeGraphFixture(model = 'NEST_PROTECT_2_LINE.9') {
   return {
     [getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE')]: {
+      kind: 'STRUCTURE',
       source: DATA_SOURCE.HOMEGRAPH,
       connection: 'account',
       value: {
@@ -33,6 +34,7 @@ export function protectHomeGraphFixture(model = 'NEST_PROTECT_2_LINE.9') {
       },
     },
     [getResourceKey('account', 'HomeGraph', 'protect')]: {
+      kind: 'DEVICE',
       source: DATA_SOURCE.HOMEGRAPH,
       connection: 'account',
       value: {

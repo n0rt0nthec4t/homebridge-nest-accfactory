@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.14
+// Code version 2026.12.15
 // Mark Hulskamp
 'use strict';
 
@@ -234,6 +234,7 @@ export default class NestAccfactory {
       this.#rawData[resourceId] = {
         connection: uuid,
         source: batch.source,
+        kind: change.kind,
         resourceId: change.resourceId,
         mappingId,
         home: change.home ?? this.#rawData[resourceId]?.home,

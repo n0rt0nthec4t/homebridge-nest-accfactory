@@ -16,10 +16,14 @@ import { importSource } from './helpers/import-source.js';
   }
   function setup(fixture, overrides = {}) {
     let id = fixture.id ?? 'DEVICE_TEST';
-    let parents = structuredClone(fixture.parents ?? { STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, value: {} } });
+    let parents = structuredClone(fixture.parents ?? { STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} } });
     let raw = {
       ...parents,
-      [id]: { source: fixture.source ?? DATA_SOURCE.PROTOBUF, value: { ...structuredClone(fixture.value), ...overrides } },
+      [id]: {
+        kind: fixture.kind ?? 'DEVICE',
+        source: fixture.source ?? DATA_SOURCE.PROTOBUF,
+        value: { ...structuredClone(fixture.value), ...overrides },
+      },
     };
     let options = structuredClone(config);
     let run = (type = fixture.type) => modules[fixture.name].processRawData(undefined, raw, options, type);
@@ -469,7 +473,10 @@ import { importSource } from './helpers/import-source.js';
   function setup(fixture) {
     let id = fixture.id ?? 'DEVICE_TEST';
     let parents = structuredClone(fixture.parents ?? { STRUCTURE_HOME: home });
-    let raw = { ...parents, [id]: { source: fixture.source ?? DATA_SOURCE.PROTOBUF, value: structuredClone(fixture.value) } };
+    let raw = {
+      ...parents,
+      [id]: { kind: fixture.kind ?? 'DEVICE', source: fixture.source ?? DATA_SOURCE.PROTOBUF, value: structuredClone(fixture.value) },
+    };
     let run = (changed) =>
       modules.get(fixture.name).processRawData({ error: (...args) => assert.fail(args.join(' ')) }, raw, config, fixture.type, changed);
     let delta = (key, fields = []) => new Map([[key, { fields: new Set(fields) }]]);

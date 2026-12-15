@@ -11,7 +11,7 @@
 // across full/delta dumps until platform shutdown. Ordinary logs and streaming
 // diagnostics remain outside this writer's redaction boundary.
 //
-// Code version 2026.12.12
+// Code version 2026.12.15
 // Mark Hulskamp
 'use strict';
 
@@ -19,7 +19,7 @@
 import { isIP } from 'node:net';
 
 // Define constants
-import { DATA_SOURCE, REDACTED } from './consts.js';
+import { DATA_SOURCE, REDACTED, RESOURCE_KIND } from './consts.js';
 
 // Bound each field traversal and output block separately so a large startup batch
 // does not discard otherwise safe device data. Also cap total work/output per call.
@@ -171,6 +171,7 @@ const REDACTION = {
   alias: new Set([
     // Device identity and upstream resource references.
     'id',
+    'uuid',
     'googleuuid',
     'serialnumber',
     'deviceserialnumber',
@@ -237,7 +238,7 @@ function fieldRule(key) {
 
 // Create one writer per platform so the same identifier keeps its alias between dump emissions.
 // The returned function accepts the raw resource store, a connection ID, and an optional changed-field map.
-// Each resource has source, connection, and value fields; each delta entry declares its changed fields in a Set.
+// Cache records carry the native resourceId and kind. Each delta entry declares its changed fields in a Set.
 function createSupportDump(log) {
   let identifiers = new Map(); // Original IDs and prefixed references mapped to their diagnostic replacements.
   let nextAlias = 0; // Assign new numbers without renumbering earlier aliases when another device appears.
@@ -245,13 +246,18 @@ function createSupportDump(log) {
   let patternSize = 0; // Rebuild the matcher only when identifier discovery has extended the map.
 
   // Preserve resource prefixes and share the suffix alias with bare serials/IDs and related Nest buckets.
-  let registerIdentifier = (value) => {
+  let registerIdentifier = (value, cacheAlias) => {
     if (typeof value !== 'string' || value === '') {
       return REDACTED;
     }
     // Keep retained strings and the alias map bounded for a long-running platform instance.
     if (value.length > MAX_IDENTIFIER_LENGTH || (identifiers.size >= MAX_IDENTIFIERS && identifiers.has(value) === false)) {
       throw new RangeError('Support dump identifier limit');
+    }
+    // A composite storage key is another spelling of the same resource.
+    if (cacheAlias !== undefined) {
+      identifiers.set(value, cacheAlias);
+      return cacheAlias;
     }
     let prefix = value.match(RESOURCE_PREFIX)?.[0] ?? '';
     let id = value.slice(prefix.length);
@@ -380,7 +386,19 @@ function createSupportDump(log) {
             }
           }
           if (Object.keys(value).length > 0) {
-            let alias = registerIdentifier(objectKey);
+            // Native IDs tie headings to references even when a delta omits identity fields.
+            // Protobuf IDs already include their kind. HomeGraph UUIDs normally do not.
+            let alias = registerIdentifier(data.resourceId ?? objectKey);
+            if (
+              (data.kind === RESOURCE_KIND.DEVICE || data.kind === RESOURCE_KIND.STRUCTURE) &&
+              alias.startsWith(data.kind + '_') === false
+            ) {
+              alias = data.kind + '_' + alias;
+            }
+            // Also redact any embedded references to the account-scoped storage key.
+            if (data.resourceId !== undefined && objectKey !== data.resourceId) {
+              registerIdentifier(objectKey, alias);
+            }
             selected.push({ source: data.source, alias, value });
           }
         } catch {

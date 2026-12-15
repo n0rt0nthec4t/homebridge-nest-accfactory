@@ -18,11 +18,11 @@ import { buildMappedObject, createMappingContext } from '../translator.js';
 import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
-import { DATA_SOURCE, DEVICE_TYPE, NESTLABS_MAC_PREFIX } from '../consts.js';
+import { DATA_SOURCE, RESOURCE_KIND, DEVICE_TYPE, NESTLABS_MAC_PREFIX } from '../consts.js';
 
 export default class NestHomeAway extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HOMEAWAY;
-  static VERSION = '2026.12.10'; // Code version
+  static VERSION = '2026.12.15'; // Code version
   static PERSISTENCE_NAMESPACE = 'NestVirtualHome';
 
   constructor(accessory, api, deviceData) {
@@ -312,7 +312,7 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HOME
   if (
     deviceType !== DEVICE_TYPE.HOMEAWAY ||
     typeof objectKey !== 'string' ||
-    objectKey.startsWith('STRUCTURE_') !== true ||
+    raw?.kind !== RESOURCE_KIND.STRUCTURE ||
     [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH].includes(raw?.source) !== true
   ) {
     return;

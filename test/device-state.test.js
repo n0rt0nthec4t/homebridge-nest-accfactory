@@ -1001,6 +1001,7 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
         let home = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE');
         let raw = {
           [id]: {
+            kind: 'DEVICE',
             source: DATA_SOURCE.HOMEGRAPH,
             connection: 'account',
             value: {
@@ -1015,7 +1016,12 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
               humiditySettings: { type, enabled, target: 55 },
             },
           },
-          [home]: { source: DATA_SOURCE.HOMEGRAPH, connection: 'account', value: { home: { uuid: 'home', name: 'Home' } } },
+          [home]: {
+            kind: 'STRUCTURE',
+            source: DATA_SOURCE.HOMEGRAPH,
+            connection: 'account',
+            value: { home: { uuid: 'home', name: 'Home' } },
+          },
         };
         let mapped = processRawData(undefined, raw, { options: {} }).HUMIDITY_FIXTURE.data;
         let flow = await setup(context, 'thermostat', mapped);
@@ -1722,11 +1728,13 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     let { processRawData } = await importSource(new URL('../src/plugins/lock.js', import.meta.url));
     let raw = {
       [getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE')]: {
+        kind: 'STRUCTURE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: { home: { uuid: 'home' } },
       },
       [getResourceKey('account', 'HomeGraph', 'lock')]: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: {
@@ -2176,6 +2184,7 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     let raw = {
       [getResourceKey('account', 'HomeGraph', 'sensor')]: {
         connection: 'account',
+        kind: 'DEVICE',
         source: DATA_SOURCE.HOMEGRAPH,
         value: {
           googleHome: {
@@ -2193,6 +2202,7 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       },
       [getResourceKey('account', 'HomeGraph', 'parent')]: {
         connection: 'account',
+        kind: 'DEVICE',
         source: DATA_SOURCE.HOMEGRAPH,
         value: {
           googleHome: {
@@ -2398,11 +2408,13 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     let id = getResourceKey('cooling', DATA_SOURCE.HOMEGRAPH, 'thermostat');
     let raw = {
       [getResourceKey('cooling', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE')]: {
+        kind: 'STRUCTURE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'cooling',
         value: { home: { uuid: 'home', name: 'Fixture' } },
       },
       [id]: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'cooling',
         value: {

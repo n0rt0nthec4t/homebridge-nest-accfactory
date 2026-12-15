@@ -3,6 +3,7 @@ import { DATA_SOURCE, DEVICE_TYPE } from '../../src/consts.js';
 
 export let config = { options: { ffmpeg: {}, eveHistory: true }, devices: [], homes: [] };
 export let home = {
+  kind: 'STRUCTURE',
   source: DATA_SOURCE.PROTOBUF,
   value: { located_annotations: { predefinedWheres: { room: { whereId: { resourceId: 'ROOM' }, label: { literal: 'Kitchen' } } } } },
 };
@@ -95,6 +96,7 @@ export let fixtures = [
     name: 'homeaway',
     type: DEVICE_TYPE.HOMEAWAY,
     id: 'STRUCTURE_HOME',
+    kind: 'STRUCTURE',
     parents: {},
     value: {
       structure_info: { rtsStructureId: 'structure.home', hgId: { value: 'foyer-home' }, name: 'Home' },

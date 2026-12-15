@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.12.12
+// Code version 2026.12.15
 // Mark Hulskamp
 'use strict';
 
@@ -56,6 +56,11 @@ export const __dirname = path.dirname(url.fileURLToPath(import.meta.url)); // Ma
 export const DATA_SOURCE = {
   PROTOBUF: 'Protobuf', // Device data from the protobuf Observe API
   HOMEGRAPH: 'HomeGraph', // Device data from HomeGraph
+};
+
+export const RESOURCE_KIND = {
+  DEVICE: 'DEVICE',
+  STRUCTURE: 'STRUCTURE',
 };
 
 export const DAYS_OF_WEEK_FULL = ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY'];
@@ -218,6 +223,7 @@ export const GOOGLE_HOME_FOYER_ENDPOINTS = {
 export const GOOGLE_HOME_PREFERENCE_PAGE = {
   DEVICE_INFORMATION: 25,
   THERMOSTAT_SETTINGS: 18,
+  TEMPERATURE_SENSOR_SETTINGS: 172,
   LOCK_DEVICE_INFORMATION: 11,
   PROTECT_SETTINGS: 198,
   CAMERA_AUDIO_SETTINGS: 49,

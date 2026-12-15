@@ -20,11 +20,11 @@ import { buildMappedObject, createMappingContext, normaliseSourceContext } from 
 import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
-import { DATA_SOURCE, DEVICE_TYPE, PROTOBUF_RESOURCES, LOW_BATTERY_LEVEL } from '../consts.js';
+import { DATA_SOURCE, RESOURCE_KIND, DEVICE_TYPE, PROTOBUF_RESOURCES, LOW_BATTERY_LEVEL } from '../consts.js';
 
 export default class NestLock extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.LOCK;
-  static VERSION = '2026.12.10'; // Code version
+  static VERSION = '2026.12.15'; // Code version
 
   // Define lock bolt states
   static STATE = {
@@ -556,7 +556,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       let isHomeGraph = value.source === DATA_SOURCE.HOMEGRAPH;
       let homeId =
         isHomeGraph === true
-          ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
+          ? getResourceKey(value.connection, value.source, value.value.structureId, RESOURCE_KIND.STRUCTURE)
           : value.value?.device_info?.pairerId?.resourceId;
       let home = rawData[homeId];
       // Revisit cached lock traits when the device or its home changes, including late parent discovery.
@@ -632,7 +632,7 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.LOCK
   if (
     deviceType !== DEVICE_TYPE.LOCK ||
     typeof objectKey !== 'string' ||
-    objectKey.startsWith('DEVICE_') !== true ||
+    raw?.kind !== RESOURCE_KIND.DEVICE ||
     (raw?.source === DATA_SOURCE.PROTOBUF
       ? PROTOBUF_RESOURCES.LOCK.includes(raw?.value?.device_info?.typeName) !== true
       : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
@@ -645,7 +645,9 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.LOCK
   // Resolve the same home relationship used by runtime mapping, within this
   // account/source view. Discovery needs its name for inherited exclusions.
   let homeId =
-    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+    typeof raw.value.structureId === 'string'
+      ? getResourceKey(raw.connection, raw.source, raw.value.structureId, RESOURCE_KIND.STRUCTURE)
+      : undefined;
   let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeId });
   return buildDeviceIdentity(LOCK_FIELD_MAP, context, deviceType);
 }

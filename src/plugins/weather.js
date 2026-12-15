@@ -20,11 +20,11 @@ import { buildMappedObject, createMappingContext } from '../translator.js';
 import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
-import { DATA_SOURCE, DEVICE_TYPE, MAX_ELEVATION, MIN_ELEVATION, NESTLABS_MAC_PREFIX, TIMERS } from '../consts.js';
+import { DATA_SOURCE, RESOURCE_KIND, DEVICE_TYPE, MAX_ELEVATION, MIN_ELEVATION, NESTLABS_MAC_PREFIX, TIMERS } from '../consts.js';
 
 export default class NestWeather extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.WEATHER;
-  static VERSION = '2026.12.10'; // Code version
+  static VERSION = '2026.12.15'; // Code version
   static PERSISTENCE_NAMESPACE = 'NestVirtualHome';
 
   constructor(accessory, api, deviceData) {
@@ -560,7 +560,7 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.WEAT
   if (
     deviceType !== DEVICE_TYPE.WEATHER ||
     typeof objectKey !== 'string' ||
-    objectKey.startsWith('STRUCTURE_') !== true ||
+    raw?.kind !== RESOURCE_KIND.STRUCTURE ||
     [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH].includes(raw?.source) !== true
   ) {
     return;

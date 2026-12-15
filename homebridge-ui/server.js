@@ -191,6 +191,7 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
               raw[key] = {
                 connection: uuid,
                 source: batch.source,
+                kind: change.kind,
                 mappingId: change.mappingId ?? key,
                 value: { ...raw[key]?.value, ...change.value },
                 home: change.home ?? raw[key]?.home,

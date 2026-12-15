@@ -19,11 +19,11 @@ import { buildMappedObject, createMappingContext, normaliseSourceContext } from 
 import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
-import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM_CHARACTERISTIC_UUID } from '../consts.js';
+import { LOW_BATTERY_LEVEL, DATA_SOURCE, RESOURCE_KIND, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM_CHARACTERISTIC_UUID } from '../consts.js';
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.12'; // Code version
+  static VERSION = '2026.12.15'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -362,8 +362,8 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 
   Object.entries(rawData)
     .filter(
-      ([key, value]) =>
-        key.startsWith('DEVICE_') === true &&
+      ([, value]) =>
+        value?.kind === RESOURCE_KIND.DEVICE &&
         value?.source === DATA_SOURCE.PROTOBUF &&
         PROTOBUF_RESOURCES.THERMOSTAT.includes(value?.value?.device_info?.typeName) === true,
     )
@@ -425,7 +425,8 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       continue;
     }
     let structureId = raw.value.structureId;
-    let homeUUID = typeof structureId === 'string' ? getResourceKey(raw.connection, raw.source, structureId, 'STRUCTURE') : undefined;
+    let homeUUID =
+      typeof structureId === 'string' ? getResourceKey(raw.connection, raw.source, structureId, RESOURCE_KIND.STRUCTURE) : undefined;
     // Resolve parents only through their explicit sensor list in this account/home.
     // Re-evaluate when any thermostat in that home changes, including deselection
     // or removal from a previously reported sensor list.
@@ -500,10 +501,10 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 // Runtime uses the serial even if the display name has not arrived yet.
 // Parent selection and active-sensor state remain in processRawData.
 export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.TEMPSENSOR) {
-  if (deviceType !== DEVICE_TYPE.TEMPSENSOR || typeof objectKey !== 'string' || objectKey.startsWith('DEVICE_') !== true) {
+  let raw = rawData?.[objectKey];
+  if (deviceType !== DEVICE_TYPE.TEMPSENSOR || typeof objectKey !== 'string' || raw?.kind !== RESOURCE_KIND.DEVICE) {
     return;
   }
-  let raw = rawData?.[objectKey];
   // The thermostat supplies the protobuf sensor's operational home context.
   // Resolve that same explicit association for identity-only discovery, without
   // requiring configuration_done or temperature samples to have arrived.
@@ -560,7 +561,7 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.TEMP
       }
     }
   } else if (typeof raw.value.structureId === 'string') {
-    homeUUID = getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE');
+    homeUUID = getResourceKey(raw.connection, raw.source, raw.value.structureId, RESOURCE_KIND.STRUCTURE);
   }
   let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeUUID });
   return buildDeviceIdentity(TEMPSENSOR_FIELD_MAP, context, deviceType);

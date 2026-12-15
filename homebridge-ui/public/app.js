@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.14
+// Code version 2026.12.15
 // Mark Hulskamp
 
 // Define our modules
@@ -2098,18 +2098,23 @@ export async function startSettings(homebridge, document) {
       renderInventory('all', previous);
       return;
     }
-    get('device-discovery-status').textContent =
-      {
-        changed: 'Accounts changed. Refresh homes and devices.',
-        partial: 'Some homes or devices may be missing.',
-        unavailable: 'Connection verified. Refresh to retry loading homes and devices.',
-        'no-accounts': 'Enable an account before refreshing homes and devices.',
-        timeout: 'Refresh timed out. Try again or add a home or device manually.',
-        failed: 'Unable to refresh homes and devices. Check account connections or add a home or device manually.',
-        empty: 'No homes or devices found.',
-      }[next.outcome] ?? '';
+    let [badge, message] = {
+      changed: ['warning', 'Accounts changed. Refresh homes and devices.'],
+      partial: ['warning', 'Some homes or devices may be missing.'],
+      unavailable: ['error', 'Connection verified. Refresh to retry loading homes and devices.'],
+      'no-accounts': ['warning', 'Enable an account before refreshing homes and devices.'],
+      timeout: ['error', 'Refresh timed out. Try again or add a home or device manually.'],
+      failed: ['error', 'Unable to refresh homes and devices. Check account connections or add a home or device manually.'],
+      empty: ['', 'No homes or devices found.'],
+    }[next.outcome] ?? ['', ''];
+    get('device-discovery-status').textContent = message;
+    discoveryAction.setAttribute('data-badge', badge);
+    discoveryAction.title = next.discovering === true ? 'Refreshing homes and devices' : 'Refresh homes and devices';
+    if (message !== '') {
+      discoveryAction.title = next.outcome === 'changed' ? message : discoveryAction.title + '. ' + message;
+    }
+    discoveryAction.setAttribute('aria-label', discoveryAction.title);
     discoveryAction.setAttribute('aria-busy', String(next.discovering));
-    discoveryAction.setAttribute('aria-label', next.discovering === true ? 'Refreshing homes and devices' : 'Refresh homes and devices');
     get('home-discovery-progress').hidden = next.discovering === false;
     get('device-discovery-progress').hidden = next.discovering === false;
     if (rowIndex !== undefined) {

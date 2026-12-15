@@ -138,7 +138,7 @@ body { margin: 0; }
 .nest-ui .text-danger { color: var(--danger) !important; }
 .nest-ui .text-success { color: var(--success) !important; }
 .nest-ui #connection-panel .card-body { padding: 20px; }
-#settings-status:empty, #device-discovery-status:empty, #save-status:empty { display: none; }
+#settings-status:empty, #save-status:empty { display: none; }
 #settings-status, #save-status { margin: 0 0 16px; color: var(--muted); overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .section-actions .btn { flex: 1; }
@@ -184,6 +184,10 @@ html, body { color: var(--text); }
 .discovery-refresh::before { content: ''; position: absolute; inset-inline-start: -4px; top: 8px; bottom: 8px;
   border-inline-start: 1px solid var(--border); }
 .settings-tabs .discovery-refresh:hover { color: var(--text); }
+.discovery-refresh:is([data-badge=warning], [data-badge=error])::after { content: ""; position: absolute; top: 5px; inset-inline-end: 5px;
+  width: 8px; height: 8px; border-radius: 50%; pointer-events: none; }
+.discovery-refresh[data-badge=warning]::after { background: #e39319; }
+.discovery-refresh[data-badge=error]::after { background: var(--danger); }
 .discovery-refresh[aria-busy=true] .refresh-icon { animation: button-working .8s linear infinite; }
 @media (prefers-reduced-motion: reduce) {
   .discovery-refresh[aria-busy=true] .refresh-icon { animation: none; }
@@ -354,8 +358,9 @@ html, body { height: auto !important; min-height: 0 !important; }
 .account-entry { position: relative; }
 .nest-ui #accounts-settings .selected-account { background: var(--selected); border: 1px solid var(--accent); }
 #accounts-settings .inline-device-settings > .account-entry > .account-row { margin-bottom: 0; }
-/* Status is visible through the avatar badge and remains available to assistive technology. */
-.nest-ui .account-tile-status, .nest-ui .account-header-status { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+/* Keep badge announcements available to assistive technology. */
+.nest-ui .account-tile-status, .nest-ui .account-header-status, .nest-ui .discovery-hint {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 /* Tighten the account workflow without changing the segmented control itself. */
 #accounts-settings #connection-toolbar { margin-top: -3px; }

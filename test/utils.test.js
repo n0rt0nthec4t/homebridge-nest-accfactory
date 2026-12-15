@@ -266,5 +266,7 @@ test('resource cache keys preserve account/source/type boundaries and separator-
     getResourceKey('a", "b', 'HomeGraph', 'id'),
   ];
   assert.equal(new Set(keys).size, keys.length);
+  assert.deepEqual(JSON.parse(keys[0]), ['first', 'HomeGraph', 'DEVICE', 'same']);
+  assert.deepEqual(JSON.parse(keys[3]), ['first', 'HomeGraph', 'STRUCTURE', 'same']);
   assert.equal(keys[0], getResourceKey('first', 'HomeGraph', 'same'));
 });

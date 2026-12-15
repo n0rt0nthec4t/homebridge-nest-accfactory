@@ -10,7 +10,7 @@ import "google/protobuf/timestamp.proto";
 
 package google.internal.home.foyer.v1;
 
-// Client context shared by Foyer headers and camera history requests.
+// Client context shared by Foyer headers, preference reads and camera history requests.
 message ClientEnvironment {
   message AndroidClientInfo {
     string appReleaseVersion = 2;
@@ -144,11 +144,22 @@ service StructuresService {
 }
 
 // User preferences: technical-information reads and device subscriptions.
+// APK baob uses numeric parameter keys whose enum names are unresolved.
+message UserPreferenceParameter {
+  int32 key = 1;
+  oneof value {
+    google.protobuf.Value scalar = 2;
+    bytes data = 3;
+    google.protobuf.Value alternate = 4;
+  }
+}
+
 message GetUserPreferencesRequest {
   string structureId = 1;
   repeated uint32 pageCode = 2;
   google.protobuf.StringValue uuid = 3;
-  bytes field5Proto = 5; // Opaque preference context; sent empty by the client.
+  ClientEnvironment clientContext = 4;
+  repeated UserPreferenceParameter otherParameters = 5;
 }
 
 // Preference pages provide identity details and settings links through a recursive item tree.

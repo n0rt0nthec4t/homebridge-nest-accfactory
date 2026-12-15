@@ -500,6 +500,114 @@ test('HomeGraph Property names stay visible while values inherit their semantic 
   assert.deepEqual(output.warnings, []);
 });
 
+test('HomeGraph headings follow native device and home references across full and changed dumps', () => {
+  let flow = capture();
+  let connection = 'private-account';
+  let source = DATA_SOURCE.HOMEGRAPH;
+  let device = 'private-google-uuid';
+  let home = 'h123';
+  let deviceKey = getResourceKey(connection, source, device);
+  let homeKey = getResourceKey(connection, source, home, 'STRUCTURE');
+  let raw = {
+    [deviceKey]: {
+      connection,
+      source,
+      kind: 'DEVICE',
+      resourceId: device,
+      value: {
+        googleHome: { id: { googleUuid: device } },
+        structureId: home,
+        reference: 'cache/' + deviceKey,
+        online: true,
+        access_token: 'private-token',
+      },
+    },
+    [homeKey]: { connection, source, kind: 'STRUCTURE', resourceId: home, value: { home: { uuid: home } } },
+    foreign: { connection: 'other', source, kind: 'DEVICE', resourceId: device, value: { foreignReading: 123 } },
+  };
+  let before = structuredClone(raw);
+  flow.dump(raw, connection);
+  let output = flow.lines.join('\n');
+  assert.doesNotMatch(output, /private-|h123|foreignReading/);
+  let deviceAlias = output.match(/"googleUuid": "(\*\*REDACTED_\d+\*\*)"/)[1];
+  let homeAlias = output.match(/"structureId": "(\*\*REDACTED_\d+\*\*)"/)[1];
+  assert.notEqual(deviceAlias, homeAlias);
+  assert.ok(output.includes('"DEVICE_' + deviceAlias + '": {'));
+  assert.ok(output.includes('"reference": "cache/DEVICE_' + deviceAlias + '"'));
+  assert.ok(output.includes('"STRUCTURE_' + homeAlias + '": {'));
+  assert.ok(output.includes('"uuid": "' + homeAlias + '"'));
+  flow.lines.length = 0;
+  flow.dump(raw, connection, new Map([[deviceKey, { fields: new Set(['online']) }]]));
+  let delta = flow.lines.join('\n');
+  assert.ok(delta.includes('"DEVICE_' + deviceAlias + '": {'));
+  assert.doesNotMatch(delta, /googleUuid|structureId|private-|foreignReading/);
+  assert.deepEqual(raw, before);
+});
+
+test('Protobuf headings reuse HomeGraph PHX aliases without doubling native prefixes', () => {
+  let flow = capture();
+  let connection = 'account';
+  let source = DATA_SOURCE.PROTOBUF;
+  let device = 'DEVICE_PRIVATE_PHX';
+  let home = 'STRUCTURE_PRIVATE_HOME';
+  let raw = {
+    [getResourceKey(connection, DATA_SOURCE.HOMEGRAPH, 'google-device')]: {
+      connection,
+      source: DATA_SOURCE.HOMEGRAPH,
+      kind: 'DEVICE',
+      resourceId: 'google-device',
+      value: { otherIds: { otherThirdPartyId: [{ idType: 'PHX', id: device }] } },
+    },
+    [getResourceKey(connection, source, device)]: {
+      connection,
+      source,
+      kind: 'DEVICE',
+      resourceId: device,
+      value: { device_info: { pairerId: { resourceId: home } } },
+    },
+    [getResourceKey(connection, source, home, 'STRUCTURE')]: {
+      connection,
+      source,
+      kind: 'STRUCTURE',
+      resourceId: home,
+      value: { online: true },
+    },
+  };
+  flow.dump(raw, connection);
+  let output = flow.lines.join('\n');
+  assert.doesNotMatch(output, /PRIVATE|google-device|DEVICE_DEVICE_|STRUCTURE_STRUCTURE_/);
+  for (let reference of ['id', 'resourceId']) {
+    let alias = output.split('"' + reference + '": "')[1].split('"')[0];
+    assert.ok(output.includes('"' + alias + '": {'));
+  }
+});
+
+test('scoped cache keys stay private and distinguish device and structure aliases across dumps', () => {
+  let flow = capture();
+  let raw = {};
+  for (let kind of ['DEVICE', 'STRUCTURE']) {
+    let key = getResourceKey('private-account', DATA_SOURCE.HOMEGRAPH, 'private-shared-id', kind);
+    raw[key] = {
+      connection: 'private-account',
+      source: DATA_SOURCE.HOMEGRAPH,
+      kind,
+      resourceId: 'private-shared-id',
+      value: { online: true },
+    };
+  }
+  flow.dump(raw, 'private-account');
+  let delta = new Map(Object.keys(raw).map((key) => [key, { fields: new Set(['online']) }]));
+  flow.dump(raw, 'private-account', delta);
+  let output = flow.lines.join('\n');
+  assert.doesNotMatch(output, /private-account|private-shared-id/);
+  assert.deepEqual(output.match(/(?:DEVICE|STRUCTURE)_\*\*REDACTED_\d+\*\*/g), [
+    'DEVICE_**REDACTED_1**',
+    'STRUCTURE_**REDACTED_1**',
+    'DEVICE_**REDACTED_1**',
+    'STRUCTURE_**REDACTED_1**',
+  ]);
+});
+
 test('HomeGraph floodlight references are aliased even before the light resource has been discovered', () => {
   let flow = capture();
   flow.dump(

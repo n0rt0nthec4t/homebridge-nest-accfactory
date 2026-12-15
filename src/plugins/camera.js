@@ -37,6 +37,7 @@ import { buildDeviceIdentity } from '../devices.js';
 // Define constants
 import {
   DATA_SOURCE,
+  RESOURCE_KIND,
   PROTOBUF_RESOURCES,
   __dirname,
   RESOURCE_PATH,
@@ -83,7 +84,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.14'; // Code version
+  static VERSION = '2026.12.15'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -1428,10 +1429,10 @@ const CAMERA_FIELD_MAP = {
     required: true,
     google: {
       fields: [],
-      translate: ({ raw, objectKey }) =>
+      translate: ({ raw }) =>
         PROTOBUF_RESOURCES.DOORBELL.includes(raw?.value?.device_info?.typeName) === true
           ? DEVICE_TYPE.DOORBELL
-          : objectKey.startsWith('DEVICE_') === true &&
+          : raw?.kind === RESOURCE_KIND.DEVICE &&
               PROTOBUF_RESOURCES.FLOODLIGHT.includes(raw?.value?.device_info?.typeName) === true &&
               Object.values(raw?.value?.related_resources?.relatedResources ?? {}).some(
                 (resource) =>
@@ -1463,12 +1464,12 @@ const CAMERA_FIELD_MAP = {
     required: true,
     google: {
       fields: ['device_info', 'related_resources'],
-      translate: ({ raw, objectKey }) => {
+      translate: ({ raw }) => {
         let typeName = raw?.value?.device_info?.typeName ?? '';
 
         // The battery camera and floodlight share camera hardware; the related
         // light service distinguishes the complete floodlight product.
-        if (objectKey.startsWith('DEVICE_') === true && PROTOBUF_RESOURCES.FLOODLIGHT.includes(typeName) === true) {
+        if (raw?.kind === RESOURCE_KIND.DEVICE && PROTOBUF_RESOURCES.FLOODLIGHT.includes(typeName) === true) {
           let hasLight = Object.values(raw?.value?.related_resources?.relatedResources ?? {}).some(
             (resource) =>
               resource?.resourceId?.resourceId?.startsWith('SERVICE_') === true &&
@@ -1829,7 +1830,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     let serial = identity.serialNumber;
     let homeId =
       homeGraph === true
-        ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE')
+        ? getResourceKey(raw.connection, raw.source, raw.value.structureId, RESOURCE_KIND.STRUCTURE)
         : raw.value.device_info?.pairerId?.resourceId;
     let lightId =
       homeGraph === true && typeof raw.value.floodlightId === 'string'
@@ -1959,7 +1960,7 @@ export function identifyDevice(rawData, objectKey, deviceType = undefined) {
   let raw = rawData?.[objectKey];
   if (
     typeof objectKey !== 'string' ||
-    objectKey.startsWith('DEVICE_') !== true ||
+    raw?.kind !== RESOURCE_KIND.DEVICE ||
     (raw?.source === DATA_SOURCE.PROTOBUF
       ? [...PROTOBUF_RESOURCES.CAMERA, ...PROTOBUF_RESOURCES.DOORBELL, ...PROTOBUF_RESOURCES.FLOODLIGHT].includes(
           raw?.value?.device_info?.typeName,
@@ -1987,7 +1988,9 @@ export function identifyDevice(rawData, objectKey, deviceType = undefined) {
   // Resolve the same home relationship used by runtime mapping, within this
   // account/source view. Discovery needs its name for inherited exclusions.
   let homeId =
-    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+    typeof raw.value.structureId === 'string'
+      ? getResourceKey(raw.connection, raw.source, raw.value.structureId, RESOURCE_KIND.STRUCTURE)
+      : undefined;
   let context = createMappingContext(rawData, objectKey, { [source]: raw }, { light, homeId });
   let identity = buildDeviceIdentity(CAMERA_FIELD_MAP, context);
   if (identity === undefined) {

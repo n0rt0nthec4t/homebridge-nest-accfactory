@@ -10,7 +10,7 @@
 // device ownership checks prevent retired work from updating a replacement.
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Code version 2026.12.14
+// Code version 2026.12.15
 // Mark Hulskamp
 
 // Define node.js modules
@@ -31,6 +31,7 @@ import GoogleHomePush from './homegraphpush.js';
 import {
   ACCOUNT_TYPE,
   DATA_SOURCE,
+  RESOURCE_KIND,
   DEVICE_TYPE,
   GOOGLE_HOME_FOYER_PREFIX,
   GOOGLE_HOME_CLIENT_ENVIRONMENT,
@@ -579,7 +580,7 @@ export default class HomeGraphAPI {
         structureId: resource.structureId,
         pageCode: [pageCode],
         uuid: { value: resource.id },
-        field5Proto: '',
+        clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT,
       },
       isCurrent,
     );
@@ -965,36 +966,10 @@ export default class HomeGraphAPI {
           return false;
         }
         let next = update();
-        let previous = new Map();
-        let values = new Map();
-        let devicePrefix = 'DEVICE_';
-
-        // Push identifies its one device. Full reads also reconcile topology and
-        // removals; a single-device update need not scan every cached resource.
-        if (next.id === undefined) {
-          for (let [id, home] of this.homes) {
-            previous.set('STRUCTURE_' + id, { home });
-          }
-          for (let [id, home] of next.homes) {
-            values.set('STRUCTURE_' + id, { home });
-          }
-        }
-        let ids = next.id === undefined ? new Set([...this.resources.keys(), ...next.resources.keys()]) : [next.id];
-        for (let id of ids) {
-          let before = this.resources.get(id);
-          let after = next.resources.get(id);
-          if (before !== undefined) {
-            previous.set(devicePrefix + id, this.#notificationValue(before.value));
-          }
-          if (after !== undefined) {
-            values.set(devicePrefix + id, this.#notificationValue(after.value));
-          }
-        }
         let changes = [];
-        for (let [resourceId, value] of values) {
-          // Initial resources contain every bucket. Thereafter compare against
-          // the last accepted state and emit only changed or removed buckets.
-          let before = previous.get(resourceId);
+        // Compare only like resources. Homes and devices can share a native ID.
+        let compareResource = (kind, resourceId, before, value) => {
+          // Include removed buckets so the consumer can clear their old values.
           let fields = new Set([...Object.keys(before ?? {}), ...Object.keys(value)]);
           for (let key of fields) {
             if (isDeepStrictEqual(before?.[key], value[key]) === true) {
@@ -1003,30 +978,53 @@ export default class HomeGraphAPI {
           }
           if (fields.size > 0) {
             let patch = Object.fromEntries([...fields].map((key) => [key, value[key]]));
-            let kind = resourceId.startsWith('STRUCTURE_') === true ? 'STRUCTURE' : 'DEVICE';
-            let nativeId = resourceId.slice(kind.length + 1);
-            let change = { resourceId: nativeId, kind, value: structuredClone(patch), fields };
+            let change = { resourceId, kind, value: structuredClone(patch), fields };
 
             // Use the existing home notification contract to resolve configured
             // exclusions by name, without source-specific handling in System.
-            if (resourceId.startsWith('STRUCTURE_') === true && typeof value.home?.name === 'string') {
+            if (kind === RESOURCE_KIND.STRUCTURE && typeof value.home?.name === 'string') {
               change.home = {
                 name: value.home.name,
-                values: { homegraph_home_uuid: getResourceKey(this.#options.uuid, DATA_SOURCE.HOMEGRAPH, nativeId, 'STRUCTURE') },
+                values: { homegraph_home_uuid: getResourceKey(this.#options.uuid, DATA_SOURCE.HOMEGRAPH, resourceId, kind) },
               };
             }
             changes.push(change);
-          } else if (resourceId.startsWith(devicePrefix) === true) {
-            // An identical poll must not retire an in-flight command. Genuine
-            // source changes still replace the record and invalidate stale work.
-            let id = resourceId.slice(devicePrefix.length);
-            next.resources.set(id, this.resources.get(id));
+          } else if (kind === RESOURCE_KIND.DEVICE) {
+            // An identical poll must not retire an in-flight command.
+            next.resources.set(resourceId, this.resources.get(resourceId));
+          }
+        };
+
+        // Full reads publish homes before devices, then removals. A push only
+        // compares its target and cannot remove unrelated resources.
+        if (next.id === undefined) {
+          for (let [id, home] of next.homes) {
+            compareResource(RESOURCE_KIND.STRUCTURE, id, { home: this.homes.get(id) }, { home });
           }
         }
-        for (let resourceId of previous.keys()) {
-          if (values.has(resourceId) !== true) {
-            let kind = resourceId.startsWith('STRUCTURE_') === true ? 'STRUCTURE' : 'DEVICE';
-            changes.push({ resourceId: resourceId.slice(kind.length + 1), kind, remove: true, notify: true });
+        let ids = next.id === undefined ? new Set([...this.resources.keys(), ...next.resources.keys()]) : [next.id];
+        for (let id of ids) {
+          let after = next.resources.get(id);
+          if (after !== undefined) {
+            let before = this.resources.get(id);
+            compareResource(
+              RESOURCE_KIND.DEVICE,
+              id,
+              before === undefined ? undefined : this.#notificationValue(before.value),
+              this.#notificationValue(after.value),
+            );
+          }
+        }
+        if (next.id === undefined) {
+          for (let id of this.homes.keys()) {
+            if (next.homes.has(id) === false) {
+              changes.push({ resourceId: id, kind: RESOURCE_KIND.STRUCTURE, remove: true, notify: true });
+            }
+          }
+          for (let id of this.resources.keys()) {
+            if (next.resources.has(id) === false) {
+              changes.push({ resourceId: id, kind: RESOURCE_KIND.DEVICE, remove: true, notify: true });
+            }
           }
         }
 
@@ -2736,13 +2734,15 @@ export default class HomeGraphAPI {
       ) {
         return;
       }
+      let pageCode = GOOGLE_HOME_PREFERENCE_PAGE.DEVICE_INFORMATION;
+      if (resource.metadata.type === DEVICE_TYPE.THERMOSTAT) {
+        pageCode = GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_SETTINGS;
+      } else if (resource.metadata.type === DEVICE_TYPE.TEMPSENSOR) {
+        pageCode = GOOGLE_HOME_PREFERENCE_PAGE.TEMPERATURE_SENSOR_SETTINGS;
+      } else if (resource.metadata.type === DEVICE_TYPE.LOCK) {
+        pageCode = GOOGLE_HOME_PREFERENCE_PAGE.LOCK_DEVICE_INFORMATION;
+      }
       try {
-        let pageCode =
-          resource.metadata.type === DEVICE_TYPE.THERMOSTAT
-            ? GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_SETTINGS
-            : resource.metadata.type === DEVICE_TYPE.LOCK
-              ? GOOGLE_HOME_PREFERENCE_PAGE.LOCK_DEVICE_INFORMATION
-              : GOOGLE_HOME_PREFERENCE_PAGE.DEVICE_INFORMATION;
         let page = await this.#readPreferencePage(connection, resource, pageCode, isCurrent);
         if (page === undefined || isCurrent() !== true) {
           return;
@@ -2763,9 +2763,14 @@ export default class HomeGraphAPI {
           connection.technicalRetry?.delete(resource.id);
           return;
         }
-      } catch {
+      } catch (error) {
         if (isCurrent() === true) {
-          this.#options.log?.debug?.('HomeGraph device technical information unavailable; retrying later');
+          this.#options.log?.debug?.(
+            'HomeGraph technical information unavailable for %s (page %s, gRPC status %s); retrying later',
+            resource.metadata.type,
+            pageCode,
+            Number.isInteger(error?.status) === true ? error.status : 'unknown',
+          );
         }
       }
       if (isCurrent() === true) {

@@ -23,7 +23,7 @@ let traits = {
 
 test('weather ignores REST structures and uses Google Home identity regardless of source arrival order', () => {
   let rest = ['structure.home', { source: 'Nest', value: { name: 'Home', weather: traits.weather } }];
-  let google = ['STRUCTURE_HOME', { source: DATA_SOURCE.PROTOBUF, value: traits }];
+  let google = ['STRUCTURE_HOME', { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: traits }];
   assert.deepEqual(processRawData(undefined, Object.fromEntries([rest]), config), {});
   for (let entries of [
     [rest, google],
@@ -44,7 +44,7 @@ for (let order of [
   ['weather', 'structure_info', 'structure_location'],
 ]) {
   test('weather initialises from separately arriving traits: ' + order.join(', '), () => {
-    let raw = { STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, value: {} } };
+    let raw = { STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} } };
     let devices = undefined;
     for (let field of order) {
       raw.STRUCTURE_HOME.value[field] = traits[field];
@@ -67,8 +67,9 @@ for (let order of [
 
 test('weather resolves timezone-only changes from its own home and clears unusable zones', () => {
   let raw = {
-    STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, value: structuredClone(traits) },
+    STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: structuredClone(traits) },
     STRUCTURE_OTHER: {
+      kind: 'STRUCTURE',
       source: DATA_SOURCE.PROTOBUF,
       value: {
         ...structuredClone(traits),
@@ -107,6 +108,7 @@ test('weather resolves timezone-only changes from its own home and clears unusab
 test('weather does not choose arbitrarily between conflicting home timezone traits', () => {
   let raw = {
     STRUCTURE_HOME: {
+      kind: 'STRUCTURE',
       source: DATA_SOURCE.PROTOBUF,
       value: {
         ...structuredClone(traits),
@@ -122,6 +124,7 @@ test('HomeGraph weather discovers temperature and conditions without inventing h
   let id = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE');
   let raw = {
     [id]: {
+      kind: 'STRUCTURE',
       source: DATA_SOURCE.HOMEGRAPH,
       connection: 'account',
       value: {
@@ -266,6 +269,7 @@ test('HomeGraph weather prefers city and state with home-name fallback and stabl
   let id = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE');
   let raw = {
     [id]: {
+      kind: 'STRUCTURE',
       source: DATA_SOURCE.HOMEGRAPH,
       connection: 'account',
       value: { home: { uuid: 'home', name: 'Lawson', weather: { current_temperature: 20 } } },
@@ -293,6 +297,7 @@ for (let source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
     let id = homegraph === true ? getResourceKey('account', source, 'home', 'STRUCTURE') : 'STRUCTURE_HOME';
     let raw = {
       [id]: {
+        kind: 'STRUCTURE',
         source,
         connection: 'account',
         value:

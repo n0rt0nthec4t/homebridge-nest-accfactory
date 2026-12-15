@@ -34,6 +34,7 @@ import { buildDeviceIdentity } from '../devices.js';
 // Define constants
 import {
   DATA_SOURCE,
+  RESOURCE_KIND,
   THERMOSTAT_MIN_TEMPERATURE,
   THERMOSTAT_MAX_TEMPERATURE,
   LOW_BATTERY_LEVEL,
@@ -88,7 +89,7 @@ function thermostatModel(raw) {
 
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.12.14'; // Code version
+  static VERSION = '2026.12.15'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;
@@ -2653,7 +2654,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       let isHomeGraph = value.source === DATA_SOURCE.HOMEGRAPH;
       let homeId =
         isHomeGraph === true
-          ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
+          ? getResourceKey(value.connection, value.source, value.value.structureId, RESOURCE_KIND.STRUCTURE)
           : value.value?.device_info?.pairerId?.resourceId;
       // Sensor temperatures and selection belong to this thermostat's account/home.
       let temperatureSetting = {};
@@ -2837,7 +2838,7 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.THER
   if (
     deviceType !== DEVICE_TYPE.THERMOSTAT ||
     typeof objectKey !== 'string' ||
-    objectKey.startsWith('DEVICE_') !== true ||
+    raw?.kind !== RESOURCE_KIND.DEVICE ||
     (raw?.source === DATA_SOURCE.PROTOBUF
       ? PROTOBUF_RESOURCES.THERMOSTAT.includes(raw?.value?.device_info?.typeName) !== true
       : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
@@ -2850,7 +2851,9 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.THER
   // Resolve the same home relationship used by runtime mapping, within this
   // account/source view. Discovery needs its name for inherited exclusions.
   let homeId =
-    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+    typeof raw.value.structureId === 'string'
+      ? getResourceKey(raw.connection, raw.source, raw.value.structureId, RESOURCE_KIND.STRUCTURE)
+      : undefined;
   let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeId, model: thermostatModel(raw) });
   return buildDeviceIdentity(THERMOSTAT_FIELD_MAP, context, deviceType);
 }

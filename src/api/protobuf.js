@@ -30,7 +30,7 @@ import GrpcTransport from '../grpctransport.js';
 import { getProtoTypes } from '../protobuf.js';
 
 // Define constants
-import { ACCOUNT_TYPE, DATA_SOURCE, PROTOBUF_RESOURCES, NEST_USER_AGENT, __dirname } from '../consts.js';
+import { ACCOUNT_TYPE, DATA_SOURCE, RESOURCE_KIND, PROTOBUF_RESOURCES, NEST_USER_AGENT, __dirname } from '../consts.js';
 
 const SNAPSHOT_TIMEOUT = 7000;
 const SNAPSHOT_FETCH_TIMEOUT = 3000;
@@ -393,7 +393,7 @@ export default class GoogleProtobufAPI {
             let location = change.value?.structure_location;
             if (
               this.#options.discoveryOnly !== true &&
-              change.kind === 'STRUCTURE' &&
+              change.kind === RESOURCE_KIND.STRUCTURE &&
               (location?.postalCode?.value?.trim?.() ?? '') !== '' &&
               (location?.countryCode?.value?.trim?.() ?? '') !== ''
             ) {

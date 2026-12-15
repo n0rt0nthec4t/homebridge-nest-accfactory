@@ -19,7 +19,7 @@ import { buildMappedObject, createMappingContext, normaliseSourceContext } from 
 import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
-import { LOW_BATTERY_LEVEL, DATA_SOURCE, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM_CHARACTERISTIC_UUID } from '../consts.js';
+import { LOW_BATTERY_LEVEL, DATA_SOURCE, RESOURCE_KIND, PROTOBUF_RESOURCES, DEVICE_TYPE, CUSTOM_CHARACTERISTIC_UUID } from '../consts.js';
 
 // Shared model names for the resource types and technical model families returned by either API.
 // First-generation HomeGraph prefixes are inferred from protobuf resource names;
@@ -45,7 +45,7 @@ function hasSafetySummaryFailure(raw, failureType) {
 
 export default class NestProtect extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.PROTECT;
-  static VERSION = '2026.12.10'; // Code version
+  static VERSION = '2026.12.15'; // Code version
 
   batteryService = undefined;
   smokeService = undefined;
@@ -734,7 +734,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       let isHomeGraph = value.source === DATA_SOURCE.HOMEGRAPH;
       let homeId =
         isHomeGraph === true
-          ? getResourceKey(value.connection, value.source, value.value.structureId, 'STRUCTURE')
+          ? getResourceKey(value.connection, value.source, value.value.structureId, RESOURCE_KIND.STRUCTURE)
           : value.value?.device_info?.pairerId?.resourceId;
       let home = rawData[homeId];
       let resourceKeys = [object_key, homeId];
@@ -835,7 +835,7 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.PROT
   if (
     deviceType !== DEVICE_TYPE.PROTECT ||
     typeof objectKey !== 'string' ||
-    objectKey.startsWith('DEVICE_') !== true ||
+    raw?.kind !== RESOURCE_KIND.DEVICE ||
     (raw?.source === DATA_SOURCE.PROTOBUF
       ? PROTOBUF_RESOURCES.PROTECT.includes(raw?.value?.device_info?.typeName) !== true
       : raw?.source !== DATA_SOURCE.HOMEGRAPH ||
@@ -848,7 +848,9 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.PROT
   // Resolve the same home relationship used by runtime mapping, within this
   // account/source view. Discovery needs its name for inherited exclusions.
   let homeId =
-    typeof raw.value.structureId === 'string' ? getResourceKey(raw.connection, raw.source, raw.value.structureId, 'STRUCTURE') : undefined;
+    typeof raw.value.structureId === 'string'
+      ? getResourceKey(raw.connection, raw.source, raw.value.structureId, RESOURCE_KIND.STRUCTURE)
+      : undefined;
   let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeId });
   return buildDeviceIdentity(PROTECT_FIELD_MAP, context, deviceType);
 }

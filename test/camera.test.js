@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.12
+// Code version 2026.12.15
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -122,7 +122,7 @@ test('Protobuf cameras default to two live viewers and forward configured counts
     liveness: {},
     recording_toggle: {},
   };
-  let raw = { [resource]: { source, value }, STRUCTURE_HOME: { value: {} } };
+  let raw = { [resource]: { kind: 'DEVICE', source, value }, STRUCTURE_HOME: { value: {} } };
   let changed = new Map([[resource, { fields: new Set(Object.keys(value)) }]]);
   let settings = {
     options: { ffmpeg: { valid: true, hwaccel: true, debug: true }, ffmpegHWAccel: true, ffmpegTranscode: true },
@@ -1231,7 +1231,7 @@ test('muting a Protobuf microphone preserves advertised talkback capability', (c
       liveness: {},
       recording_toggle: {},
     };
-    let raw = { DEVICE_CAMERA: { source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
+    let raw = { DEVICE_CAMERA: { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
     let changed = new Map([['DEVICE_CAMERA', { fields: new Set(Object.keys(value)) }]]);
     let config = processConfig({}, log, {});
     let result = processRawData(log, raw, config, undefined, changed).REVIEWCAM;

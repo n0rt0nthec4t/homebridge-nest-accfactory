@@ -142,6 +142,7 @@ for (let order of ['protobuf-first', 'homegraph-first']) {
     let gh = protectHomeGraphFixture();
     let proto = {
       DEVICE_PROTO: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         value: {
           device_identity: { serialNumber: '06TESTPROTECT', softwareVersion: '5.0' },

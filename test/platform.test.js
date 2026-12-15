@@ -148,7 +148,7 @@ import { createMappingContext } from '../src/translator.js';
     test('protobuf identity matches the operational mapper: ' + fixture.name, () => {
       let raw = {
         STRUCTURE_HOME: structuredClone(home),
-        DEVICE_TEST: { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixture.value) },
+        DEVICE_TEST: { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixture.value) },
       };
       let module = modules.get(fixture.type);
       let expected = Object.values(module.processRawData(undefined, raw, config, fixture.type))[0].data;
@@ -173,6 +173,12 @@ import { createMappingContext } from '../src/translator.js';
       for (let key of ['OTHER', undefined, 12]) {
         assert.equal(module.identifyDevice(raw, key, fixture.type), undefined);
       }
+      // Even a native-looking alias cannot override the declared resource kind.
+      raw.DEVICE_TEST.kind = 'STRUCTURE';
+      assert.equal(module.identifyDevice(raw, 'DEVICE_TEST', fixture.type), undefined);
+      delete raw.DEVICE_TEST.kind;
+      assert.equal(module.identifyDevice(raw, 'DEVICE_TEST', fixture.type), undefined);
+      raw.DEVICE_TEST.kind = 'DEVICE';
       raw.DEVICE_TEST.source = 'Unsupported';
       assert.equal(module.identifyDevice(raw, 'DEVICE_TEST', fixture.type), undefined);
     });
@@ -194,11 +200,13 @@ import { createMappingContext } from '../src/translator.js';
       let raw = {
         [getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE')]: {
           connection: 'account',
+          kind: 'STRUCTURE',
           source: DATA_SOURCE.HOMEGRAPH,
           value: { home: { uuid: 'home', rooms: [{ uuid: 'room', name: 'Kitchen' }] } },
         },
         [key]: {
           connection: 'account',
+          kind: 'DEVICE',
           source: DATA_SOURCE.HOMEGRAPH,
           value: {
             structureId: 'home',
@@ -218,6 +226,7 @@ import { createMappingContext } from '../src/translator.js';
         },
         [lightKey]: {
           connection: 'account',
+          kind: 'DEVICE',
           source: DATA_SOURCE.HOMEGRAPH,
           value: {
             structureId: 'home',
@@ -286,6 +295,7 @@ import { createMappingContext } from '../src/translator.js';
   test('protobuf temperature sensor identity does not require a ready thermostat or current temperature', () => {
     let raw = {
       DEVICE_SENSOR: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         value: {
           device_info: { typeName: 'nest.resource.NestKryptoniteResource' },
@@ -346,12 +356,14 @@ import { createMappingContext } from '../src/translator.js';
     for (let account of ['first', 'second']) {
       raw[getResourceKey(account, DATA_SOURCE.PROTOBUF, 'device')] = {
         connection: account,
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         mappingId: 'DEVICE_LOCK',
         value: { ...structuredClone(fixture.value), label: { label: account } },
       };
       raw[getResourceKey(account, DATA_SOURCE.PROTOBUF, 'home', 'STRUCTURE')] = {
         connection: account,
+        kind: 'STRUCTURE',
         source: DATA_SOURCE.PROTOBUF,
         mappingId: 'STRUCTURE_HOME',
         value: structuredClone(home.value),
@@ -359,6 +371,7 @@ import { createMappingContext } from '../src/translator.js';
     }
     raw[getResourceKey('first', DATA_SOURCE.HOMEGRAPH, 'lock')] = {
       connection: 'first',
+      kind: 'DEVICE',
       source: DATA_SOURCE.HOMEGRAPH,
       value: {
         structureId: 'home',
@@ -370,6 +383,7 @@ import { createMappingContext } from '../src/translator.js';
     // This room belongs to another account and cannot influence the preferred name.
     raw[getResourceKey('second', DATA_SOURCE.HOMEGRAPH, 'home', 'STRUCTURE')] = {
       connection: 'second',
+      kind: 'STRUCTURE',
       source: DATA_SOURCE.HOMEGRAPH,
       home: { name: 'Foreign home' },
       value: { home: { uuid: 'home', rooms: [{ uuid: 'room', name: 'Foreign' }] } },
@@ -404,7 +418,11 @@ import { createMappingContext } from '../src/translator.js';
     let raw = {
       invalid: { source: DATA_SOURCE.PROTOBUF, value: null },
       missing: {},
-      DEVICE_LOCK: { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixtures.find((entry) => entry.name === 'lock').value) },
+      DEVICE_LOCK: {
+        kind: 'DEVICE',
+        source: DATA_SOURCE.PROTOBUF,
+        value: structuredClone(fixtures.find((entry) => entry.name === 'lock').value),
+      },
     };
     let logs = [];
     assert.equal(discoverDevices(raw, registry, undefined, { warn: (...args) => logs.push(args) }).length, 1);
@@ -442,6 +460,7 @@ import { createMappingContext } from '../src/translator.js';
   test('temperature sensor identity also accepts an explicit thermostat association without a type name', () => {
     let raw = {
       DEVICE_SENSOR: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         connection: 'account',
         value: {
@@ -450,6 +469,7 @@ import { createMappingContext } from '../src/translator.js';
         },
       },
       DEVICE_PARENT: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         connection: 'account',
         value: {
@@ -468,6 +488,7 @@ import { createMappingContext } from '../src/translator.js';
     let module = modules.get(DEVICE_TYPE.CAMERA);
     let raw = {
       DEVICE_CAMERA: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         value: {
           device_info: { typeName: 'google.resource.NeonQuartzResource' },
@@ -522,6 +543,7 @@ import { createMappingContext } from '../src/translator.js';
       let identityContext = { cachedAccessories: [accessory], api };
       let raw = {
         STRUCTURE_HOME: {
+          kind: 'STRUCTURE',
           source: DATA_SOURCE.PROTOBUF,
           value: {
             structure_info: { rtsStructureId: 'old-nest-home', hgId: { value: 'google-home' }, name: 'Home' },
@@ -558,6 +580,7 @@ import { createMappingContext } from '../src/translator.js';
       let graphId = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'google-home', 'STRUCTURE');
       let graph = {
         [graphId]: {
+          kind: 'STRUCTURE',
           source: DATA_SOURCE.HOMEGRAPH,
           value: {
             home: {
@@ -605,6 +628,7 @@ import { createMappingContext } from '../src/translator.js';
       let originalSerial = NESTLABS_MAC_PREFIX + crc24(type.toUpperCase() + ':OLD-NEST-HOME').toUpperCase();
       let raw = {
         STRUCTURE_HOME: {
+          kind: 'STRUCTURE',
           source: DATA_SOURCE.PROTOBUF,
           value: {
             structure_info: { rtsStructureId: 'old-nest-home', hgId: { value: 'google-home' }, name: 'Home' },
@@ -639,12 +663,13 @@ import { createMappingContext } from '../src/translator.js';
     test('virtual home identity and HomeKit UUID match across sources: ' + name, () => {
       let protobuf = {
         STRUCTURE_HOME: {
+          kind: 'STRUCTURE',
           source: DATA_SOURCE.PROTOBUF,
           value: { structure_info: { rtsStructureId: 'legacy-home', hgId: { value: ' foyer-home ' }, name: 'Home' } },
         },
       };
       let key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'foyer-home', 'STRUCTURE');
-      let graph = { [key]: { source: DATA_SOURCE.HOMEGRAPH, value: { home: { uuid: 'foyer-home', name: 'Home' } } } };
+      let graph = { [key]: { kind: 'STRUCTURE', source: DATA_SOURCE.HOMEGRAPH, value: { home: { uuid: 'foyer-home', name: 'Home' } } } };
       let original = module.identifyDevice(protobuf, 'STRUCTURE_HOME');
       let switched = module.identifyDevice(graph, key);
       assert.equal(original.serialNumber, switched.serialNumber);
@@ -665,6 +690,7 @@ import { createMappingContext } from '../src/translator.js';
         let key = source === DATA_SOURCE.PROTOBUF ? 'STRUCTURE_HOME' : getResourceKey('account', source, 'home', 'STRUCTURE');
         let raw = {
           [key]: {
+            kind: 'STRUCTURE',
             source,
             connection: 'account',
             value:
@@ -761,6 +787,7 @@ import { createMappingContext } from '../src/translator.js';
     let registry = await loadDeviceModules(undefined, 'plugins');
     let raw = {
       STRUCTURE_HOME: {
+        kind: 'STRUCTURE',
         source: DATA_SOURCE.PROTOBUF,
         value: {
           structure_info: { rtsStructureId: 'structure.home', hgId: { value: 'foyer-home' }, name: 'Home' },
@@ -778,8 +805,9 @@ import { createMappingContext } from '../src/translator.js';
 
   function protobufSensorHomeFixture() {
     return {
-      STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, connection: 'account', value: {}, home: { name: 'Lawson' } },
+      STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, connection: 'account', value: {}, home: { name: 'Lawson' } },
       DEVICE_PARENT: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         connection: 'account',
         value: {
@@ -788,6 +816,7 @@ import { createMappingContext } from '../src/translator.js';
         },
       },
       DEVICE_SENSOR: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         connection: 'account',
         value: {
@@ -891,7 +920,7 @@ import { createMappingContext } from '../src/translator.js';
     let registry = new Map([[DEVICE_TYPE.TEMPSENSOR, modules.get(DEVICE_TYPE.TEMPSENSOR)]]);
     let raw = {};
     let add = (key, resource, account = 'account') => {
-      raw[getResourceKey(account, resource.source, key, key.startsWith('STRUCTURE_') === true ? 'STRUCTURE' : 'DEVICE')] = {
+      raw[getResourceKey(account, resource.source, key, resource.kind)] = {
         ...structuredClone(resource),
         connection: account,
         mappingId: key,

@@ -231,6 +231,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       test(typeName + ' retains doorbell discovery, controller and rings with chime=' + JSON.stringify(chime), async (context) => {
         let raw = {
           DEVICE_DOORBELL: {
+            kind: 'DEVICE',
             source: DATA_SOURCE.PROTOBUF,
             value: {
               device_info: { typeName, pairerId: { resourceId: 'STRUCTURE_HOME' } },
@@ -277,6 +278,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('ordinary cameras retain camera classification without chime traits', () => {
     let raw = {
       DEVICE_CAMERA: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         value: {
           device_info: { typeName: 'google.resource.SpencerResource' },
@@ -1573,11 +1575,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   function fixture(legacy = false) {
     return {
       [getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE')]: {
+        kind: 'STRUCTURE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: { home: { uuid: 'home', name: 'Home', rooms: [{ uuid: 'room', name: 'Outside' }] } },
       },
       [getResourceKey('account', 'HomeGraph', 'camera')]: {
+        kind: 'DEVICE',
         source: DATA_SOURCE.HOMEGRAPH,
         connection: 'account',
         value: {
@@ -1788,7 +1792,11 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   ]) {
     test('camera field preference retains HomeGraph routing and fills missing fields from protobuf: ' + changed, () => {
       let raw = fixture();
-      raw.DEVICE_PROTO = { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value) };
+      raw.DEVICE_PROTO = {
+        kind: 'DEVICE',
+        source: DATA_SOURCE.PROTOBUF,
+        value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value),
+      };
       raw.DEVICE_PROTO.value.device_identity.serialNumber = 'CAMERA';
       raw.STRUCTURE_HOME = { value: {} };
       let result = map(raw, changed === undefined ? undefined : new Map([[changed, {}]]));
@@ -1874,6 +1882,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     raw[getResourceKey('account', 'HomeGraph', 'camera')].value.floodlightId = 'light';
     raw[getResourceKey('account', 'HomeGraph', 'light')] = {
       connection: 'account',
+      kind: 'DEVICE',
       source: DATA_SOURCE.HOMEGRAPH,
       value: {
         structureId: 'home',
@@ -1958,6 +1967,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('HomeGraph floodlight fills missing camera fields from protobuf and retains native light scaling', () => {
     let raw = floodlightFixture();
     raw.DEVICE_PROTO = {
+      kind: 'DEVICE',
       source: DATA_SOURCE.PROTOBUF,
       value: structuredClone(fixtures.find((entry) => entry.name === 'floodlight').value),
     };
@@ -1996,7 +2006,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     test('protobuf camera model lookup preserves ' + resource, () => {
       let value = structuredClone(fixtures.find((entry) => entry.name === 'camera').value);
       value.device_info.typeName = resource;
-      let raw = { DEVICE_PROTO: { source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
+      let raw = { DEVICE_PROTO: { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
       assert.equal(processRawData(undefined, raw, config)?.TEST.data.model, expected);
     });
   }
@@ -2007,7 +2017,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       if (linked === false) {
         delete value.related_resources;
       }
-      let raw = { DEVICE_PROTO: { source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
+      let raw = { DEVICE_PROTO: { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
       assert.equal(
         processRawData(undefined, raw, config)?.TEST.data.model,
         linked === true ? 'Cam with Floodlight (1st gen, wired)' : 'Cam (2nd gen, battery)',
@@ -2051,6 +2061,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       raw[id].value['onOff.onOff'].boolean = false;
       raw[id].value['charging.capacityRemainingPercentage'] = { number: 0 };
       raw.DEVICE_PROTO = {
+        kind: 'DEVICE',
         source: DATA_SOURCE.PROTOBUF,
         connection: 'protobuf-account',
         value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value),
@@ -2090,7 +2101,11 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 
   test('camera mapping honours a field-map preference override rather than source-pass order', () => {
     let raw = fixture();
-    raw.DEVICE_PROTO = { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value) };
+    raw.DEVICE_PROTO = {
+      kind: 'DEVICE',
+      source: DATA_SOURCE.PROTOBUF,
+      value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value),
+    };
     raw.DEVICE_PROTO.value.device_identity.serialNumber = 'CAMERA';
     raw.STRUCTURE_HOME = { value: {} };
     raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value['deviceStatus.online'].boolean = false;
@@ -2111,8 +2126,12 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('doorbell identification retains protobuf camera fallback before combined classification', () => {
     let raw = fixture(true);
     let key = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera');
-    raw.STRUCTURE_HOME = { source: DATA_SOURCE.PROTOBUF, value: {} };
-    raw.DEVICE_PROTO = { source: DATA_SOURCE.PROTOBUF, value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value) };
+    raw.STRUCTURE_HOME = { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} };
+    raw.DEVICE_PROTO = {
+      kind: 'DEVICE',
+      source: DATA_SOURCE.PROTOBUF,
+      value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value),
+    };
     raw.DEVICE_PROTO.value.device_identity.serialNumber = 'CAMERA';
     delete raw[key].value['attributes.cameraStream.cameraStreamSupportedProtocols'];
     let result = doorbell.processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL).CAMERA;

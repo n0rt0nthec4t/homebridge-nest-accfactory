@@ -313,6 +313,9 @@ test('settings host checks both account types and edits Nest credentials using t
   let schema = JSON.parse(await readFile(new URL('../config.schema.json', import.meta.url), 'utf8'));
   assert.equal(schema.customUi, true, 'Homebridge must be instructed to load the custom settings UI');
   let markup = await readFile(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8');
+  for (let id of ['device-discovery-status', 'home-discovery-progress', 'device-discovery-progress']) {
+    assert.ok(markup.includes('id="' + id + '" class="discovery-hint" role="status"'));
+  }
   let markupIds = new Set([...markup.matchAll(/id="([^"]+)"/g)].map((match) => match[1]));
   let defaults = markup.match(/<details id="device-tools"[\s\S]*?<\/details>/)?.[0];
   assert.match(defaults, /<summary id="global-defaults-heading">Global defaults<\/summary>/);
@@ -1687,9 +1690,11 @@ test('discovery timeout after Add keeps the account and allows a manual refresh'
   await flow.get('use-account').emit();
   await setImmediate();
   assert.equal(flow.config.accounts.length, 1);
+  assert.equal(flow.get('discover-devices')['data-badge'], 'error');
   assert.match(flow.get('device-discovery-status').textContent, /Refresh timed out/);
   assert.equal(flow.get('discover-devices').disabled, false);
   await flow.get('discover-devices').emit();
+  assert.equal(flow.get('discover-devices')['data-badge'], '');
   await flow.get('tab-homes').emit();
   assert.equal(flow.get('home-gallery').querySelector('.device-tile-name').textContent, 'Family home');
   assert.equal(flow.get('device-discovery-status').textContent, '');
@@ -2238,7 +2243,9 @@ test('discovery progress stays in the button and busy state clears after complet
     await run;
     assert.equal(action.disabled, false);
     assert.equal(action['aria-busy'], 'false');
-    assert.equal(action['aria-label'], 'Refresh homes and devices');
+    assert.equal(action['data-badge'], failed === true ? 'error' : '');
+    assert.equal(action['aria-label'], action.title);
+    assert.equal(action.title.includes('Unable to refresh'), failed);
     assert.equal(
       flow.get('device-discovery-status').textContent,
       failed === true ? 'Unable to refresh homes and devices. Check account connections or add a home or device manually.' : '',
@@ -2782,8 +2789,25 @@ test('Google Home Add checks and saves the selected HomeGraph backend and hides 
   }
 });
 
+test('partial discovery shows the same refresh warning on every tab', async () => {
+  let flow = await deviceSettings(undefined, [], undefined, {
+    discover: async () => ({ status: 'partial', homes: [{ name: 'Home' }], devices: [] }),
+  });
+  let refresh = flow.get('discover-devices');
+  for (let tab of ['accounts', 'homes', 'devices', 'options']) {
+    await flow.get('tab-' + tab).emit();
+    assert.equal(refresh['data-badge'], 'warning');
+    assert.match(refresh.title, /may be missing/);
+    assert.equal(refresh['aria-label'], refresh.title);
+  }
+});
+
 test('Google Home Edit exposes HomeGraph below Field Test and saves the changed selection', async () => {
-  let flow = await deviceSettings(async () => ({ status: 'success', devices: [] }));
+  let discover = async () => ({ status: 'success', homes: [{ name: 'Home' }], devices: [] });
+  let flow = await deviceSettings(discover, [], undefined, { discover });
+  let refresh = flow.get('discover-devices');
+  let status = flow.get('device-discovery-status');
+  assert.equal(refresh['data-badge'], '');
   let edit = accountTile(flow.get, 0);
   await edit.handlers.get('click')({ currentTarget: edit });
   let panel = flow.get('manual-account-editor');
@@ -2794,6 +2818,9 @@ test('Google Home Edit exposes HomeGraph below Field Test and saves the changed 
   assert.equal(homegraph.checked, false);
   homegraph.checked = true;
   await homegraph.emit('change');
+  assert.equal(refresh['data-badge'], 'warning');
+  assert.equal(refresh.title, 'Accounts changed. Refresh homes and devices.');
+  assert.equal(refresh['aria-label'], status.textContent);
   await panel
     .querySelectorAll('button')
     .find((button) => button['data-connection-state'] !== undefined)
@@ -2805,6 +2832,10 @@ test('Google Home Edit exposes HomeGraph below Field Test and saves the changed 
   await collapseAccount(flow.get);
   await setImmediate();
   assert.equal(flow.config.accounts[0].useHomeGraph, false);
+  await refresh.emit();
+  assert.equal(refresh['data-badge'], '');
+  assert.equal(refresh.title, 'Refresh homes and devices');
+  assert.equal(status.textContent, '');
 });
 
 test('account staging validates backend choice and supports disabling an existing HomeGraph opt-in', () => {
@@ -4499,6 +4530,7 @@ test('valid startup authentication remains green when inventory fails or contain
       discover: async () => ({ status, devices: [], homes: [] }),
     });
     assert.equal(accountTile(flow.get, 0).querySelector('.device-art')['data-badge'], 'success');
+    assert.equal(flow.get('discover-devices')['data-badge'], { failed: 'error', partial: 'warning', success: '' }[status]);
     assert.equal(flow.requests.length, 1);
     assert.equal(
       flow.get('device-discovery-status').textContent,

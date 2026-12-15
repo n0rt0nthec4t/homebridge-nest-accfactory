@@ -1538,6 +1538,7 @@ test('Google Observe discoveryOnly subscription identifies all supported protobu
       raw[key] = {
         connection: 'account',
         source: batch.source,
+        kind: change.kind,
         mappingId: change.mappingId,
         value: { ...raw[key]?.value, ...change.value },
         home: change.home ?? raw[key]?.home,

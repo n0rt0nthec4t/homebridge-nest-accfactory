@@ -13,11 +13,13 @@ const homeId = getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE');
 function fixture() {
   return {
     [homeId]: {
+      kind: 'STRUCTURE',
       source: DATA_SOURCE.HOMEGRAPH,
       connection: 'account',
       value: { home: { uuid: 'home', rooms: [{ uuid: 'room', name: 'Entrance' }] } },
     },
     [deviceId]: {
+      kind: 'DEVICE',
       source: DATA_SOURCE.HOMEGRAPH,
       connection: 'account',
       value: {
@@ -142,8 +144,8 @@ for (let reverse of [false, true]) {
   test('lock fields prefer HomeGraph, fall back individually and preserve writable capabilities, reverse=' + reverse, () => {
     let raw = fixture();
     let protobuf = fixtures.find((entry) => entry.name === 'lock');
-    raw.STRUCTURE_HOME = { source: DATA_SOURCE.PROTOBUF, value: {} };
-    raw.DEVICE_PROTO = { source: DATA_SOURCE.PROTOBUF, value: structuredClone(protobuf.value) };
+    raw.STRUCTURE_HOME = { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} };
+    raw.DEVICE_PROTO = { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value: structuredClone(protobuf.value) };
     raw.DEVICE_PROTO.value.device_identity.serialNumber = 'LOCKTEST';
     raw.DEVICE_PROTO.value.bolt_lock.boltLockActor = { method: 'BOLT_LOCK_ACTOR_METHOD_KEYPAD_PIN' };
     if (reverse === true) {
@@ -193,8 +195,8 @@ for (let [method, expected] of [
   test('protobuf lock actor method ' + method, () => {
     let protobuf = fixtures.find((entry) => entry.name === 'lock');
     let raw = {
-      STRUCTURE_HOME: { source: DATA_SOURCE.PROTOBUF, value: {} },
-      DEVICE_PROTO: { source: DATA_SOURCE.PROTOBUF, value: structuredClone(protobuf.value) },
+      STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} },
+      DEVICE_PROTO: { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value: structuredClone(protobuf.value) },
     };
     raw.DEVICE_PROTO.value.device_identity.serialNumber = 'LOCKTEST';
     raw.DEVICE_PROTO.value.bolt_lock.boltLockActor = { method: 'BOLT_LOCK_ACTOR_METHOD_' + method };
