@@ -1,10 +1,8 @@
 // Follow Google Observe -> cache -> mapper -> accessory -> HAP, and HomeKit SET -> cloud -> commit.
 // Only account authorisation and remote gRPC are replaced; platform and device code stay file-backed.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import hap from './helpers/homebridge-hap.js';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
@@ -462,16 +460,51 @@ for (let [setpointType, mode, restored] of [
 }
 
 async function externalCooling(context) {
-  let directory = await mkdtemp(path.join(tmpdir(), 'nest-cooling-'));
-  context.after(() => rm(directory, { recursive: true, force: true }));
-  let file = path.join(directory, 'control.mjs');
-  await writeFile(
-    file,
-    'export let calls = []; export default () => ({ cool: value => calls.push(value), off: () => calls.push("off") });',
-  );
-  let { calls } = await import(pathToFileURL(file).href);
-  return { calls, external: '"' + file + '"' };
+  let file = new URL('../src/plugins/daikinsystem.mjs', import.meta.url);
+  await importSource(file);
+  let calls = [];
+  let unit = { pow: '0', mode: '3', stemp: '22', shum: '0', f_rate: 'A', f_dir: '3' };
+  context.mock.method(globalThis, 'fetch', async (url) => {
+    let request = new URL(url);
+    if (request.hostname !== 'unit.invalid') {
+      return new Response(JSON.stringify({ objects: [] }));
+    }
+    if (request.pathname === '/aircon/get_control_info') {
+      return new Response('ret=OK,' + new URLSearchParams(unit).toString().replaceAll('&', ','));
+    }
+    Object.assign(unit, Object.fromEntries(request.searchParams));
+    calls.push(unit.pow === '0' ? 'off' : Number(unit.stemp));
+    return new Response('ret=OK');
+  });
+  return { calls, unit, external: '"' + fileURLToPath(file) + '" http://unit.invalid modes=cool,off' };
 }
+
+test('Protobuf reconciles startup and manual power changes on the next thermostat update', async (context) => {
+  let { calls, unit, external } = await externalCooling(context);
+  let flow = await setup(context, { devices: [{ serialNumber: 'FLOW-' + nextSerial, external }] });
+  let target = flow.values.target_temperature_settings.targetTemperature;
+  target.setpointType = 'SET_POINT_TYPE_COOL';
+  target.coolingTarget.value = 22;
+  flow.values.hvac_control = { hvacState: { coolStage1Active: true } };
+  await flow.send(Object.entries(flow.values).map(([label, values]) => trait('DEVICE_THERMOSTAT', label, values)));
+  await flow.thermostatReady;
+  assert.deepEqual(calls, [22]);
+  unit.pow = '0';
+  await flow.send([trait('DEVICE_THERMOSTAT', 'current_temperature', { temperatureValue: { temperature: { value: 25.5 } } })]);
+  assert.deepEqual(calls, [22, 22]);
+});
+
+test('Protobuf waits for confirmed idle before powering off a unit running during restart', async (context) => {
+  let { calls, unit, external } = await externalCooling(context);
+  unit.pow = '1';
+  let flow = await setup(context, { devices: [{ serialNumber: 'FLOW-' + nextSerial, external }] });
+  delete flow.values.hvac_control;
+  await flow.send(Object.entries(flow.values).map(([label, values]) => trait('DEVICE_THERMOSTAT', label, values)));
+  await flow.thermostatReady;
+  assert.deepEqual(calls, []);
+  await flow.send([trait('DEVICE_THERMOSTAT', 'hvac_control', { hvacState: {} }, 'CONFIRMED')]);
+  assert.deepEqual(calls, ['off']);
+});
 
 test('Protobuf stops external cooling on an idle HVAC report after raising the HomeKit target', async (context) => {
   let { calls, external } = await externalCooling(context);

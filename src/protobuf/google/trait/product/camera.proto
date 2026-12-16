@@ -1,54 +1,79 @@
 syntax = "proto3";
 
 import "google/protobuf/duration.proto";
-import "google/protobuf/wrappers.proto";
 
 package google.trait.product.camera;
 
 message FloodlightStateTrait {
-    enum LightState {
-        LIGHT_STATE_UNSPECIFIED = 0;
-        LIGHT_STATE_OFF = 1;
-        LIGHT_STATE_ON = 2;
+    enum FloodlightState {
+        FLOODLIGHT_STATE_UNSPECIFIED = 0;
+        FLOODLIGHT_STATE_ALIVE = 1;
+        FLOODLIGHT_STATE_NOT_DETECTED = 2;
+        FLOODLIGHT_STATE_COMMUNICATION_ERROR = 3;
     }
 
-    LightState triggeredByMotion = 1;
-    LightState triggeredByEvent = 2;
-    LightState triggeredByLiveView = 3;
-    LightState manuallyTriggered = 4;
-    string associatedFloodlightSerialNumber = 5;
-    string associatedFloodlightFirmwareVersion = 6;
-    LightState currentState = 7;
+    enum FloodlightTriggerState {
+        FLOODLIGHT_TRIGGER_STATE_UNSPECIFIED = 0;
+        FLOODLIGHT_TRIGGER_STATE_OFF = 1;
+        FLOODLIGHT_TRIGGER_STATE_ON = 2;
+    }
+
+    FloodlightState state = 1;
+    FloodlightTriggerState ebrTriggerState = 2;
+    FloodlightTriggerState liveviewTriggerState = 3;
+    FloodlightTriggerState manualTriggerState = 4;
+    string serialNumber = 5;
+    string softwareVersion = 6;
+    FloodlightTriggerState physicalLedState = 7;
 }
 
 message FloodlightSettingsTrait {
-    enum MotionTrigger {
-        TRIGGER_UNSPECIFIED = 0;
-        TRIGGER_SENSITIVITY_LOW = 1;
-        TRIGGER_SENSITIVITY_MEDIUM = 2;
-        TRIGGER_SENSITIVITY_HIGH = 3;
-        TRIGGER_SENSITIVITY_OFF = 4;
+    enum AmbientLightSensitivity {
+        AMBIENT_LIGHT_SENSITIVITY_UNSPECIFIED = 0;
+        AMBIENT_LIGHT_SENSITIVITY_LOW = 1;
+        AMBIENT_LIGHT_SENSITIVITY_MEDIUM = 2;
+        AMBIENT_LIGHT_SENSITIVITY_HIGH = 3;
+        AMBIENT_LIGHT_SENSITIVITY_ULTRALOW = 4;
     }
 
-    enum OnOffTrigger {
-        TRIGGER_UNSPECIFIED = 0;
-        TRIGGER_OFF = 1;
-        TRIGGER_ON = 2;
+    enum BrightnessLevel {
+        BRIGHTNESS_LEVEL_UNSPECIFIED = 0;
+        BRIGHTNESS_LEVEL_1 = 1;
+        BRIGHTNESS_LEVEL_2 = 2;
+        BRIGHTNESS_LEVEL_3 = 3;
+        BRIGHTNESS_LEVEL_4 = 4;
+        BRIGHTNESS_LEVEL_5 = 5;
+        BRIGHTNESS_LEVEL_6 = 6;
+        BRIGHTNESS_LEVEL_7 = 7;
+        BRIGHTNESS_LEVEL_8 = 8;
+        BRIGHTNESS_LEVEL_9 = 9;
+        BRIGHTNESS_LEVEL_10 = 10;
     }
 
-    enum DaylightSensitivity {
-        DAYLIGHT_SENSITIVITY_UNSPECIFIED = 0;
-        DAYLIGHT_SENSITIVITY_DARKER = 1;
-        DAYLIGHT_SENSITIVITY_MEDIUM = 2;
-        DAYLIGHT_SENSITIVITY_BRIGHTER = 3;
-        DAYLIGHT_SENSITIVITY_DARKEST = 4;
+    enum LiveviewTrigger {
+        LIVEVIEW_TRIGGER_UNSPECIFIED = 0;
+        LIVEVIEW_TRIGGER_OFF = 1;
+        LIVEVIEW_TRIGGER_ON = 2;
     }
 
-    int32 brightness = 1;
-    MotionTrigger motionTrigger = 2;
-    google.protobuf.Duration timerDuration = 3;
-    OnOffTrigger liveViewingTrigger = 4;
-    DaylightSensitivity daylightSensitivity = 5;
-    OnOffTrigger cameraEventTrigger = 6;
-    uint32 lightState = 7;
+    enum PirSensitivity {
+        PIR_SENSITIVITY_UNSPECIFIED = 0;
+        PIR_SENSITIVITY_LOW = 1;
+        PIR_SENSITIVITY_MEDIUM = 2;
+        PIR_SENSITIVITY_HIGH = 3;
+        PIR_SENSITIVITY_OFF = 4;
+    }
+
+    enum RecordingTrigger {
+        RECORDING_TRIGGER_UNSPECIFIED = 0;
+        RECORDING_TRIGGER_ON = 1;
+        RECORDING_TRIGGER_OFF = 2;
+    }
+
+    BrightnessLevel brightnessLevel = 1;
+    PirSensitivity pirSensitivity = 2;
+    google.protobuf.Duration lightOnDuration = 3;
+    LiveviewTrigger liveviewTrigger = 4;
+    AmbientLightSensitivity ambientLightSensitivity = 5;
+    RecordingTrigger recordingTrigger = 6;
 }

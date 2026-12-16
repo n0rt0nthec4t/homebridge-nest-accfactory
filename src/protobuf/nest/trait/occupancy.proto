@@ -1,9 +1,7 @@
 syntax = "proto3";
-
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
 import "../../weave/common.proto";
-
 package nest.trait.occupancy;
 
 message StructureModeTrait {
@@ -57,6 +55,7 @@ message StructureModeTrait {
         STRUCTURE_MODE_REASON_IDENTIFIED_PRESENCE = 5;
         STRUCTURE_MODE_REASON_IDENTIFIED_ABSENCE = 6;
         STRUCTURE_MODE_REASON_SCHEDULE = 7;
+        STRUCTURE_MODE_REASON_PARTNER_PRESENCE_UPDATE = 8;
     }
 
     enum StructureModeActorMethod {

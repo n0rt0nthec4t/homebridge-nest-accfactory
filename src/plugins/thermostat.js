@@ -96,7 +96,7 @@ export default class NestThermostat extends HomeKitDevice {
   humidityService = undefined;
   fanService = undefined; // Fan control
   humidifierDehumidifierService = undefined; // humidifier & dehumidifier control
-  #external = {}; // External module functions
+  #external = undefined; // Optional equipment update callback
 
   // Class functions
   async onAdd() {
@@ -359,22 +359,9 @@ export default class NestThermostat extends HomeKitDevice {
       },
     );
 
-    // Load external module if configured
-    // Supports flexible functions: cool, heat, fan, dehumidifier, humidifier, off
-    // This is undocumented as it's for my specific use case
-    this.#external = await this.#loadExternalModule(this.deviceData?.external, [
-      'cool',
-      'heat',
-      'fan',
-      'dehumidifier',
-      'humidifier',
-      'off',
-    ]);
-    if (this.#external !== undefined && Object.keys(this.#external).length > 0) {
-      this.postSetupDetail('Using external module with modes ' + Object.keys(this.#external).join(', '));
-    } else if (this.#external !== undefined) {
-      // Module loaded but provided no valid functions
-      this?.log?.warn?.('External module configured but provides no recognised functions');
+    this.#external = await this.#loadExternalModule(this.deviceData?.external);
+    if (this.#external !== undefined) {
+      this.postSetupDetail('Using external thermostat module');
     }
 
     // Extra setup details for output
@@ -392,7 +379,7 @@ export default class NestThermostat extends HomeKitDevice {
     this.humidityService = undefined;
     this.fanService = undefined;
     this.humidifierDehumidifierService = undefined;
-    this.#external = {};
+    this.#external = undefined;
   }
 
   async onUpdate(deviceData) {
@@ -410,7 +397,6 @@ export default class NestThermostat extends HomeKitDevice {
     let hvacMode = typeof deviceData.hvac_mode === 'string' ? deviceData.hvac_mode.toUpperCase() : 'OFF';
     let previousHvacMode = typeof this.deviceData?.hvac_mode === 'string' ? this.deviceData.hvac_mode.toUpperCase() : 'OFF';
     let hvacState = typeof deviceData.hvac_state === 'string' ? deviceData.hvac_state.toUpperCase() : 'OFF';
-    let previousHvacState = typeof this.deviceData?.hvac_state === 'string' ? this.deviceData.hvac_state.toUpperCase() : 'OFF';
 
     this.thermostatService.updateCharacteristic(
       this.hap.Characteristic.TemperatureDisplayUnits,
@@ -711,18 +697,7 @@ export default class NestThermostat extends HomeKitDevice {
       historyEntry.target = { low: 0, high: 0 };
     }
 
-    // SET updates HomeKit's requested thresholds before the thermostat confirms them.
-    // Compare the equipment's reported target independently of those optimistic values.
-    // Await external controls in order; HomeKitDevice already serializes updates for this thermostat.
     if (hvacState === 'HEATING') {
-      if (previousHvacState === 'COOLING' && typeof this.#external?.off === 'function') {
-        await this.#external.off();
-      }
-      let target = deviceData.external_target ?? deviceData.target_temperature_low;
-      let previous = this.deviceData.external_target ?? this.deviceData.target_temperature_low;
-      if ((previousHvacState !== 'HEATING' || target !== previous) && typeof this.#external?.heat === 'function' && target !== undefined) {
-        await this.#external.heat(target);
-      }
       this.thermostatService.updateCharacteristic(
         this.hap.Characteristic.CurrentHeatingCoolingState,
         this.hap.Characteristic.CurrentHeatingCoolingState.HEAT,
@@ -731,14 +706,6 @@ export default class NestThermostat extends HomeKitDevice {
     }
 
     if (hvacState === 'COOLING') {
-      if (previousHvacState === 'HEATING' && typeof this.#external?.off === 'function') {
-        await this.#external.off();
-      }
-      let target = deviceData.external_target ?? deviceData.target_temperature_high;
-      let previous = this.deviceData.external_target ?? this.deviceData.target_temperature_high;
-      if ((previousHvacState !== 'COOLING' || target !== previous) && typeof this.#external?.cool === 'function' && target !== undefined) {
-        await this.#external.cool(target);
-      }
       this.thermostatService.updateCharacteristic(
         this.hap.Characteristic.CurrentHeatingCoolingState,
         this.hap.Characteristic.CurrentHeatingCoolingState.COOL,
@@ -747,12 +714,6 @@ export default class NestThermostat extends HomeKitDevice {
     }
 
     if (hvacState === 'OFF') {
-      if (previousHvacState === 'COOLING' && typeof this.#external?.off === 'function') {
-        await this.#external.off();
-      }
-      if (previousHvacState === 'HEATING' && typeof this.#external?.off === 'function') {
-        await this.#external.off();
-      }
       this.thermostatService.updateCharacteristic(
         this.hap.Characteristic.CurrentHeatingCoolingState,
         this.hap.Characteristic.CurrentHeatingCoolingState.OFF,
@@ -761,14 +722,6 @@ export default class NestThermostat extends HomeKitDevice {
     }
 
     if (this.fanService !== undefined) {
-      // fan status on or off
-      if (this.deviceData.fan_state === false && deviceData.fan_state === true && typeof this.#external?.fan === 'function') {
-        await this.#external.fan(0);
-      }
-      if (this.deviceData.fan_state === true && deviceData.fan_state === false && typeof this.#external?.off === 'function') {
-        await this.#external.off();
-      }
-
       if (deviceData.fan_max_speed > 1 && deviceData.fan_timer_speed !== undefined) {
         this.fanService.updateCharacteristic(
           this.hap.Characteristic.RotationSpeed,
@@ -789,32 +742,6 @@ export default class NestThermostat extends HomeKitDevice {
     }
 
     if (this.humidifierDehumidifierService !== undefined) {
-      // humidifier & dehumidifier status on or off
-      if (
-        this.deviceData.humidifier_state === false &&
-        deviceData.humidifier_state === true &&
-        typeof this.#external?.humidifier === 'function'
-      ) {
-        await this.#external.humidifier(0);
-      }
-      if (this.deviceData.humidifier_state === true && deviceData.humidifier_state === false && typeof this.#external?.off === 'function') {
-        await this.#external.off();
-      }
-      if (
-        this.deviceData.dehumidifier_state === false &&
-        deviceData.dehumidifier_state === true &&
-        typeof this.#external?.dehumidifier === 'function'
-      ) {
-        await this.#external.dehumidifier(0);
-      }
-      if (
-        this.deviceData.dehumidifier_state === true &&
-        deviceData.dehumidifier_state === false &&
-        typeof this.#external?.off === 'function'
-      ) {
-        await this.#external.off();
-      }
-
       this.humidifierDehumidifierService.updateCharacteristic(
         this.hap.Characteristic.Active,
         deviceData.humidifier_enabled === true || deviceData.dehumidifier_enabled === true
@@ -899,6 +826,22 @@ export default class NestThermostat extends HomeKitDevice {
     this.deviceData.schedules = deviceData.schedules;
     this.deviceData.schedule_mode = deviceData.schedule_mode;
     this.historyService?.updateEveHome?.(this.thermostatService);
+
+    // HomeKit SET can change displayed thresholds before Nest confirms the equipment target.
+    let updateExternal = this.#external;
+    if (updateExternal !== undefined) {
+      try {
+        await updateExternal({
+          hvac_state: deviceData.hvac_state,
+          target_temperature: deviceData.external_target,
+          fan_state: deviceData.has_fan === true ? deviceData.fan_state : false,
+          humidifier_state: deviceData.has_humidifier === true ? deviceData.humidifier_state : false,
+          dehumidifier_state: deviceData.has_dehumidifier === true ? deviceData.dehumidifier_state : false,
+        });
+      } catch {
+        this.log?.warn?.('External thermostat update failed for "%s"', deviceData.description);
+      }
+    }
   }
 
   onMessage(type, message) {
@@ -1518,8 +1461,8 @@ export default class NestThermostat extends HomeKitDevice {
     });
   }
 
-  async #loadExternalModule(module, expectedFunctions = []) {
-    if (typeof module !== 'string' || module === '' || Array.isArray(expectedFunctions) === false) {
+  async #loadExternalModule(module) {
+    if (typeof module !== 'string' || module === '') {
       return undefined;
     }
 
@@ -1550,36 +1493,17 @@ export default class NestThermostat extends HomeKitDevice {
       return finalPath;
     };
 
-    let loadedModule = undefined;
-
     try {
       let values = module.match(/"[^"]*"|'[^']*'|[^\s]+/g)?.map((value) => value.replace(/^["'](.*)["']$/, '$1')) || [];
       let modulePath = await resolveModulePath(values[0]);
       let externalModule = await import(pathToFileURL(modulePath).href);
 
-      if (typeof externalModule?.default === 'function') {
-        let moduleExports = externalModule.default(this.log, [values[1], this.deviceData.description, ...values.slice(2)]);
-        loadedModule = {};
-        for (let name of expectedFunctions) {
-          let command = moduleExports?.[name];
-          if (typeof command !== 'function') {
-            continue;
-          }
-          loadedModule[name] = (...args) => {
-            // Log the attempt before dispatch, including calls that throw or never resolve.
-            // Only the numeric control value is public, never module paths or setup arguments.
-            let value = Number.isFinite(args[0]) === true ? args[0] : '';
-            this.log?.debug?.('Calling external module for "%s" - %s(%s)', this.deviceData.description, name, value);
-            return command.apply(loadedModule, args);
-          };
-        }
-
-        if (Object.keys(loadedModule).length === 0) {
-          loadedModule = undefined;
-        }
+      let update = externalModule.default(this.log, [values[1], this.deviceData.description, ...values.slice(2)]);
+      if (typeof update === 'function') {
+        return update;
       }
-      // eslint-disable-next-line no-unused-vars
-    } catch (error) {
+      this.log?.warn?.('External module for "%s" must return an update function', this.deviceData.description);
+    } catch {
       let shortName =
         typeof module === 'string'
           ? module
@@ -1590,7 +1514,7 @@ export default class NestThermostat extends HomeKitDevice {
       this?.log?.warn?.('Failed to load external module "%s" for thermostat "%s"', shortName, this.deviceData.description);
     }
 
-    return loadedModule;
+    return undefined;
   }
 
   #logTemperatureChange(source, modeLabel, temperature, isEco, scale) {
@@ -1954,8 +1878,9 @@ const THERMOSTAT_FIELD_MAP = {
     google: {
       fields: ['fan_control_capabilities'],
       translate: ({ raw }) =>
-        typeof raw?.value?.fan_control_capabilities?.maxAvailableSpeed === 'string' &&
-        raw.value.fan_control_capabilities.maxAvailableSpeed !== 'FAN_SPEED_SETTING_OFF',
+        ['FAN_TOTAL_STAGES_STAGE1', 'FAN_TOTAL_STAGES_STAGE2', 'FAN_TOTAL_STAGES_STAGE3'].includes(
+          raw?.value?.fan_control_capabilities?.maxAvailableSpeed,
+        ),
     },
     prefer: 'googlehome',
     googlehome: {
@@ -2004,9 +1929,9 @@ const THERMOSTAT_FIELD_MAP = {
     google: {
       fields: ['fan_control_capabilities'],
       translate: ({ raw }) =>
-        raw?.value?.fan_control_capabilities?.maxAvailableSpeed?.includes?.('FAN_SPEED_SETTING_STAGE') === true &&
-        Number.isFinite(Number(raw.value.fan_control_capabilities.maxAvailableSpeed.split('FAN_SPEED_SETTING_STAGE')[1])) === true
-          ? Number(raw.value.fan_control_capabilities.maxAvailableSpeed.split('FAN_SPEED_SETTING_STAGE')[1])
+        raw?.value?.fan_control_capabilities?.maxAvailableSpeed?.includes?.('FAN_TOTAL_STAGES_STAGE') === true &&
+        Number.isFinite(Number(raw.value.fan_control_capabilities.maxAvailableSpeed.split('FAN_TOTAL_STAGES_STAGE')[1])) === true
+          ? Number(raw.value.fan_control_capabilities.maxAvailableSpeed.split('FAN_TOTAL_STAGES_STAGE')[1])
           : undefined,
     },
     prefer: 'googlehome',

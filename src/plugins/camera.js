@@ -49,6 +49,16 @@ import {
   REDACTED,
 } from '../consts.js';
 
+// HomeKit output heights, independent of the current source quality. Keep Nest
+// Hello's 1200, 864 and 384 lines and the established portrait doorbell modes.
+const VIDEO_HEIGHTS = new Map([
+  [16 / 9, [1440, 1080, 720, 540, 360, 180]],
+  [4 / 3, [1440, 1200, 1080, 960, 864, 768, 720, 480, 384, 360, 240]],
+  [3 / 4, [1280, 1024, 640, 480, 320]],
+  [9 / 16, [1920, 1280, 960, 640, 320]],
+  [1, [1440, 1080, 720, 540, 480, 320]],
+]);
+
 // Shared model names for protobuf resource types and HomeGraph firmware prefixes.
 // Floodlights still require related-light detection before this lookup.
 const CAMERA_MODELS = [
@@ -84,7 +94,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.15'; // Code version
+  static VERSION = '2026.12.16'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -184,13 +194,8 @@ export default class NestCamera extends HomeKitDevice {
       // A cloud power switch is remotely reversible. ManuallyDisabled prevents
       // Apple Home from sending the mode writes needed to turn it back on.
       this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ManuallyDisabled);
+      this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ImageRotation);
 
-      // Cached accessories can retain legacy controls with no supported API writes.
-      this.removeCharacteristic(
-        this.controller?.recordingManagement?.operatingModeService,
-        this.hap.Characteristic.CameraOperatingModeIndicator,
-      );
-      this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.NightVision);
     }
 
     // Setup battery service if required and not already present on the accessory
@@ -198,7 +203,7 @@ export default class NestCamera extends HomeKitDevice {
       this.batteryService = this.addService(this.hap.Service.Battery, '', 1, { hidden: true });
     }
 
-    // Setup set characteristics
+    // Setup operating mode characteristics
     if (this.controller?.recordingManagement?.operatingModeService !== undefined) {
       this.addCharacteristic(this.controller.recordingManagement.operatingModeService, this.hap.Characteristic.HomeKitCameraActive, {
         onSet: async (value) => {
@@ -219,14 +224,40 @@ export default class NestCamera extends HomeKitDevice {
           }
         },
       });
-    }
 
-    if (this.controller?.recordingManagement?.operatingModeService !== undefined && this.deviceData?.has_video_flip === true) {
-      this.addCharacteristic(this.controller.recordingManagement.operatingModeService, this.hap.Characteristic.ImageRotation, {
-        onGet: () => {
-          return this.deviceData.video_flipped === true ? 180 : 0;
-        },
-      });
+      if (['auto', 'low', 'high'].includes(this.deviceData.status_led_brightness) === true) {
+        this.addCharacteristic(
+          this.controller.recordingManagement.operatingModeService,
+          this.hap.Characteristic.CameraOperatingModeIndicator,
+          {
+            onGet: () =>
+              this.deviceData.status_led_brightness === 'low'
+                ? this.hap.Characteristic.CameraOperatingModeIndicator.DISABLE
+                : this.hap.Characteristic.CameraOperatingModeIndicator.ENABLE,
+            onSet: async (value) => {
+              let brightness = value === this.hap.Characteristic.CameraOperatingModeIndicator.ENABLE ? 'auto' : 'low';
+              if (brightness !== this.deviceData.status_led_brightness) {
+                await this.set({ uuid: this.deviceData.nest_google_device_uuid, status_led_brightness: brightness });
+                this.log?.info?.('Status LED on "%s" was turned %s', this.deviceData.description, brightness === 'low' ? 'off' : 'on');
+              }
+            },
+          },
+        );
+      }
+
+      if (['auto', 'on', 'off'].includes(this.deviceData.night_vision_mode) === true) {
+        this.addCharacteristic(this.controller.recordingManagement.operatingModeService, this.hap.Characteristic.NightVision, {
+          onGet: () => ['auto', 'on'].includes(this.deviceData.night_vision_mode),
+          onSet: async (value) => {
+            // HomeKit enables automatic night vision; forced On remains selectable in the app.
+            let mode = value === true ? 'auto' : 'off';
+            if (mode !== this.deviceData.night_vision_mode) {
+              await this.set({ uuid: this.deviceData.nest_google_device_uuid, night_vision_mode: mode });
+              this.log?.info?.('Night vision on "%s" was turned %s', this.deviceData.description, mode === 'off' ? 'off' : 'on');
+            }
+          },
+        });
+      }
     }
 
     if (this.controller?.recordingManagement?.recordingManagementService !== undefined && this.deviceData.has_microphone === true) {
@@ -431,12 +462,23 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     if (this.controller?.recordingManagement?.operatingModeService !== undefined) {
-      if (deviceData?.has_video_flip === true) {
-        // Update image flip status
-        this.controller.recordingManagement.operatingModeService.updateCharacteristic(
-          this.hap.Characteristic.ImageRotation,
-          deviceData.video_flipped === true ? 180 : 0,
+      let operating = this.controller.recordingManagement.operatingModeService;
+      if (
+        operating.testCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator) === true &&
+        ['auto', 'low', 'high'].includes(deviceData.status_led_brightness) === true
+      ) {
+        operating.updateCharacteristic(
+          this.hap.Characteristic.CameraOperatingModeIndicator,
+          deviceData.status_led_brightness === 'low'
+            ? this.hap.Characteristic.CameraOperatingModeIndicator.DISABLE
+            : this.hap.Characteristic.CameraOperatingModeIndicator.ENABLE,
         );
+      }
+      if (
+        operating.testCharacteristic(this.hap.Characteristic.NightVision) === true &&
+        ['auto', 'on', 'off'].includes(deviceData.night_vision_mode) === true
+      ) {
+        operating.updateCharacteristic(this.hap.Characteristic.NightVision, deviceData.night_vision_mode !== 'off');
       }
     }
 
@@ -1146,43 +1188,40 @@ export default class NestCamera extends HomeKitDevice {
   generateControllerOptions() {
     // Setup HomeKit controller camera/doorbell options
 
-    // Google's per-model source resolutions and quality settings:
-    // https://support.google.com/googlehome/answer/9245832
-    // Advertised HomeKit sizes are independent of the camera quality setting.
-    // Generate recording sizes independently from the live negotiation ladders.
-    // Fall back to 16:9 if the camera metadata yields no recording sizes.
     let resolutions = [];
     let recordingResolutions = [];
-    for (let aspectRatio of [this.deviceData.aspect_ratio, 16 / 9]) {
-      if (Number.isFinite(aspectRatio) === false || aspectRatio <= 0) {
+    // Keep unusual reported ratios proportional. Missing or unusable metadata
+    // falls back to widescreen as it does for older camera resources.
+    for (let ratio of [this.deviceData.aspect_ratio, 16 / 9]) {
+      if (Number.isFinite(ratio) === false || ratio <= 0) {
         continue;
       }
-      // Combine existing output tiers with Google's documented source heights:
-      // 1080/720/360 for landscape cameras and 1200/864/384 for Nest Hello.
-      // These are advertised output choices, not verified source modes for every model.
-      let sizes = [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180].flatMap((height) => {
-        let width = Math.round((height * aspectRatio) / 2) * 2;
-        return width > 0 && width <= 2560 ? [[width, height, 30]] : [];
-      });
-      recordingResolutions = sizes.filter(([width, height]) => width <= 1920 && height <= 1080);
-      if (recordingResolutions.length > 0) {
-        // Landscape cameras retain the full generated ladder, including Nest
-        // Hello's source sizes. Portrait uses its established negotiation tiers.
-        let liveSizes = sizes;
-        if (aspectRatio === 3 / 4) {
-          liveSizes = [1280, 1024, 640, 480, 320].map((height) => [Math.round((height * aspectRatio) / 2) * 2, height]);
-          // Retain the existing landscape compatibility tier at both frame rates.
-          liveSizes.push([320, 240]);
+      let heights = VIDEO_HEIGHTS.get(ratio) ?? [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180];
+      for (let height of heights) {
+        let width = Math.round((height * ratio) / 2) * 2;
+        if (width <= 0 || width > 2560) {
+          continue;
         }
-        resolutions = liveSizes.flatMap(([width, height]) => [
-          [width, height, 30],
-          [width, height, 15],
-        ]);
-        break;
+        resolutions.push([width, height, 30], [width, height, 24], [width, height, 15]);
+
+        // Bound HKSV by picture area in either orientation. Keep preview sizes live-only.
+        if (width * height <= 1920 * 1080 && Math.min(width, height) >= 360) {
+          recordingResolutions.push([width, height, 30], [width, height, 24], [width, height, 15]);
+        }
       }
+      if (recordingResolutions.length === 0) {
+        resolutions = [];
+        continue;
+      }
+      if (ratio === 3 / 4) {
+        // List landscape compatibility modes after the portrait modes: 320×240 for live view and 1280×720 for HKSV.
+        resolutions.push([320, 240, 30], [320, 240, 24], [320, 240, 15]);
+        recordingResolutions.push([1280, 720, 30], [1280, 720, 24], [1280, 720, 15]);
+      }
+      break;
     }
 
-    // Apple Watch needs this live option even when the camera has another ratio.
+    // Apple Watch requires this live option even on non-4:3 cameras.
     if (resolutions.some(([width, height, fps]) => width === 320 && height === 240 && fps === 15) === false) {
       resolutions.push([320, 240, 15]);
     }
@@ -1599,6 +1638,46 @@ const CAMERA_FIELD_MAP = {
     },
   },
 
+  video_rotation: {
+    google: {
+      fields: ['rotate_image_settings'],
+      translate: ({ raw }) => {
+        let rotation = raw?.value?.rotate_image_settings?.rotateImageDegrees;
+        return rotation === 'ROTATE_IMAGE_DEGREES_0' ? 0 : rotation === 'ROTATE_IMAGE_DEGREES_180' ? 180 : undefined;
+      },
+    },
+  },
+
+  night_vision_mode: {
+    google: {
+      fields: ['night_vision_settings'],
+      translate: ({ raw }) =>
+        ({ NIGHT_VISION_MODE_AUTO: 'auto', NIGHT_VISION_MODE_ON: 'on', NIGHT_VISION_MODE_OFF: 'off' })[
+          raw?.value?.night_vision_settings?.nightVisionMode
+        ],
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['cameraVideoSettings'],
+      translate: ({ raw }) => raw.value.cameraVideoSettings?.night_vision_mode,
+    },
+  },
+
+  status_led_brightness: {
+    google: {
+      fields: ['status_led_settings'],
+      translate: ({ raw }) =>
+        ({ STATUS_LED_BRIGHTNESS_LEVEL_AUTO: 'auto', STATUS_LED_BRIGHTNESS_LEVEL_LOW: 'low', STATUS_LED_BRIGHTNESS_LEVEL_HIGH: 'high' })[
+          raw?.value?.status_led_settings?.statusLedBrightnessLevel
+        ],
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['cameraVideoSettings'],
+      translate: ({ raw }) => raw.value.cameraVideoSettings?.status_led_brightness,
+    },
+  },
+
   has_microphone: {
     required: true,
     google: {
@@ -1667,13 +1746,6 @@ const CAMERA_FIELD_MAP = {
     },
   },
 
-  camera_type: {
-    google: {
-      fields: ['device_identity'],
-      translate: ({ raw }) => raw?.value?.device_identity?.vendorProductId,
-    },
-  },
-
   streaming_protocols: {
     required: true,
     google: {
@@ -1716,7 +1788,9 @@ const CAMERA_FIELD_MAP = {
     google: {
       fields: ['streaming_protocol'],
       translate: ({ raw }) =>
-        typeof raw?.value?.streaming_protocol?.directHost?.value === 'string' ? raw.value.streaming_protocol.directHost.value : undefined,
+        typeof raw?.value?.streaming_protocol?.nexustalkConnectionParameters?.streamHost === 'string'
+          ? raw.value.streaming_protocol.nexustalkConnectionParameters.streamHost
+          : undefined,
     },
     prefer: 'googlehome',
     googlehome: {
@@ -1729,7 +1803,9 @@ const CAMERA_FIELD_MAP = {
     google: {
       fields: ['streaming_protocol'],
       translate: ({ raw }) =>
-        typeof raw?.value?.streaming_protocol?.dashUrl?.value === 'string' ? raw.value.streaming_protocol.dashUrl.value : undefined,
+        typeof raw?.value?.streaming_protocol?.dashManifestBaseUrl?.streamHost === 'string'
+          ? raw.value.streaming_protocol.dashManifestBaseUrl.streamHost
+          : undefined,
     },
     prefer: 'googlehome',
     googlehome: {
@@ -1742,7 +1818,9 @@ const CAMERA_FIELD_MAP = {
     google: {
       fields: ['streaming_protocol'],
       translate: ({ raw }) =>
-        typeof raw?.value?.streaming_protocol?.hlsUrl?.value === 'string' ? raw.value.streaming_protocol.hlsUrl.value : undefined,
+        typeof raw?.value?.streaming_protocol?.hlsMasterPlaylistBaseUrl?.streamHost === 'string'
+          ? raw.value.streaming_protocol.hlsMasterPlaylistBaseUrl.streamHost
+          : undefined,
     },
     prefer: 'googlehome',
     googlehome: {
@@ -1770,6 +1848,23 @@ const CAMERA_FIELD_MAP = {
   },
 
   battery_charging: {
+    google: {
+      fields: ['rechargeable_battery_power_source', 'rechargeable_battery_power_source_extension'],
+      translate: ({ raw }) => {
+        for (let trait of ['rechargeable_battery_power_source', 'rechargeable_battery_power_source_extension']) {
+          let wrapper = raw.value[trait]?.chargingState?.isCharging;
+          if (wrapper?.constructor !== Object) {
+            continue;
+          }
+          // A present BoolValue without its scalar is false; an absent wrapper is unknown.
+          let charging = wrapper.value === undefined ? false : wrapper.value;
+          if (typeof charging === 'boolean') {
+            return charging;
+          }
+        }
+      },
+    },
+    prefer: 'googlehome',
     googlehome: {
       fields: ['charging.isCharging'],
       translate: ({ raw }) => {
@@ -1781,11 +1876,20 @@ const CAMERA_FIELD_MAP = {
 
   battery_level: {
     google: {
-      fields: ['battery_power_source'],
-      translate: ({ raw }) =>
-        Number.isFinite(Number(raw?.value?.battery_power_source?.remaining?.remainingPercent?.value)) === true
-          ? Math.round(scaleValue(Number(raw.value.battery_power_source.remaining.remainingPercent.value), 0, 1, 0, 100))
-          : undefined,
+      fields: ['battery_power_source', 'rechargeable_battery_power_source', 'rechargeable_battery_power_source_extension'],
+      translate: ({ raw }) => {
+        for (let trait of ['battery_power_source', 'rechargeable_battery_power_source', 'rechargeable_battery_power_source_extension']) {
+          let wrapper = raw.value[trait]?.remaining?.remainingPercent;
+          if (wrapper?.constructor !== Object) {
+            continue;
+          }
+          // A present FloatValue without its scalar is zero; an absent wrapper is unknown.
+          let level = wrapper.value === undefined ? 0 : wrapper.value;
+          if (typeof level === 'number' && Number.isFinite(level) === true && level >= 0 && level <= 1) {
+            return Math.round(scaleValue(level, 0, 1, 0, 100));
+          }
+        }
+      },
     },
     prefer: 'googlehome',
     googlehome: {
@@ -1868,8 +1972,8 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         Array.isArray(protocols) === true &&
         protocols.includes(STREAMING_PROTOCOL.NEXUSTALK) === true &&
         protocols.includes(STREAMING_PROTOCOL.WEBRTC) === false &&
-        typeof raw.value.streaming_protocol?.directHost?.value === 'string' &&
-        raw.value.streaming_protocol.directHost.value.trim() !== '' &&
+        typeof raw.value.streaming_protocol?.nexustalkConnectionParameters?.streamHost === 'string' &&
+        raw.value.streaming_protocol.nexustalkConnectionParameters.streamHost.trim() !== '' &&
         (ready === undefined || ready === true);
       if (
         home === undefined ||
@@ -1906,7 +2010,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       }
       let tempDevice = { manufacturer: 'Nest', ...result.data };
       if (result.hasRequired === true) {
-        // A full snapshot can lose the flag or switch to protobuf. Undefined would retain the previous flag during UPDATE.
+        // A full snapshot can lose the reported flag. Null clears the previous flag during UPDATE.
         tempDevice.battery_charging ??= null;
         let { deviceOptions, eveHistory, excluded } = resolveDeviceOptions(config, tempDevice);
 

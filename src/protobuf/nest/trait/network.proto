@@ -1,10 +1,9 @@
 syntax = "proto3";
-
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
 import "../../weave/common.proto";
-
+import "../../weave/trait/network.proto";
 package nest.trait.network;
 
 message TelemetryNetworkWpanTrait {
@@ -75,7 +74,7 @@ message TelemetryNetworkWpanTrait {
         int32 macBroadcastTx = 6;
         int32 macTxFailCca = 8;
         int32 macRxFailDecrypt = 12;
-        NodeType nodeType = 15;
+        uint32 nodeType = 15;
         uint32 channel = 16;
         int32 radioTxPower = 17;
         ThreadType threadType = 18;
@@ -439,6 +438,13 @@ message TelemetryNetworkWifiTrait {
         uint32 bssid = 9;
         uint32 freq = 10;
         uint32 numOfAp = 11;
+        uint32 txBytesPerSec = 12;
+        uint32 txDroppedPerSec = 13;
+        uint32 txErrorsPerSec = 14;
+        uint32 rxBytesPerSec = 15;
+        uint32 rxDroppedPerSec = 16;
+        uint32 rxErrorsPerSec = 17;
+        uint32 securityType = 18;
     }
 
     message NetworkWiFiDeauthEvent {
@@ -653,7 +659,7 @@ message RadioFaultTrait {
 }
 
 message ThreadInterfaceCapabilityTrait {
-    TelemetryNetworkWpanTrait.ThreadType type = 1;
+    weave.trait.network.NetworkInterfaceCapabilityTrait.NetworkInterfaceType type = 1;
     weave.common.StringRef description = 2;
     bool canSleep = 32;
     bool canRoute = 33;

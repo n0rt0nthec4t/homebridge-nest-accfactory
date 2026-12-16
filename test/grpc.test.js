@@ -19,7 +19,7 @@ let timers =
         .map((name) => 'export function ' + name + '(...args) { return timers.' + name + '(...args); }')
         .join(''),
   );
-let source = (await readFile(location, 'utf8')).replace('from \'node:timers\'', 'from ' + JSON.stringify(timers));
+let source = (await readFile(location, 'utf8')).replace("from 'node:timers'", 'from ' + JSON.stringify(timers));
 let { default: Grpc } = await importSource(location, source);
 let protoPath = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
 let prefix = 'nestlabs.gateway.v1.';
@@ -773,4 +773,50 @@ test('gRPC response buffering and terminal status handling', async (t) => {
       assert.equal(session.destroyed, true);
     });
   }
+});
+
+for (let mode of ['command', 'observe']) {
+  for (let status of [0, 5, 16]) {
+    test('gRPC ' + mode + ' preserves headers-only status ' + status, async (context) => {
+      let flow = setup(context, (request) => {
+        request.emit('response', {
+          ':status': 200,
+          'content-type': 'application/grpc',
+          'grpc-status': String(status),
+          'grpc-message': status === 0 ? '' : 'fixture failure',
+        });
+        request.close();
+      });
+      let result =
+        mode === 'command'
+          ? await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {})
+          : await flow.transport.observe(prefix, 'ResourceApi', 'SendCommand', {}, () => assert.fail('No message expected'));
+      assert.equal(result.status, status);
+      assert.equal(result.code, status === 0 ? undefined : 'GRPC_STATUS_' + status);
+      assert.equal(result.message, status === 0 ? '' : 'fixture failure');
+      assert.equal(flow.requests.length, 1);
+    });
+  }
+}
+
+test('headers-only status cannot overwrite a rejected non-gRPC HTTP response', async (context) => {
+  let flow = setup(context, (request) => {
+    request.emit('response', { ':status': 403, 'content-type': 'text/html', 'grpc-status': '0' });
+    request.close();
+  });
+  let result = await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
+  assert.equal(result.status, Grpc.STATUS.UNAVAILABLE);
+  assert.equal(result.code, 'HTTP_RESPONSE_INVALID');
+});
+
+test('headers-only unavailable response follows the existing explicit retry policy', async (context) => {
+  let flow = setup(context, (request, count) => {
+    request.emit('response', { ':status': 200, 'content-type': 'application/grpc', 'grpc-status': count === 1 ? '14' : '0' });
+    request.close();
+  });
+  let pending = flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {}, { retry: 2 });
+  await setImmediate();
+  context.mock.timers.tick(500);
+  assert.equal((await pending).status, 0);
+  assert.equal(flow.requests.length, 2);
 });

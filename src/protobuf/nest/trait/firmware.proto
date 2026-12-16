@@ -1,10 +1,8 @@
 syntax = "proto3";
-
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
 import "../../weave/common.proto";
-
 package nest.trait.firmware;
 
 message SoftwareUpdateTrait {
@@ -22,6 +20,7 @@ message SoftwareUpdateTrait {
         STATE_DOWNLOADING = 3;
         STATE_INSTALLING = 4;
         STATE_ROLLING_BACK = 5;
+        STATE_UPDATE_ERROR = 6;
     }
 
     enum StartTrigger {
@@ -123,7 +122,7 @@ message SoftwareUpdateTrait {
         weave.common.ProfileSpecificStatusCode remoteStatusCode = 4;
         string failtureDetail = 5;
         DeviceInfo deviceInfo = 6;
-        string bytesDownloaded = 32;
+        uint64 bytesDownloaded = 32;
     }
 
     message QueryBeginEvent {

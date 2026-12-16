@@ -1,9 +1,7 @@
 syntax = "proto3";
-
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
-
 package nest.trait.product.camera;
 
 enum CameraState {
@@ -14,14 +12,39 @@ enum CameraState {
 
 message RecordingToggleSettingsTrait {
     CameraState targetCameraState = 1;
-    int32 changeModeReason = 2;
+    RecordingToggleReason changeModeReason = 2;
     google.protobuf.Timestamp settingsUpdated = 3;
+    google.protobuf.Timestamp userRecordingToggleAt = 4;
 }
 
 message RecordingToggleTrait {
     CameraState currentCameraState = 1;
-    int32 changeModeReason = 2;
+    RecordingToggleReason changeModeReason = 2;
     google.protobuf.Timestamp toggleUpdated = 3;
+
+    enum RecordingToggleReason {
+        RECORDING_TOGGLE_REASON_UNSPECIFIED = 0;
+        RECORDING_TOGGLE_REASON_DEFAULT = 1;
+        RECORDING_TOGGLE_REASON_USER = 2;
+        RECORDING_TOGGLE_REASON_SCHEDULE = 3;
+        RECORDING_TOGGLE_REASON_OCCUPANCY = 4;
+        RECORDING_TOGGLE_REASON_SAFETY = 5;
+        RECORDING_TOGGLE_REASON_SECURITY = 6;
+        RECORDING_TOGGLE_REASON_ECOSYSTEM = 7;
+        RECORDING_TOGGLE_REASON_CHARGING = 8;
+        RECORDING_TOGGLE_REASON_LIVE_STREAMING = 9;
+        RECORDING_TOGGLE_REASON_STANDBY = 10;
+        RECORDING_TOGGLE_REASON_PRIVACY_SWITCH = 11;
+        RECORDING_TOGGLE_REASON_THERMAL_OVERRIDE = 12;
+        RECORDING_TOGGLE_REASON_DEVICE_UPDATING = 13;
+        RECORDING_TOGGLE_REASON_USED_BY_DUO = 14;
+        RECORDING_TOGGLE_REASON_BATTERY_OVERRIDE = 15;
+        RECORDING_TOGGLE_REASON_UNMOUNTED = 16;
+        RECORDING_TOGGLE_REASON_BATTERY_FAULT = 17;
+        RECORDING_TOGGLE_REASON_FDR = 18;
+        RECORDING_TOGGLE_REASON_OOBE_POWER_CHECK = 19;
+        RECORDING_TOGGLE_REASON_AUTOMATION = 20;
+    }
 }
 
 message RecordingEncoderSettingsTrait {
@@ -36,11 +59,44 @@ message RecordingEncoderSettingsTrait {
     RecordingQuality recordingQuality = 1;
 }
 
+message NightVisionSettingsTrait {
+    enum NightVisionMode {
+        NIGHT_VISION_MODE_UNSPECIFIED = 0;
+        NIGHT_VISION_MODE_AUTO = 1;
+        NIGHT_VISION_MODE_ON = 2;
+        NIGHT_VISION_MODE_OFF = 3;
+    }
+
+    NightVisionMode nightVisionMode = 1;
+}
+
+message StatusLEDSettingsTrait {
+    enum StatusLEDBrightnessLevel {
+        STATUS_LED_BRIGHTNESS_LEVEL_UNSPECIFIED = 0;
+        STATUS_LED_BRIGHTNESS_LEVEL_AUTO = 1;
+        STATUS_LED_BRIGHTNESS_LEVEL_LOW = 2;
+        STATUS_LED_BRIGHTNESS_LEVEL_HIGH = 3;
+    }
+
+    StatusLEDBrightnessLevel statusLedBrightnessLevel = 1;
+}
+
+message RotateImageSettingsTrait {
+    enum RotateImageDegrees {
+        ROTATE_IMAGE_DEGREES_UNSPECIFIED = 0;
+        ROTATE_IMAGE_DEGREES_0 = 1;
+        ROTATE_IMAGE_DEGREES_180 = 2;
+    }
+
+    RotateImageDegrees rotateImageDegrees = 1;
+}
+
 message MediaQualitySettingsTrait {
     enum MediaQuality {
         MEDIA_QUALITY_UNSPECIFIED = 0;
         MEDIA_QUALITY_LOW_OR_MEDIUM = 1;
         MEDIA_QUALITY_HIGH = 2;
+        MEDIA_QUALITY_BANDWIDTH_LOW = 3;
     }
 
     MediaQuality mediaQuality = 1;
@@ -52,12 +108,14 @@ message ActivityZoneSettingsTrait {
             message Coordinate {
                 float x = 1;
                 float y = 2;
+                bool isMidPoint = 3;
             }
 
             string name = 2;
-            int32 internalIndex = 3;
+            int32 internalIndex = 3; // Activity-zone colour, not its identity.
             repeated Coordinate vertices = 4;
             int32 zoneId = 5;
+            ActivityZoneLearnedType learnedType = 6;
         }
 
         int32 zoneIndex = 1;
@@ -65,12 +123,49 @@ message ActivityZoneSettingsTrait {
     }
 
     repeated ActivityZone activityZones = 3;
-    int32 unknown = 4; // 0 = zones disabled, 1 = zones enabled?
+    bool activityZonesAllowed = 4;
+
+    enum ActivityZoneLearnedType {
+        ACTIVITY_ZONE_LEARNED_TYPE_UNSPECIFIED = 0;
+        ACTIVITY_ZONE_LEARNED_TYPE_DOOR = 1;
+        ACTIVITY_ZONE_LEARNED_TYPE_SUGGESTED = 2;
+    }
+
+    uint32 lastZoneKey = 5;
+
+    enum ActivityZoneColour {
+        ACTIVITY_ZONE_COLOUR_UNSPECIFIED = 0;
+        ACTIVITY_ZONE_COLOUR_GREY = 1;
+        ACTIVITY_ZONE_COLOUR_SALMON = 2;
+        ACTIVITY_ZONE_COLOUR_TEAL = 3;
+        ACTIVITY_ZONE_COLOUR_PURPLE = 4;
+        ACTIVITY_ZONE_COLOUR_ORANGE = 5;
+    }
 }
 
 message FaceTrackingSettingsTrait {
     google.protobuf.BoolValue faceTrackingEnabled = 1;
-    int32 unknown = 2;
+    BiometricsLocation biometricsLocation = 2;
+
+    enum BiometricsLocation {
+        BIOMETRICS_LOCATION_UNSPECIFIED = 0;
+        BIOMETRICS_LOCATION_ON_DEVICE = 1;
+        BIOMETRICS_LOCATION_IN_CLOUD = 2;
+    }
+
+    enum DisabledReason {
+        DISABLED_REASON_UNSPECIFIED = 0;
+        DISABLED_REASON_NOT_ENTITLED = 1;
+        DISABLED_REASON_LIVE_VIEW_ONLY_MODE = 2;
+        DISABLED_REASON_ENTITLED_BUT_GEO_IP_RESTRICTED = 3;
+        DISABLED_REASON_GEO_IP_RESTRICTED = 4;
+        DISABLED_REASON_GRIFFIN = 5;
+    }
+
+    DisabledReason disabledReason = 3;
+    google.protobuf.BoolValue bodyTrackingEnabled = 4;
+    google.protobuf.BoolValue feedbackUsageEnabled = 5;
+    google.protobuf.BoolValue libraryCleanupEnabled = 6;
 }
 
 message StreamingProtocolTrait {
@@ -90,16 +185,27 @@ message StreamingProtocolTrait {
         AUDIO_TYPE_FULL_DUPLEX = 3;
     }
 
+    message ConnectionParameters {
+        string streamHost = 1;
+        string oculusHost = 2;
+        string castingHost = 3;
+    }
+
     repeated StreamingProtocol supportedProtocols = 1;
     AudioCommunicationType audioCommunicationType = 2;
-    google.protobuf.StringValue directHost = 3;
-    google.protobuf.StringValue dashUrl = 6;
-    google.protobuf.StringValue hlsUrl = 7;
+    ConnectionParameters nexustalkConnectionParameters = 3;
+    ConnectionParameters dashManifestBaseUrl = 6;
+    ConnectionParameters hlsMasterPlaylistBaseUrl = 7;
+    ConnectionParameters rtspConnectionParameters = 4;
+    ConnectionParameters hlsConnectionParameters = 5;
+    repeated StreamingProtocol assistantStreamingProtocol = 8;
+    repeated StreamingProtocol preMigrationStreamingProtocol = 9;
 }
 
 message LoadingImageTrait {
-    google.protobuf.Int32Value maximumAgeInSeconds = 1;
+    google.protobuf.Duration updateFrequency = 1;
     string liveUrl = 2;
+    google.protobuf.Timestamp dayLoadingImageLastUpdateTime = 3;
 }
 
 message ObservationTriggerCapabilitiesTrait {
@@ -119,10 +225,10 @@ message ObservationTriggerCapabilitiesTrait {
     message AudioEventTypes {
         google.protobuf.BoolValue personTalking = 1;
         google.protobuf.BoolValue dogBarking = 2;
-        google.protobuf.BoolValue unknown3 = 3;
-        google.protobuf.BoolValue unknown4 = 4;
-        google.protobuf.BoolValue otherSounds = 5;
-        google.protobuf.BoolValue smokeAndCoSounds = 6;
+        google.protobuf.BoolValue glassBreaking = 3;
+        google.protobuf.BoolValue smokeAlarming = 4;
+        google.protobuf.BoolValue sound = 5;
+        google.protobuf.BoolValue coAlarming = 6;
         google.protobuf.BoolValue unknown7 = 7;
         google.protobuf.BoolValue unknown8 = 8;
         google.protobuf.BoolValue unknown9 = 9;
@@ -131,6 +237,7 @@ message ObservationTriggerCapabilitiesTrait {
 
     VideoEventTypes videoEventTypes = 1;
     AudioEventTypes audioEventTypes = 2;
+    DoorTrigger doorTrigger = 3;
 }
 
 message MediaRequestTrait {
@@ -139,7 +246,6 @@ message MediaRequestTrait {
 
 message UploadLiveImageTrait {
     message UploadLiveImageRequest {
-
     }
 
     message UploadLiveImageResponse {
@@ -150,24 +256,41 @@ message UploadLiveImageTrait {
         }
 
         Status status = 1;
+        UploadLiveImageReason reason = 2;
     }
 
     string liveImageUrl = 1;
     google.protobuf.Timestamp timestamp = 2;
+
+    enum UploadLiveImageReason {
+        UPLOAD_LIVE_IMAGE_REASON_UNSPECIFIED = 0;
+        UPLOAD_LIVE_IMAGE_REASON_UPDATING = 1;
+        UPLOAD_LIVE_IMAGE_REASON_THROTTLING = 2;
+        UPLOAD_LIVE_IMAGE_REASON_CHARGING = 3;
+        UPLOAD_LIVE_IMAGE_REASON_UNMOUNTED = 4;
+        UPLOAD_LIVE_IMAGE_REASON_OCCUPANCY = 5;
+        UPLOAD_LIVE_IMAGE_REASON_USER = 6;
+        UPLOAD_LIVE_IMAGE_REASON_HARDWARE_FAILURE = 7;
+        UPLOAD_LIVE_IMAGE_REASON_RESPONSE_TIMEOUT = 8;
+        UPLOAD_LIVE_IMAGE_REASON_OFFLINE = 9;
+    }
 }
 
 message ObservationTriggerSettingsTrait {
     message EventTrigger {
         google.protobuf.BoolValue enabled = 1;
+        ObservationTriggerSettingTypes.DisabledReason reason = 2;
+        bool editable = 3;
     }
 
     message SoundTriggerSettings {
-        EventTrigger personTalking = 1;
-        EventTrigger dogBarking = 2;
-        EventTrigger unknown3 = 3;
-        EventTrigger unknown4 = 4;
-        EventTrigger smokeAlarmSounds = 5;
-        EventTrigger carbonMonoxideAlarmSounds = 6;
+        // SoundTriggerSettings uses a different field order from sound capabilities.
+        EventTrigger sound = 1;
+        EventTrigger personTalking = 2;
+        EventTrigger dogBarking = 3;
+        EventTrigger glassBreaking = 4;
+        EventTrigger smokeAlarming = 5;
+        EventTrigger coAlarming = 6;
     }
 
     message ZoneTriggerSettings {
@@ -200,6 +323,11 @@ message ObservationTriggerSettingsTrait {
     SoundTriggerSettings globalSoundTriggerSettings = 6;
     repeated ZoneTriggerSettings zoneTriggerSettings = 8;
     AITriggerSettings globalAITriggerSettings = 9;
+    SoundTrigger soundTrigger = 2;
+    EcosystemTrigger ecosystemTrigger = 3;
+    google.protobuf.BoolValue faceEnabledOptIn = 5;
+    EcosystemTriggerSettings ecosystemTriggerSettings = 7;
+    VideoAnalysisTriggerSettings videoAnalysisTriggerSettings = 19;
 }
 
 enum VideoHistorySetting {
@@ -214,7 +342,24 @@ enum VideoHistorySetting {
 message RecordingMediaSettingsTrait {
     VideoHistorySetting videoHistory = 1;
     bool audioHistoryEnabled = 2;
-    int32 unknown3 = 3;
+    RecordingOptIn recordingOptIn = 3;
+
+    enum RecordingOptIn {
+        RECORDING_OPT_IN_UNSPECIFIED = 0;
+        RECORDING_OPT_IN_AUTO = 1;
+        RECORDING_OPT_IN_YES = 2;
+        RECORDING_OPT_IN_NO = 3;
+    }
+
+    enum RecordingMode {
+        RECORDING_MODE_UNSPECIFIED = 0;
+        RECORDING_MODE_DISABLED = 1;
+        RECORDING_MODE_CVR = 2;
+        RECORDING_MODE_EBR = 3;
+        RECORDING_MODE_STILL_IMAGES = 4;
+        RECORDING_MODE_LIVEVIEW_ONLY = 5;
+        RECORDING_MODE_ETR = 6;
+    }
 }
 
 message AspectRatioTrait {
@@ -232,10 +377,11 @@ message EventSessionTrait {
 
 message RecordingMediaCapabilitiesTrait {
     repeated VideoHistorySetting supportedCapabilities = 1;
+    repeated RecordingMode supportedNotEntitledRecordingModes = 2;
 }
 
 message EffectiveHistoryLengthTrait {
-    google.protobuf.UInt32Value historyDurationSeconds = 1;
+    google.protobuf.Duration maxLength = 1;
 }
 
 message CameraMigrationStatusTrait {
@@ -280,4 +426,52 @@ message DoorStateTrait {
     }
 
     DoorState state = 1;
+}
+
+message ObservationTriggerSettingTypes {
+    message EcosystemTriggerSettings {
+        TriggerSetting safety = 1;
+        TriggerSetting safetyViaAutomation = 2;
+    }
+
+    message TriggerSetting {
+        google.protobuf.BoolValue value = 1;
+        DisabledReason reason = 2;
+        bool editable = 3;
+    }
+
+    enum DisabledReason {
+        DISABLED_REASON_UNSPECIFIED = 0;
+        DISABLED_REASON_NOT_ENTITLED = 1;
+        DISABLED_REASON_DEVICE_NOT_CAPABLE = 2;
+        DISABLED_REASON_ENTITLED_BUT_GEO_IP_RESTRICTED = 3;
+        DISABLED_REASON_ENTITLED_BUT_AGE_RESTRICTED = 4;
+        DISABLED_REASON_LIVEVIEW_ONLY_MODE = 5;
+        DISABLED_REASON_NOT_CAPABLE = 6;
+        DISABLED_REASON_GEO_IP_RESTRICTED = 7;
+    }
+
+    message VideoAnalysisTriggerSettings {
+        TriggerSetting frameEmbeddingGeneration = 1;
+    }
+}
+
+message ObservationTriggerTypes {
+    message DoorTrigger {
+        google.protobuf.BoolValue garageDoorEnabled = 1;
+    }
+
+    message SoundTrigger {
+        google.protobuf.BoolValue personTalkingEnabled = 1;
+        google.protobuf.BoolValue dogBarkingEnabled = 2;
+        google.protobuf.BoolValue glassBreakingEnabled = 3;
+        google.protobuf.BoolValue smokeAlarmingEnabled = 4;
+        google.protobuf.BoolValue soundEnabled = 5;
+        google.protobuf.BoolValue coAlarmingEnabled = 6;
+    }
+
+    message EcosystemTrigger {
+        google.protobuf.BoolValue safetyEnabled = 1;
+        google.protobuf.BoolValue safetyEnabledViaAutomation = 2;
+    }
 }

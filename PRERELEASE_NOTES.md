@@ -8,6 +8,36 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.21] - 2026-12-16
+
+### Added
+
+- Completed camera history and dependent doorbell Protobuf definitions, including event payloads, sessions, tracks, snapshots and downloads. History decoding now uses the native schema while preserving detection timestamps and established event labels.
+- Added Protobuf rechargeable battery definitions and mapped reported camera charging state and battery level to HomeKit, preserving unknown readings when values are unavailable.
+- Expanded existing Protobuf definitions for camera history and settings, thermostat display, fan, equipment and sensor metadata, streaming diagnostics and Wi-Fi telemetry. These schema additions do not add HomeKit controls.
+- Added HomeGraph camera Night Vision and status LED reads and writes through the existing HomeKit controls.
+- Protobuf support dumps can now decode the Protect wired LED setting.
+- Protobuf support dumps can now decode hot water operating state and the bacteria-prevention setting.
+- Added internal Protobuf camera rotation reads and writes for 0° and 180°.
+- Added Protobuf camera night vision and status LED settings to translated device state and support dumps. Night Vision is available on the existing Camera Operating Mode service: Auto and On read as enabled; HomeKit writes select Auto or Off.
+- Restored the camera status LED control: HomeKit enabled selects Auto and disabled selects Low.
+- Added internal Protobuf writes for camera night vision (Auto, On, Off) and status LED brightness (Auto, Low, High) when the corresponding setting is reported.
+
+### Changed
+
+- Cameras, doorbells and floodlights now advertise 30, 24 and 15 fps for live video and HKSV at resolutions based on the camera's aspect ratio. Both retain the source frame timing. For 3:4 cameras, HKSV offers native 960×1280 portrait and a padded 1280×720 option. Thanks to [@ZacBytes](https://github.com/ZacBytes) for the 720p24 trial in [#369](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/369). Home hubs must select a new recording configuration after the upgrade.
+
+### Fixed
+
+- Protobuf Observe now excludes nested command and event message types from trait subscriptions. Camera history zone routing uses actual zone IDs rather than colour metadata.
+- Corrected Protobuf duration, counter and enum types, clarified activity-zone metadata, and fixed missing imports so each schema can resolve independently.
+- HomeGraph preference writes now consistently include client context, including Protect Nightly Promise LED changes.
+- Preserve gRPC statuses returned in headers-only responses, so errors such as Not Found and Unauthenticated are reported correctly instead of Unknown.
+- Corrected Protobuf floodlight brightness writes and field masks, and distinguished connectivity, trigger and physical light states in decoded data.
+- Aligned Protobuf fan capability enums, on/off state wrappers, camera connection parameters and playback timestamp metadata with the decoded Nest schemas. Camera transport selection and detection timestamps are unchanged.
+- Corrected Protobuf sound capability and settings labels, including separate smoke and carbon monoxide alarms, while preserving existing event handling.
+- HomeGraph now picks up missed thermostat temperature and heating or cooling activity updates during the existing refresh cycle.
+
 ## [1.0.0-beta.20] - 2026-12-15
 
 ### Changed
@@ -1769,7 +1799,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.20...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.21...HEAD
+[1.0.0-beta.21]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.20...v1.0.0-beta.21
 [1.0.0-beta.20]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.19...v1.0.0-beta.20
 [1.0.0-beta.19]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.18...v1.0.0-beta.19
 [1.0.0-beta.18]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.17...v1.0.0-beta.18

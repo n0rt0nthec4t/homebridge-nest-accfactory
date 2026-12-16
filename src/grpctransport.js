@@ -9,7 +9,7 @@
 // when no UUID is supplied. Different logical connections must remain isolated;
 // keepalive and release manage the lifetime of each shared HTTP/2 session.
 //
-// Code version 2026.12.12
+// Code version 2026.12.15
 // Mark Hulskamp
 'use strict';
 
@@ -672,27 +672,29 @@ export default class GrpcTransport {
         }
       });
 
-      request.on('trailers', (headers) => {
-        // gRPC final status is normally carried in trailers.
-        // Do not allow trailers to overwrite a local terminal failure.
-        if (isTerminal === true) {
-          return;
-        }
+      for (let event of ['response', 'trailers']) {
+        request.on(event, (headers) => {
+          // Immediate gRPC failures may end in the initial HEADERS frame.
+          // Keep local parsing and HTTP failures authoritative.
+          if (isTerminal === true) {
+            return;
+          }
 
-        if (Number.isFinite(Number(headers?.['grpc-status'])) === true) {
-          grpcStatus = Number(headers['grpc-status']);
-          result.status = grpcStatus;
-        }
+          if (Number.isFinite(Number(headers?.['grpc-status'])) === true) {
+            grpcStatus = Number(headers['grpc-status']);
+            result.status = grpcStatus;
+          }
 
-        if (typeof headers?.['grpc-message'] === 'string') {
-          grpcMessage = headers['grpc-message'];
-          result.message = grpcMessage;
-        }
+          if (typeof headers?.['grpc-message'] === 'string') {
+            grpcMessage = headers['grpc-message'];
+            result.message = grpcMessage;
+          }
 
-        if (grpcStatus !== undefined && grpcStatus !== GrpcTransport.STATUS.OK) {
-          result.code = 'GRPC_STATUS_' + String(grpcStatus);
-        }
-      });
+          if (grpcStatus !== undefined && grpcStatus !== GrpcTransport.STATUS.OK) {
+            result.code = 'GRPC_STATUS_' + String(grpcStatus);
+          }
+        });
+      }
 
       request.on('error', (error) => {
         if (isTerminal === true) {

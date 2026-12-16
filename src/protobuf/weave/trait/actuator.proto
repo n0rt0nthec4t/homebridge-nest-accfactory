@@ -9,5 +9,5 @@ message OnOffTrait {
         bool on = 1;
     }
 
-    bool on = 1;
+    google.protobuf.BoolValue isOn = 1;
 }

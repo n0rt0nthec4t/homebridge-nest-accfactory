@@ -1121,15 +1121,14 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
   });
 
   for (let extension of ['mjs', 'js']) {
-    test('thermostat loads external ' + extension + ' controls and waits for heat/cool/fan/humidity transitions', async (context) => {
+    test('thermostat loads external ' + extension + ' callback and forwards only equipment activity and target', async (context) => {
       let directory = await mkdtemp(path.join(tmpdir(), 'nest-external-'));
       context.after(() => rm(directory, { recursive: true, force: true }));
       let file = path.join(directory, 'control.' + extension);
       await writeFile(
         file,
         'export const calls = []; export default function(log, options) {' +
-          'calls.push(["options", options]); return Object.fromEntries(["heat", "cool", "fan", "humidifier", "dehumidifier", "off"]' +
-          '.map(name => [name, async value => calls.push([name, value])])); }',
+          'calls.push(options); return async state => calls.push(state); }',
       );
       let { calls } = await import(pathToFileURL(file).href);
       let flow = await setup(context, 'thermostat', {
@@ -1138,20 +1137,22 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
         has_humidifier: true,
         has_dehumidifier: true,
       });
-      await flow.device.update({ hvac_state: 'heating' });
-      await flow.device.update({ hvac_state: 'cooling' });
-      await flow.device.update({ hvac_state: 'off' });
+      assert.deepEqual(calls.shift(), ['http://unit.invalid', 'thermostat']);
+      await flow.device.update({ hvac_state: 'heating', external_target: 20 });
+      await flow.device.update({ hvac_state: 'cooling', external_target: 24 });
+      await flow.device.update({ hvac_state: 'off', external_target: null });
       await flow.device.update({ fan_state: true });
-      await flow.device.update({ fan_state: false });
       await flow.device.update({ humidifier_state: true });
-      await flow.device.update({ humidifier_state: false });
       await flow.device.update({ dehumidifier_state: true });
-      await flow.device.update({ dehumidifier_state: false });
-      assert.deepEqual(
-        calls.map(([name]) => name),
-        ['options', 'heat', 'off', 'cool', 'off', 'fan', 'off', 'humidifier', 'off', 'dehumidifier', 'off'],
-      );
-      assert.deepEqual(calls[0][1].slice(0, 2), ['http://unit.invalid', 'thermostat']);
+      let idle = { hvac_state: 'off', target_temperature: null, fan_state: false, humidifier_state: false, dehumidifier_state: false };
+      assert.deepEqual(calls, [
+        { ...idle, hvac_state: 'heating', target_temperature: 20 },
+        { ...idle, hvac_state: 'cooling', target_temperature: 24 },
+        idle,
+        { ...idle, fan_state: true },
+        { ...idle, fan_state: true, humidifier_state: true },
+        { ...idle, fan_state: true, humidifier_state: true, dehumidifier_state: true },
+      ]);
       assert.deepEqual(flow.writes, []);
     });
   }
@@ -2014,70 +2015,31 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     });
   }
 
-  for (let [previous, next, control, target] of [
-    ['cooling', 'heating', 'heat', 20],
-    ['heating', 'cooling', 'cool', 26],
-  ]) {
-    test('external ' + control + ' waits for off and completes before the thermostat update resolves', async (context) => {
-      let directory = await mkdtemp(path.join(tmpdir(), 'nest-external-order-'));
-      context.after(() => rm(directory, { recursive: true, force: true }));
-      let file = path.join(directory, 'control.mjs');
-      await writeFile(
-        file,
-        'export const state = { calls: [], stopping: Promise.withResolvers(), starting: Promise.withResolvers() };' +
-          'export default () => ({ off: () => { state.calls.push("off");' +
-          'if (state.failure !== undefined) throw state.failure; return state.stopping.promise; },' +
-          'heat: value => { state.calls.push(["heat", value]); return state.starting.promise; },' +
-          'cool: value => { state.calls.push(["cool", value]); return state.starting.promise; } });',
-      );
-      let { state } = await import(pathToFileURL(file).href);
-      let flow = await setup(context, 'thermostat', {
-        external: '"' + file + '"',
-        hvac_state: previous,
-        logThermostatEvents: true,
-        target_temperature_low: 20,
-        target_temperature_high: 26,
-      });
-      let logs = [];
-      let info = context.mock.fn();
-      flow.device.log = { info, debug: (...args) => logs.push(format(...args)) };
-      let prefix = 'Calling external module for "' + flow.device.deviceData.description + '"';
-      let finished = false;
-      let update = flow.device.update({ hvac_state: next }).then(() => {
-        finished = true;
-      });
-      try {
-        await nextTurn();
-        assert.deepEqual(state.calls, ['off']);
-        assert.deepEqual(logs, [prefix + ' - off()']);
-        assert.equal(finished, false);
-        state.stopping.resolve();
-        await nextTurn();
-        assert.deepEqual(state.calls, ['off', [control, target]]);
-        assert.equal(finished, false);
-      } finally {
-        state.stopping.resolve();
-        state.starting.resolve();
-        await update;
-      }
-      assert.equal(finished, true);
-      let failure = new Error('External off failed');
-      state.failure = failure;
-      // A failed stop must never start its replacement.
-      await assert.rejects(flow.device.update({ hvac_state: previous }), (error) => error === failure);
-      assert.deepEqual(state.calls, ['off', [control, target], 'off']);
-      assert.match(logs.pop(), /External off failed/);
-      assert.deepEqual(logs, [prefix + ' - off()', prefix + ' - ' + control + '(' + target + ')', prefix + ' - off()']);
-      state.failure = undefined;
-      await flow.device.update({ hvac_state: 'off', logThermostatEvents: false });
-      logs.length = 0;
-      await flow.device.update({ hvac_state: next });
-      await flow.device.update({ hvac_state: 'off' });
-      assert.deepEqual(state.calls.slice(-2), [[control, target], 'off']);
-      assert.equal(info.mock.callCount(), 0);
-      assert.deepEqual(logs, [prefix + ' - ' + control + '(' + target + ')', prefix + ' - off()']);
-    });
-  }
+  test('external callbacks are serialised and a rejection leaves HomeKit current without exposing error details', async (context) => {
+    let directory = await mkdtemp(path.join(tmpdir(), 'nest-external-order-'));
+    context.after(() => rm(directory, { recursive: true, force: true }));
+    let file = path.join(directory, 'control.mjs');
+    await writeFile(
+      file,
+      'export const state = { calls: [], pending: Promise.withResolvers() };' +
+        'export default () => async data => { state.calls.push(data.hvac_state);' +
+        'if (state.calls.length === 1) await state.pending.promise; };',
+    );
+    let { state } = await import(pathToFileURL(file).href);
+    let flow = await setup(context, 'thermostat', { external: '"' + file + '"' });
+    let logs = [];
+    flow.device.log = { warn: (...args) => logs.push(format(...args)) };
+    let first = flow.device.update({ hvac_state: 'cooling', external_target: 24 });
+    let second = flow.device.update({ hvac_state: 'off', external_target: null });
+    await nextTurn();
+    assert.deepEqual(state.calls, ['cooling']);
+    assert.equal(value(flow.device.thermostatService, C.CurrentHeatingCoolingState), C.CurrentHeatingCoolingState.COOL);
+    state.pending.reject(new Error('sensitive module details'));
+    await Promise.all([first, second]);
+    assert.deepEqual(state.calls, ['cooling', 'off']);
+    assert.equal(value(flow.device.thermostatService, C.CurrentHeatingCoolingState), C.CurrentHeatingCoolingState.OFF);
+    assert.deepEqual(logs, ['External thermostat update failed for "thermostat"']);
+  });
 
   for (let eco of ['manual', 'auto']) {
     for (let [mode, requested] of [

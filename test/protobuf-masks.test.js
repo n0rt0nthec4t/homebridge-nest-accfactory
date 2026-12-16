@@ -120,7 +120,7 @@ for (let [values, paths] of [
   [{ fan_timer_speed: 2 }, ['timer_speed']],
   [{ streaming_enabled: false }, ['target_camera_state', 'change_mode_reason', 'settings_updated']],
   [{ audio_enabled: false }, ['enable_microphone']],
-  [{ light_brightness: 70 }, ['brightness']],
+  [{ light_brightness: 70 }, ['brightness_level']],
   [{ hot_water_boost_active: { state: false } }, ['boost_timer_end']],
   [{ hot_water_temperature: 55 }, ['temperature.value']],
   [{ auto_relock_duration: 0 }, ['auto_relock_duration.seconds']],

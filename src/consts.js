@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.12.15
+// Code version 2026.12.16
 // Mark Hulskamp
 'use strict';
 
@@ -227,6 +227,7 @@ export const GOOGLE_HOME_PREFERENCE_PAGE = {
   LOCK_DEVICE_INFORMATION: 11,
   PROTECT_SETTINGS: 198,
   CAMERA_AUDIO_SETTINGS: 49,
+  CAMERA_VIDEO_SETTINGS: 50,
 };
 
 // Item references inside preference pages; these are not page codes.
@@ -239,6 +240,12 @@ export const GOOGLE_HOME_PREFERENCE_ITEM = {
   THERMOSTAT_HUMIDITY_SETTINGS: 441,
   PROTECT_NIGHTLY_PROMISE: 2101,
   CAMERA_AUDIO_OUTPUT_VOLUME: 915,
+  CAMERA_NIGHT_VISION_AUTO: 517,
+  CAMERA_NIGHT_VISION_ON: 518,
+  CAMERA_NIGHT_VISION_OFF: 519,
+  CAMERA_STATUS_LED_AUTO: 843,
+  CAMERA_STATUS_LED_LOW: 844,
+  CAMERA_STATUS_LED_HIGH: 845,
   SLIDER_MINIMUM: 983,
   SLIDER_MAXIMUM: 984,
 };

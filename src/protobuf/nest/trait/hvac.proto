@@ -1,5 +1,4 @@
 syntax = "proto3";
-
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
@@ -7,7 +6,6 @@ import "../../nest/trait/located.proto";
 import "../../nest/trait/ui.proto";
 import "../../nest/trait/sensor.proto";
 import "../../weave/common.proto";
-
 package nest.trait.hvac;
 
 message RemoteComfortSensingSettingsTrait {
@@ -121,7 +119,7 @@ message RemoteComfortSensingSettingsTrait {
 
     message SensorCompatibility {
         weave.common.ResourceId resourceId = 1;
-        StatusCode status = 2;
+        CompatibleSensorStatusCode status = 2;
     }
 
     message SensorSelectionChangeEvent {
@@ -129,6 +127,39 @@ message RemoteComfortSensingSettingsTrait {
         HvacSensor.SensorSelection prevSensorSelection = 2;
         SensorSelectionChangeReason changeReason = 3;
     }
+
+    message AssociatedMatterRcsSensorId {
+        google.protobuf.StringValue hgsDeviceId = 1;
+        uint32 vendorId = 2;
+        uint32 productId = 3;
+        string uniqueId = 4;
+        uint64 nodeId = 5;
+        uint32 endpointId = 6;
+        uint32 clusterId = 7;
+    }
+
+    message MatterWeaveRcsSensorId {
+        weave.common.ResourceId localDeviceId = 1;
+        weave.common.ResourceId deviceId = 2;
+    }
+
+    message MatterRcsSensorId {
+        uint32 vendorId = 1;
+        uint32 productId = 2;
+        string uniqueId = 3;
+        uint32 fabricIndex = 4;
+        uint64 nodeId = 5;
+        uint32 endpointId = 6;
+        weave.common.ResourceId localDeviceId = 7;
+        uint32 clusterId = 8;
+    }
+
+    map<uint32, MatterRcsSensorId> boundRcsSensors = 7;
+    map<uint32, MatterWeaveRcsSensorId> boundRcsSensorsWithWeaveIds = 8;
+    map<uint32, AssociatedMatterRcsSensorId> associatedMatterRcsSensors = 9;
+    map<uint32, MatterRcsSensorId> bridgedRcsSensors = 10;
+    SensorSelection humiditySensorSelection = 11;
+    SensorSelection airQualitySensorSelection = 12;
 }
 
 message HvacControl {
@@ -161,6 +192,12 @@ message HvacControl {
     message RangeTarget {
         TemperatureThreshold heatingTarget = 1;
         TemperatureThreshold coolingTarget = 2;
+    }
+
+    enum TargetAffectingFactor {
+        TARGET_AFFECTING_FACTOR_UNSPECIFIED = 0;
+        TARGET_AFFECTING_FACTOR_SCHEDULE_OFFSET = 1;
+        TARGET_AFFECTING_FACTOR_ADHOC_ATOM = 2;
     }
 }
 
@@ -232,6 +269,8 @@ message HvacDiagnosticsAlertsSettingsTrait {
         EquipmentSettingsTrait.DeliveryType hvacDeliveryType = 18;
         HeatLinkPowerSupplyFailure heatLinkPowerSupplyFailure = 19;
         HeatLinkPowerSupplyReplacement heatLinkPowerSupplyReplacement = 20;
+        bool hasHeatPump = 22;
+        CompressorHeadsUp compressorHeadsUp = 21;
     }
 
     message Intermittent {
@@ -318,6 +357,24 @@ message HvacDiagnosticsAlertsSettingsTrait {
     message HeatLinkPowerSupplyReplacement {
         string caseNumber = 1;
     }
+
+    enum CompressorHeadsUpState {
+        COMPRESSOR_HEADS_UP_STATE_UNSPECIFIED = 0;
+        COMPRESSOR_HEADS_UP_STATE_NONE = 1;
+        COMPRESSOR_HEADS_UP_STATE_HEAT_ALERT = 2;
+        COMPRESSOR_HEADS_UP_STATE_COOL_ALERT = 3;
+        COMPRESSOR_HEADS_UP_STATE_FIRST_HEAT_ASSESSMENT = 4;
+        COMPRESSOR_HEADS_UP_STATE_SECOND_HEAT_ASSESSMENT = 5;
+        COMPRESSOR_HEADS_UP_STATE_THIRD_HEAT_ASSESSMENT = 6;
+        COMPRESSOR_HEADS_UP_STATE_FIRST_COOL_ASSESSMENT = 7;
+        COMPRESSOR_HEADS_UP_STATE_SECOND_COOL_ASSESSMENT = 8;
+        COMPRESSOR_HEADS_UP_STATE_THIRD_COOL_ASSESSMENT = 9;
+    }
+
+    message CompressorHeadsUp {
+        CompressorHeadsUpState state = 1;
+        CompressorHeadsUpState priorState = 2;
+    }
 }
 
 message EquipmentSettingsTrait {
@@ -393,6 +450,10 @@ message EquipmentSettingsTrait {
         STAR_TYPE_OB = 7;
         STAR_TYPE_Y2 = 8;
         STAR_TYPE_W2 = 9;
+        STAR_TYPE_Y3_HEATING_AND_COOLING = 10;
+        STAR_TYPE_Y3_HEATING = 11;
+        STAR_TYPE_Y3_COOLING = 12;
+        STAR_TYPE_VENTILATOR = 13;
     }
 
     enum Y2Type {
@@ -408,6 +469,9 @@ message EquipmentSettingsTrait {
         AQ_WIRE_TYPE_VENTILATOR = 1;
         AQ_WIRE_TYPE_HUMIDIFIER = 2;
         AQ_WIRE_TYPE_DEHUMIDIFIER = 3;
+        AQ_WIRE_TYPE_Y3_HEATING_AND_COOLING = 4;
+        AQ_WIRE_TYPE_Y3_HEATING = 5;
+        AQ_WIRE_TYPE_Y3_COOLING = 6;
     }
 
     enum DehumidifierOrientation {
@@ -497,6 +561,7 @@ message EnergyCaption {
         APP_USER_INTENT_INEFFICIENT_TEMPERATURE_CHANGE = 1;
         APP_USER_INTENT_MODE_CHANGE = 2;
         APP_USER_INTENT_USER_HOLD = 3;
+        APP_USER_INTENT_EFFICIENT_TEMPERATURE_CHANGE = 4;
     }
 
     enum AppSpeedBumpButtonAction {
@@ -517,6 +582,7 @@ message EnergyCaption {
         ENERGY_PROGRAM_ID_RUSH_HOUR_REWARDS = 1;
         ENERGY_PROGRAM_ID_TIME_OF_USE = 2;
         ENERGY_PROGRAM_ID_ENERGY_MANAGEMENT_FOR_EMISSIONS = 3;
+        ENERGY_PROGRAM_ID_VIRTUAL_POWER_PLANT_MACRO = 4;
     }
 
     enum EventPhase {
@@ -580,6 +646,7 @@ message EnergyCaption {
         UxConfiguration uxConfig = 6;
         google.protobuf.Timestamp endOfLife = 7;
         ScheduleMessageType type = 8;
+        ScheduleMessageActor actor = 9;
     }
 
     message PhaseConfiguration {
@@ -601,6 +668,14 @@ message EnergyCaption {
         bool isCritical = 4;
         google.protobuf.Timestamp optOutTimeout = 5;
         DeviceCaption deviceCaptionOverride = 6;
+        EnergyProgramId programType = 7;
+        PhaseConfiguration phaseConfig = 8;
+    }
+
+    enum ScheduleMessageActor {
+        SCHEDULE_MESSAGE_ACTOR_UNSPECIFIED = 0;
+        SCHEDULE_MESSAGE_ACTOR_AUTO_SCHEDULE = 1;
+        SCHEDULE_MESSAGE_ACTOR_SEASONAL_SAVINGS = 2;
     }
 }
 
@@ -894,7 +969,7 @@ message DemandResponseTrait {
         bool optedOut = 4;
         bool inPeakPeriod = 5;
         DemandResponseStopReason stopReason = 6;
-        DemandResponseConfigurationTrait.DemandResponseRequiredScheduleMode requiredScheduleMode = 7;
+        SetPointScheduleSettingsTrait.SetPointScheduleType requiredScheduleMode = 7;
         PartnerInformation.PartnerName partnerName = 8;
     }
 
@@ -1006,6 +1081,7 @@ message FanControlTrait {
         VENTILATION_ALERT_OK = 1;
         VENTILATION_ALERT_OUTDOOR_AIR_QUALITY = 2;
         VENTILATION_ALERT_INDOOR_AIR_QUALITY = 3;
+        VENTILATION_ALERT_INDOOR_OUTDOOR_AIR_QUALITY = 4;
     }
 
     message FanState {
@@ -1049,6 +1125,9 @@ message DisplaySettingsTrait {
         FARSIGHT_DISPLAY_NONE = 6;
         FARSIGHT_DISPLAY_CUSTOM_PANEL = 7;
         FARSIGHT_DISPLAY_TEMPERATURES = 8;
+        FARSIGHT_DISPLAY_CONTROLLER = 9;
+        FARSIGHT_DISPLAY_MINIMAL = 10;
+        FARSIGHT_DISPLAY_ARTISTIC = 11;
     }
 
     enum TemperatureScale {
@@ -1071,12 +1150,17 @@ message DisplaySettingsTrait {
         CUSTOM_DISPLAY_ELEMENT_LEAF_COUNT = 10;
         CUSTOM_DISPLAY_ELEMENT_OUTDOOR_HUMIDITY = 11;
         CUSTOM_DISPLAY_ELEMENT_OUTDOOR_FEELS_LIKE_TEMP = 12;
+        CUSTOM_DISPLAY_ELEMENT_THERMOSTAT_SENSOR = 13;
+        CUSTOM_DISPLAY_ELEMENT_REMOTE_SENSOR = 14;
     }
 
     message FarsightCustomDisplaySettings {
         CustomDisplayElement topElement = 1;
         CustomDisplayElement centerElement = 2;
         CustomDisplayElement bottomElement = 3;
+        weave.common.ResourceId topSensorId = 4;
+        weave.common.ResourceId centerSensorId = 5;
+        weave.common.ResourceId bottomSensorId = 6;
     }
 
     message FarsightDisplayAnalogClockSettings {
@@ -1093,6 +1177,19 @@ message DisplaySettingsTrait {
         CustomDisplayElement primaryElement = 2;
         CustomDisplayElement bottomElement = 3;
     }
+
+    enum BrightnessType {
+        BRIGHTNESS_TYPE_UNSPECIFIED = 0;
+        BRIGHTNESS_TYPE_AUTO = 1;
+        BRIGHTNESS_TYPE_MANUAL = 2;
+    }
+
+    BrightnessType brightnessType = 13;
+    uint32 brightness = 14;
+    bool farsightHideCustomElements = 15;
+    FarsightCustomDisplaySettings farsightMinimalSettings = 16;
+    FarsightCustomDisplaySettings farsightArtisticSettings = 17;
+    FarsightCustomDisplaySettings farsightTargetTempSettings = 18;
 }
 
 message AssociatedHeatlinksTrait {
@@ -1206,7 +1303,7 @@ message DemandResponseConfigurationTrait {
         google.protobuf.Timestamp peakStartTime = 6;
         google.protobuf.Timestamp peakEndTime = 7;
         float peakTemperatureOffsetCelsius = 8;
-        DemandResponseEventType eventType = 9;
+        DemandResponseTrait.DemandResponseEventType eventType = 9;
         DemandResponseTrait.DemandResponseProgramType programType = 10;
     }
 }
@@ -1265,6 +1362,7 @@ message HvacMessageCenterConfig {
         ICON_ATOM_CUSTOM = 9;
         ICON_APOLLO_LEAF = 10;
         ICON_SCHEDULE_UPDATED = 11;
+        ICON_REGULAR_LEAF = 12;
     }
 
     enum ElementStyle {
@@ -1299,6 +1397,7 @@ message HvacMessageCenterConfig {
         MESSAGE_TYPE_GREEN_ENERGY_MONTHLY_IMPACT_SUMMARY = 10;
         MESSAGE_TYPE_SEASONAL_SAVINGS_3 = 11;
         MESSAGE_TYPE_EARLY_LEARNING_SLEEP_SETBACK_REMINDER = 12;
+        MESSAGE_TYPE_COMPRESSOR_HEADSUP = 13;
     }
 
     enum ValidMode {
@@ -1378,6 +1477,11 @@ message HvacControlTrait {
         HVAC_STATE_CHANGE_REASON_HVAC_WIRE_POWER_LOSS = 2;
         HVAC_STATE_CHANGE_REASON_SYSTEM_TEST = 3;
         HVAC_STATE_CHANGE_REASON_SWITCH_SHUT_OFF = 4;
+        HVAC_STATE_CHANGE_REASON_UPSTAGE_OUTDOOR_TEMPERATURE = 5;
+        HVAC_STATE_CHANGE_REASON_UPSTAGE_THRESHOLD = 6;
+        HVAC_STATE_CHANGE_REASON_UPSTAGE_DELTA = 7;
+        HVAC_STATE_CHANGE_REASON_DOWNSTAGE_DELTA = 8;
+        HVAC_STATE_CHANGE_REASON_WRONG_DIRECTION = 9;
     }
 
     message HvacState {
@@ -1394,6 +1498,7 @@ message HvacControlTrait {
         bool humidifierActive = 11;
         bool dehumidifierActive = 12;
         bool ventilatorActive = 13;
+        bool auxiliaryHeatStage2Active = 14;
     }
 
     message HvacStateChangeEvent {
@@ -1472,6 +1577,7 @@ message WiringTrait {
         WIRE_LABEL_FAN_3 = 22;
         WIRE_LABEL_THERMAL_SWITCH_INPUT = 23;
         WIRE_LABEL_VENTILATOR = 24;
+        WIRE_LABEL_STAGE_2_AUX_HEAT = 25;
     }
 
     message WiringErrorEvent {
@@ -1526,6 +1632,21 @@ message SafetyShutoffTrait {
         bool active = 1;
         bool priorActive = 2;
     }
+
+    enum CompressorHeadsUpState {
+        COMPRESSOR_HEADS_UP_STATE_UNSPECIFIED = 0;
+        COMPRESSOR_HEADS_UP_STATE_NONE = 1;
+        COMPRESSOR_HEADS_UP_STATE_HEAT_ALERT = 2;
+        COMPRESSOR_HEADS_UP_STATE_COOL_ALERT = 3;
+        COMPRESSOR_HEADS_UP_STATE_FIRST_HEAT_ASSESSMENT = 4;
+        COMPRESSOR_HEADS_UP_STATE_SECOND_HEAT_ASSESSMENT = 5;
+        COMPRESSOR_HEADS_UP_STATE_THIRD_HEAT_ASSESSMENT = 6;
+        COMPRESSOR_HEADS_UP_STATE_FIRST_COOL_ASSESSMENT = 7;
+        COMPRESSOR_HEADS_UP_STATE_SECOND_COOL_ASSESSMENT = 8;
+        COMPRESSOR_HEADS_UP_STATE_THIRD_COOL_ASSESSMENT = 9;
+    }
+
+    CompressorHeadsUpState compressorHeadsUpState = 4;
 }
 
 message ScheduleHoldSettingsTrait {
@@ -1694,6 +1815,9 @@ message FanControlSettingsTrait {
         FAN_EQUIPMENT_VENT_ONLY = 2;
         FAN_EQUIPMENT_FAN_AND_VENT = 3;
     }
+
+    bool scheduleEnabledInOffMode = 16;
+    bool ventilationEnabledInOffMode = 17;
 }
 
 message HeatPumpControlSettingsTrait {
@@ -1712,6 +1836,8 @@ message HeatPumpControlSettingsTrait {
         HEAT_PUMP_SAVINGS_MODE_MAX_COMFORT = 3;
         HEAT_PUMP_SAVINGS_MODE_OFF = 4;
     }
+
+    google.protobuf.Duration auxMinOnTime = 8;
 }
 
 message HvacVendorPartnerInfoTrait {
@@ -1809,6 +1935,7 @@ message TargetTemperatureSettingsTrait {
         SetPointScheduleSettingsTrait.SetPointType setpointType = 3;
         HvacActor.HvacActorStruct actor = 5;
         HvacControl.TargetChangeReason changeReason = 6;
+        repeated TargetAffectingFactor factors = 7;
     }
 }
 
@@ -1845,7 +1972,7 @@ message EnterpriseProgramsEntitlementsTrait {
 }
 
 message FanControlCapabilitiesTrait {
-    FanControlTrait.FanSpeedSetting maxAvailableSpeed = 1;
+    FanTotalStages maxAvailableSpeed = 1;
     bool supportsIndefiniteTimer = 2;
     bool supportsTimerInOffMode = 3;
     google.protobuf.Duration maxTimerDuration = 4;
@@ -1857,6 +1984,9 @@ message FanControlCapabilitiesTrait {
         FAN_TOTAL_STAGES_STAGE3 = 3;
         FAN_TOTAL_STAGES_NONE = 4;
     }
+
+    bool supportsFanActivationForNonElectricFurnaces = 5;
+    bool supportsScheduleInOffMode = 6;
 }
 
 message FilterReminderSettingsTrait {
@@ -1904,6 +2034,7 @@ message HotWaterSettingsTrait {
     google.protobuf.Timestamp boostTimerEnd = 2;
     HotWaterMode mode = 3;
     HvacControl.Temperature temperature = 4;
+    bool bacteriaPreventionEnabled = 5;
 
     enum HotWaterMode {
         HOT_WATER_MODE_UNSPECIFIED = 0;
@@ -1981,6 +2112,15 @@ message HotWaterTrait {
     bool boilerActive = 3;
     google.protobuf.Timestamp nextTransitionTime = 4;
     HvacControl.Temperature temperature = 5;
+    HotWaterState hotWaterState = 6;
+
+    enum HotWaterState {
+        HOT_WATER_STATE_UNSPECIFIED = 0;
+        HOT_WATER_STATE_OFF = 1;
+        HOT_WATER_STATE_SCHEDULE = 2;
+        HOT_WATER_STATE_BOOST = 3;
+        HOT_WATER_STATE_BACTERIA_PREVENTION = 4;
+    }
 }
 
 message HumidityControlSettingsTrait {
@@ -1995,6 +2135,24 @@ message HumidityControlSettingsTrait {
 message HvacDisplayTrait {
     bool ignoreHvacStaging = 1;
     repeated string thermostatState = 2;
+
+    enum SeasonalAnimation {
+        SEASONAL_ANIMATION_UNSPECIFIED = 0;
+        SEASONAL_ANIMATION_JAN = 1;
+        SEASONAL_ANIMATION_FEB = 2;
+        SEASONAL_ANIMATION_MAR = 3;
+        SEASONAL_ANIMATION_APR = 4;
+        SEASONAL_ANIMATION_MAY = 5;
+        SEASONAL_ANIMATION_JUN = 6;
+        SEASONAL_ANIMATION_JUL = 7;
+        SEASONAL_ANIMATION_AUG = 8;
+        SEASONAL_ANIMATION_SEP = 9;
+        SEASONAL_ANIMATION_OCT = 10;
+        SEASONAL_ANIMATION_NOV = 11;
+        SEASONAL_ANIMATION_DEC = 12;
+    }
+
+    SeasonalAnimation seasonalAnimation = 3;
 }
 
 message HvacEquipmentCapabilitiesTrait {
@@ -2018,6 +2176,7 @@ message HvacEquipmentCapabilitiesTrait {
     bool hasHotWaterTemperature = 18;
     bool hasBoilerSupplyTemperature = 19;
     bool hasVentilator = 20;
+    bool hasStage2AuxHeat = 21;
 }
 
 message InstallationSettingsTrait {
@@ -2046,11 +2205,13 @@ message RadiantControlSettingsTrait {
 
 message SafetyShutoffCapabilitiesTrait {
     bool smokeShutoffSupported = 1;
+    bool compressorHeadsUpSupported = 2;
 }
 
 message SafetyShutoffSettingsTrait {
     bool hvacCoSafetyShutoffEnabled = 1;
     bool hvacSmokeSafetyShutoffEnabled = 2;
+    bool compressorHeadsUpEnabled = 3;
 }
 
 message SafetyTemperatureSettingsTrait {

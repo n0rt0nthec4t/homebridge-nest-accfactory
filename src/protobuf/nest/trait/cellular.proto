@@ -1,5 +1,4 @@
 syntax = "proto3";
-
 package nest.trait.cellular;
 
 message CellularTrait {
@@ -128,7 +127,7 @@ message CellularTrait {
         uint32 earfcn = 1;
         uint32 pci = 2;
         NetworkInformation networkInfo = 3;
-        string ecgi = 4;
+        uint64 ecgi = 4;
         CellStatus cellStatus = 5;
         sint32 rsrp = 6;
         sint32 rsrq = 7;
@@ -171,7 +170,7 @@ message CellularTrait {
         bool powered = 1;
         bool attached = 2;
         CellularConnContextStatus connectionActivation = 3;
-        CellularSettingsTrait.CellularSubscriptionStatus subscriptionStatus = 4;
+        CellularSubscriptionValue subscriptionStatus = 4;
         CellularRegistrationStatus registrationStatus = 5;
         CellularTechnology cellTech = 6;
     }
@@ -216,7 +215,7 @@ message CellularTrait {
     }
 
     message CellularSubscriptionEvent {
-        CellularSettingsTrait.CellularSubscriptionStatus subscriptionStatus = 1;
+        CellularSubscriptionValue subscriptionStatus = 1;
     }
 
     message CellularResetEvent {
@@ -246,7 +245,7 @@ message CellularTrait {
     }
 
     message CellularSubscriptionInformationEvent {
-        CellularSettingsTrait.CellularSubscriptionStatus subscriptionStatus = 1;
+        CellularSubscriptionValue subscriptionStatus = 1;
         CellularSettingsTrait.CellularActivationStatus activationStatus = 2;
     }
 }

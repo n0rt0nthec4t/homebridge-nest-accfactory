@@ -87,3 +87,22 @@ test('a disconnected HTTP/2 session settles concurrent RPCs and the next RPC rec
   assert.equal((await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {})).status, 0);
   assert.equal(flow.sessions.length, 2);
 });
+
+test('headers-only errors retain their status and leave the pooled connection usable', { timeout: 10000 }, async (context) => {
+  let flow = await setup(context, (stream, index) => {
+    if (index === 1) {
+      stream.respond(
+        { ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '5', 'grpc-message': 'Not Found' },
+        { endStream: true },
+      );
+    } else {
+      reply(stream);
+    }
+  });
+  let result = await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {});
+  assert.equal(result.status, GrpcTransport.STATUS.NOT_FOUND);
+  assert.equal(result.code, 'GRPC_STATUS_5');
+  assert.equal(result.message, 'Not Found');
+  assert.equal((await flow.transport.command(prefix, 'ResourceApi', 'SendCommand', {})).status, 0);
+  assert.equal(flow.sessions.length, 1);
+});

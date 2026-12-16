@@ -2,7 +2,7 @@ syntax = "proto3";
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
-//import "wdl-event-importance.proto";
+import "../wdl-event-importance.proto";
 
 package weave.common;
 

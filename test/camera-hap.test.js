@@ -73,8 +73,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         has_microphone: true,
         has_speaker: true,
         speaker_volume: 50,
-        has_video_flip: true,
-        video_flipped: false,
+        video_rotation: 0,
         has_light: name === 'floodlight',
         light_enabled: false,
         light_brightness: 50,
@@ -99,7 +98,8 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       if (name !== 'camera') {
         await device.onAdd();
       }
-      await device.update({});
+      // ADD forces an initial UPDATE even when no device fields changed.
+      await device.message(HomeKitDevice.UPDATE, {}, { force: true });
     }
     return { device, writes };
   }
@@ -134,70 +134,35 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 
   // Exercise the advertised controller options for every camera-family plugin.
   for (let name of ['camera', 'doorbell', 'floodlight']) {
-    for (let aspectRatio of [16 / 9, 4 / 3, 3 / 4]) {
-      test(name + ' advertises the live ladder for aspect ratio ' + aspectRatio + ' without changing recording sizes', async (context) => {
-        let { device } = await setup(context, name, { aspect_ratio: aspectRatio });
+    for (let [ratio, live, recording] of [
+      [16 / 9, ['2560x1440', '1920x1080', '1280x720', '960x540', '640x360', '320x180'], ['1920x1080', '1280x720', '960x540', '640x360']],
+      [
+        4 / 3,
+        ['1920x1440', '1600x1200', '1440x1080', '1280x960', '1152x864', '1024x768', '960x720', '640x480', '512x384', '480x360', '320x240'],
+        ['1600x1200', '1440x1080', '1280x960', '1152x864', '1024x768', '960x720', '640x480', '512x384', '480x360'],
+      ],
+      [
+        3 / 4,
+        ['960x1280', '768x1024', '480x640', '360x480', '240x320', '320x240'],
+        ['960x1280', '768x1024', '480x640', '360x480', '1280x720'],
+      ],
+      [9 / 16, ['1080x1920', '720x1280', '540x960', '360x640', '180x320'], ['1080x1920', '720x1280', '540x960', '360x640']],
+      [
+        1,
+        ['1440x1440', '1080x1080', '720x720', '540x540', '480x480', '320x320'],
+        ['1440x1440', '1080x1080', '720x720', '540x540', '480x480'],
+      ],
+    ]) {
+      test(name + ' advertises live and HKSV modes for aspect ratio ' + ratio, async (context) => {
+        let { device } = await setup(context, name, { aspect_ratio: ratio });
         let options = device.generateControllerOptions();
-        let expectedSizes =
-          aspectRatio === 16 / 9
-            ? [
-                [2560, 1440],
-                [2134, 1200],
-                [1920, 1080],
-                [1706, 960],
-                [1536, 864],
-                [1366, 768],
-                [1280, 720],
-                [960, 540],
-                [854, 480],
-                [682, 384],
-                [640, 360],
-                [426, 240],
-                [320, 180],
-              ]
-            : aspectRatio === 4 / 3
-              ? [
-                  [1920, 1440],
-                  [1600, 1200],
-                  [1440, 1080],
-                  [1280, 960],
-                  [1152, 864],
-                  [1024, 768],
-                  [960, 720],
-                  [720, 540],
-                  [640, 480],
-                  [512, 384],
-                  [480, 360],
-                  [320, 240],
-                  [240, 180],
-                ]
-              : [
-                  [960, 1280],
-                  [768, 1024],
-                  [480, 640],
-                  [360, 480],
-                  [240, 320],
-                ];
-        if (aspectRatio === 3 / 4) {
-          expectedSizes.push([320, 240]);
-        }
-        let expectedLive = expectedSizes.flatMap(([width, height]) => [
-          [width, height, 30],
-          [width, height, 15],
-        ]);
-        if (aspectRatio === 16 / 9) {
+        let modes = (sizes, rates) => sizes.flatMap((size) => rates.map((fps) => [...size.split('x').map(Number), fps]));
+        let expectedLive = modes(live, [30, 24, 15]);
+        if (live.includes('320x240') === false) {
           expectedLive.push([320, 240, 15]);
         }
         assert.deepEqual(options.streamingOptions.video.resolutions, expectedLive);
-
-        // Recording keeps its original generated ladder and bounds, without the
-        // landscape Watch size being added to portrait recording capabilities.
-        let expectedRecording = [1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180].map((height) => [
-          Math.round((height * aspectRatio) / 2) * 2,
-          height,
-          30,
-        ]);
-        assert.deepEqual(options.recording.options.video.resolutions, expectedRecording);
+        assert.deepEqual(options.recording.options.video.resolutions, modes(recording, [30, 24, 15]));
       });
     }
   }
@@ -213,17 +178,37 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
-  test('other valid camera aspect ratios retain generated live sizes', async (context) => {
-    let { device } = await setup(context, 'camera', { aspect_ratio: 1 });
+  test('portrait HKSV discards a stale selection and persists a replacement across restart', async (context) => {
+    let { device } = await setup(context, 'doorbell', { aspect_ratio: 3 / 4 });
+    let management = device.controller.recordingManagement;
+    let previous = management.serialize();
+    // Synthetic HAP TLV8 writes: motion, four-second fragments, H.264 Main and mono AAC-LC.
+    // Model a cached 810x1080@30 selection from a different set of supported modes.
+    previous.configurationHash.hash = 'obsolete';
+    previous.selectedConfiguration =
+      'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNwFAAAEBKAPAAADCwECKgMCAjgEAwEeAxQBAQACDwEBAQIBAAMBAQQEIAAAAA==';
+    management.deserialize(previous);
+    assert.equal(management.serialize().selectedConfiguration, undefined);
+
+    // Simulate the hub selecting the landscape compatibility mode on this pairing.
+    let selected =
+      'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNwFAAAEBKAPAAADCwECAAUCAtACAwEYAxQBAQACDwEBAQIBAAMBAQQEIAAAAA==';
+    let update = context.mock.method(device, 'updateRecordingConfiguration');
+    await management.recordingManagementService.getCharacteristic(C.SelectedCameraRecordingConfiguration).handleSetRequest(selected);
+    assert.deepEqual(update.mock.calls.at(-1).arguments[0].videoCodec.resolution, [1280, 720, 24]);
+    let saved = management.serialize();
+    assert.equal(saved.selectedConfiguration, selected);
+    let restarted = await setup(context, 'doorbell', { aspect_ratio: 3 / 4 });
+    let replay = context.mock.method(restarted.device, 'updateRecordingConfiguration');
+    restarted.device.controller.recordingManagement.deserialize(saved);
+    assert.deepEqual(replay.mock.calls.at(-1).arguments[0].videoCodec.resolution, [1280, 720, 24]);
+  });
+
+  test('unlisted aspect ratios retain proportional even dimensions', async (context) => {
+    let { device } = await setup(context, 'camera', { aspect_ratio: 5 / 4 });
     let options = device.generateControllerOptions();
-    let sizes = [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180];
-    assert.deepEqual(options.streamingOptions.video.resolutions, [
-      ...sizes.flatMap((size) => [
-        [size, size, 30],
-        [size, size, 15],
-      ]),
-      [320, 240, 15],
-    ]);
+    assert.deepEqual(options.streamingOptions.video.resolutions[0], [1800, 1440, 30]);
+    assert.deepEqual(options.recording.options.video.resolutions[0], [1500, 1200, 30]);
   });
 
   for (let typeName of ['nest.resource.NestHelloResource', 'google.resource.GreenQuartzResource', 'google.resource.VenusResource']) {
@@ -237,7 +222,10 @@ import { fixtures } from './helpers/discovery-fixtures.js';
               device_info: { typeName, pairerId: { resourceId: 'STRUCTURE_HOME' } },
               device_identity: { serialNumber: 'HELLO', softwareVersion: '1.0.0' },
               label: { label: 'Front Door' },
-              streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], directHost: { value: 'camera.invalid' } },
+              streaming_protocol: {
+                supportedProtocols: ['PROTOCOL_NEXUSTALK'],
+                nexustalkConnectionParameters: { streamHost: 'camera.invalid' },
+              },
               doorbell_indoor_chime_settings: chime,
               liveness: { status: 'LIVENESS_DEVICE_STATUS_ONLINE' },
               microphone_settings: {},
@@ -795,7 +783,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   });
   for (let [label, data] of [
     ['not battery powered', { model: 'Camera' }],
-    ['no optional controls', { has_video_flip: false, has_microphone: false, has_speaker: false }],
+    ['no optional controls', { video_rotation: null, has_microphone: false, has_speaker: false }],
     ['no FFmpeg', { ffmpeg: {} }],
     ['protocol unavailable', { streaming_protocols: [] }],
     ['NexusTalk', { streaming_protocols: ['PROTOCOL_NEXUSTALK'] }],
@@ -892,9 +880,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   });
 
   for (let name of ['camera', 'doorbell', 'floodlight']) {
-    test(name + ' removes cached legacy controls while preserving controller services', async (context) => {
+    test(name + ' reuses the cached status LED indicator while preserving controller services', async (context) => {
       let cached = undefined;
-      let flow = await setup(context, name, {}, (accessory, device) => {
+      let flow = await setup(context, name, { status_led_brightness: 'auto' }, (accessory, device) => {
         let controller =
           name === 'doorbell'
             ? new hap.DoorbellController(device.generateControllerOptions())
@@ -902,26 +890,24 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         accessory.configureController(controller);
         let operating = controller.recordingManagement.operatingModeService;
         operating.addCharacteristic(C.CameraOperatingModeIndicator);
-        operating.addCharacteristic(C.NightVision);
         // Restore the serialized accessory through HAP's real controller cache path.
         let restored = hap.Accessory.deserialize(hap.Accessory.serialize(accessory));
         cached = { uuid: restored.UUID, services: [...restored.services] };
         cached.operating = restored.services.find((service) => service.UUID === hap.Service.CameraOperatingMode.UUID);
+        cached.indicator = cached.operating.getCharacteristic(C.CameraOperatingModeIndicator);
         return restored;
       });
       let operating = flow.device.controller.recordingManagement.operatingModeService;
       assert.equal(flow.device.accessory.UUID, cached.uuid);
       assert.equal(operating, cached.operating);
+      assert.equal(operating.getCharacteristic(C.CameraOperatingModeIndicator), cached.indicator);
       for (let service of cached.services) {
         assert.equal(flow.device.accessory.services.includes(service), true);
       }
-      for (let type of [C.CameraOperatingModeIndicator, C.NightVision]) {
-        assert.equal(operating.testCharacteristic(type), false);
-      }
+      assert.equal(operating.testCharacteristic(C.CameraOperatingModeIndicator), true);
       assert.equal(operating.testCharacteristic(C.HomeKitCameraActive), true);
       await flow.device.update({ online: true });
-      assert.equal(operating.testCharacteristic(C.CameraOperatingModeIndicator), false);
-      assert.equal(operating.testCharacteristic(C.NightVision), false);
+      assert.equal(operating.testCharacteristic(C.CameraOperatingModeIndicator), true);
       assert.deepEqual(flow.writes, []);
     });
   }
@@ -959,15 +945,133 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(device.streamer.isBuffering(), active);
     });
   }
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    test(name + ' keeps rotation in device state without exposing a HomeKit control', async (context) => {
+      let { device, writes } = await setup(context, name, { video_rotation: 0 });
+      let controller = device.controller;
+      let operating = controller.recordingManagement.operatingModeService;
+      assert.equal(operating.testCharacteristic(C.ImageRotation), false);
+      await device.update({ video_rotation: 180 });
+      assert.equal(device.deviceData.video_rotation, 180);
+      assert.equal(operating.testCharacteristic(C.ImageRotation), false);
+      assert.equal(device.controller, controller);
+      assert.deepEqual(writes, []);
+    });
+  }
+
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    for (let mode of ['auto', 'on', 'off']) {
+      test(name + ' Night Vision reads ' + mode + ' and writes Auto or Off', async (context) => {
+        let { device, writes } = await setup(context, name, { night_vision_mode: mode });
+        let operating = device.controller.recordingManagement.operatingModeService;
+        let night = operating.getCharacteristic(C.NightVision);
+        assert.equal(await night.handleGetRequest(), mode !== 'off');
+        await night.handleSetRequest(true);
+        assert.deepEqual(writes, mode === 'auto' ? [] : [{ uuid: 'DEVICE_CAMERA', night_vision_mode: 'auto' }]);
+        writes.length = 0;
+        await night.handleSetRequest(false);
+        assert.deepEqual(writes, mode === 'off' ? [] : [{ uuid: 'DEVICE_CAMERA', night_vision_mode: 'off' }]);
+        await device.update({ night_vision_mode: mode === 'off' ? 'on' : 'off' });
+        assert.equal(operating.getCharacteristic(C.NightVision), night);
+        assert.equal(night.value, mode === 'off');
+        device.set = async () => {
+          throw new Error('fabricated night vision rejection');
+        };
+        await assert.rejects(night.handleSetRequest(mode !== 'off'));
+        assert.equal(device.deviceData.night_vision_mode, mode === 'off' ? 'on' : 'off');
+      });
+    }
+  }
+
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    for (let brightness of ['auto', 'low', 'high']) {
+      test(name + ' status LED reads ' + brightness + ' and writes Auto or Low', async (context) => {
+        let { device, writes } = await setup(context, name, { status_led_brightness: brightness });
+        let operating = device.controller.recordingManagement.operatingModeService;
+        let indicator = operating.getCharacteristic(C.CameraOperatingModeIndicator);
+        assert.equal(await indicator.handleGetRequest(), brightness === 'low' ? 0 : 1);
+        await indicator.handleSetRequest(C.CameraOperatingModeIndicator.ENABLE);
+        assert.deepEqual(writes, brightness === 'auto' ? [] : [{ uuid: 'DEVICE_CAMERA', status_led_brightness: 'auto' }]);
+        writes.length = 0;
+        await indicator.handleSetRequest(C.CameraOperatingModeIndicator.DISABLE);
+        assert.deepEqual(writes, brightness === 'low' ? [] : [{ uuid: 'DEVICE_CAMERA', status_led_brightness: 'low' }]);
+        await device.update({ status_led_brightness: brightness === 'low' ? 'auto' : 'low' });
+        assert.equal(operating.getCharacteristic(C.CameraOperatingModeIndicator), indicator);
+        assert.equal(indicator.value, brightness === 'low' ? 1 : 0);
+        device.set = async () => {
+          throw new Error('fabricated LED write rejection');
+        };
+        await assert.rejects(indicator.handleSetRequest(brightness === 'low' ? 0 : 1));
+        assert.equal(device.deviceData.status_led_brightness, brightness === 'low' ? 'auto' : 'low');
+      });
+    }
+  }
+
+  test('night vision and LED logs follow successful changes without logging no-ops or rejected writes', async (context) => {
+    let { device } = await setup(context, 'camera', { status_led_brightness: 'low', night_vision_mode: 'off' });
+    let logs = [];
+    device.log = { info: (...args) => logs.push(args) };
+    let operating = device.controller.recordingManagement.operatingModeService;
+    let night = operating.getCharacteristic(C.NightVision);
+    let led = operating.getCharacteristic(C.CameraOperatingModeIndicator);
+    await night.handleSetRequest(false);
+    await led.handleSetRequest(C.CameraOperatingModeIndicator.DISABLE);
+    assert.deepEqual(logs, []);
+    await night.handleSetRequest(true);
+    await led.handleSetRequest(C.CameraOperatingModeIndicator.ENABLE);
+    assert.deepEqual(logs, [
+      ['Night vision on "%s" was turned %s', 'camera', 'on'],
+      ['Status LED on "%s" was turned %s', 'camera', 'on'],
+    ]);
+    await device.update({ night_vision_mode: 'auto', status_led_brightness: 'auto' });
+    await night.handleSetRequest(false);
+    await led.handleSetRequest(C.CameraOperatingModeIndicator.DISABLE);
+    assert.deepEqual(logs.slice(2), [
+      ['Night vision on "%s" was turned %s', 'camera', 'off'],
+      ['Status LED on "%s" was turned %s', 'camera', 'off'],
+    ]);
+    device.set = async () => {
+      throw new Error('fabricated rejected control');
+    };
+    await assert.rejects(night.handleSetRequest(false));
+    await assert.rejects(led.handleSetRequest(C.CameraOperatingModeIndicator.DISABLE));
+    assert.equal(logs.length, 4);
+  });
+
+  test('cached rotation characteristic is removed while retaining accessory, service and Night Vision identities', async (context) => {
+    let cached = undefined;
+    let { device } = await setup(context, 'camera', { video_rotation: 180, night_vision_mode: 'auto' }, (accessory, camera) => {
+      accessory.configureController(new hap.CameraController(camera.generateControllerOptions()));
+      let operating = accessory.services.find((service) => service.UUID === hap.Service.CameraOperatingMode.UUID);
+      operating.addCharacteristic(C.ImageRotation);
+      operating.addCharacteristic(C.NightVision);
+      let restored = hap.Accessory.deserialize(hap.Accessory.serialize(accessory));
+      let service = restored.services.find((entry) => entry.UUID === hap.Service.CameraOperatingMode.UUID);
+      cached = {
+        uuid: restored.UUID,
+        service,
+        rotation: service.getCharacteristic(C.ImageRotation),
+        night: service.getCharacteristic(C.NightVision),
+      };
+      return restored;
+    });
+    assert.equal(device.accessory.UUID, cached.uuid);
+    assert.equal(device.controller.recordingManagement.operatingModeService, cached.service);
+    assert.equal(cached.service.testCharacteristic(C.ImageRotation), false);
+    assert.equal(cached.service.characteristics.includes(cached.rotation), false);
+    assert.equal(cached.service.getCharacteristic(C.NightVision), cached.night);
+    assert.equal(await cached.night.handleGetRequest(), true);
+  });
+
   for (let enabled of [false, true]) {
     test('camera optional control getters and matching writes: enabled=' + enabled, async (context) => {
       let flow = await setup(context, 'camera', {
         streaming_enabled: enabled,
-        video_flipped: enabled,
+        video_rotation: enabled === true ? 180 : 0,
         audio_enabled: enabled,
       });
       let operating = flow.device.controller.recordingManagement.operatingModeService;
-      assert.equal(await operating.getCharacteristic(C.ImageRotation).handleGetRequest(), enabled === true ? 180 : 0);
+      assert.equal(operating.testCharacteristic(C.ImageRotation), false);
       await operating.getCharacteristic(C.HomeKitCameraActive).handleSetRequest(enabled === true ? 1 : 0);
       let recording = flow.device.controller.recordingManagement.recordingManagementService;
       await recording.getCharacteristic(C.RecordingAudioActive).handleSetRequest(enabled === true ? 1 : 0);
@@ -1764,6 +1868,126 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(result.data.battery_charging, typeof flag === 'boolean' ? flag : null);
     }
   });
+
+  for (let [key, modes] of [
+    ['night_vision_mode', ['auto', 'on', 'off']],
+    ['status_led_brightness', ['auto', 'low', 'high']],
+  ]) {
+    test('HomeGraph camera translates ' + key + ' without changing HAP semantics', () => {
+      let raw = fixture();
+      let id = getResourceKey('account', 'HomeGraph', 'camera');
+      assert.equal(map(raw).data[key], undefined);
+      for (let mode of modes) {
+        raw[id].value.cameraVideoSettings = { [key]: mode };
+        assert.equal(map(raw).data[key], mode);
+        assert.equal(map(raw, new Map([[id, { fields: new Set(['cameraVideoSettings']) }]])).data[key], mode);
+      }
+    });
+  }
+
+  for (let trait of ['rechargeable_battery_power_source', 'rechargeable_battery_power_source_extension']) {
+    test('Protobuf camera maps reported charging on snapshots and Observe deltas: ' + trait, () => {
+      let raw = {
+        DEVICE_PROTO: {
+          kind: 'DEVICE',
+          source: DATA_SOURCE.PROTOBUF,
+          value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value),
+        },
+        STRUCTURE_HOME: { value: {} },
+      };
+      let value = raw.DEVICE_PROTO.value;
+      value.device_identity.serialNumber = 'CAMERA';
+      assert.equal(map(raw).data.battery_charging, null);
+      for (let [wrapper, expected] of [[{ value: true }, true], [{ value: false }, false], [{}, false]]) {
+        value[trait] = { chargingState: { isCharging: wrapper } };
+        let before = structuredClone(raw);
+        assert.equal(map(raw).data.battery_charging, expected);
+        assert.equal(map(raw, new Map([['DEVICE_PROTO', { fields: new Set([trait]) }]])).data.battery_charging, expected);
+        assert.deepEqual(raw, before);
+      }
+      for (let wrapper of [undefined, null, true, [], { value: 1 }, { value: 'false' }, { value: null }]) {
+        value[trait] = { chargingState: { isCharging: wrapper } };
+        assert.equal(map(raw).data.battery_charging, null);
+      }
+      value.rechargeable_battery_power_source_extension = { chargingState: { isCharging: { value: true } } };
+      value.rechargeable_battery_power_source = { chargingState: { isCharging: { value: false } } };
+      assert.equal(map(raw).data.battery_charging, false);
+      value.rechargeable_battery_power_source = {};
+      assert.equal(map(raw).data.battery_charging, true);
+      delete value.rechargeable_battery_power_source_extension;
+      assert.equal(map(raw).data.battery_charging, null);
+    });
+  }
+
+  for (let trait of ['battery_power_source', 'rechargeable_battery_power_source', 'rechargeable_battery_power_source_extension']) {
+    test('Protobuf camera maps battery levels on snapshots and Observe deltas: ' + trait, () => {
+      let raw = {
+        DEVICE_PROTO: {
+          kind: 'DEVICE',
+          source: DATA_SOURCE.PROTOBUF,
+          value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value),
+        },
+        STRUCTURE_HOME: { value: {} },
+      };
+      let value = raw.DEVICE_PROTO.value;
+      value.device_identity.serialNumber = 'CAMERA';
+      delete value.battery_power_source;
+      assert.equal(map(raw).data.battery_level, undefined);
+      for (let [wrapper, expected] of [[{ value: 0 }, 0], [{ value: 0.456 }, 46], [{ value: 1 }, 100], [{}, 0]]) {
+        value[trait] = { remaining: { remainingPercent: wrapper } };
+        let before = structuredClone(raw);
+        assert.equal(map(raw).data.battery_level, expected);
+        assert.equal(map(raw, new Map([['DEVICE_PROTO', { fields: new Set([trait]) }]])).data.battery_level, expected);
+        assert.deepEqual(raw, before);
+      }
+      for (let wrapper of [undefined, null, 0, [], { value: '0.8' }, { value: null },
+        { value: -0.1 }, { value: 1.1 }, { value: NaN }, { value: Infinity }]) {
+        value[trait] = { remaining: { remainingPercent: wrapper } };
+        assert.equal(map(raw).data.battery_level, undefined);
+      }
+      value.rechargeable_battery_power_source_extension = { remaining: { remainingPercent: { value: 0.7 } } };
+      value.rechargeable_battery_power_source = { remaining: { remainingPercent: { value: 0.6 } } };
+      value.battery_power_source = { remaining: { remainingPercent: {} } };
+      assert.equal(map(raw).data.battery_level, 0);
+      delete value.battery_power_source;
+      assert.equal(map(raw).data.battery_level, 60);
+      value.rechargeable_battery_power_source = { remaining: { remainingPercent: { value: 'bad' } } };
+      assert.equal(map(raw).data.battery_level, 70);
+      delete value.rechargeable_battery_power_source_extension;
+      assert.equal(map(raw).data.battery_level, undefined);
+    });
+  }
+
+  for (let [trait, field, output, prefix, modes] of [
+    ['rotate_image_settings', 'rotateImageDegrees', 'video_rotation', 'ROTATE_IMAGE_DEGREES_', [0, 180]],
+    ['night_vision_settings', 'nightVisionMode', 'night_vision_mode', 'NIGHT_VISION_MODE_', ['auto', 'on', 'off']],
+    ['status_led_settings', 'statusLedBrightnessLevel', 'status_led_brightness', 'STATUS_LED_BRIGHTNESS_LEVEL_', ['auto', 'low', 'high']],
+  ]) {
+    test('Protobuf camera translates ' + trait + ' on snapshots and Observe deltas', () => {
+      let raw = {
+        DEVICE_PROTO: {
+          kind: 'DEVICE',
+          source: DATA_SOURCE.PROTOBUF,
+          value: structuredClone(fixtures.find((entry) => entry.name === 'camera').value),
+        },
+        STRUCTURE_HOME: { value: {} },
+      };
+      raw.DEVICE_PROTO.value.device_identity.serialNumber = 'CAMERA';
+      let value = raw.DEVICE_PROTO.value;
+      assert.equal(map(raw).data[output], undefined);
+      for (let mode of modes) {
+        value[trait] = { [field]: prefix + String(mode).toUpperCase() };
+        let before = structuredClone(raw);
+        assert.equal(map(raw).data[output], mode);
+        assert.equal(map(raw, new Map([['DEVICE_PROTO', { fields: new Set([trait]) }]])).data[output], mode);
+        assert.deepEqual(raw, before);
+      }
+      for (let unknown of [undefined, null, 0, 99, prefix + 'UNSPECIFIED', prefix + 'FUTURE', 'auto']) {
+        value[trait] = { [field]: unknown };
+        assert.equal(map(raw).data[output], undefined);
+      }
+    });
+  }
 
   test('camera scalar limits and protocol fallback preserve unknown values', () => {
     let raw = fixture();

@@ -12,6 +12,7 @@ import {
   ACCOUNT_TYPE,
   DATA_SOURCE,
   GOOGLE_HOME_CLIENT_ENVIRONMENT,
+  GOOGLE_HOME_APP_VERSION,
   GOOGLE_HOME_FOYER_ENDPOINTS,
   GOOGLE_HOME_PREFERENCE_PAGE,
   GOOGLE_HOME_PREFERENCE_ITEM,
@@ -1838,6 +1839,36 @@ test('a newer cached mode prevents a stale single target write before dispatch',
   assert.equal(command.mock.callCount(), start);
 });
 
+test('HomeGraph reconciliation recovers missed thermostat temperature and cooling updates without another status read', async (context) => {
+  let flow = await typedThermostat(context, { poll: true });
+  let push = flow.pushes[0].options;
+  let snapshot = { deviceId: 'thermostat', mode: 2, ambientTemperatureC: { value: 25 }, coolSetpointC: { value: 25 }, cooling: true };
+  await push.onData({ thermostatStatus: snapshot }, () => true);
+  flow.traits[0].category = [
+    category('temperatureSetting', {
+      ambientAirTemperatureC: { number: 24.5 },
+      activeThermostatMode: { text: 'none' },
+      thermostatTemperatureSetpointC: { number: 23 },
+    }),
+  ];
+  context.mock.timers.tick(30000);
+  await flushPush();
+  let change = flow.batches.at(-1).changes.find((entry) => entry.resourceId === 'thermostat');
+  assert.deepEqual(change.value['temperatureSetting.ambientAirTemperatureC'], { number: 24.5 });
+  assert.deepEqual(change.value['temperatureSetting.activeThermostatMode'], { text: 'none' });
+  let status = flow.client.resources.get('thermostat').value.thermostatStatus;
+  assert.equal(status.coolSetpointC.value, 25);
+  assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetThermostatStatus').length, 1);
+
+  // An omitted thermostat or an error-only reply must not replay the previous readings over a newer push.
+  await push.onData({ thermostatStatus: snapshot }, () => true);
+  flow.traits[0].category = [category('deviceStatus', { error: { text: 'offline' } })];
+  await flow.client.refresh();
+  flow.traits.shift();
+  await flow.client.refresh();
+  assert.deepEqual(flow.client.resources.get('thermostat').value.thermostatStatus, snapshot);
+});
+
 test('typed thermostat baseline and pushes publish one canonical view without another polling loop', async (context) => {
   let flow = await typedThermostat(context);
   let changed = flow.batches[0].changes.find((change) => change.resourceId === 'thermostat').value;
@@ -3324,6 +3355,7 @@ test('camera discovery reads physical serial and technical model from page 25', 
   assert.deepEqual(reads, [
     { structureId: 'home', pageCode: [25], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
     { structureId: 'home', pageCode: [49], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
+    { structureId: 'home', pageCode: [50], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
   ]);
   assert.deepEqual(flow.client.resources.get('camera').value.technicalInformation, {
     serialNumber: 'CAMERATEST123',
@@ -3373,6 +3405,7 @@ for (let kind of ['CAMERA', 'DOORBELL']) {
       [
         { structureId: 'home', pageCode: [25], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
         { structureId: 'home', pageCode: [49], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
+        { structureId: 'home', pageCode: [50], uuid: { value: 'camera' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
       ],
     );
     assert.deepEqual(flow.client.resources.get('camera').value.cameraSettings, { speakerVolume: 80 });
@@ -3380,7 +3413,7 @@ for (let kind of ['CAMERA', 'DOORBELL']) {
     flow.preferences.item[1].subitems[0].selected.number = 3;
     now += 120000;
     await flow.client.refresh();
-    assert.equal(readCalls().length, 2);
+    assert.equal(readCalls().length, 3);
     assert.deepEqual(flow.client.resources.get('camera').value.cameraSettings, { speakerVolume: 80 });
   });
 }
@@ -3472,7 +3505,12 @@ test('unavailable camera audio preferences preserve identity without scheduling 
   assert.equal(flow.client.resources.get('camera').value.technicalInformation.serialNumber, 'CAMERATEST123');
   assert.deepEqual(flow.client.resources.get('camera').value.cameraSettings, {});
   await flow.client.refresh();
-  assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 2);
+  assert.equal(
+    flow.transports[0].command.mock.calls.filter(
+      (call) => call.arguments[2] === 'GetUserPreferences' && call.arguments[3].pageCode[0] !== 50,
+    ).length,
+    2,
+  );
   assert.equal(JSON.stringify(flow.client.resources.get('camera').value).includes('fabricated-private-value'), false);
 });
 
@@ -3484,7 +3522,12 @@ test('a replacement camera identity gets its own audio baseline', async (context
   flow.preferences.item[1].subitems[0].selected.number = 3;
   await flow.client.refresh();
   assert.equal(flow.client.resources.get('camera').value.cameraSettings.speakerVolume, 60);
-  assert.equal(flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences').length, 4);
+  assert.equal(
+    flow.transports[0].command.mock.calls.filter(
+      (call) => call.arguments[2] === 'GetUserPreferences' && call.arguments[3].pageCode[0] !== 50,
+    ).length,
+    4,
+  );
 });
 
 test('a retired camera audio read cannot publish its old account baseline', async (context) => {
@@ -3984,7 +4027,7 @@ test('camera preferences retain only the associated floodlight ID and reuse it w
     flow.transports[0].command.mock.calls
       .filter((call) => call.arguments[2] === 'GetUserPreferences')
       .map((call) => call.arguments[3].pageCode),
-    [[25], [49]],
+    [[25], [49], [50]],
   );
   assert.equal(flow.client.resources.get('camera').value.floodlightId, 'light');
   assert.equal(batches.length, 1);
@@ -4765,6 +4808,11 @@ test('Nightly Promise uses the normal SET handler without rereads or cached-stat
     assert.equal(write[1], 'UsersService');
     assert.equal(write[2], 'SetUserPreferences');
     assert.deepEqual(write[3], {
+      clientContext: {
+        platform: 1,
+        android: { appVersion: GOOGLE_HOME_APP_VERSION },
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      },
       structureId: 'home',
       pageCode: 198,
       deviceId: { uuid: 'protect' },
@@ -6065,4 +6113,156 @@ test('Olive lookup rejects unrelated devices, retries failures and discards remo
   gate.resolve();
   assert.equal(await pending, undefined);
   assert.equal(calls, 2);
+});
+
+function cameraVideoPreferences(context, kind = 'CAMERA') {
+  let flow = cameraVolumePreferences(context, kind);
+  flow.preferences.item.push({
+    itemRef: { associatedId: { value: 'camera' } },
+    subitems: [517, 518, 519, 843, 844, 845].map((id) => ({
+      itemRef: { id }, selected: { state: [517, 844].includes(id) === true ? 1 : 2 },
+    })),
+  });
+  return flow;
+}
+
+for (let kind of ['CAMERA', 'DOORBELL']) {
+  test('HomeGraph camera video settings read once and write exclusive device-scoped choices: ' + kind, async (context) => {
+    let flow = cameraVideoPreferences(context, kind);
+    await flow.client.connect();
+    let resource = flow.client.resources.get('camera');
+    assert.deepEqual(resource.value.cameraVideoSettings, { night_vision_mode: 'auto', status_led_brightness: 'low' });
+    let reads = () => flow.transports[0].command.mock.calls.filter((call) => call.arguments[2] === 'GetUserPreferences');
+    let count = reads().length;
+    await flow.client.refresh();
+    assert.equal(reads().length, count);
+    for (let [key, choices] of [
+      ['night_vision_mode', { auto: 517, on: 518, off: 519 }],
+      ['status_led_brightness', { auto: 843, low: 844, high: 845 }],
+    ]) {
+      for (let value of Object.keys(choices)) {
+        await flow.client.set('camera', { [key]: value });
+        let call = flow.transports[0].command.mock.calls.at(-1).arguments;
+        assert.equal(call[1], 'UsersService');
+        assert.equal(call[2], 'SetUserPreferences');
+        assert.deepEqual(call[3], {
+          clientContext: { platform: 1, android: { appVersion: GOOGLE_HOME_CLIENT_ENVIRONMENT.androidClientInfo.appReleaseVersion },
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+          structureId: 'home', pageCode: 50, deviceId: { uuid: 'camera' },
+          updates: Object.entries(choices).map(([choice, id]) => ({ itemRef: { id }, selected: { state: choice === value ? 1 : 2 } })),
+        });
+      }
+      for (let value of [true, 1, 'unknown', null]) {
+        await assert.rejects(flow.client.set('camera', { [key]: value }), /unsupported/);
+      }
+      await assert.rejects(flow.client.set('thermostat', { [key]: 'auto' }), /unsupported/);
+    }
+    // An acknowledgement is not an observed state update.
+    assert.deepEqual(flow.client.resources.get('camera').value.cameraVideoSettings, resource.value.cameraVideoSettings);
+    assert.equal(reads().length, count);
+  });
+}
+
+for (let reason of ['missing', 'duplicate', 'owner', 'item-owner', 'root-owner', 'unknown', 'none-selected', 'two-selected']) {
+  test('HomeGraph rejects ambiguous camera video choices: ' + reason, async (context) => {
+    let flow = cameraVideoPreferences(context);
+    let root = flow.preferences.item.at(-1);
+    let choice = root.subitems[0];
+    if (reason === 'missing') {
+      root.subitems.shift();
+    }
+    if (reason === 'duplicate') {
+      root.subitems.push(structuredClone(choice));
+    }
+    if (reason === 'owner') {
+      root.itemRef.associatedId.value = 'other';
+      // No unrelated top-level identity record: this exercises ancestor ownership.
+      flow.preferences.item = [{ subitems: [root] }];
+    }
+    if (reason === 'item-owner') {
+      choice.itemRef.associatedId = { value: 'other' };
+    }
+    if (reason === 'root-owner') {
+      root.itemRef.associatedId.value = 'other';
+    }
+    if (reason === 'unknown') {
+      choice.selected = { number: 1 };
+    }
+    if (reason === 'none-selected') {
+      choice.selected.state = 2;
+    }
+    if (reason === 'two-selected') {
+      root.subitems[1].selected.state = 1;
+    }
+    await flow.client.connect();
+    assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.night_vision_mode, undefined);
+    await assert.rejects(flow.client.set('camera', { night_vision_mode: 'on' }), /unsupported/);
+  });
+}
+
+test('camera video preference failure preserves identity and is not polled', async (context) => {
+  let flow = cameraVideoPreferences(context);
+  let transportCommand = undefined;
+  let create = runtime.create;
+  runtime.create = (options) => {
+    let transport = create(options);
+    transportCommand = transport.command;
+    transport.command = context.mock.fn((...args) => args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 50
+      ? Promise.resolve({ status: 5, data: [] }) : transportCommand(...args));
+    return transport;
+  };
+  await flow.client.connect();
+  assert.deepEqual(flow.client.resources.get('camera').value.cameraVideoSettings, {});
+  await flow.client.refresh();
+  let videoReads = flow.transports[0].command.mock.calls.filter(
+    (call) => call.arguments[2] === 'GetUserPreferences' && call.arguments[3].pageCode[0] === 50,
+  );
+  assert.equal(videoReads.length, 1);
+  await assert.rejects(flow.client.set('camera', { status_led_brightness: 'auto' }), /unsupported/);
+});
+
+
+test('replacement camera identity reads new video settings and rejects failed writes', async (context) => {
+  let flow = cameraVideoPreferences(context);
+  await flow.client.connect();
+  flow.graph.homes[0].devices.at(-1).id.thirdPartyId.id = 'replacement';
+  let items = flow.preferences.item.at(-1).subitems;
+  items[0].selected.state = 2;
+  items[2].selected.state = 1;
+  await flow.client.refresh();
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.night_vision_mode, 'off');
+  let transport = flow.transports[0];
+  let command = transport.command;
+  transport.command = context.mock.fn((...args) => args[2] === 'SetUserPreferences'
+    ? Promise.resolve({ status: 7, data: [] }) : command(...args));
+  await assert.rejects(flow.client.set('camera', { night_vision_mode: 'on' }), /permission denied/);
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.night_vision_mode, 'off');
+});
+
+test('retired camera video read cannot publish settings after disconnect', async (context) => {
+  let flow = cameraVideoPreferences(context);
+  let deferred = Promise.withResolvers();
+  let started = false;
+  let create = runtime.create;
+  runtime.create = (options) => {
+    let transport = create(options);
+    let command = transport.command;
+    transport.command = context.mock.fn((...args) => {
+      if (args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 50) {
+        started = true;
+        return deferred.promise;
+      }
+      return command(...args);
+    });
+    return transport;
+  };
+  let pending = flow.client.connect();
+  for (let attempt = 0; attempt < 20 && started === false; attempt++) {
+    await setImmediate();
+  }
+  assert.equal(started, true);
+  flow.client.disconnect();
+  deferred.resolve({ status: 0, data: [flow.preferences] });
+  await pending;
+  assert.equal(flow.client.resources.has('camera'), false);
 });

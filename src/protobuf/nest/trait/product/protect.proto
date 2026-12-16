@@ -356,3 +356,7 @@ message SafetyStructureSettingsTrait {
     string structureHushKey = 1;
     bool phoneHushEnabled = 2;
 }
+
+message WiredLEDSettingsTrait {
+    bool wiredLedEnabled = 1;
+}

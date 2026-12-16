@@ -1,9 +1,7 @@
 syntax = "proto3";
-
 import "google/protobuf/wrappers.proto";
 import "google/protobuf/any.proto";
 import "../../weave/common.proto";
-
 package nest.trait.media;
 
 message FoyerSendTalkbackRequest {
@@ -21,13 +19,18 @@ message FoyerSendTalkbackRequest {
 message StreamManagementTrait {
     message JoinStreamRequest {
         string sdp = 1;
-        int32 requestTag = 2;
+        weave.common.ResourceId initiator = 2;
+        StreamEndpoint streamEndpoint = 3;
+        StreamContext streamContext = 4;
+        ClientInfo clientInfo = 6;
+        VideoResolutionHint videoResolutionHint = 7;
     }
 
     message JoinStreamResponse {
-        int32 requestTag = 1;
+        ResponseStatus responseStatus = 1;
         string sdp = 2;
         string streamId = 3;
+        JoinStreamFailureReason failureReason = 4;
     }
 
     message ExtendStreamRequest {
@@ -49,6 +52,8 @@ message StreamManagementTrait {
 
     message LeaveStreamRequest {
         string streamId = 1;
+        Reason reason = 3;
+        ClientInfo clientInfo = 4;
     }
 
     message LeaveStreamResponse {
@@ -65,4 +70,94 @@ message StreamManagementTrait {
 
     int32 activeStreamCount = 1;
     repeated string streamIds = 2;
+
+    enum Reason {
+        REASON_UNSPECIFIED = 0;
+        REASON_UNKNOWN = 1;
+        REASON_USER_EXITED_SESSION = 2;
+        REASON_VIDEO_TIME_OUT = 3;
+        REASON_AUDIO_TIME_OUT = 4;
+        REASON_NETWORK_FAILURE = 5;
+        REASON_INCOMPATIBLE_VIDEO_CODEC = 6;
+        REASON_AUDIO_ENCODE_ERROR = 7;
+        REASON_AUDIO_DECODE_ERROR = 8;
+    }
+
+    enum JoinStreamFailureReason {
+        JOIN_STREAM_FAILURE_REASON_UNSPECIFIED = 0;
+        JOIN_STREAM_FAILURE_REASON_UNKNOWN = 1;
+        JOIN_STREAM_FAILURE_REASON_USER = 2;
+        JOIN_STREAM_FAILURE_REASON_SCHEDULE = 3;
+        JOIN_STREAM_FAILURE_REASON_OCCUPANCY = 4;
+        JOIN_STREAM_FAILURE_REASON_SAFETY = 5;
+        JOIN_STREAM_FAILURE_REASON_SECURITY = 6;
+        JOIN_STREAM_FAILURE_REASON_ECOSYSTEM = 7;
+        JOIN_STREAM_FAILURE_REASON_CHARGING = 8;
+        JOIN_STREAM_FAILURE_REASON_STANDBY = 10;
+        JOIN_STREAM_FAILURE_REASON_PRIVACY_SWITCH = 11;
+        JOIN_STREAM_FAILURE_REASON_THERMAL_OVERRIDE = 12;
+        JOIN_STREAM_FAILURE_REASON_DEVICE_UPDATING = 13;
+        JOIN_STREAM_FAILURE_REASON_USED_BY_DUO = 14;
+        JOIN_STREAM_FAILURE_REASON_BATTERY_OVERRIDE = 15;
+        JOIN_STREAM_FAILURE_REASON_UNMOUNTED = 16;
+        JOIN_STREAM_FAILURE_REASON_BATTERY_FAULT = 17;
+        JOIN_STREAM_FAILURE_REASON_FDR = 18;
+        JOIN_STREAM_FAILURE_REASON_OOBE_POWER_CHECK = 19;
+        JOIN_STREAM_FAILURE_REASON_AUTOMATION = 20;
+        JOIN_STREAM_FAILURE_REASON_LIVENESS_UNREACHABLE = 100;
+        JOIN_STREAM_FAILURE_REASON_LIVENESS_UNINITIALIZED = 101;
+        JOIN_STREAM_FAILURE_REASON_LIVENESS_REBOOTING = 102;
+        JOIN_STREAM_FAILURE_REASON_LIVENESS_UPGRADING = 103;
+        JOIN_STREAM_FAILURE_REASON_LIVENESS_SCHEDULED_DOWN = 104;
+    }
+
+    enum VideoResolutionHint {
+        VIDEO_RESOLUTION_HINT_UNSPECIFIED = 0;
+        VIDEO_RESOLUTION_HINT_SD = 1;
+        VIDEO_RESOLUTION_HINT_FHD = 2;
+        VIDEO_RESOLUTION_HINT_QHD = 3;
+        VIDEO_RESOLUTION_HINT_UHD = 4;
+    }
+
+    enum ClientType {
+        CLIENT_TYPE_UNSPECIFIED = 0;
+        CLIENT_TYPE_GOOGLE_HOME_IOS = 1;
+        CLIENT_TYPE_GOOGLE_HOME_ANDROID = 2;
+        CLIENT_TYPE_GOOGLE_HOME_WEB = 3;
+        CLIENT_TYPE_SMART_DISPLAY = 4;
+        CLIENT_TYPE_CLOUD_CAST = 5;
+        CLIENT_TYPE_AMAZON = 6;
+        CLIENT_TYPE_SAMSUNG = 7;
+        CLIENT_TYPE_ADT = 8;
+        CLIENT_TYPE_OTHER = 9;
+        CLIENT_TYPE_PROBER = 10;
+        CLIENT_TYPE_GOOGLE_HOME_BALI = 11;
+    }
+
+    message ClientInfo {
+        ClientType clientType = 1;
+        google.protobuf.StringValue clientVersion = 2;
+    }
+
+    enum StreamContext {
+        STREAM_CONTEXT_UNSPECIFIED = 0;
+        STREAM_CONTEXT_DEFAULT = 1;
+        STREAM_CONTEXT_SETUP = 2;
+    }
+
+    enum StreamEndpoint {
+        STREAM_ENDPOINT_UNSPECIFIED = 0;
+        STREAM_ENDPOINT_REMOTE = 1;
+        STREAM_ENDPOINT_LOCAL_OR_REMOTE = 2;
+    }
+
+    enum ResponseStatus {
+        RESPONSE_STATUS_UNSPECIFIED = 0;
+        RESPONSE_STATUS_SUCCESS = 1;
+        RESPONSE_STATUS_UNKNOWN = 2;
+        RESPONSE_STATUS_DEVICE_NOT_STREAMING = 3;
+        RESPONSE_STATUS_SESSION_NOT_FOUND = 4;
+        RESPONSE_STATUS_SESSION_USER_MISMATCH = 5;
+        RESPONSE_STATUS_ONGOING_SESSION_FOUND = 6;
+    }
 }

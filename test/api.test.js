@@ -226,10 +226,10 @@ async function cameraHistorySetup(context) {
             progress: 'COMPLETE',
             event: {
               event: {
-                cameraEventWindow: [
+                sessions: [
                   {
-                    cameraEvent: [
-                      { eventId: 'motion', startTime: { seconds: '100' }, eventType: ['EVENT_MOTION'], activityZone: [{ zoneIndex: 1 }] },
+                    eventTracks: [
+                      { trackId: 'motion', startTime: { seconds: '100' }, eventType: ['EVENT_TYPE_MOTION'], zones: [{ zoneId: '1' }] },
                     ],
                   },
                 ],
@@ -1571,3 +1571,22 @@ test('Google Observe discoveryOnly subscription identifies all supported protobu
   assert.equal(byType.get(DEVICE_TYPE.HEATLINK).serialNumber, 'HL001');
   assert.equal(byType.get(DEVICE_TYPE.FLOODLIGHT).serialNumber, 'FL001');
 });
+
+for (let accountType of [ACCOUNT_TYPE.GOOGLE, ACCOUNT_TYPE.NEST]) {
+  test('Observe requests real traits without subscribing nested payloads: ' + accountType, async (context) => {
+    let flow = setup(context);
+    flow.connection.type = accountType;
+    runtime.types = getProtoTypes(PROTO_ROOT_PATH);
+    await flow.api.connect();
+    let subscribed = flow.observations[0][3].traitTypeParams.map((entry) => entry.traitType);
+    assert.equal(subscribed.includes('nest.trait.history.CameraObservationHistoryTrait'), true);
+    assert.equal(subscribed.includes('weave.trait.description.DeviceIdentityTrait'), true);
+    assert.equal(subscribed.includes('weave.trait.power.RechargeableBatteryPowerSourceTrait'), true);
+    assert.equal(subscribed.includes('nest.trait.hvac.TargetTemperatureSettingsTrait'), true);
+    assert.equal(subscribed.includes('nest.trait.product.protect.NightTimePromiseSettingsTrait'), true);
+    assert.equal(subscribed.includes('nest.trait.product.doorbell.DoorbellTrait'), accountType === ACCOUNT_TYPE.GOOGLE);
+    assert.equal(subscribed.some((name) => name.startsWith('nest.trait.history.CameraObservationHistoryTrait.')), false);
+    assert.equal(subscribed.includes('nest.trait.hvac.TargetTemperatureSettingsTrait.SetPointChangeEvent'), false);
+    assert.equal(subscribed.includes('weave.trait.power.RechargeableBatteryPowerSourceTrait.BatteryChargingState'), false);
+  });
+}

@@ -5,6 +5,8 @@ import test from 'node:test';
 import { DATA_SOURCE, DEVICE_TYPE } from '../src/consts.js';
 import { config, fixtures, retiredCameras, retiredProtect, home } from './helpers/discovery-fixtures.js';
 import { importSource } from './helpers/import-source.js';
+import { getProtoType } from '../src/protobuf.js';
+import { fileURLToPath } from 'node:url';
 
 // mapping contracts fixtures and contracts.
 {
@@ -84,7 +86,71 @@ import { importSource } from './helpers/import-source.js';
     });
   }
 
+  for (let level of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+    test('floodlight decoded brightness level ' + level + ' remains a HomeKit percentage', () => {
+      let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+      let type = getProtoType(schema, 'google.trait.product.camera.FloodlightSettingsTrait');
+      let decoded = type.decode(Buffer.from([0x08, level])).toJSON();
+      let flow = setup(
+        fixtures.find((fixture) => fixture.name === 'floodlight'),
+        { floodlight_settings: decoded },
+      );
+      assert.equal(Object.values(flow.run())[0].data.light_brightness, level * 10);
+    });
+  }
+  for (let value of [undefined, null, 7, 'BRIGHTNESS_LEVEL_UNSPECIFIED', 'BRIGHTNESS_LEVEL_11']) {
+    test('floodlight unknown brightness is not substituted: ' + value, () => {
+      let flow = setup(
+        fixtures.find((fixture) => fixture.name === 'floodlight'),
+        {
+          floodlight_settings: { brightnessLevel: value },
+        },
+      );
+      assert.equal(Object.values(flow.run())[0].data.light_brightness, undefined);
+    });
+  }
+  for (let state of ['FLOODLIGHT_STATE_ALIVE', 'FLOODLIGHT_STATE_NOT_DETECTED', 'FLOODLIGHT_STATE_COMMUNICATION_ERROR']) {
+    for (let enabled of [false, true]) {
+      test('floodlight uses physical LED state independently of connectivity ' + state + ': ' + enabled, () => {
+        let flow = setup(
+          fixtures.find((fixture) => fixture.name === 'floodlight'),
+          {
+            floodlight_state: {
+              state,
+              physicalLedState: enabled === true ? 'FLOODLIGHT_TRIGGER_STATE_ON' : 'FLOODLIGHT_TRIGGER_STATE_OFF',
+            },
+          },
+        );
+        assert.equal(Object.values(flow.run())[0].data.light_enabled, enabled);
+      });
+    }
+  }
+
   let thermostat = fixtures.find((fixture) => fixture.name === 'thermostat');
+  for (let [number, label, maximum] of [
+    [0, undefined, undefined],
+    [1, 'FAN_TOTAL_STAGES_STAGE1', 1],
+    [2, 'FAN_TOTAL_STAGES_STAGE2', 2],
+    [3, 'FAN_TOTAL_STAGES_STAGE3', 3],
+    [4, 'FAN_TOTAL_STAGES_NONE', undefined],
+    [99, 99, undefined],
+  ]) {
+    test('thermostat fan capability wire value ' + number + ' maps stages without changing timer speed', () => {
+      let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+      let type = getProtoType(schema, 'nest.trait.hvac.FanControlCapabilitiesTrait');
+      let decoded = type.decode(Buffer.from([0x08, number])).toJSON();
+      assert.equal(decoded.maxAvailableSpeed, label);
+      let flow = setup(thermostat, {
+        fan_control_capabilities: decoded,
+        fan_control_settings: { timerSpeed: 'FAN_SPEED_SETTING_STAGE2' },
+      });
+      let data = Object.values(flow.run())[0].data;
+      assert.equal(data.has_fan, maximum !== undefined);
+      assert.equal(data.fan_max_speed, maximum);
+      assert.equal(data.fan_timer_speed, 2);
+    });
+  }
+
   test('protobuf thermostat event logging defaults off and respects its device override', () => {
     let flow = setup(thermostat);
     assert.equal(Object.values(flow.run())[0].data.logThermostatEvents, false);
@@ -130,7 +196,7 @@ import { importSource } from './helpers/import-source.js';
             coolingTarget: { value: 26 },
           },
         },
-        fan_control_capabilities: { maxAvailableSpeed: 'FAN_SPEED_SETTING_STAGE3' },
+        fan_control_capabilities: { maxAvailableSpeed: 'FAN_TOTAL_STAGES_STAGE3' },
         fan_control_settings: { timerSpeed: 'FAN_SPEED_SETTING_STAGE2', timerEnd: { seconds: '100' }, timerDuration: { seconds: '1800' } },
         humidity_control_settings: { humidifierTargetHumidity: { value: 45 }, dehumidifierTargetHumidity: { value: 60 } },
         hvac_control: { hvacState: { heatStage2Active: true, humidifierActive: true, dehumidifierActive: false } },
@@ -383,7 +449,7 @@ import { importSource } from './helpers/import-source.js';
           configuration_done: readiness,
           streaming_protocol: {
             supportedProtocols: ['PROTOCOL_NEXUSTALK', 'PROTOCOL_RTSP', 'PROTOCOL_HLS'],
-            directHost: { value: 'camera.invalid' },
+            nexustalkConnectionParameters: { streamHost: 'camera.invalid' },
           },
         });
         let before = structuredClone(flow.raw);
@@ -398,16 +464,47 @@ import { importSource } from './helpers/import-source.js';
     }
   }
   let legacyCamera = fixtures.find((entry) => entry.name === 'camera');
+  test('camera maps the stream host from connection parameters without selecting auxiliary hosts', () => {
+    let flow = setup(legacyCamera, {
+      configuration_done: { deviceReady: true },
+      streaming_protocol: {
+        supportedProtocols: ['PROTOCOL_NEXUSTALK'],
+        nexustalkConnectionParameters: { streamHost: 'camera.invalid', oculusHost: 'oculus.invalid', castingHost: 'cast.invalid' },
+        dashManifestBaseUrl: { streamHost: 'https://camera.invalid/dash' },
+        hlsMasterPlaylistBaseUrl: { streamHost: 'https://camera.invalid/hls' },
+      },
+    });
+    let data = Object.values(flow.run())[0].data;
+    assert.equal(data.nexustalk_host, 'camera.invalid');
+    assert.equal(data.mpegdash_url, 'https://camera.invalid/dash');
+    assert.equal(data.hls_url, 'https://camera.invalid/hls');
+    assert.deepEqual(data.streaming_protocols, ['PROTOCOL_NEXUSTALK']);
+  });
+
   for (let [label, overrides] of [
     ['explicitly unready', { configuration_done: { deviceReady: false } }],
     ['invalid readiness', { configuration_done: { deviceReady: null } }],
     ['missing host', { streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'] } }],
-    ['empty host', { streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], directHost: { value: ' ' } } }],
-    ['RTSP only', { streaming_protocol: { supportedProtocols: ['PROTOCOL_RTSP'], directHost: { value: 'camera.invalid' } } }],
-    ['WebRTC only', { streaming_protocol: { supportedProtocols: ['PROTOCOL_WEBRTC'], directHost: { value: 'camera.invalid' } } }],
+    [
+      'empty host',
+      { streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], nexustalkConnectionParameters: { streamHost: ' ' } } },
+    ],
+    [
+      'RTSP only',
+      { streaming_protocol: { supportedProtocols: ['PROTOCOL_RTSP'], nexustalkConnectionParameters: { streamHost: 'camera.invalid' } } },
+    ],
+    [
+      'WebRTC only',
+      { streaming_protocol: { supportedProtocols: ['PROTOCOL_WEBRTC'], nexustalkConnectionParameters: { streamHost: 'camera.invalid' } } },
+    ],
     [
       'mixed WebRTC and NexusTalk',
-      { streaming_protocol: { supportedProtocols: ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK'], directHost: { value: 'camera.invalid' } } },
+      {
+        streaming_protocol: {
+          supportedProtocols: ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK'],
+          nexustalkConnectionParameters: { streamHost: 'camera.invalid' },
+        },
+      },
     ],
     ['unknown camera type', { device_info: { ...legacyCamera.value.device_info, typeName: 'unknown.resource.Camera' } }],
   ]) {
@@ -415,7 +512,7 @@ import { importSource } from './helpers/import-source.js';
       let flow = setup(legacyCamera, {
         device_info: { ...legacyCamera.value.device_info, typeName: 'nest.resource.NestCamIndoorResource' },
         configuration_done: {},
-        streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], directHost: { value: 'camera.invalid' } },
+        streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], nexustalkConnectionParameters: { streamHost: 'camera.invalid' } },
         ...overrides,
       });
       assert.deepEqual(flow.run(), {});
@@ -425,7 +522,7 @@ import { importSource } from './helpers/import-source.js';
     let flow = setup(legacyCamera, {
       device_info: { ...legacyCamera.value.device_info, typeName: 'nest.resource.NestCamIndoorResource' },
       configuration_done: {},
-      streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], directHost: { value: 'camera.invalid' } },
+      streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], nexustalkConnectionParameters: { streamHost: 'camera.invalid' } },
       liveness: { status: 'LIVENESS_DEVICE_STATUS_OFFLINE' },
     });
     let result = Object.values(flow.run())[0];

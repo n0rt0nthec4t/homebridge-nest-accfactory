@@ -1,7 +1,5 @@
 syntax = "proto3";
-
 import "google/protobuf/timestamp.proto";
-
 package weave.trait.telemetry.tunnel;
 
 message TelemetryTunnelTrait {
@@ -22,8 +20,8 @@ message TelemetryTunnelTrait {
     }
 
     message TelemetryTunnelStatsEvent {
-        string txBytesToService = 1;
-        string rxBytesFromService = 2;
+        uint64 txBytesToService = 1;
+        uint64 rxBytesFromService = 2;
         uint32 txMessagesToService = 3;
         uint32 rxMessagesFromService = 4;
         uint32 tunnelDownCount = 5;

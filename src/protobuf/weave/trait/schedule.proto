@@ -1,10 +1,8 @@
 syntax = "proto3";
-
 import "google/protobuf/duration.proto";
 import "google/protobuf/field_mask.proto";
 import "google/protobuf/timestamp.proto";
 import "../../weave/common.proto";
-
 package weave.trait.schedule;
 
 message BasicUserSchedulesSettingsTrait {
@@ -64,7 +62,7 @@ message BasicUserSchedulesSettingsTrait {
     message OfflineDeviceSyncSchedulesEvent {
         map<uint32, BasicUserSchedule> basicUserSchedules = 1;
         google.protobuf.FieldMask stateMask = 2;
-        string stateVersion = 3;
+        uint64 stateVersion = 3;
         google.protobuf.Timestamp acceptedTimestamp = 4;
         google.protobuf.Timestamp confirmedTimestamp = 5;
     }

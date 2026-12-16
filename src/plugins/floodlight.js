@@ -18,7 +18,7 @@ import { DEVICE_TYPE } from '../consts.js';
 
 export default class NestFloodlight extends NestCamera {
   static TYPE = DEVICE_TYPE.FLOODLIGHT;
-  static VERSION = '2026.11.30'; // Code version
+  static VERSION = '2026.12.15'; // Code version
 
   lightService = undefined; // HomeKit light
 
@@ -119,7 +119,7 @@ const EXTRA_FIELD_MAP = {
     required: true,
     google: {
       fields: ['floodlight_state'],
-      translate: ({ raw }) => raw?.value?.floodlight_state?.currentState === 'LIGHT_STATE_ON',
+      translate: ({ raw }) => raw?.value?.floodlight_state?.physicalLedState === 'FLOODLIGHT_TRIGGER_STATE_ON',
     },
     prefer: 'googlehome',
     googlehome: {
@@ -134,10 +134,10 @@ const EXTRA_FIELD_MAP = {
     required: true,
     google: {
       fields: ['floodlight_settings'],
-      translate: ({ raw }) =>
-        Number.isFinite(Number(raw?.value?.floodlight_settings?.brightness)) === true
-          ? scaleValue(Number(raw.value.floodlight_settings.brightness), 0, 10, 0, 100)
-          : undefined,
+      translate: ({ raw }) => {
+        let level = raw?.value?.floodlight_settings?.brightnessLevel?.match?.(/^BRIGHTNESS_LEVEL_([1-9]|10)$/)?.[1];
+        return level !== undefined ? scaleValue(Number(level), 0, 10, 0, 100) : undefined;
+      },
     },
     prefer: 'googlehome',
     googlehome: {

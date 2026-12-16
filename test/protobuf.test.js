@@ -644,6 +644,86 @@ import { fileURLToPath } from 'node:url';
   });
 }
 
+// Sound capabilities and settings have different wire layouts in Nest 5.89.0.4.
+// Fixed tags come from SoundTrigger, SoundTriggerSettings and the history EventType enum.
+{
+  let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+  let capabilities = getProtoType(schema, 'nest.trait.product.camera.ObservationTriggerCapabilitiesTrait');
+  let settings = getProtoType(schema, 'nest.trait.product.camera.ObservationTriggerSettingsTrait');
+  let sounds = [
+    ['sound', 5, 1, 2, 'sound'],
+    ['personTalking', 1, 2, 6, 'person-talking'],
+    ['dogBarking', 2, 3, 7, 'dog-barking'],
+    ['glassBreaking', 3, 4, 14, 'glass-break'],
+    ['smokeAlarming', 4, 5, 11, 'smoke-alarm'],
+    ['coAlarming', 6, 6, 12, 'co-alarm'],
+  ];
+
+  for (let [name, capabilityField, settingField] of sounds) {
+    test('camera sound capability and settings retain distinct field positions for ' + name, () => {
+      for (let value of [false, true]) {
+        // Capabilities field 2 holds BoolValue fields; settings field 6 holds
+        // EventTrigger messages, whose field 1 contains the enabled BoolValue.
+        let capabilityWire = Buffer.from([0x12, 4, (capabilityField << 3) | 2, 2, 0x08, Number(value)]);
+        let settingsWire = Buffer.from([0x32, 6, (settingField << 3) | 2, 4, 0x0a, 2, 0x08, Number(value)]);
+        let capability = capabilities.decode(capabilityWire);
+        let setting = settings.decode(settingsWire);
+        assert.equal(capability.audioEventTypes[name].value, value);
+        assert.equal(setting.globalSoundTriggerSettings[name].enabled.value, value);
+        // Canonical proto3 JSON omits false scalar values, but retains their
+        // wrapper message, distinguishing false from a missing setting.
+        let wrapped = value === true ? { value: true } : {};
+        assert.deepEqual(capability.toJSON(), { audioEventTypes: { [name]: wrapped } });
+        assert.deepEqual(setting.toJSON(), { globalSoundTriggerSettings: { [name]: { enabled: wrapped } } });
+      }
+      // A present trigger with no value is not an explicitly disabled trigger.
+      let missingValue = Buffer.from([0x32, 2, (settingField << 3) | 2, 0]);
+      assert.deepEqual(settings.decode(missingValue).toJSON(), { globalSoundTriggerSettings: { [name]: {} } });
+    });
+  }
+
+  test('camera sound schemas preserve absent capabilities and settings', () => {
+    assert.deepEqual(capabilities.decode(Buffer.alloc(0)).toJSON(), {});
+    assert.deepEqual(settings.decode(Buffer.alloc(0)).toJSON(), {});
+  });
+
+  test('camera sound history event IDs retain their existing public GET names', async (context) => {
+    let { platformHarness } = await import('./helpers/platform-harness.js');
+    let flow = await platformHarness(context);
+    let response = getProtoType(schema, 'nest.trait.history.CameraObservationHistoryTrait.CameraObservationHistoryResponse');
+    // One session with six tracks. Independently encode each track's ID, start,
+    // end and packed event type, without deriving bytes from our schema.
+    let tracks = sounds.flatMap((entry, index) => [
+      0x22,
+      14,
+      0x0a,
+      1,
+      0x61 + index,
+      0x12,
+      2,
+      0x08,
+      100,
+      0x1a,
+      2,
+      0x08,
+      101,
+      0x22,
+      1,
+      entry[3],
+    ]);
+    let decoded = response.decode(Buffer.from([0x0a, tracks.length, ...tracks])).toJSON();
+    flow.connection.grpcTransport.command = async () => ({
+      status: 0,
+      data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: decoded } }] }],
+    });
+    let events = (await flow.device.get({ uuid: 'DEVICE_TEST', camera_events: true })).camera_events;
+    assert.deepEqual(
+      events.map((event) => [event.id, event.types, event.start_time, event.end_time]),
+      sounds.map((entry, index) => [String.fromCharCode(0x61 + index), [entry[4]], 100000, 101000]),
+    );
+  });
+}
+
 // history protobuf fixtures and contracts.
 {
   // Verify camera history field structures against independently assembled wire bytes.
@@ -655,7 +735,7 @@ import { fileURLToPath } from 'node:url';
   test('camera history preserves separate windows and refreshes detection ends through GET', async (context) => {
     let { platformHarness } = await import('./helpers/platform-harness.js');
     let flow = await platformHarness(context);
-    let window = response.lookupType('CameraEventTimeWindow');
+    let window = response.parent.lookupType('Session');
     let decoded = undefined;
     flow.connection.grpcTransport.command = async () => ({
       status: 0,
@@ -664,20 +744,22 @@ import { fileURLToPath } from 'node:url';
     for (let end of [102, 130]) {
       let windows = [
         {
-          uuid: 'first-window',
+          sessionId: 'first-window',
           startTime: { seconds: '98' },
           endTime: { seconds: String(end + 2) },
-          cameraEvent: [
-            { eventId: 'motion', startTime: { seconds: '100' }, endTime: { seconds: String(end) }, eventType: ['EVENT_MOTION'] },
+          eventTracks: [
+            { trackId: 'motion', startTime: { seconds: '100' }, endTime: { seconds: String(end) }, eventType: ['EVENT_TYPE_MOTION'] },
           ],
         },
         {
-          uuid: 'second-window',
+          sessionId: 'second-window',
           startTime: { seconds: '108' },
           endTime: { seconds: '114' },
-          cameraEvent: [{ eventId: 'person', startTime: { seconds: '110' }, endTime: { seconds: '112' }, eventType: ['EVENT_PERSON'] }],
+          eventTracks: [
+            { trackId: 'person', startTime: { seconds: '110' }, endTime: { seconds: '112' }, eventType: ['EVENT_TYPE_PERSON'] },
+          ],
         },
-        { uuid: 'empty-window' },
+        { sessionId: 'empty-window' },
       ];
       // Assemble repeated field 1 occurrences independently of the response
       // schema, so a singular declaration cannot make this fixture pass.
@@ -689,7 +771,7 @@ import { fileURLToPath } from 'node:url';
         }),
       );
       decoded = response.decode(wire).toJSON();
-      assert.deepEqual(decoded.cameraEventWindow, windows);
+      assert.deepEqual(decoded.sessions, windows);
       let events = (await flow.device.get({ uuid: 'DEVICE_TEST', camera_events: true })).camera_events;
       assert.deepEqual(
         events.map((event) => [event.id, event.start_time, event.end_time]),
@@ -701,31 +783,37 @@ import { fileURLToPath } from 'node:url';
     }
   });
 
-  test('camera history decodes wrapped thumbnail URL and unidentified timestamp from fixed wire bytes', () => {
+  test('camera history decodes wrapped thumbnail URL and playback timestamp from fixed wire bytes', () => {
     // Response field 1 contains window fields 8 (URLs, with wrapped field 5) and 11 (timestamp).
     let payload = Buffer.from(
       '0a3542252a230a2168747470733a2f2f6578616d706c652e696e76616c69642f7468756d626e61696c5a0c089386c9d70610d79e8eaf01',
       'hex',
     );
     assert.deepEqual(response.decode(payload).toJSON(), {
-      cameraEventWindow: [
+      sessions: [
         {
-          timeWindowUrls: { thumbnailUrl: { value: 'https://example.invalid/thumbnail' } },
-          unknown11: { seconds: '1794261779', nanos: 367234903 },
+          cameraCapturedData: { eventClimaxSnapshotUrl: { value: 'https://example.invalid/thumbnail' } },
+          eventPlaybackTime: { seconds: '1794261779', nanos: 367234903 },
         },
       ],
     });
   });
 
-  test('camera history preserves legacy URLs and skips unidentified scalar fields', () => {
-    // Window: URLs.snapshotUrl = "old", unknown field 9 = 4, unknown field 14 = 2.
+  test('camera history preserves legacy URLs and decodes native session and source metadata', () => {
+    // Session: snapshotUrl="old", field 9 is a still image, field 14 is CC2.
     let payload = Buffer.from('0a0d42070a036f6c64120048047002', 'hex');
     assert.deepEqual(response.decode(payload).toJSON(), {
-      cameraEventWindow: [{ timeWindowUrls: { snapshotUrl: 'old', clipUrl: {} } }],
+      sessions: [
+        {
+          cameraCapturedData: { snapshotUrl: 'old', clipUrl: {} },
+          sessionType: 'SESSION_TYPE_STILL_IMAGE',
+          eventSourceType: 'EVENT_SOURCE_TYPE_CC2',
+        },
+      ],
     });
-    let window = response.lookupType('CameraEventTimeWindow');
-    assert.equal(window.fieldsById[9], undefined);
-    assert.equal(window.fieldsById[14], undefined);
+    let window = response.parent.lookupType('Session');
+    assert.equal(window.fieldsById[9].name, 'sessionType');
+    assert.equal(window.fieldsById[14].name, 'eventSourceType');
   });
 
   // Exercise the public GET route with real decoded history and an isolated cloud
@@ -752,9 +840,9 @@ import { fileURLToPath } from 'node:url';
           response
             .encode(
               response.fromObject({
-                cameraEventWindow: [
+                sessions: [
                   {
-                    cameraEvent: [{ eventId: 'fixture-motion', ...timestamps, eventType: ['EVENT_MOTION', 'EVENT_PERSON'] }],
+                    eventTracks: [{ trackId: 'fixture-motion', ...timestamps, eventType: ['EVENT_TYPE_MOTION', 'EVENT_TYPE_PERSON'] }],
                   },
                 ],
               }),
@@ -807,9 +895,11 @@ import { fileURLToPath } from 'node:url';
           response
             .encode(
               response.fromObject({
-                cameraEventWindow: [
+                sessions: [
                   {
-                    cameraEvent: [{ eventId: 'bad-start', startTime, endTime: { seconds: '1700000002' }, eventType: ['EVENT_MOTION'] }],
+                    eventTracks: [
+                      { trackId: 'bad-start', startTime, endTime: { seconds: '1700000002' }, eventType: ['EVENT_TYPE_MOTION'] },
+                    ],
                   },
                 ],
               }),
@@ -848,4 +938,155 @@ test('thermostat unit request matches independently encoded APK client-context a
   );
   assert.deepEqual(type.decode(bytes).toJSON(), request);
   assert.deepEqual(Buffer.from(type.encode(type.fromObject(request)).finish()), bytes);
+});
+
+// Fixed field tags and enum values recovered from Nest Android 5.89.0.4.
+{
+  let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+  let traits = [
+    ['RotateImageSettingsTrait', 'rotateImageDegrees', ['UNSPECIFIED', '0', '180'], 'ROTATE_IMAGE_DEGREES_'],
+    ['NightVisionSettingsTrait', 'nightVisionMode', ['UNSPECIFIED', 'AUTO', 'ON', 'OFF'], 'NIGHT_VISION_MODE_'],
+    ['StatusLEDSettingsTrait', 'statusLedBrightnessLevel', ['UNSPECIFIED', 'AUTO', 'LOW', 'HIGH'], 'STATUS_LED_BRIGHTNESS_LEVEL_'],
+  ];
+
+  for (let [name, field, values, prefix] of traits) {
+    test('camera ' + name + ' decodes settings without inventing absent values', () => {
+      let type = getProtoType(schema, 'nest.trait.product.camera.' + name);
+      assert.equal(getProtoTypes(schema).includes(type), true);
+      assert.deepEqual(type.decode(Buffer.alloc(0)).toJSON(), {});
+      for (let [number, value] of values.entries()) {
+        let decoded = type.decode(Buffer.from([0x08, number]));
+        assert.equal(decoded[field], number);
+        // Proto3 JSON omits the zero/unspecified enum value.
+        assert.deepEqual(decoded.toJSON(), number === 0 ? {} : { [field]: prefix + value });
+      }
+      // Keep future enum values numeric instead of labelling them as a known mode.
+      assert.deepEqual(type.decode(Buffer.from([0x08, 99])).toJSON(), { [field]: 99 });
+    });
+  }
+}
+
+// Independent wire contracts recovered from Nest Android 5.89.0.4.
+{
+  let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+  test('on/off state uses BoolValue while the command retains its scalar Boolean', () => {
+    let state = getProtoType(schema, 'weave.trait.actuator.OnOffTrait');
+    let command = getProtoType(schema, 'weave.trait.actuator.OnOffTrait.SetStateRequest');
+    assert.deepEqual(state.decode(Buffer.alloc(0)).toJSON(), {});
+    for (let flag of [0, 1]) {
+      let decoded = state.decode(Buffer.from([0x0a, 2, 0x08, flag]));
+      assert.equal(decoded.isOn.value, flag === 1);
+      assert.deepEqual(decoded.toJSON(), { isOn: flag === 1 ? { value: true } : {} });
+      assert.equal(command.decode(Buffer.from([0x08, flag])).on, flag === 1);
+    }
+    assert.equal(Buffer.from(command.encode({ on: true }).finish()).toString('hex'), '0801');
+  });
+
+  test('camera connection parameters retain stream, oculus and casting hosts for each used protocol', () => {
+    let type = getProtoType(schema, 'nest.trait.product.camera.StreamingProtocolTrait');
+    // Field 1/2/3 contain three one-character strings within each parameters message.
+    let parameters = [0x0a, 1, 0x61, 0x12, 1, 0x62, 0x1a, 1, 0x63];
+    let wire = Buffer.from([0x1a, 9, ...parameters, 0x32, 9, ...parameters, 0x3a, 9, ...parameters]);
+    let expected = { streamHost: 'a', oculusHost: 'b', castingHost: 'c' };
+    assert.deepEqual(type.decode(wire).toJSON(), {
+      nexustalkConnectionParameters: expected,
+      dashManifestBaseUrl: expected,
+      hlsMasterPlaylistBaseUrl: expected,
+    });
+  });
+}
+
+{
+  let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+  test('floodlight connectivity and physical LED states use separate APK enums', () => {
+    let type = getProtoType(schema, 'google.trait.product.camera.FloodlightStateTrait');
+    for (let [number, state] of [
+      [1, 'ALIVE'],
+      [2, 'NOT_DETECTED'],
+      [3, 'COMMUNICATION_ERROR'],
+    ]) {
+      assert.deepEqual(type.decode(Buffer.from([0x08, number, 0x38, 2])).toJSON(), {
+        state: 'FLOODLIGHT_STATE_' + state,
+        physicalLedState: 'FLOODLIGHT_TRIGGER_STATE_ON',
+      });
+    }
+    assert.deepEqual(type.decode(Buffer.from([0x38, 1])).toJSON(), { physicalLedState: 'FLOODLIGHT_TRIGGER_STATE_OFF' });
+  });
+
+  test('floodlight recording and live-view triggers have opposite On/Off numbering', () => {
+    let type = getProtoType(schema, 'google.trait.product.camera.FloodlightSettingsTrait');
+    assert.deepEqual(type.decode(Buffer.from([0x20, 1, 0x30, 1])).toJSON(), {
+      liveviewTrigger: 'LIVEVIEW_TRIGGER_OFF',
+      recordingTrigger: 'RECORDING_TRIGGER_ON',
+    });
+    assert.deepEqual(type.decode(Buffer.from([0x20, 2, 0x30, 2])).toJSON(), {
+      liveviewTrigger: 'LIVEVIEW_TRIGGER_ON',
+      recordingTrigger: 'RECORDING_TRIGGER_OFF',
+    });
+  });
+}
+
+{
+  let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+  test('hot water operating state decodes independently of boiler activity', () => {
+    let type = getProtoType(schema, 'nest.trait.hvac.HotWaterTrait');
+    assert.deepEqual(type.decode(Buffer.alloc(0)).toJSON(), {});
+    for (let [number, state] of [
+      [1, 'OFF'],
+      [2, 'SCHEDULE'],
+      [3, 'BOOST'],
+      [4, 'BACTERIA_PREVENTION'],
+    ]) {
+      // Field 3 is actual boiler activity; field 6 describes the operating mode.
+      for (let active of [0, 1]) {
+        let decoded = type.decode(Buffer.from([0x18, active, 0x30, number]));
+        assert.equal(decoded.boilerActive, active === 1);
+        assert.equal(decoded.toJSON().hotWaterState, 'HOT_WATER_STATE_' + state);
+      }
+    }
+    assert.deepEqual(type.decode(Buffer.from([0x30, 99])).toJSON(), { hotWaterState: 99 });
+  });
+
+  test('hot water bacteria-prevention setting decodes field 5 without changing existing settings', () => {
+    let type = getProtoType(schema, 'nest.trait.hvac.HotWaterSettingsTrait');
+    assert.deepEqual(type.decode(Buffer.alloc(0)).toJSON(), {});
+    for (let enabled of [0, 1]) {
+      // Existing field 3 remains schedule; field 5 is a plain proto3 Boolean.
+      let decoded = type.decode(Buffer.from([0x18, 1, 0x28, enabled]));
+      assert.equal(decoded.mode, 1);
+      assert.equal(decoded.bacteriaPreventionEnabled, enabled === 1);
+      assert.deepEqual(
+        decoded.toJSON(),
+        enabled === 1 ? { mode: 'HOT_WATER_MODE_SCHEDULE', bacteriaPreventionEnabled: true } : { mode: 'HOT_WATER_MODE_SCHEDULE' },
+      );
+    }
+  });
+}
+
+test('Protect wired LED setting decodes the independently verified Boolean field', () => {
+  let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+  let type = getProtoType(schema, 'nest.trait.product.protect.WiredLEDSettingsTrait');
+  assert.equal(getProtoTypes(schema).includes(type), true);
+  assert.deepEqual(type.decode(Buffer.alloc(0)).toJSON(), {});
+  assert.deepEqual(type.decode(Buffer.from([0x08, 1])).toJSON(), { wiredLedEnabled: true });
+  assert.equal(type.decode(Buffer.from([0x08, 0])).wiredLedEnabled, false);
+});
+
+test('native history enums preserve established public event aliases', async (context) => {
+  let { platformHarness } = await import('./helpers/platform-harness.js');
+  let flow = await platformHarness(context);
+  let aliases = [[4, 'face'], [5, 'unfamiliar-face'], [18, 'vehicle'], [19, 'face-other'],
+    [23, 'animal'], [25, 'ctd'], [26, 'cmdt'], [33, 'unrecognized']];
+  let tracks = aliases.flatMap(([code], index) => [
+    0x22, 14, 0x0a, 1, 0x61 + index, 0x12, 2, 0x08, 100, 0x1a, 2, 0x08, 101, 0x22, 1, code,
+  ]);
+  // Eight 16-byte track fields occupy a 128-byte session, requiring a two-byte length.
+  let wire = Buffer.from([0x0a, 0x80, 0x01, ...tracks]);
+  let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+  let response = getProtoType(schema, 'nest.trait.history.CameraObservationHistoryTrait.CameraObservationHistoryResponse');
+  flow.connection.grpcTransport.command = async () => ({
+    status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE', event: { event: response.decode(wire).toJSON() } }] }],
+  });
+  let events = (await flow.device.get({ uuid: 'DEVICE_TEST', camera_events: true })).camera_events;
+  assert.deepEqual(events.map((event) => event.types), aliases.map(([, name]) => [name]));
 });

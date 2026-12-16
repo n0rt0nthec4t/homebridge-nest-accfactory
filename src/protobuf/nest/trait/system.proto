@@ -1,5 +1,4 @@
 syntax = "proto3";
-
 package nest.trait.system;
 
 message FaultTrait {
@@ -46,6 +45,6 @@ message HardwareFaultTrait {
 
     message HardwareFaultEvent {
         bool asserted = 1;
-        FaultType fault = 32;
+        FaultType faultList = 32;
     }
 }

@@ -85,3 +85,100 @@ message BatteryPowerSourceTrait {
         BatteryRemaining remaining = 17;
     }
 }
+
+message RechargeableBatteryPowerSourceTrait {
+    message BatteryChargingState {
+        google.protobuf.BoolValue isCharging = 1;
+        weave.common.Timer timeToFull = 2;
+        google.protobuf.FloatValue assessedChargingCurrent = 3;
+        google.protobuf.BoolValue protectionModeEnabled = 4;
+        RechargeableBatteryPowerSourceTrait.BatteryChargeIndicator chargeIndicator = 5;
+        RechargeableBatteryPowerSourceTrait.BatteryChargerChargeRateLimitation chargerChargeRateLimitation = 6;
+        RechargeableBatteryPowerSourceTrait.BatteryTemperatureChargeRateLimitation temperatureChargeRateLimitation = 7;
+        RechargeableBatteryPowerSourceTrait.BatteryTemperatureDrainIndicator temperatureDrainIndicator = 8;
+    }
+
+    message BatteryRemaining {
+        google.protobuf.FloatValue remainingPercent = 1;
+        weave.common.Timer remainingTime = 2;
+    }
+
+    message RechargeableBatteryChangedEvent {
+        PowerSourceTrait.PowerSourceCondition condition = 1;
+        PowerSourceTrait.PowerSourceStatus status = 2;
+        BatteryPowerSourceTrait.BatteryReplacementIndicator replacementIndicator = 16;
+        BatteryPowerSourceTrait.BatteryRemaining remaining = 17;
+        RechargeableBatteryPowerSourceTrait.BatteryChargingState chargeState = 32;
+        RechargeableBatteryPowerSourceTrait.BatteryConnectionState batteryConnectionState = 33;
+    }
+
+    enum BatteryChargeIndicator {
+        BATTERY_CHARGE_INDICATOR_UNSPECIFIED = 0;
+        BATTERY_CHARGE_INDICATOR_FULL = 1;
+        BATTERY_CHARGE_INDICATOR_LOW = 2;
+        BATTERY_CHARGE_INDICATOR_CRITICAL = 3;
+    }
+
+    enum BatteryChargerChargeRateLimitation {
+        BATTERY_CHARGER_CHARGE_RATE_LIMITATION_UNSPECIFIED = 0;
+        BATTERY_CHARGER_CHARGE_RATE_LIMITATION_NOT_LIMITED = 1;
+        BATTERY_CHARGER_CHARGE_RATE_LIMITATION_LIMITED = 2;
+    }
+
+    enum BatteryConnectionState {
+        BATTERY_CONNECTION_STATE_UNSPECIFIED = 0;
+        BATTERY_CONNECTION_STATE_CONNECTED = 1;
+        BATTERY_CONNECTION_STATE_REMOVED = 2;
+    }
+
+    enum BatteryTemperatureChargeRateLimitation {
+        BATTERY_TEMPERATURE_CHARGE_RATE_LIMITATION_UNSPECIFIED = 0;
+        BATTERY_TEMPERATURE_CHARGE_RATE_LIMITATION_NOT_LIMITED = 1;
+        BATTERY_TEMPERATURE_CHARGE_RATE_LIMITATION_SLOW_WARM = 2;
+        BATTERY_TEMPERATURE_CHARGE_RATE_LIMITATION_STOPPED_HOT = 3;
+        BATTERY_TEMPERATURE_CHARGE_RATE_LIMITATION_SLOW_COOL = 4;
+        BATTERY_TEMPERATURE_CHARGE_RATE_LIMITATION_STOPPED_COLD = 5;
+    }
+
+    enum BatteryTemperatureDrainIndicator {
+        BATTERY_TEMPERATURE_DRAIN_INDICATOR_UNSPECIFIED = 0;
+        BATTERY_TEMPERATURE_DRAIN_INDICATOR_NORMAL = 1;
+        BATTERY_TEMPERATURE_DRAIN_INDICATOR_DRAIN_FAST_TEMPERATURE_COOL = 2;
+        BATTERY_TEMPERATURE_DRAIN_INDICATOR_DRAIN_FAST_TEMPERATURE_HOT = 3;
+    }
+
+    PowerSourceCapabilitiesTrait.PowerSourceType type = 1;
+    google.protobuf.FloatValue assessedVoltage = 2;
+    google.protobuf.FloatValue assessedCurrent = 3;
+    google.protobuf.FloatValue assessedFrequency = 4;
+    PowerSourceTrait.PowerSourceCondition condition = 5;
+    PowerSourceTrait.PowerSourceStatus status = 6;
+    bool present = 7;
+    BatteryPowerSourceTrait.BatteryReplacementIndicator replacementIndicator = 32;
+    BatteryPowerSourceTrait.BatteryRemaining remaining = 33;
+    RechargeableBatteryPowerSourceTrait.BatteryChargingState chargingState = 48;
+    RechargeableBatteryPowerSourceTrait.BatteryConnectionState batteryConnectionState = 49;
+}
+
+message RechargeableBatteryPowerSourceExtensionTrait {
+    message RechargeableBatteryChangedExtensionEvent {
+        PowerSourceTrait.PowerSourceCondition condition = 1;
+        PowerSourceTrait.PowerSourceStatus status = 2;
+        BatteryPowerSourceTrait.BatteryReplacementIndicator replacementIndicator = 16;
+        BatteryPowerSourceTrait.BatteryRemaining remaining = 17;
+        RechargeableBatteryPowerSourceTrait.BatteryChargingState chargeState = 32;
+        RechargeableBatteryPowerSourceTrait.BatteryConnectionState batteryConnectionState = 33;
+    }
+
+    PowerSourceCapabilitiesTrait.PowerSourceType type = 1;
+    google.protobuf.FloatValue assessedVoltage = 2;
+    google.protobuf.FloatValue assessedCurrent = 3;
+    google.protobuf.FloatValue assessedFrequency = 4;
+    PowerSourceTrait.PowerSourceCondition condition = 5;
+    PowerSourceTrait.PowerSourceStatus status = 6;
+    bool present = 7;
+    BatteryPowerSourceTrait.BatteryReplacementIndicator replacementIndicator = 32;
+    BatteryPowerSourceTrait.BatteryRemaining remaining = 33;
+    RechargeableBatteryPowerSourceTrait.BatteryChargingState chargingState = 48;
+    RechargeableBatteryPowerSourceTrait.BatteryConnectionState batteryConnectionState = 49;
+}

@@ -10,7 +10,7 @@
 // device ownership checks prevent retired work from updating a replacement.
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Code version 2026.12.15
+// Code version 2026.12.16
 // Mark Hulskamp
 
 // Define node.js modules
@@ -104,11 +104,11 @@ function readThermostatStatus(status, deviceId) {
   );
 }
 
-// Only explicit push fields supersede the last full snapshot. A cached trait
-// may be older than that snapshot, even when it belongs to the same category.
-function applyThermostatTraits(value, categories) {
+// Only use fields from the incoming message. Cached traits may predate the
+// typed snapshot. Routine reads reconcile measurements and activity only.
+function mergeThermostatTraitsIntoStatus(value, categories, { readingsOnly = false } = {}) {
   let status = value.thermostatStatus;
-  let traits = categories.find((category) => category.name === 'temperatureSetting')?.traits;
+  let traits = categories?.find((category) => category.name === 'temperatureSetting')?.traits;
   if (status === undefined || traits === undefined) {
     return;
   }
@@ -120,7 +120,7 @@ function applyThermostatTraits(value, categories) {
   }
   // A single setpoint belongs only to its matching mode. Never infer a mode
   // change from a temperature or replace Eco limits with normal setpoints.
-  if (fields.mode === undefined || fields.mode?.text === mode) {
+  if (readingsOnly === false && (fields.mode === undefined || fields.mode?.text === mode)) {
     let single = fields.thermostatTemperatureSetpointC?.number;
     let heat = mode === 'heat' ? single : mode === 'heatcool' ? fields.thermostatTemperatureSetpointLowC?.number : undefined;
     let cool = mode === 'cool' ? single : mode === 'heatcool' ? fields.thermostatTemperatureSetpointHighC?.number : undefined;
@@ -334,6 +334,49 @@ function readCameraPreferences(page, deviceId) {
   return {};
 }
 
+// These device-scoped radio choices were captured on page 50 and named in the APK.
+// Keep the same table for reading selections and building exclusive radio writes.
+const CAMERA_VIDEO_SETTINGS = {
+  night_vision_mode: {
+    auto: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_NIGHT_VISION_AUTO,
+    on: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_NIGHT_VISION_ON,
+    off: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_NIGHT_VISION_OFF,
+  },
+  status_led_brightness: {
+    auto: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_STATUS_LED_AUTO,
+    low: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_STATUS_LED_LOW,
+    high: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_STATUS_LED_HIGH,
+  },
+};
+
+function readCameraVideoPreferences(page, deviceId) {
+  let settings = {};
+  for (let [key, choices] of Object.entries(CAMERA_VIDEO_SETTINGS)) {
+    let selected = [];
+    let valid = page.rootMatches === true;
+    for (let [value, id] of Object.entries(choices)) {
+      let matches = page.items.get(id);
+      let entry = matches?.[0];
+      let state = entry?.item.selected?.state;
+      if (
+        matches?.length !== 1 ||
+        (entry.owner !== undefined && entry.owner !== deviceId) ||
+        (entry.item.itemRef.associatedId !== undefined && entry.item.itemRef.associatedId?.value !== deviceId) ||
+        [1, 2].includes(state) !== true
+      ) {
+        valid = false;
+      }
+      if (state === 1) {
+        selected.push(value);
+      }
+    }
+    if (valid === true && selected.length === 1) {
+      settings[key] = selected[0];
+    }
+  }
+  return settings;
+}
+
 function readIdentityPreferences(page, deviceId) {
   if (page.rootMatches !== true) {
     throw new Error('Unexpected technical-information device');
@@ -544,6 +587,18 @@ export default class HomeGraphAPI {
     if (isCurrent() !== true) {
       return;
     }
+    // Preference writes require body context separately from the Foyer headers.
+    // Apply it here so every settings page uses the same app version and time zone.
+    if (service === 'UsersService' && method === 'SetUserPreferences') {
+      values = {
+        ...values,
+        clientContext: {
+          platform: 1,
+          android: { appVersion: GOOGLE_HOME_APP_VERSION },
+          timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        },
+      };
+    }
     let response = undefined;
     try {
       response = await connection.transport.command(GOOGLE_HOME_FOYER_PREFIX, service, method, values, options);
@@ -717,6 +772,7 @@ export default class HomeGraphAPI {
         }
 
         // Discovery supplies identity and topology; GetTraits supplies current device state.
+        let receivedTraits = new Map();
         if (resources.size > 0) {
           let response = await this.#request(connection, 'HomeControlService', 'GetTraits', {
             deviceIds: [...resources.keys()].map((uuid) => ({ uuid })),
@@ -727,17 +783,16 @@ export default class HomeGraphAPI {
           if (response.device !== undefined && Array.isArray(response.device) !== true) {
             throw new Error('Invalid HomeGraph trait response');
           }
-          let seen = new Set();
           for (let state of response.device ?? []) {
             let id = state?.uuid?.value;
-            if (resources.has(id) !== true || seen.has(id) === true || Array.isArray(state.category ?? []) !== true) {
+            if (resources.has(id) !== true || receivedTraits.has(id) === true || Array.isArray(state.category ?? []) !== true) {
               throw new Error('Unexpected HomeGraph trait device');
             }
-            seen.add(id);
             let previous = this.#isDeviceCurrent(id, resources.get(id)) === true ? this.resources.get(id).traits : [];
             // An error-only reply supplies no replacement state. Preserve this
             // identity's traits while publishing that error.
             let categories = state.category ?? [];
+            receivedTraits.set(id, categories);
             let errorOnly =
               categories.length === 1 &&
               categories[0]?.name === 'deviceStatus' &&
@@ -747,11 +802,11 @@ export default class HomeGraphAPI {
               categories[0].traits[0].value.text !== '';
             resources.get(id).traits = this.#mergeTraits(previous, categories, errorOnly === false);
           }
-          if (seen.size !== resources.size) {
+          if (receivedTraits.size !== resources.size) {
             // An omitted record says nothing about availability. Only reuse
             // traits for the same device in the same home, including its reported online state.
             for (let [id, resource] of resources) {
-              if (seen.has(id) === false) {
+              if (receivedTraits.has(id) === false) {
                 resource.traits = this.#isDeviceCurrent(id, resource) === true ? this.resources.get(id).traits : [];
               }
             }
@@ -835,6 +890,7 @@ export default class HomeGraphAPI {
               resource.metadata.type === DEVICE_TYPE.THERMOSTAT
             ) {
               resource.value.thermostatStatus = value.thermostatStatus;
+              mergeThermostatTraitsIntoStatus(resource.value, receivedTraits.get(resource.id), { readingsOnly: true });
             }
             if (value.humiditySettings !== undefined && resource.metadata.type === DEVICE_TYPE.THERMOSTAT) {
               resource.value.humiditySettings = value.humiditySettings;
@@ -850,6 +906,7 @@ export default class HomeGraphAPI {
               value.cameraSettings !== undefined
             ) {
               resource.value.cameraSettings = value.cameraSettings;
+              resource.value.cameraVideoSettings = value.cameraVideoSettings;
             }
           }
         }
@@ -878,7 +935,7 @@ export default class HomeGraphAPI {
               if (this.#isDeviceCurrent(id, resource) === true) {
                 resource.traits = this.#mergeTraits(resource.traits, categories);
                 resource.value.traits = resource.traits;
-                applyThermostatTraits(resource.value, categories);
+                mergeThermostatTraitsIntoStatus(resource.value, categories);
               }
             }
             for (let id of statusUpdates) {
@@ -1279,7 +1336,7 @@ export default class HomeGraphAPI {
             let categories = this.#mergeTraits([], state.category);
             let traits = this.#mergeTraits(resource.traits, categories);
             let value = { ...resource.value, traits };
-            applyThermostatTraits(value, categories);
+            mergeThermostatTraitsIntoStatus(value, categories);
             let resources = new Map(this.resources);
             resources.set(id, { ...resource, traits, value });
             let acceptedCategories = categories.map((category) => {
@@ -1542,11 +1599,6 @@ export default class HomeGraphAPI {
           units.reverse();
         }
         request = {
-          clientContext: {
-            platform: 1,
-            android: { appVersion: GOOGLE_HOME_APP_VERSION },
-            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          },
           structureId: resource.structureId,
           pageCode: GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_SETTINGS,
           deviceId: { uuid: resourceId },
@@ -1569,6 +1621,30 @@ export default class HomeGraphAPI {
           pageCode: GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS,
           deviceId: { uuid: resourceId },
           updates: [{ itemRef: { id: GOOGLE_HOME_PREFERENCE_ITEM.PROTECT_NIGHTLY_PROMISE }, selected: { state: value === true ? 1 : 2 } }],
+        };
+        break;
+      }
+      case 'night_vision_mode':
+      case 'status_led_brightness': {
+        let choices = CAMERA_VIDEO_SETTINGS[key];
+        if (
+          [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL].includes(resource?.metadata?.type) !== true ||
+          typeof resource.structureId !== 'string' ||
+          typeof value !== 'string' ||
+          Object.hasOwn(choices, value) !== true ||
+          Object.hasOwn(choices, resource.value.cameraVideoSettings?.[key]) !== true
+        ) {
+          break;
+        }
+        service = 'UsersService';
+        method = 'SetUserPreferences';
+        request = {
+          structureId: resource.structureId,
+          pageCode: GOOGLE_HOME_PREFERENCE_PAGE.CAMERA_VIDEO_SETTINGS,
+          deviceId: { uuid: resourceId },
+          updates: Object.entries(choices).map(([choice, id]) => ({
+            itemRef: { id }, selected: { state: choice === value ? 1 : 2 },
+          })),
         };
         break;
       }
@@ -2805,6 +2881,29 @@ export default class HomeGraphAPI {
       }
     };
 
+    // Read video settings once per camera identity, like the audio baseline.
+    // Missing choices stay unknown and cannot expose unsupported controls.
+    let readCameraVideo = async (resource) => {
+      if (
+        this.#options.discoveryOnly === true ||
+        [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL].includes(resource.metadata.type) !== true ||
+        typeof resource.structureId !== 'string' ||
+        resource.value.cameraVideoSettings !== undefined
+      ) {
+        return;
+      }
+      try {
+        let page = await this.#readPreferencePage(connection, resource, GOOGLE_HOME_PREFERENCE_PAGE.CAMERA_VIDEO_SETTINGS, isCurrent);
+        if (page === undefined || isCurrent() !== true) {
+          return false;
+        }
+        resource.value.cameraVideoSettings = readCameraVideoPreferences(page, resource.id);
+      } catch {
+        resource.value.cameraVideoSettings = {};
+        this.#options.log?.debug?.('HomeGraph camera video preferences unavailable');
+      }
+    };
+
     // Read Nightly Promise initially; failed reads retry with backoff. After a
     // successful read, modes pushes own refreshes instead of ordinary polling.
     let readProtect = async (resource) => {
@@ -2873,7 +2972,7 @@ export default class HomeGraphAPI {
 
     // Finish each phase's worker pool before advancing. In particular, the typed
     // thermostat baseline depends on identity accepted by the first phase.
-    for (let read of [readIdentity, readCameraAudio, readProtect, readThermostatBaseline]) {
+    for (let read of [readIdentity, readCameraAudio, readCameraVideo, readProtect, readThermostatBaseline]) {
       if ((await readDevices(read)) !== true) {
         return false;
       }

@@ -65,7 +65,7 @@ import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
     [{ streaming_enabled: false }, 'recording_toggle_settings', { targetCameraState: 'CAMERA_OFF' }],
     [{ audio_enabled: true }, 'microphone_settings', { enableMicrophone: true }],
     [{ audio_enabled: false }, 'microphone_settings', { enableMicrophone: false }],
-    [{ light_brightness: 70 }, 'floodlight_settings', { brightness: 7 }],
+    [{ light_brightness: 70 }, 'floodlight_settings', { brightnessLevel: 7 }],
     [{ hot_water_boost_active: { state: false } }, 'hot_water_settings', { boostTimerEnd: { seconds: 0, nanos: 0 } }],
     [{ hot_water_temperature: 60 }, 'hot_water_settings', { temperature: { value: 60 } }],
     [{ auto_relock_duration: 120 }, 'bolt_lock_settings', { autoRelockDuration: { seconds: 120 } }],
@@ -88,6 +88,104 @@ import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
       assert.deepEqual(flow.raw.DEVICE_TEST.value, before, 'commands must not mutate the Observe cache');
     });
   }
+  for (let percentage of [0, 10, 50, 70, 100]) {
+    test('protobuf floodlight brightness masks its APK field and preserves trigger settings: ' + percentage, async (context) => {
+      let original = {
+        brightnessLevel: 'BRIGHTNESS_LEVEL_5',
+        recordingTrigger: 'RECORDING_TRIGGER_ON',
+        pirSensitivity: 'PIR_SENSITIVITY_HIGH',
+      };
+      let flow = await platformHarness(context, { value: { floodlight_settings: original } });
+      await flow.device.set({ uuid: 'DEVICE_TEST', light_brightness: percentage });
+      let update = flow.commands[0][3].batchUpdateStateRequest[0];
+      assert.deepEqual(update.stateMask.paths, ['brightness_level']);
+      assert.deepEqual(update.state.value, { ...original, brightnessLevel: percentage / 10 });
+      let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
+      let type = getProtoType(schema, 'google.trait.product.camera.FloodlightSettingsTrait');
+      let wire = type.encode(type.fromObject(update.state.value)).finish();
+      assert.equal(type.decode(wire).brightnessLevel, percentage / 10);
+      assert.deepEqual(flow.raw.DEVICE_TEST.value.floodlight_settings, original);
+    });
+  }
+
+  for (let [key, trait, field, type, prefix, mask, modes] of [
+    [
+      'video_rotation',
+      'rotate_image_settings',
+      'rotateImageDegrees',
+      'RotateImageSettingsTrait',
+      'ROTATE_IMAGE_DEGREES_',
+      'rotate_image_degrees',
+      [0, 180],
+    ],
+    [
+      'night_vision_mode',
+      'night_vision_settings',
+      'nightVisionMode',
+      'NightVisionSettingsTrait',
+      'NIGHT_VISION_MODE_',
+      'night_vision_mode',
+      ['auto', 'on', 'off'],
+    ],
+    [
+      'status_led_brightness',
+      'status_led_settings',
+      'statusLedBrightnessLevel',
+      'StatusLEDSettingsTrait',
+      'STATUS_LED_BRIGHTNESS_LEVEL_',
+      'status_led_brightness_level',
+      ['auto', 'low', 'high'],
+    ],
+  ]) {
+    for (let mode of modes) {
+      test('protobuf camera ' + key + ' writes mask only its field: ' + mode, async (context) => {
+        let original = { [field]: prefix + (key === 'video_rotation' ? '0' : 'AUTO') };
+        let flow = await platformHarness(context, { value: { [trait]: original } });
+        flow.device.deviceData[key] = modes[0];
+        await flow.device.set({ uuid: 'DEVICE_TEST', [key]: mode });
+        assert.equal(flow.commands.length, 1);
+        let [namespace, service, method, request] = flow.commands[0];
+        assert.deepEqual([namespace, service, method], ['nestlabs.gateway.v1.', 'TraitBatchApi', 'BatchUpdateState']);
+        let update = request.batchUpdateStateRequest[0];
+        assert.equal(update.traitRequest.resourceId, 'DEVICE_TEST');
+        assert.equal(update.traitRequest.traitLabel, trait);
+        assert.equal(update.state.type_url, 'type.nestlabs.com/nest.trait.product.camera.' + type);
+        assert.deepEqual(update.stateMask.paths, [mask]);
+        assert.deepEqual(update.state.value, { [field]: prefix + String(mode).toUpperCase() });
+        assert.deepEqual(flow.raw.DEVICE_TEST.value[trait], original);
+        assert.equal(flow.device.deviceData[key], mode);
+      });
+    }
+
+    test('protobuf ' + key + ' rejects invalid values and absent traits without writing', async (context) => {
+      let flow = await platformHarness(context, { value: { [trait]: {} } });
+      for (let value of [undefined, null, true, 1, 90, 270, '180', '0', 'AUTO', 'invalid', {}, []]) {
+        await assert.rejects(flow.device.set({ uuid: 'DEVICE_TEST', [key]: value }), AggregateError);
+      }
+      await flow.send('DEVICE_OTHER', { fixture: {} });
+      await assert.rejects(flow.connection.googleProtobufAPI.set('DEVICE_OTHER', { [key]: modes[1] }), AggregateError);
+      assert.deepEqual(flow.commands, []);
+    });
+
+    test('rejected protobuf ' + key + ' write preserves state and a later attempt can succeed', async (context) => {
+      let original = { [field]: prefix + (key === 'video_rotation' ? '0' : 'AUTO') };
+      let flow = await platformHarness(context, { value: { [trait]: original } });
+      flow.device.deviceData[key] = modes[0];
+      let command = flow.connection.grpcTransport.command;
+      flow.connection.grpcTransport.command = async () => ({
+        status: 0,
+        data: [{ traitOperations: [{ progress: 'COMPLETE', status: { code: 7 } }] }],
+      });
+      await assert.rejects(flow.device.set({ uuid: 'DEVICE_TEST', [key]: modes[1] }), AggregateError);
+      assert.equal(flow.device.deviceData[key], modes[0]);
+      assert.deepEqual(flow.raw.DEVICE_TEST.value[trait], original);
+      flow.connection.grpcTransport.command = command;
+      await flow.device.set({ uuid: 'DEVICE_TEST', [key]: modes[1] });
+      assert.equal(flow.device.deviceData[key], modes[1]);
+      assert.deepEqual(flow.raw.DEVICE_TEST.value[trait], original);
+    });
+  }
+
   for (let enabled of [true, false]) {
     test('protobuf Nightly Promise LED writes preserve brightness: ' + enabled, async (context) => {
       let original = { greenLedEnabled: enabled === false, greenLedBrightness: 'NIGHT_TIME_PROMISE_BRIGHTNESS_HIGH' };
@@ -967,17 +1065,17 @@ import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
               progress: 'COMPLETE',
               event: {
                 event: {
-                  cameraEventWindow: [
+                  sessions: [
                     {
-                      cameraEvent: [
+                      eventTracks: [
                         {
-                          eventId: 'older',
+                          trackId: 'older',
                           startTime: { seconds: '10', nanos: '500000000' },
                           endTime: { seconds: '11', nanos: '0' },
-                          activityZone: [{ zoneIndex: 2 }, { internalIndex: 4 }],
-                          eventType: ['EVENT_PERSON', 'EVENT_FUTURE_TYPE', 'OTHER'],
+                          zones: [{ zoneId: '2' }, { zoneId: '4' }, { colour: 'ACTIVITY_ZONE_COLOUR_BLUE' }],
+                          eventType: ['EVENT_TYPE_PERSON', 'EVENT_TYPE_FUTURE_TYPE', 'OTHER', 99],
                         },
-                        { eventId: 'newer', startTime: { seconds: '20', nanos: '0' }, endTime: { seconds: '21', nanos: '0' } },
+                        { trackId: 'newer', startTime: { seconds: '20', nanos: '0' }, endTime: { seconds: '21', nanos: '0' } },
                       ],
                     },
                   ],
@@ -1515,23 +1613,23 @@ import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
               progress: 'COMPLETE',
               event: {
                 event: {
-                  cameraEventWindow: [
+                  sessions: [
                     {
-                      cameraEvent: [
+                      eventTracks: [
                         {
                           startTime: { seconds: 100, nanos: 0 },
                           endTime: { seconds: 101, nanos: 0 },
-                          eventId: 'event-id',
+                          trackId: 'event-id',
                           eventType: [
-                            'EVENT_MOTION',
-                            'EVENT_UNFAMILIAR_FACE',
-                            'EVENT_PERSON_TALKING',
-                            'EVENT_DOG_BARKING',
-                            'EVENT_VEHICLE',
-                            'EVENT_PACKAGE_DELIVERED',
-                            'EVENT_PACKAGE_RETRIEVED',
-                            'EVENT_PACKAGE_IN_TRANSIT',
-                            'EVENT_FUTURE_EVENT_TYPE',
+                            'EVENT_TYPE_MOTION',
+                            'EVENT_TYPE_FACE_UNFAMILIAR',
+                            'EVENT_TYPE_PERSON_TALKING',
+                            'EVENT_TYPE_DOG_BARKING',
+                            'EVENT_TYPE_MOVING_VEHICLE',
+                            'EVENT_TYPE_PACKAGE_DELIVERED',
+                            'EVENT_TYPE_PACKAGE_RETRIEVED',
+                            'EVENT_TYPE_PACKAGE_IN_TRANSIT',
+                            'EVENT_TYPE_FUTURE_EVENT_TYPE',
                             'NOT_AN_EVENT',
                           ],
                         },

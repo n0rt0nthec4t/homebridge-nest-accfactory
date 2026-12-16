@@ -14,7 +14,7 @@
 // enriched here before notifying consumers. Camera Foyer signalling
 // belongs to the WebRTC transport, not this account transport.
 //
-// Code version 2026.12.15
+// Code version 2026.12.16
 // Mark Hulskamp
 
 // Define node.js modules
@@ -54,6 +54,18 @@ const DISCOVERY_TRAIT_TYPES = new Set([
   'nest.trait.hvac.HeatLinkTrait',
   'nest.trait.hvac.RemoteComfortSensingSettingsTrait',
 ]);
+
+// Keep established public event labels while the schemas use native enum names.
+const CAMERA_HISTORY_EVENT_NAMES = {
+  FACE_FAMILIAR: 'face',
+  FACE_UNFAMILIAR: 'unfamiliar-face',
+  MOVING_VEHICLE: 'vehicle',
+  FACE: 'face-other',
+  ANIMAL_OTHER: 'animal',
+  TAMPER: 'ctd',
+  DETERRENCE: 'cmdt',
+  RECORDING_SMOKE_ALARM: 'unrecognized',
+};
 
 export default class GoogleProtobufAPI {
   resources = new Map(); // Source resource records maintained by this client.
@@ -172,6 +184,11 @@ export default class GoogleProtobufAPI {
     // camera/doorbell traits; Google logins also include Google camera traits.
     let observeTraitsList = getProtoTypes(path.join(__dirname, 'protobuf/root.proto'), log)
       .filter((type) => {
+        // Nested messages describe commands, responses and events, not resource traits.
+        // Completing a trait's schema must not subscribe its payload definitions.
+        if (type.parent?.fields !== undefined) {
+          return false;
+        }
         return (
           (account.type === ACCOUNT_TYPE.NEST &&
             type.fullName.startsWith('.nest.trait.product.camera') === false &&
@@ -905,6 +922,42 @@ export default class GoogleProtobufAPI {
         }
         break;
 
+      case 'video_rotation':
+        if ([0, 180].includes(value) === true && resource?.value?.rotate_image_settings?.constructor === Object) {
+          // Rotate at the camera, leaving the media pipeline unchanged.
+          setUpdateTrait(
+            'rotate_image_settings',
+            'type.nestlabs.com/nest.trait.product.camera.RotateImageSettingsTrait',
+            undefined,
+            { rotateImageDegrees: 'ROTATE_IMAGE_DEGREES_' + value },
+          );
+        }
+        break;
+
+      case 'night_vision_mode':
+        if (['auto', 'on', 'off'].includes(value) === true && resource?.value?.night_vision_settings?.constructor === Object) {
+          // Update only the mode; Observe supplies the camera's resulting state.
+          setUpdateTrait(
+            'night_vision_settings',
+            'type.nestlabs.com/nest.trait.product.camera.NightVisionSettingsTrait',
+            undefined,
+            { nightVisionMode: 'NIGHT_VISION_MODE_' + value.toUpperCase() },
+          );
+        }
+        break;
+
+      case 'status_led_brightness':
+        if (['auto', 'low', 'high'].includes(value) === true && resource?.value?.status_led_settings?.constructor === Object) {
+          // The LED trait owns brightness; apply only its reported enum field.
+          setUpdateTrait(
+            'status_led_settings',
+            'type.nestlabs.com/nest.trait.product.camera.StatusLEDSettingsTrait',
+            undefined,
+            { statusLedBrightnessLevel: 'STATUS_LED_BRIGHTNESS_LEVEL_' + value.toUpperCase() },
+          );
+        }
+        break;
+
       case 'audio_enabled':
         if (typeof value === 'boolean') {
           // Enable/disable microphone on camera/doorbell
@@ -934,7 +987,7 @@ export default class GoogleProtobufAPI {
         if (isNumeric(value, { min: 0, max: 100 }) === true) {
           // Set light brightness on supported camera devices. Needs to be scaled to 0-10 for the API
           setUpdateTrait('floodlight_settings', 'type.nestlabs.com/google.trait.product.camera.FloodlightSettingsTrait', undefined, {
-            brightness: scaleValue(Number(value), 0, 100, 0, 10),
+            brightnessLevel: scaleValue(Number(value), 0, 100, 0, 10),
           });
         }
         break;
@@ -1631,10 +1684,10 @@ export default class GoogleProtobufAPI {
           : undefined;
       };
       let events =
-        Array.isArray(commandResponse?.traitOperations?.[0]?.event?.event?.cameraEventWindow) === true
-          ? commandResponse.traitOperations[0].event.event.cameraEventWindow
-              // Window bounds include media padding; motion keeps each detection's own times.
-              .flatMap((window) => (Array.isArray(window?.cameraEvent) === true ? window.cameraEvent : []))
+        Array.isArray(commandResponse?.traitOperations?.[0]?.event?.event?.sessions) === true
+          ? commandResponse.traitOperations[0].event.event.sessions
+              // Session bounds include media padding; motion keeps each track's own times.
+              .flatMap((session) => (Array.isArray(session?.eventTracks) === true ? session.eventTracks : []))
               .map((event) => {
                 let start = milliseconds(event.startTime);
                 if (start === undefined || start <= 0) {
@@ -1646,17 +1699,24 @@ export default class GoogleProtobufAPI {
                   // Ongoing events may not have an end yet. Keep the stable start
                   // and let later history responses advance the same episode.
                   end_time: Math.max(start, milliseconds(event.endTime) ?? start),
-                  id: event.eventId,
+                  id: event.trackId,
                   zone_ids:
-                    Array.isArray(event.activityZone) === true
-                      ? event.activityZone.map((zone) => (zone?.zoneIndex !== undefined ? zone.zoneIndex : zone.internalIndex))
+                    Array.isArray(event.zones) === true
+                      ? event.zones.flatMap((zone) =>
+                          isNumeric(zone?.zoneId, { type: 'integer', min: 0, max: Number.MAX_SAFE_INTEGER }) === true
+                            ? [Number(zone.zoneId)]
+                            : [],
+                        )
                       : [],
                   types:
                     Array.isArray(event.eventType) === true
                       ? event.eventType
                           .map((type) => {
-                            // Match Nest REST event names and automatically support future protobuf enum additions.
-                            return type.startsWith('EVENT_') === true ? type.slice(6).toLowerCase().replaceAll('_', '-') : '';
+                            if (typeof type !== 'string' || type.startsWith('EVENT_TYPE_') !== true) {
+                              return '';
+                            }
+                            let name = type.slice(11);
+                            return CAMERA_HISTORY_EVENT_NAMES[name] ?? name.toLowerCase().replaceAll('_', '-');
                           })
                           .filter(Boolean)
                       : [],

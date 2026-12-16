@@ -1,102 +1,748 @@
 syntax = "proto3";
-
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
 import "../../nest/trait/hvac.proto";
 import "../../nest/trait/occupancy.proto";
+import "product/camera.proto";
+import "product/doorbell.proto";
 import "../../weave/common.proto";
-
 package nest.trait.history;
 
 message CameraObservationHistoryTrait {
+    message AnimalCatEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        Session eventSession = 5;
+        SessionType sessionType = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message AnimalDogEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        Session eventSession = 5;
+        SessionType sessionType = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message AnimalOtherEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        Session eventSession = 5;
+        SessionType sessionType = 7;
+        EventState eventState = 8;
+        NotificationMetadata notificationMetadata = 9;
+    }
+
+    message BatchEventSessionInfoRequest {
+        repeated string sessionId = 1;
+        bool disableFamiliarFaceData = 2;
+    }
+
+    message BatchEventSessionInfoResponse {
+        repeated Session session = 1;
+    }
+
+    message CameraCapturedData {
+        string snapshotUrl = 1;
+        google.protobuf.StringValue clipUrl = 2;
+        google.protobuf.StringValue obfuscatedClipUrl = 3;
+        string obfuscatedSnapshotUrl = 4;
+        google.protobuf.StringValue eventClimaxSnapshotUrl = 5;
+    }
+
+    message CameraContextualIntelligenceNotificationEvent {
+        string generatedContextualIntelligenceCaption = 1;
+        string snapshotUrl = 2;
+        string clipUrl = 3;
+        string sessionId = 4;
+        string trackId = 5;
+        repeated EventType eventType = 6 [packed = true];
+    }
+
+    message CameraDeleteAncientHistoryRequest {
+        int64 currentStorageTag = 1;
+        google.protobuf.Timestamp cutoffTime = 2;
+    }
+
+    message CameraDeleteAncientHistoryResponse {
+        CommandResponseStatus status = 1;
+    }
+
     message CameraObservationHistoryRequest {
         google.protobuf.Timestamp queryStartTime = 1;
         google.protobuf.Timestamp queryEndTime = 2;
+        int32 maximumSessions = 3;
+        bool reverseOrder = 4;
+        repeated EventType eventType = 5 [packed = true];
+        bool isObfuscated = 6;
+        bool disableFamiliarFaceData = 7;
     }
 
     message CameraObservationHistoryResponse {
-        message CameraEventTimeWindow {
-            enum EventType {
-                EVENT_UNSPECIFIED = 0;
-                EVENT_MOTION = 1;
-                EVENT_SOUND = 2;
-                EVENT_PERSON = 3;
-                EVENT_FACE = 4;
-                EVENT_UNFAMILIAR_FACE = 5;
-                EVENT_PERSON_TALKING = 6;
-                EVENT_DOG_BARKING = 7;
-                EVENT_DOORBELL = 8;
-                EVENT_PACKAGE_DELIVERED = 9;
-                EVENT_PACKAGE_RETRIEVED = 10;
-                EVENT_SMOKE_ALARM = 11;
-                EVENT_CO_ALARM = 12;
-                EVENT_FIRE_ALARM = 13;
-                EVENT_GLASS_BREAK = 14;
-                EVENT_OFFLINE = 15;
-                EVENT_BABY_CRYING = 16;
-                EVENT_DOOR_KNOCK = 17;
-                EVENT_VEHICLE = 18;
-                EVENT_FACE_OTHER = 19;
-                EVENT_PACKAGE_IN_TRANSIT = 20;
-                EVENT_ANIMAL_DOG = 21;
-                EVENT_ANIMAL_CAT = 22;
-                EVENT_ANIMAL = 23;
-                EVENT_MAGIC_MOMENT = 24;
-                EVENT_CTD = 25;
-                EVENT_CMDT = 26;
-                EVENT_TALKBACK = 27;
-                EVENT_SECURITY_ALARM = 28;
-                EVENT_NOT_A_FACE = 29;
-                EVENT_DOOR_OPEN = 30;
-                EVENT_DOOR_CLOSE = 31;
-                EVENT_DOOR_AJAR = 32;
-                EVENT_UNRECOGNIZED = 33;
-            }
+        repeated Session sessions = 1;
+        bool moreSessionsAvailable = 2;
+    }
 
-            message CameraEvent {
-                string eventId = 1;
-                google.protobuf.Timestamp startTime = 2;
-                google.protobuf.Timestamp endTime = 3;
-                repeated EventType eventType = 4;
-                FamiliarFace familiarFace = 5;
-                repeated ActivityZone activityZone = 6;
-                EventUrls eventUrls = 7;
-            }
+    message CaptionSource {
+        CaptionProvider provider = 1;
+        string modelVersion = 2;
+        string promptVersion = 3;
+    }
 
-            message EventUrls {
-                string snapshotUrl = 1;
-                google.protobuf.StringValue clipUrl = 2;
-                google.protobuf.StringValue thumbnailUrl = 5;
-            }
+    message ClipThumbnailProto {
+        int64 frameTimestampUs = 1;
+        NormalizedImageBoxProto cropRegion = 2;
+        double score = 3;
+    }
 
-            message FamiliarFace {
-                string faceId = 1;
-                string faceName = 2;
-                string facePictureUrl = 4;
-            }
+    message CoAlarmEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
 
-            message ActivityZone {
-                uint32 zoneIndex = 1;
-                string name = 2;
-                uint32 internalIndex = 3;
-            }
+    message DeleteCameraHistoryEvent {
+    }
 
-            string uuid = 1;
-            google.protobuf.Timestamp startTime = 2;
-            google.protobuf.Timestamp endTime = 3;
-            repeated CameraEvent cameraEvent = 4;
-            repeated ActivityZone activityZone = 6;
-            FamiliarFace familiarFace = 7;
-            EventUrls timeWindowUrls = 8;
-            int32 unknown = 10;
-            // Possibly the initial trigger time; startTime/endTime may bound media including pre-roll.
-            // Stays fixed as the window expands. Meaning unconfirmed.
-            google.protobuf.Timestamp unknown11 = 11;
-        }
+    message DeleteCameraHistoryRequest {
+    }
 
-        // History responses contain separate windows, each with its own metadata and detections.
-        repeated CameraEventTimeWindow cameraEventWindow = 1;
+    message DeleteCameraHistoryResponse {
+        StatusCode statusCode = 1;
+    }
+
+    message DeterrenceEndedEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        Session eventSession = 4;
+        SessionType sessionType = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message DeterrenceEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+    }
+
+    message DeterrenceStartedEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        Session eventSession = 4;
+        SessionType sessionType = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message DogBarkingEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message DoorbellEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Face faces = 3;
+        nest.trait.product.doorbell.DoorbellTrait.ChimePlayed chimePlayed = 4;
+        CameraCapturedData cameraCapturedData = 5;
+        SessionType sessionType = 6;
+        Session eventSession = 7;
+        EventState eventState = 8;
+        NotificationMetadata notificationMetadata = 9;
+    }
+
+    message DownloadInterval {
+        google.protobuf.Timestamp startTime = 1;
+        google.protobuf.Timestamp endTime = 2;
+    }
+
+    message EventSessionDeleteEvent {
+        string sessionId = 1;
+        repeated string eventSessionIds = 2;
+    }
+
+    message EventSessionInfoRequest {
+        string sessionId = 1;
+        bool disableFamiliarFaceData = 2;
+    }
+
+    message EventSessionInfoResponse {
+        Session session = 1;
+    }
+
+    message EventTag {
+        string label = 1;
+    }
+
+    message EventTrack {
+        string trackId = 1;
+        google.protobuf.Timestamp startTime = 2;
+        google.protobuf.Timestamp endTime = 3;
+        repeated EventType eventType = 4 [packed = true];
+        Face face = 5;
+        repeated Zone zones = 6;
+        CameraCapturedData cameraCapturedData = 7;
+        ClipThumbnailProto notificationThumbnail = 8;
+        ClipThumbnailProto timelineThumbnail = 9;
+    }
+
+    message Face {
+        string faceId = 1;
+        string name = 2;
+        FaceCategory category = 3;
+        string heroImageUrl = 4;
+        IdentificationType identificationType = 5;
+    }
+
+    message FaceFamiliarEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        Face face = 4;
+        CameraCapturedData cameraCapturedData = 5;
+        SessionType sessionType = 6;
+        Session eventSession = 7;
+        EventState eventState = 8;
+        NotificationMetadata notificationMetadata = 9;
+    }
+
+    message FaceUnfamiliarEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        Face face = 4;
+        CameraCapturedData cameraCapturedData = 5;
+        SessionType sessionType = 6;
+        Session eventSession = 7;
+        EventState eventState = 8;
+        NotificationMetadata notificationMetadata = 9;
+    }
+
+    message FireAlarmEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        Session eventSession = 4;
+        SessionType sessionType = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message GarageDoorAjarEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message GarageDoorCloseEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message GarageDoorOpenEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message GetDownloadRequest {
+        string sessionId = 1;
+        DownloadFormat format = 2;
+        DownloadInterval downloadInterval = 3;
+    }
+
+    message GetDownloadResponse {
+        DownloadResult result = 1;
+        google.protobuf.StringValue downloadUrl = 2;
+    }
+
+    message GetObfuscatedDownloadRequest {
+        string sessionId = 1;
+        google.protobuf.Timestamp startTime = 2;
+        google.protobuf.Timestamp endTime = 3;
+        DownloadFormat format = 4;
+    }
+
+    message GetObfuscatedDownloadResponse {
+        DownloadResult result = 1;
+        google.protobuf.StringValue downloadUrl = 2;
+    }
+
+    message GetObfuscatedRecentImageUrlRequest {
+    }
+
+    message GetObfuscatedRecentImageUrlResponse {
+        bool isAvailable = 1;
+        string url = 2;
+        google.protobuf.Timestamp urlExpirationTime = 3;
+        google.protobuf.Timestamp capturedTime = 4;
+        google.protobuf.Duration capturedTimeUncertainty = 5;
+    }
+
+    message GetRecentImageUrlRequest {
+    }
+
+    message GetRecentImageUrlResponse {
+        string url = 1;
+    }
+
+    message GetSdmEventImageUrlRequest {
+        string eventId = 1;
+    }
+
+    message GetSdmEventImageUrlResponse {
+        string imageUrl = 1;
+    }
+
+    message GetSnapshotImageUrlRequest {
+        string sessionId = 1;
+        string trackId = 2;
+    }
+
+    message GetSnapshotImageUrlResponse {
+        string url = 1;
+    }
+
+    message GetTrackRequest {
+        string id = 1;
+        bool disableFamiliarFaceData = 2;
+    }
+
+    message GetTrackResponse {
+        EventTrack track = 1;
+    }
+
+    message GetTracksRequest {
+        google.protobuf.Timestamp queryStartTime = 1;
+        google.protobuf.Timestamp queryEndTime = 2;
+        bool mergeTracks = 3;
+        bool includeSnappyMarkersOnly = 4;
+        bool disableFamiliarFaceData = 5;
+    }
+
+    message GetTracksResponse {
+        repeated EventTrack tracks = 1;
+        bool moreTracksAvailable = 2;
+    }
+
+    message GlassBreakEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message MagicMomentEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message MotionEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        SessionType sessionType = 5;
+        Session eventSession = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message MovingVehicleEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        Session eventSession = 5;
+        SessionType sessionType = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message NormalizedImageBoxProto {
+        double left = 1;
+        double right = 2;
+        double top = 3;
+        double bottom = 4;
+    }
+
+    message NotificationMetadata {
+        AuthType authType = 1;
+        EventPlaybackType eventPlaybackType = 2;
+        EventSourceType eventSourceType = 3;
+    }
+
+    message OfflineEvent {
+    }
+
+    message PackageDeliveredEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        SessionType sessionType = 5;
+        Session eventSession = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message PackageInTransitEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        Session eventSession = 5;
+        SessionType sessionType = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message PackageRetrievedEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        SessionType sessionType = 5;
+        Session eventSession = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message PersonEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        repeated Zone zones = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        SessionType sessionType = 5;
+        Session eventSession = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message PersonTalkingEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message SecurityAlarmStartedEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        string alarmId = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        Session eventSession = 5;
+        SessionType sessionType = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message SecurityAlarmStoppedEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        string alarmId = 3;
+        CameraCapturedData cameraCapturedData = 4;
+        Session eventSession = 5;
+        SessionType sessionType = 6;
+        EventState eventState = 7;
+        NotificationMetadata notificationMetadata = 8;
+    }
+
+    message Session {
+        string sessionId = 1;
+        google.protobuf.Timestamp startTime = 2;
+        google.protobuf.Timestamp endTime = 3;
+        repeated EventTrack eventTracks = 4;
+        repeated EventTag eventTags = 5;
+        repeated Zone zones = 6;
+        repeated Face faces = 7;
+        CameraCapturedData cameraCapturedData = 8;
+        SessionType sessionType = 9;
+        EventPlaybackType eventPlaybackType = 10;
+        google.protobuf.Timestamp eventPlaybackTime = 11;
+        google.protobuf.Timestamp eventClimaxTime = 12;
+        double eventClimaxScore = 13;
+        EventSourceType eventSourceType = 14;
+        SessionGeneratedMetadata generatedMetadata = 15;
+    }
+
+    message SessionCaption {
+        CaptionProvider provider = 1;
+        SessionCaptionType type = 2;
+        google.protobuf.Timestamp startTime = 3;
+        google.protobuf.Timestamp endTime = 4;
+        string text = 5;
+        float score = 6;
+        CaptionSource source = 7;
+        string sanitizedText = 8;
+    }
+
+    message SessionEmbedding {
+        EmbeddingProvider provider = 1;
+        SessionEmbeddingType type = 2;
+        google.protobuf.Timestamp startTime = 3;
+        google.protobuf.Timestamp endTime = 4;
+        repeated float embedding = 5 [packed = true];
+        float score = 6;
+    }
+
+    message SessionGeneratedMetadata {
+        repeated SessionCaption sessionCaptions = 1;
+        repeated SessionEmbedding sessionEmbeddings = 2;
+        repeated string triggeredQueries = 3;
+    }
+
+    message SmokeAlarmEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message SoundEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        SessionType sessionType = 4;
+        Session eventSession = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message TamperEvent {
+        string sessionId = 1;
+        string trackId = 2;
+        CameraCapturedData cameraCapturedData = 3;
+        Session eventSession = 4;
+        SessionType sessionType = 5;
+        EventState eventState = 6;
+        NotificationMetadata notificationMetadata = 7;
+    }
+
+    message TriggeredRecordingEvent {
+        RecordingTrigger trigger = 1;
+        string sessionId = 2;
+        string trackId = 3;
+        repeated Zone zones = 4;
+        CameraCapturedData cameraCapturedData = 5;
+        SessionType sessionType = 6;
+        Session eventSession = 7;
+        EventState eventState = 8;
+        NotificationMetadata notificationMetadata = 9;
+    }
+
+    message TruncateCameraHistoryRequest {
+        google.protobuf.Timestamp cutoffTime = 1;
+    }
+
+    message TruncateCameraHistoryResponse {
+        StatusCode statusCode = 1;
+    }
+
+    message Zone {
+        int64 zoneId = 1;
+        string label = 2;
+        nest.trait.product.camera.ActivityZoneSettingsTrait.ActivityZoneColour colour = 3;
+        nest.trait.product.camera.ActivityZoneSettingsTrait.ActivityZoneLearnedType learnedType = 4;
+    }
+
+    enum AuthType {
+        AUTH_TYPE_UNSPECIFIED = 0;
+        AUTH_TYPE_OAUTH = 1;
+        AUTH_TYPE_OLIVE = 2;
+    }
+
+    enum CaptionProvider {
+        CAPTION_PROVIDER_UNSPECIFIED = 0;
+        CAPTION_PROVIDER_GEMINI_1_5 = 1;
+        CAPTION_PROVIDER_GEMINI_1_5_SHARED = 2;
+    }
+
+    enum CommandResponseStatus {
+        COMMAND_RESPONSE_STATUS_UNSPECIFIED = 0;
+        COMMAND_RESPONSE_STATUS_SUCCESS = 1;
+        COMMAND_RESPONSE_STATUS_INTERNAL_FAILURE = 3;
+        COMMAND_RESPONSE_STATUS_COMMAND_INVALID_PARAMS = 4;
+    }
+
+    enum DownloadFormat {
+        DOWNLOAD_FORMAT_UNSPECIFIED = 0;
+        DOWNLOAD_FORMAT_MP4 = 1;
+    }
+
+    enum DownloadResult {
+        DOWNLOAD_RESULT_UNSPECIFIED = 0;
+        DOWNLOAD_RESULT_SESSION_NOT_FOUND = 1;
+        DOWNLOAD_RESULT_NO_VIDEO_AVAILABLE = 2;
+        DOWNLOAD_RESULT_WRONG_FORMAT = 3;
+        DOWNLOAD_RESULT_MP4_AVAILABLE = 4;
+    }
+
+    enum EmbeddingProvider {
+        EMBEDDING_PROVIDER_UNSPECIFIED = 0;
+        EMBEDDING_PROVIDER_STARBURST_TEXT = 1;
+        EMBEDDING_PROVIDER_ST_5 = 2;
+    }
+
+    enum EventPlaybackType {
+        EVENT_PLAYBACK_TYPE_UNSPECIFIED = 0;
+        EVENT_PLAYBACK_TYPE_LIVE_VIEW = 1;
+        EVENT_PLAYBACK_TYPE_HISTORICAL = 2;
+    }
+
+    enum EventSourceType {
+        EVENT_SOURCE_TYPE_UNSPECIFIED = 0;
+        EVENT_SOURCE_TYPE_CC1 = 1;
+        EVENT_SOURCE_TYPE_CC2 = 2;
+    }
+
+    enum EventState {
+        EVENT_STATE_UNSPECIFIED = 0;
+        EVENT_STATE_NEW = 1;
+        EVENT_STATE_UPDATED_VIDEO_AVAILABLE = 2;
+        EVENT_STATE_NEW_VIDEO_NOT_AVAILABLE = 3;
+        EVENT_STATE_NEW_VIDEO_AVAILABLE = 4;
+    }
+
+    enum EventType {
+        EVENT_TYPE_UNSPECIFIED = 0;
+        EVENT_TYPE_MOTION = 1;
+        EVENT_TYPE_SOUND = 2;
+        EVENT_TYPE_PERSON = 3;
+        EVENT_TYPE_FACE_FAMILIAR = 4;
+        EVENT_TYPE_FACE_UNFAMILIAR = 5;
+        EVENT_TYPE_PERSON_TALKING = 6;
+        EVENT_TYPE_DOG_BARKING = 7;
+        EVENT_TYPE_DOORBELL = 8;
+        EVENT_TYPE_PACKAGE_DELIVERED = 9;
+        EVENT_TYPE_PACKAGE_RETRIEVED = 10;
+        EVENT_TYPE_SMOKE_ALARM = 11;
+        EVENT_TYPE_CO_ALARM = 12;
+        EVENT_TYPE_FIRE_ALARM = 13;
+        EVENT_TYPE_GLASS_BREAK = 14;
+        EVENT_TYPE_OFFLINE = 15;
+        EVENT_TYPE_BABY_CRYING = 16;
+        EVENT_TYPE_DOOR_KNOCK = 17;
+        EVENT_TYPE_MOVING_VEHICLE = 18;
+        EVENT_TYPE_FACE = 19;
+        EVENT_TYPE_PACKAGE_IN_TRANSIT = 20;
+        EVENT_TYPE_ANIMAL_DOG = 21;
+        EVENT_TYPE_ANIMAL_CAT = 22;
+        EVENT_TYPE_ANIMAL_OTHER = 23;
+        EVENT_TYPE_MAGIC_MOMENT = 24;
+        EVENT_TYPE_TAMPER = 25;
+        EVENT_TYPE_DETERRENCE = 26;
+        EVENT_TYPE_TALKBACK = 27;
+        EVENT_TYPE_SECURITY_ALARM = 28;
+        EVENT_TYPE_NOT_A_FACE = 29;
+        EVENT_TYPE_DOOR_OPEN = 30;
+        EVENT_TYPE_DOOR_CLOSE = 31;
+        EVENT_TYPE_DOOR_AJAR = 32;
+        EVENT_TYPE_RECORDING_SMOKE_ALARM = 33;
+        EVENT_TYPE_RECORDING_CO_ALARM = 34;
+        EVENT_TYPE_CAMERA_CONTEXTUAL_INTELLIGENCE = 35;
+        EVENT_TYPE_SIREN = 36;
+    }
+
+    enum FaceCategory {
+        FACE_CATEGORY_UNSPECIFIED = 0;
+        FACE_CATEGORY_FAMILIAR = 1;
+        FACE_CATEGORY_UNFAMILIAR = 2;
+    }
+
+    enum IdentificationType {
+        IDENTIFICATION_TYPE_UNSPECIFIED = 0;
+        IDENTIFICATION_TYPE_FACE_IMMEDIATE = 1;
+        IDENTIFICATION_TYPE_FACE_DELAYED = 2;
+        IDENTIFICATION_TYPE_BODY = 3;
+        IDENTIFICATION_TYPE_FACE_AND_BODY = 4;
+    }
+
+    enum RecordingTrigger {
+        RECORDING_TRIGGER_UNSPECIFIED = 0;
+        RECORDING_TRIGGER_AUTOMATION_SMOKE = 1;
+        RECORDING_TRIGGER_AUTOMATION_CO = 2;
+    }
+
+    enum SessionCaptionType {
+        SESSION_CAPTION_TYPE_UNSPECIFIED = 0;
+        SESSION_CAPTION_TYPE_SHORT_DESCRIPTION = 1;
+        SESSION_CAPTION_TYPE_DESCRIPTION = 2;
+        SESSION_CAPTION_TYPE_EVENTS = 3;
+        SESSION_CAPTION_TYPE_GENERIC = 4;
+        SESSION_CAPTION_TYPE_CONTEXTUALIZED_CONTENT = 5;
+    }
+
+    enum SessionEmbeddingType {
+        SESSION_EMBEDDING_TYPE_UNSPECIFIED = 0;
+        SESSION_EMBEDDING_TYPE_IMAGE = 1;
+        SESSION_EMBEDDING_TYPE_CAPTION = 2;
+        SESSION_EMBEDDING_TYPE_CLIP = 3;
+    }
+
+    enum SessionType {
+        SESSION_TYPE_UNSPECIFIED = 0;
+        SESSION_TYPE_HISTORYLESS = 1;
+        SESSION_TYPE_META_MODE = 3;
+        SESSION_TYPE_STILL_IMAGE = 4;
+        SESSION_TYPE_VIDEO = 5;
+        SESSION_TYPE_PARTIAL_VIDEO = 6;
+    }
+
+    enum StatusCode {
+        STATUS_CODE_UNSPECIFIED = 0;
+        STATUS_CODE_SUCCESS = 1;
+        STATUS_CODE_USER_NOT_AUTHORIZED = 2;
+        STATUS_CODE_FAILURE = 3;
     }
 }
 

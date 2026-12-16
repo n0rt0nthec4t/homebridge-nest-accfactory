@@ -2,6 +2,7 @@ syntax = "proto3";
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
 
 package nest.trait.product.doorbell;
 
@@ -15,4 +16,40 @@ message DoorbellIndoorChimeSettingsTrait {
     ChimeType chimeType = 1;
     google.protobuf.Duration chimeDuration = 2;
     bool chimeEnabled = 3;
+}
+
+message DoorbellTrait {
+    message ChimePlayed {
+        string chimeFileAssetId = 1;
+    }
+
+    message DoorbellPressTrackEndEvent {
+        string doorbellTrackId = 1;
+        google.protobuf.Timestamp endTime = 2;
+    }
+
+    message DoorbellPressedEvent {
+        ChimePlayed chimePlayed = 1;
+        string doorbellTrackId = 2;
+        google.protobuf.Timestamp doorbellPressedTime = 3;
+    }
+
+    message Trace {
+        google.protobuf.Timestamp timestamp = 1;
+        TraceType type = 32;
+        string trackId = 33;
+    }
+
+    message TraceEvent {
+        google.protobuf.UInt64Value traceId = 1;
+        repeated Trace traceList = 32;
+        google.protobuf.StringValue sessionId = 33;
+    }
+
+    enum TraceType {
+        TRACE_TYPE_UNSPECIFIED = 0;
+        TRACE_TYPE_DOORBELL_PRESS_TIME = 1;
+        TRACE_TYPE_DOORBELL_COMMAND_SENT_TIME = 2;
+        TRACE_TYPE_DOORBELL_COMMAND_RECEIVED_TIME = 3;
+    }
 }
