@@ -516,10 +516,11 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 
   for (let microphone of [false, true]) {
     for (let enabled of [false, true]) {
-      test('HKSV output includes audio only when microphone and recording allow it: ' + microphone + '/' + enabled, async (context) => {
+      test('HKSV audio track follows HomeKit independently of microphone mute: ' + microphone + '/' + enabled, async (context) => {
         let flow = await setup(context, 'camera', { audio_enabled: microphone });
         let device = flow.device;
         await device.update({ speaker_volume: 51 });
+        sourceTransport.latest.audio.codec = 'opus';
         let audio = device.controller.recordingManagement.recordingManagementService.getCharacteristic(C.RecordingAudioActive);
         await audio.handleSetRequest(enabled === true ? C.RecordingAudioActive.ENABLE : C.RecordingAudioActive.DISABLE);
         device.motionService.updateCharacteristic(C.MotionDetected, true);
@@ -543,7 +544,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         });
         let generator = device.handleRecordingStreamRequest('audio-matrix');
         assert.equal((await generator.next()).done, false);
-        assert.equal(options.includeAudio, microphone === true && enabled === true);
+        assert.equal(options.includeAudio, enabled);
         assert.equal(start.mock.calls[0].arguments[1].includeAudio, options.includeAudio);
         await generator.return();
         assert.equal(options.signal.aborted, true);
@@ -989,19 +990,21 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let { device, writes } = await setup(context, name, { status_led_brightness: brightness });
         let operating = device.controller.recordingManagement.operatingModeService;
         let indicator = operating.getCharacteristic(C.CameraOperatingModeIndicator);
-        assert.equal(await indicator.handleGetRequest(), brightness === 'low' ? 0 : 1);
-        await indicator.handleSetRequest(C.CameraOperatingModeIndicator.ENABLE);
+        let enabled = indicator.props.format === hap.Formats.BOOL ? true : C.CameraOperatingModeIndicator.ENABLE;
+        let disabled = indicator.props.format === hap.Formats.BOOL ? false : C.CameraOperatingModeIndicator.DISABLE;
+        assert.equal(await indicator.handleGetRequest(), brightness === 'low' ? disabled : enabled);
+        await indicator.handleSetRequest(enabled, {});
         assert.deepEqual(writes, brightness === 'auto' ? [] : [{ uuid: 'DEVICE_CAMERA', status_led_brightness: 'auto' }]);
         writes.length = 0;
-        await indicator.handleSetRequest(C.CameraOperatingModeIndicator.DISABLE);
+        await indicator.handleSetRequest(disabled, {});
         assert.deepEqual(writes, brightness === 'low' ? [] : [{ uuid: 'DEVICE_CAMERA', status_led_brightness: 'low' }]);
         await device.update({ status_led_brightness: brightness === 'low' ? 'auto' : 'low' });
         assert.equal(operating.getCharacteristic(C.CameraOperatingModeIndicator), indicator);
-        assert.equal(indicator.value, brightness === 'low' ? 1 : 0);
+        assert.equal(indicator.value, brightness === 'low' ? enabled : disabled);
         device.set = async () => {
           throw new Error('fabricated LED write rejection');
         };
-        await assert.rejects(indicator.handleSetRequest(brightness === 'low' ? 0 : 1));
+        await assert.rejects(indicator.handleSetRequest(brightness === 'low' ? disabled : enabled, {}));
         assert.equal(device.deviceData.status_led_brightness, brightness === 'low' ? 'auto' : 'low');
       });
     }

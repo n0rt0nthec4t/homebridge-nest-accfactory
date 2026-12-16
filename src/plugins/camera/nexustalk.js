@@ -14,7 +14,7 @@
 //
 // Note: Based on foundational work from https://github.com/Brandawg93/homebridge-nest-cam
 //
-// Code version 2026.12.13
+// Code version 2026.12.17
 // Mark Hulskamp
 'use strict';
 
@@ -134,8 +134,9 @@ export default class NexusTalk extends StreamTransport {
     audio: {
       id: undefined,
       startOffset: 0,
-      timestampBase: undefined, // Fixed session anchor; source ticks accumulate separately
+      timestampBase: undefined, // Adjust only for a confirmed pause in the audio sample clock
       timestampTicks: undefined,
+      clock: {},
     },
   };
 
@@ -1020,6 +1021,11 @@ export default class NexusTalk extends StreamTransport {
         delta = 0;
       }
       timestamp = this.#calculateTimestamp(delta, audio, this.audio.sampleRate);
+      let adjustment = this.audioClockAdjustment(audio.clock, timestamp, this.#channels.video.pendingTimestamp, now);
+      if (adjustment > 0) {
+        audio.timestampBase += adjustment;
+        timestamp += adjustment;
+      }
 
       this.emitMedia({
         type: Streamer.MEDIA_TYPE.AUDIO,
@@ -1499,6 +1505,7 @@ export default class NexusTalk extends StreamTransport {
     this.#channels.audio.startOffset = 0;
     this.#channels.audio.timestampBase = undefined;
     this.#channels.audio.timestampTicks = undefined;
+    this.#channels.audio.clock = {};
   }
 
   // Look up only this camera's CAMERA alias, using its account's OAuth credentials.

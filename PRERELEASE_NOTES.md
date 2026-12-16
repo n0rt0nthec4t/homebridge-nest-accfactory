@@ -8,6 +8,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.22] - 2026-12-17
+
+### Fixed
+
+- Muting a Nest microphone now keeps requested live and recording audio tracks silent and clears queued microphone audio. Disabling Record Audio in Apple Home still produces video-only recordings.
+- Live streams and HomeKit Secure Video recordings now fill audio interruptions with silence on WebRTC and NexusTalk cameras. If the audio clock pauses while video continues, the plugin realigns returning audio without reconnecting the camera.
+- HomeGraph cameras and doorbells now recheck Night Vision and status LED brightness when Google sends a device status notification, even when the reported status is unchanged.
+- Enabling the status LED in Apple Home now selects Auto instead of Low on cameras, doorbells and floodlight cameras when Homebridge sends a Boolean value.
+
 ## [1.0.0-beta.21] - 2026-12-16
 
 ### Added
@@ -1799,7 +1808,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.21...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.22...HEAD
+[1.0.0-beta.22]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.21...v1.0.0-beta.22
 [1.0.0-beta.21]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.20...v1.0.0-beta.21
 [1.0.0-beta.20]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.19...v1.0.0-beta.20
 [1.0.0-beta.19]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.18...v1.0.0-beta.19

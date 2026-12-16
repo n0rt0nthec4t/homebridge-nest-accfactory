@@ -551,6 +551,23 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
   });
 }
 
+test('muted live view maps the negotiated audio track without requesting talkback', async (context) => {
+  let { camera, processes, prepare, start } = setup(context);
+  Object.assign(camera.deviceData, { audio_enabled: false, has_microphone: true, has_speaker: true });
+  camera.streamer.codecs = { audio: 'opus', talkback: 'opus' };
+  camera.hap.AudioStreamingCodecType = { AAC_ELD: 'aac' };
+  context.mock.method(camera.ffmpeg, 'supportsEncoder', () => true);
+  start.audio = { pt: 110, codec: 'aac', max_bit_rate: 24, packet_time: 20, sample_rate: 16, channel: 1 };
+  await camera.prepareStream(prepare, () => {});
+  await camera.handleStreamRequest(start, () => {});
+  let options = camera.message.mock.calls[0].arguments[2].options;
+  assert.equal(options.includeAudio, true);
+  assert.equal(options.talkback, undefined);
+  assert.equal(processes.length, 1);
+  assert.ok(processes[0].args.includes('0:a:0'));
+  await camera.handleStreamRequest({ sessionID: 'one', type: 'stop' });
+});
+
 for (let codec of ['opus', 'speex']) {
   test('camera talkback ' + codec + ' supplies routing settings and wires encoded audio through managed processes', async (context) => {
     let { camera, handles, processes, sockets, prepare, start, video } = setup(context);

@@ -147,6 +147,35 @@ test('NexusTalk decodes fragmented and coalesced playback packets with source ti
   assert.deepEqual(context.media[0].data, Buffer.from([1, 2]));
 });
 
+for (let resume of ['paused', 'continuous', 'caught up']) {
+  test('NexusTalk audio interruption with clock ' + resume, async (context) => {
+    let flow = setup(context);
+    let socket = await open(flow);
+    begin(socket);
+    let video = (timestampDelta) =>
+      socket.emit('data', packet(204, 'PlaybackPacket', { channelId: 1, timestampDelta, payload: Buffer.from([0x65, 1]) }));
+    let audio = (timestampDelta) =>
+      socket.emit('data', packet(204, 'PlaybackPacket', { channelId: 2, timestampDelta, payload: adts(Buffer.from([0x21, 1])) }));
+    video(0);
+    context.mock.timers.tick(100);
+    audio(0);
+    for (let index = 0; index < 20; index++) {
+      context.mock.timers.tick(100);
+      video(index === 0 ? 18000 : 9000);
+    }
+    audio(resume === 'continuous' ? 96000 : 1024);
+    for (let index = 1; index <= 12; index++) {
+      context.mock.timers.tick(1024 / 48);
+      video(1920);
+      audio(resume === 'caught up' && index === 1 ? 96000 : 1024);
+    }
+    let frames = flow.media.filter((item) => item.type === 'audio');
+    assert.equal(flow.sockets.length, 1);
+    assert.ok(Math.abs(frames.at(-1).timestamp - 102356) < 1, frames.at(-1).timestamp);
+    assert.ok(Math.abs(frames.at(-1).timestamp - frames.at(-2).timestamp - 1024 / 48) < 0.001);
+  });
+}
+
 test('NexusTalk grows its packet buffer and recovers after oversized framing', async (t) => {
   let context = setup(t);
   let socket = await open(context);

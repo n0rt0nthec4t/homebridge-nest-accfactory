@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.14
+// Code version 2026.12.17
 // Mark Hulskamp
 'use strict';
 
@@ -1853,11 +1853,19 @@ export default class WebRTC extends StreamTransport {
       }
     }
 
+    let clock = audio.clock;
     timestamp = this.#mapPlaybackTimestamp('audio', rtpTimestamp, now);
     if (timestamp === undefined) {
       return;
     }
 
+    let videoTime = now - this.#lastVideoFrameAt < STALLED_TIMEOUT ? this.#tracks.video.clock?.lastTimestamp : undefined;
+    let adjustment = this.audioClockAdjustment(clock, timestamp, videoTime, now);
+    if (adjustment > 0) {
+      timestamp += adjustment;
+      clock.timestamp = timestamp;
+      clock.lastTimestamp = timestamp;
+    }
     audioRtp.lastSequence = sequenceNumber;
 
     this.emitMedia({

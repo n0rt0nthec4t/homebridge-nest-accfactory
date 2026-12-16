@@ -27,7 +27,7 @@
 // type. After prepare, ports exposes the internal audioControl and talkback ports
 // for FFmpeg arguments. FFmpeg retains SRTP and codec handling.
 //
-// Code version 2026.11.23
+// Code version 2026.12.17
 // Mark Hulskamp
 'use strict';
 
@@ -49,6 +49,9 @@ const MAX_CONTROL_BYTES = 128 * 1024;
 const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const MAX_ACCESS_UNIT_BYTES = 4 * 1024 * 1024;
 const MAX_AAC_FRAMES_PER_UNIT = 256;
+// Silent AAC-LC access units encoded with FFmpeg anullsrc, without ADTS.
+// The receiver's negotiated AudioSpecificConfig supplies the sample rate.
+const AAC_SILENCE = [undefined, Buffer.from('01182007', 'hex'), Buffer.from('211004608c1c', 'hex')];
 const AAC_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000];
 
 // RTPMuxer object
@@ -72,6 +75,7 @@ export default class RTPMuxer {
   #playing = false;
   #adtsAudio = false;
   #audioPending = false;
+  silentAudio = undefined; // Normalized silence matching this receiver's negotiated AAC format.
   #audioTiming = undefined; // Opt-in counters only; no audio bytes or per-packet history retained.
   #videoTiming = undefined; // Opt-in PTS range, including backwards presentation order.
   #nextAudioTimestamp = undefined; // Expected next RTP timestamp, including 32-bit rollover.
@@ -560,10 +564,26 @@ export default class RTPMuxer {
       // Streamer supplies the shared normalized batch. Standalone callers may
       // still supply ADTS bytes; both paths describe the same AAC clock and SDP.
       let header = Buffer.isBuffer(data) === true ? RTPMuxer.normalizeAudio(data, 'aac') : data;
+      // A muted NexusTalk source may announce its format without sending ADTS.
+      // Use the channel's sample clock for silence until real frames resume.
+      if (header?.codec === 'aac' && header.configWord === undefined) {
+        let frequency = AAC_SAMPLE_RATES.indexOf(header.sampleRate);
+        if (frequency < 0 || [1, 2].includes(header.channels) === false) {
+          throw new TypeError('Expected supported mono/stereo AAC-LC audio format');
+        }
+        let { sampleRate, channels } = header;
+        header = { sampleRate, channels, configWord: (2 << 11) | (frequency << 7) | (channels << 3) };
+      }
       let config = Buffer.alloc(2);
       config.writeUInt16BE(header.configWord);
       this.#output.audio = this.#snapshotAudio({ codec: 'aac-lc', sampleRate: header.sampleRate, channels: header.channels, config });
       this.#output.tracks.get('audio').rate = header.sampleRate;
+      this.silentAudio = {
+        codec: 'aac-lc',
+        configWord: header.configWord,
+        sampleRate: header.sampleRate,
+        frames: [{ data: AAC_SILENCE[header.channels], samples: 1024 }],
+      };
       this.#audioPending = false;
       // Complete the waiting DESCRIBE only after both SDP and the audio clock agree.
       if (this.#descriptionCSeq !== undefined) {

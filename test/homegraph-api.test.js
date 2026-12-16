@@ -3365,8 +3365,8 @@ test('camera discovery reads physical serial and technical model from page 25', 
 });
 
 // Repeated preference roots retain their individual device ownership.
-function cameraVolumePreferences(context, kind = 'CAMERA') {
-  let flow = setup(context);
+function cameraVolumePreferences(context, kind = 'CAMERA', options) {
+  let flow = setup(context, options);
   flow.graph.homes[0].devices.push(device('camera', kind));
   flow.traits.push({ uuid: { value: 'camera' }, category: [] });
   flow.preferences = {
@@ -6115,8 +6115,8 @@ test('Olive lookup rejects unrelated devices, retries failures and discards remo
   assert.equal(calls, 2);
 });
 
-function cameraVideoPreferences(context, kind = 'CAMERA') {
-  let flow = cameraVolumePreferences(context, kind);
+function cameraVideoPreferences(context, kind = 'CAMERA', options) {
+  let flow = cameraVolumePreferences(context, kind, options);
   flow.preferences.item.push({
     itemRef: { associatedId: { value: 'camera' } },
     subitems: [517, 518, 519, 843, 844, 845].map((id) => ({
@@ -6125,6 +6125,165 @@ function cameraVideoPreferences(context, kind = 'CAMERA') {
   });
   return flow;
 }
+
+for (let kind of ['CAMERA', 'DOORBELL']) {
+  test('identical status bursts refresh only the video page and publish only changed settings: ' + kind, async (context) => {
+    let batches = [];
+    let flow = cameraVideoPreferences(context, kind, { registerPush: pushRegistration, onData: (batch) => batches.push(batch) });
+    let status = pushed('camera', 'deviceStatus', { online: { boolean: true } });
+    flow.traits.at(-1).category = structuredClone(status.category);
+    await flow.client.connect();
+    let push = flow.pushes.at(-1).options;
+    let calls = flow.transports[0].command.mock;
+    calls.resetCalls();
+    batches.length = 0;
+    await push.onData(pushed('camera', 'modes', {}), () => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    assert.equal(calls.callCount(), 0);
+    batches.length = 0;
+
+    for (let choice of flow.preferences.item.at(-1).subitems) {
+      choice.selected.state = [519, 843].includes(choice.itemRef.id) === true ? 1 : 2;
+    }
+    await push.onData(status, () => true);
+    context.mock.timers.tick(100);
+    await push.onData(status, () => true);
+    context.mock.timers.tick(249);
+    await flushPush();
+    assert.equal(calls.callCount(), 0);
+    context.mock.timers.tick(1);
+    await flushPush();
+    assert.equal(calls.callCount(), 1);
+    let [, service, method, request] = calls.calls[0].arguments;
+    assert.equal(service, 'UsersService');
+    assert.equal(method, 'GetUserPreferences');
+    assert.deepEqual(request.pageCode, [50]);
+    assert.equal(request.uuid.value, 'camera');
+    assert.equal(request.structureId, flow.graph.homes[0].uuid);
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0].changes[0].value, { cameraVideoSettings: { night_vision_mode: 'off', status_led_brightness: 'auto' } });
+
+    await push.onData(status, () => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    assert.equal(calls.callCount(), 2);
+    assert.equal(batches.length, 1);
+    await flow.client.set('camera', { night_vision_mode: 'on' });
+    assert.equal(calls.calls.at(-1).arguments[2], 'SetUserPreferences');
+  });
+}
+
+test('video refresh preserves the previous page on failure and limits overlapping status reads to one follow-up', async (context) => {
+  let flow = cameraVideoPreferences(context, 'CAMERA', { registerPush: pushRegistration });
+  await flow.client.connect();
+  let push = flow.pushes.at(-1).options;
+  let status = pushed('camera', 'deviceStatus', {});
+  let transport = flow.transports[0];
+  let gate = Promise.withResolvers();
+  let replies = [
+    { status: 7, data: [] },
+    { status: 0, data: [{ item: [] }] },
+    { status: 0, data: [{ item: [{ itemRef: { associatedId: { value: 'foreign' }, id: 517 } }] }] },
+    gate.promise,
+    { status: 0, data: [flow.preferences] },
+  ];
+  transport.command = context.mock.fn(async () => replies.shift());
+  let settings = () => flow.client.resources.get('camera').value.cameraVideoSettings;
+  for (let i = 0; i < 4; i++) {
+    await push.onData(status, () => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    assert.equal(settings().night_vision_mode, 'auto');
+  }
+  await push.onData(status, () => true);
+  await push.onData(status, () => true);
+  context.mock.timers.tick(500);
+  assert.equal(transport.command.mock.callCount(), 4);
+  gate.resolve({ status: 0, data: [structuredClone(flow.preferences)] });
+  await flushPush();
+  let items = flow.preferences.item.at(-1).subitems;
+  items[0].selected.state = 2;
+  items[1].selected.state = 1;
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(settings().night_vision_mode, 'on');
+  assert.equal(transport.command.mock.callCount(), 5);
+});
+
+test('a camera page accepted during discovery survives the older snapshot', async (context) => {
+  let flow = cameraVideoPreferences(context, 'CAMERA', { registerPush: pushRegistration });
+  await flow.client.connect();
+  flow.graph.homes[0].devices[1].hardware = { model: 'Nest Temperature Sensor' };
+  let transport = flow.transports[0];
+  let command = transport.command;
+  let gate = Promise.withResolvers();
+  transport.command = context.mock.fn((...args) =>
+    args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 172 ? gate.promise : command(...args),
+  );
+  let refresh = flow.client.refresh();
+  await flushPush();
+  assert.deepEqual(transport.command.mock.calls.at(-1).arguments[3].pageCode, [172]);
+  let items = flow.preferences.item.at(-1).subitems;
+  items[0].selected.state = 2;
+  items[2].selected.state = 1;
+  await flow.pushes.at(-1).options.onData(pushed('camera', 'deviceStatus', {}), () => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.night_vision_mode, 'off');
+  gate.resolve({ status: 0, data: [{ item: { itemRef: { id: 238, associatedId: { value: 'sensor' } }, subtitle: 'Serial no.: SENSORTEST' } }] });
+  await refresh;
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.night_vision_mode, 'off');
+});
+
+test('a late page response cannot follow a camera UUID to another provider identity', async (context) => {
+  let flow = cameraVideoPreferences(context, 'CAMERA', { registerPush: pushRegistration });
+  await flow.client.connect();
+  let transport = flow.transports[0];
+  let command = transport.command;
+  let gate = Promise.withResolvers();
+  transport.command = context.mock.fn(() => gate.promise);
+  await flow.pushes.at(-1).options.onData(pushed('camera', 'deviceStatus', {}), () => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  assert.deepEqual(transport.command.mock.calls[0].arguments[3].pageCode, [50]);
+  transport.command = command;
+  let late = structuredClone(flow.preferences);
+  flow.graph.homes[0].devices.at(-1).id.thirdPartyId.id = 'replacement';
+  let items = flow.preferences.item.at(-1).subitems;
+  items[0].selected.state = 2;
+  items[2].selected.state = 1;
+  await flow.client.refresh();
+  gate.resolve({ status: 0, data: [late] });
+  await flushPush();
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.night_vision_mode, 'off');
+});
+
+test('preference push reads share four slots across devices and discard retired waiting work', async (context) => {
+  let flow = cameraVideoPreferences(context, 'CAMERA', { registerPush: pushRegistration });
+  for (let i = 0; i < 5; i++) {
+    flow.graph.homes[0].devices.push(device('protect' + i, 'SMOKE_DETECTOR'));
+    flow.traits.push({ uuid: { value: 'protect' + i }, category: [] });
+  }
+  await flow.client.connect();
+  let push = flow.pushes.at(-1).options;
+  let transport = flow.transports[0];
+  let gate = Promise.withResolvers();
+  transport.command = context.mock.fn(async () => gate.promise);
+  let current = true;
+  for (let i = 0; i < 5; i++) {
+    await push.onData(pushed('protect' + i, 'modes', {}), () => i !== 4 || current === true);
+  }
+  await push.onData(pushed('camera', 'deviceStatus', {}), () => true);
+  context.mock.timers.tick(250);
+  await flushPush();
+  let pages = () => transport.command.mock.calls.map((call) => call.arguments[3].pageCode[0]);
+  assert.deepEqual(pages(), [198, 198, 198, 198]);
+  current = false;
+  gate.resolve({ status: 0, data: [flow.preferences] });
+  await flushPush();
+  assert.deepEqual(pages(), [198, 198, 198, 198, 50]);
+});
 
 for (let kind of ['CAMERA', 'DOORBELL']) {
   test('HomeGraph camera video settings read once and write exclusive device-scoped choices: ' + kind, async (context) => {

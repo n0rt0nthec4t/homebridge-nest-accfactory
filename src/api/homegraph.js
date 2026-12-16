@@ -62,6 +62,24 @@ const HUMIDITY_SETTINGS = ['humidifier_enabled', 'dehumidifier_enabled', 'target
 const PREFERENCE_ITEM_LIMIT = 4096;
 const PREFERENCE_SUBTITLE_LIMIT = 65536;
 const PUSH_REFRESH_DELAY = 250;
+const DEVICE_READ_CONCURRENCY = 4;
+// Observed invalidations. The category can repeat unchanged while the page changes.
+const PREFERENCE_REFRESH_RULES = [
+  {
+    devices: [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL],
+    categories: ['deviceStatus'],
+    page: GOOGLE_HOME_PREFERENCE_PAGE.CAMERA_VIDEO_SETTINGS,
+    decode: readCameraVideoPreferences,
+    property: 'cameraVideoSettings',
+  },
+  {
+    devices: [DEVICE_TYPE.PROTECT],
+    categories: ['modes'],
+    page: GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS,
+    decode: readProtectPreferences,
+    property: 'protectSettings',
+  },
+];
 const SNAPSHOT_RETRY_INTERVAL = 60000; // Reuse the existing image after a capture resource limit.
 const CAMERA_LOOKUP_REFRESH_INTERVAL = 5000; // Bound graph downloads when a camera ID is still absent.
 const PREFERENCE_RETRY_INTERVAL = 60000; // Retry failed preference reads during reconciliation, at most once a minute.
@@ -508,6 +526,7 @@ export default class HomeGraphAPI {
       clearTimeout(pending.timer);
     }
     connection?.pushRefreshes?.clear();
+    connection?.readyPreferences?.clear();
     connection?.push?.disconnect();
     for (let controller of connection?.snapshots ?? []) {
       controller.abort();
@@ -666,10 +685,10 @@ export default class HomeGraphAPI {
       let token = this.#token();
       let updates = new Map();
       let statusUpdates = new Set();
-      let protectSettingsUpdates = new Map();
+      let preferenceUpdates = new Map();
       connection.readUpdates = updates;
       connection.statusUpdates = statusUpdates;
-      connection.protectSettingsUpdates = protectSettingsUpdates;
+      connection.preferenceUpdates = preferenceUpdates;
       let refreshStatus = connection.statusRefresh === true;
       connection.statusRefresh = false;
       let succeeded = false;
@@ -898,15 +917,16 @@ export default class HomeGraphAPI {
             if (value.floodlightId !== undefined) {
               resource.value.floodlightId = value.floodlightId;
             }
-            if (resource.metadata.type === DEVICE_TYPE.PROTECT && value.protectSettings !== undefined) {
-              resource.value.protectSettings = value.protectSettings;
+            for (let { devices, property } of PREFERENCE_REFRESH_RULES) {
+              if (devices.includes(resource.metadata.type) === true && value[property] !== undefined) {
+                resource.value[property] = value[property];
+              }
             }
             if (
               [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL].includes(resource.metadata.type) === true &&
               value.cameraSettings !== undefined
             ) {
               resource.value.cameraSettings = value.cameraSettings;
-              resource.value.cameraVideoSettings = value.cameraVideoSettings;
             }
           }
         }
@@ -948,10 +968,10 @@ export default class HomeGraphAPI {
                 resource.value.thermostatStatus = this.resources.get(id).value.thermostatStatus;
               }
             }
-            for (let [id, settings] of protectSettingsUpdates) {
+            for (let [id, settings] of preferenceUpdates) {
               let resource = resources.get(id);
               if (this.#isDeviceCurrent(id, resource) === true) {
-                resource.value.protectSettings = settings;
+                Object.assign(resource.value, settings);
               }
             }
             return { homes, resources, graph };
@@ -971,8 +991,8 @@ export default class HomeGraphAPI {
         if (connection.statusUpdates === statusUpdates) {
           connection.statusUpdates = undefined;
         }
-        if (connection.protectSettingsUpdates === protectSettingsUpdates) {
-          connection.protectSettingsUpdates = undefined;
+        if (connection.preferenceUpdates === preferenceUpdates) {
+          connection.preferenceUpdates = undefined;
         }
 
         // Schedule after completion so slow requests never accumulate polling work.
@@ -1105,10 +1125,11 @@ export default class HomeGraphAPI {
         this.resources = next.resources;
         if (next.id === undefined) {
           connection.discoveryNotified = true;
-          for (let [id, pending] of connection.pushRefreshes ?? []) {
-            if (pending.resource !== undefined && this.#isDeviceCurrent(id, pending.resource) !== true) {
+          for (let [key, pending] of connection.pushRefreshes ?? []) {
+            if (pending.resource !== undefined && this.#isDeviceCurrent(pending.resource.id, pending.resource) !== true) {
               clearTimeout(pending.timer);
-              connection.pushRefreshes.delete(id);
+              connection.pushRefreshes.delete(key);
+              connection.readyPreferences?.delete(key);
             }
           }
         }
@@ -1143,8 +1164,8 @@ export default class HomeGraphAPI {
         if (next.thermostatStatus !== undefined && connection.statusUpdates !== undefined) {
           connection.statusUpdates.add(next.id);
         }
-        if (next.protectSettings !== undefined && connection.protectSettingsUpdates !== undefined) {
-          connection.protectSettingsUpdates.set(next.id, next.protectSettings);
+        if (next.preferences !== undefined && connection.preferenceUpdates !== undefined) {
+          connection.preferenceUpdates.set(next.id, { ...connection.preferenceUpdates.get(next.id), ...next.preferences });
         }
         return true;
       });
@@ -1160,13 +1181,13 @@ export default class HomeGraphAPI {
 
   // Share burst timing and single-flight ownership for account reconciliation
   // and per-device preference reads. State payloads keep their ordered delivery.
-  #queuePushRefresh(connection, { resource, isCurrent, read }) {
+  #queuePushRefresh(connection, { resource, page, isCurrent, read }) {
     if (isCurrent() !== true) {
       return;
     }
 
-    // A connection object cannot collide with a string device ID in this map.
-    let key = resource?.id ?? connection;
+    // The account key is distinct from every numeric page and device pair.
+    let key = resource === undefined ? connection : page + ':' + resource.id;
     let pending = (connection.pushRefreshes ??= new Map());
     let previous = pending.get(key);
     if (previous?.reading === true && previous.current() === true) {
@@ -1174,6 +1195,7 @@ export default class HomeGraphAPI {
       return;
     }
     clearTimeout(previous?.timer);
+    connection.readyPreferences?.delete(key);
     let slot = { resource, reading: false, again: false, timer: undefined, current: undefined };
     let current = () => pending.get(key) === slot && isCurrent() === true;
     slot.current = current;
@@ -1188,6 +1210,15 @@ export default class HomeGraphAPI {
         }
         return;
       }
+      // Keep account reconciliation independent. A burst across many devices
+      // can leave at most one waiting job per device and page.
+      if (resource !== undefined) {
+        if ((connection.preferenceReads ?? 0) >= DEVICE_READ_CONCURRENCY) {
+          (connection.readyPreferences ??= new Map()).set(key, run);
+          return;
+        }
+        connection.preferenceReads = (connection.preferenceReads ?? 0) + 1;
+      }
       slot.reading = true;
       slot.again = false;
       try {
@@ -1198,6 +1229,14 @@ export default class HomeGraphAPI {
         }
       } finally {
         slot.reading = false;
+        if (resource !== undefined) {
+          connection.preferenceReads--;
+          while (connection.readyPreferences?.size > 0 && connection.preferenceReads < DEVICE_READ_CONCURRENCY) {
+            let [nextKey, start] = connection.readyPreferences.entries().next().value;
+            connection.readyPreferences.delete(nextKey);
+            void start();
+          }
+        }
         if (slot.again === true && current() === true) {
           slot.timer = setTimeout(run, PUSH_REFRESH_DELAY);
         } else if (pending.get(key) === slot) {
@@ -1347,44 +1386,52 @@ export default class HomeGraphAPI {
           },
           () => isCurrent() === true && pushCurrent() === true,
         );
-        // Only an accepted Protect modes update can invalidate its preferences.
+        // Invalidate on receipt, even if the direct trait merge produced no diff.
         let id = state.uuid?.value;
         let resource = this.resources.get(id);
         if (
           accepted !== true ||
           isCurrent() !== true ||
           pushCurrent() !== true ||
-          resource?.metadata.type !== DEVICE_TYPE.PROTECT ||
-          typeof resource.structureId !== 'string' ||
+          typeof resource?.structureId !== 'string' ||
           isDeepStrictEqual(deviceOwners.get(id), {
             home: resource.structureId,
             device: resource.device.id,
             type: resource.device.type,
-          }) !== true ||
-          state.category?.some((category) => category.name === 'modes') !== true
+          }) !== true
         ) {
           return accepted;
         }
-        this.#queuePushRefresh(connection, {
-          resource,
-          isCurrent: () => isCurrent() === true && pushCurrent() === true && this.#isDeviceCurrent(id, resource) === true,
-          read: async (current) => {
-            let page = await this.#readPreferencePage(connection, resource, GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS, current);
-            if (page !== undefined && current() === true) {
-              let settings = readProtectPreferences(page, id) ?? {};
+        for (let { devices, categories, page, decode, property } of PREFERENCE_REFRESH_RULES) {
+          if (
+            devices.includes(resource.metadata.type) !== true ||
+            state.category?.some((category) => categories.includes(category.name) === true) !== true
+          ) {
+            continue;
+          }
+          this.#queuePushRefresh(connection, {
+            resource,
+            page,
+            isCurrent: () => isCurrent() === true && pushCurrent() === true && this.#isDeviceCurrent(id, resource) === true,
+            read: async (current) => {
+              let result = await this.#readPreferencePage(connection, resource, page, current);
+              if (result?.rootMatches !== true || result.items.size === 0 || current() !== true) {
+                return;
+              }
+              let preferences = { [property]: decode(result, id) ?? {} };
               await this.#commit(
                 connection,
                 () => {
-                  let currentResource = this.resources.get(id);
+                  let latest = this.resources.get(id);
                   let resources = new Map(this.resources);
-                  resources.set(id, { ...currentResource, value: { ...currentResource.value, protectSettings: settings } });
-                  return { homes: this.homes, resources, graph: connection.graph, id, protectSettings: settings };
+                  resources.set(id, { ...latest, value: { ...latest.value, ...preferences } });
+                  return { homes: this.homes, resources, graph: connection.graph, id, preferences };
                 },
                 current,
               );
-            }
-          },
-        });
+            },
+          });
+        }
         return accepted;
       },
     });
@@ -2785,7 +2832,7 @@ export default class HomeGraphAPI {
     let readDevices = async (read) => {
       let pending = resources.values();
       let results = await Promise.all(
-        Array.from({ length: Math.min(4, resources.size) }, async () => {
+        Array.from({ length: Math.min(DEVICE_READ_CONCURRENCY, resources.size) }, async () => {
           for (let resource of pending) {
             if (isCurrent() !== true || (await read(resource)) === false) {
               return false;
@@ -2881,7 +2928,7 @@ export default class HomeGraphAPI {
       }
     };
 
-    // Read video settings once per camera identity, like the audio baseline.
+    // Seed video settings once per camera identity. Status pushes refresh the page.
     // Missing choices stay unknown and cannot expose unsupported controls.
     let readCameraVideo = async (resource) => {
       if (

@@ -142,6 +142,18 @@ import MediaTimeline from '../src/plugins/camera/mediatimeline.js';
     assert.equal(timeline.stats.audioItems, 0);
   });
 
+  test('muting releases retained audio without changing video cursors or reusing audio indexes', () => {
+    let timeline = new MediaTimeline(5, 2, 4);
+    timeline.add(item('video', 100, 2));
+    timeline.add(item('audio', 100, 3));
+    timeline.add(item('audio', 120, 4));
+    timeline.clear('audio');
+    assert.equal(timeline.get('video', 5).time, 100);
+    assert.equal(timeline.stats.retainedBytes, 2);
+    assert.equal(timeline.get('audio', 6), undefined);
+    assert.equal(timeline.add(item('audio', 140)), 7);
+  });
+
   test('time trimming and clearing release payloads without reusing old track indexes', () => {
     let timeline = new MediaTimeline(5, 2, 4);
     timeline.add(item('video', 100, 2));

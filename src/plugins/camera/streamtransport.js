@@ -14,7 +14,7 @@
 // and preserves fractional source timestamps. Shared jitter/recovery utilities are
 // bounded and handle RTP rollover; parameter-set reuse avoids repeated SPS parsing.
 //
-// Code version 2026.11.30
+// Code version 2026.12.17
 // Mark Hulskamp
 'use strict';
 
@@ -40,6 +40,8 @@ const MEDIA_BITRATE_MIN_WINDOW_MS = 1000; // Minimum sample duration before repo
 
 // StreamTransport object
 export default class StreamTransport {
+  static AUDIO_INTERRUPTION_MS = 300; // Allow bursty packet delivery before treating audio as interrupted
+
   static STATE = {
     CONNECTING: 'transport-connecting',
     CONNECTED: 'transport-connected',
@@ -652,6 +654,30 @@ export default class StreamTransport {
     }
 
     return Number.isFinite(mediaInfo.bitrate) === true ? mediaInfo.bitrate : undefined;
+  }
+
+  // Both transports own their audio anchors. Only advance one after a
+  // delivery gap when the source clock stays behind both arrival and video.
+  // Keep this state on the playback clock so replacements start cleanly.
+  audioClockAdjustment(clock, timestamp, videoTime, now) {
+    if (now - clock.lastReceivedAt > StreamTransport.AUDIO_INTERRUPTION_MS) {
+      clock.resume = { at: now, offset: clock.arrivalOffset };
+    }
+    clock.lastReceivedAt = now;
+    clock.arrivalOffset = now - timestamp;
+
+    // Let a late packet or queued burst catch up before changing the anchor.
+    if (clock.resume === undefined || now - clock.resume.at < StreamTransport.AUDIO_INTERRUPTION_MS / 2) {
+      return 0;
+    }
+    let missing = Math.min(now - clock.resume.offset, videoTime) - timestamp;
+    clock.resume = undefined;
+    if (missing > StreamTransport.AUDIO_INTERRUPTION_MS) {
+      clock.arrivalOffset -= missing;
+      this.log?.debug?.('Advancing %s audio for uuid "%s" by %s ms after a gap', this.constructor.name, this.uuid, Math.round(missing));
+      return missing;
+    }
+    return 0;
   }
 
   emitMedia(media) {

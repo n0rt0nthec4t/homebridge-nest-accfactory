@@ -14,7 +14,7 @@
 // - A stalled reader cannot pin this buffer or block current source media
 // - Default capacity is per ring; maximum items and bytes are shared across both
 //
-// Code version 2026.11.23
+// Code version 2026.12.17
 // Mark Hulskamp
 'use strict';
 
@@ -162,7 +162,15 @@ export default class MediaTimeline {
     return track.startIndex + left;
   }
 
-  clear() {
+  clear(type = undefined) {
+    // A microphone mute discards queued audio without disturbing video or its IDR.
+    if (type !== undefined) {
+      while (this.#tracks[type].size > 0) {
+        this.#shift(type);
+      }
+      return;
+    }
+
     // Preserve track indexes across generations so old cursors cannot alias new data.
     for (let track of Object.values(this.#tracks)) {
       track.clear(track.tailIndex);

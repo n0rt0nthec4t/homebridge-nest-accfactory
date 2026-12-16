@@ -16,7 +16,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.12
+// Code version 2026.12.17
 // Mark Hulskamp
 'use strict';
 
@@ -236,8 +236,19 @@ export default class Streamer {
       this.videoEnabled = deviceData.streaming_enabled === true;
     }
 
-    if (deviceData?.audio_enabled !== undefined) {
+    if (deviceData.audio_enabled !== undefined && this.audioEnabled !== (deviceData.audio_enabled === true)) {
       this.audioEnabled = deviceData.audio_enabled === true;
+      if (this.audioEnabled === false) {
+        // Discard queued audio immediately, including pre-roll for future recordings.
+        this.#timeline?.clear('audio');
+        for (let output of this.#outputs.values()) {
+          output.audioCursor = this.#timeline?.end('audio') ?? 0;
+        }
+      } else {
+        // Ignore delayed packets captured during mute. Continue silence until fresh audio arrives.
+        this.#lastMediaTime.audioFloor = this.#lastMediaTime.video;
+        this.#lastMediaTime.audioReceivedAt = -Infinity;
+      }
     }
 
     // Detect when a camera becomes available again after being offline.
@@ -469,7 +480,7 @@ export default class Streamer {
       }
       this.#lastVideoTimestamp = media.timestamp;
     } else if (mediaType === Streamer.MEDIA_TYPE.AUDIO) {
-      if (media.timestamp <= this.#lastMediaTime.audio) {
+      if (this.audioEnabled !== true || media.timestamp <= this.#lastMediaTime.audio || media.timestamp < this.#lastMediaTime.audioFloor) {
         return;
       }
       try {
@@ -511,6 +522,16 @@ export default class Streamer {
 
     if (retained !== undefined && mediaType === Streamer.MEDIA_TYPE.VIDEO) {
       this.#lastVideoReceivedAt = performance.now();
+    }
+    if (retained !== undefined && mediaType === Streamer.MEDIA_TYPE.AUDIO) {
+      // Detect missing packets by arrival, independently of any A/V timestamp offset.
+      this.#lastMediaTime.audioReceivedAt = Date.now();
+      // A recording can start after the last AAC packet has expired. Keep
+      // only the session format so its receiver can negotiate during the gap.
+      if (data.configWord !== undefined && data.configWord !== this.#lastMediaTime.audioConfig?.configWord) {
+        let { configWord, sampleRate, channels } = data;
+        this.#lastMediaTime.audioConfig = { configWord, sampleRate, channels };
+      }
     }
     if (mediaType === Streamer.MEDIA_TYPE.AUDIO && codec === StreamTransport.CODEC_TYPE.AAC) {
       for (let output of this.#outputs.values()) {
@@ -596,7 +617,9 @@ export default class Streamer {
     let { sessionID, type } = output;
     let muxer = undefined;
     let talkback = null;
-    let includeAudio = options?.includeAudio === true && this.audioEnabled === true;
+    let includeAudio = options?.includeAudio === true;
+    let returnAudio =
+      type === Streamer.STREAM_TYPE.LIVE && includeAudio === true && this.audioEnabled === true ? options?.talkback : undefined;
     let waitForReady = Number.isInteger(options?.waitForReady) === true ? options.waitForReady : 0;
     let timeline = undefined;
     let recordTime = options?.recordTime;
@@ -644,7 +667,7 @@ export default class Streamer {
         );
       },
       audioControl: type === Streamer.STREAM_TYPE.LIVE && includeAudio === true,
-      talkback: type === Streamer.STREAM_TYPE.LIVE && includeAudio === true ? options?.talkback : undefined,
+      talkback: returnAudio,
     });
     output.muxer = muxer;
     await muxer.prepare();
@@ -654,15 +677,15 @@ export default class Streamer {
       return;
     }
     if (muxer.needsAudioConfig === true) {
-      let firstAudio = timeline.get('audio', timeline.start('audio'));
-      if (firstAudio !== undefined) {
-        muxer.configureAudio(firstAudio.data);
+      let format = timeline.get('audio', timeline.start('audio'))?.data ?? this.#lastMediaTime.audioConfig;
+      if (format !== undefined) {
+        muxer.configureAudio(format);
       }
     }
     if (muxer.error !== undefined) {
       throw muxer.error;
     }
-    talkback = type === Streamer.STREAM_TYPE.LIVE && includeAudio === true ? new PassThrough({ highWaterMark: 1024 * 16 }) : null;
+    talkback = returnAudio !== undefined ? new PassThrough({ highWaterMark: 1024 * 16 }) : null;
 
     // Prevent unhandled stream errors from bubbling.
     talkback?.on?.('error', () => {});
@@ -692,6 +715,7 @@ export default class Streamer {
 
       // Whether audio should be written for this output.
       includeAudio: includeAudio,
+      audioGap: includeAudio === true ? { start: undefined, samples: 0, silenceEnd: undefined } : undefined,
 
       // Each consumer follows bounded track indexes. Eviction never waits for a slow receiver.
       videoCursor: videoCursor,
@@ -744,6 +768,9 @@ export default class Streamer {
     // Attach talkback handling for live streams.
     if (talkback !== null) {
       talkback.on('data', (data) => {
+        if (this.audioEnabled !== true) {
+          return;
+        }
         this.#transport?.sendAudio?.(data);
 
         clearTimeout(output.talkbackTimeout);
@@ -1162,6 +1189,11 @@ export default class Streamer {
         continue;
       }
       output.seenKeyFrame = false;
+      if (output.audioGap !== undefined) {
+        output.audioGap.start = undefined;
+        output.audioGap.samples = 0;
+        output.audioGap.silenceEnd = undefined;
+      }
       output.sourceBaseTime = undefined;
       output.wallclockBaseTime = undefined;
       output.prebufferEnd = {};
@@ -1173,7 +1205,7 @@ export default class Streamer {
     }
   }
 
-  #statsWrite(output, type, dateNow) {
+  #statsWrite(output, type, dateNow, writable = true) {
     if (output.stats === undefined) {
       return;
     }
@@ -1193,6 +1225,9 @@ export default class Streamer {
     outputWrites.total++;
 
     if (type === Streamer.MEDIA_TYPE.VIDEO) {
+      if (writable === false) {
+        diagnostics.videoBackpressureStops++;
+      }
       outputStats.firstVideoWriteAt ??= dateNow;
       outputWrites.video++;
       if (typeof diagnostics.lastVideoWriteAt === 'number') {
@@ -1242,23 +1277,25 @@ export default class Streamer {
     }
   }
 
+  #blankAudio() {
+    let { blank, codec } = this.#transport.audio;
+    if (Buffer.isBuffer(blank) === false) {
+      return;
+    }
+    if (this.#fallbackAudio?.source !== blank || this.#fallbackAudio?.codec !== codec) {
+      this.#fallbackAudio = { source: blank, codec, batch: RTPMuxer.normalizeAudio(blank, codec) };
+    }
+    return this.#fallbackAudio.batch;
+  }
+
   #writeFallback(output, fallbackFrame, dateNow = undefined) {
     if (Array.isArray(fallbackFrame) !== true || typeof output !== 'object' || output === null) {
       return;
     }
     let muxer = output.muxer;
-    let blank = this.#transport?.audio?.blank;
-    let codec = this.#transport?.audio?.codec;
-    if (
-      output.includeAudio === true &&
-      Buffer.isBuffer(blank) === true &&
-      (this.#fallbackAudio?.source !== blank || this.#fallbackAudio?.codec !== codec)
-    ) {
-      // Fallback audio is reused across receivers and ticks until its source changes.
-      this.#fallbackAudio = { source: blank, codec, batch: RTPMuxer.normalizeAudio(blank, codec) };
-    }
-    if (muxer.needsAudioConfig === true && Buffer.isBuffer(blank) === true) {
-      muxer.configureAudio(this.#fallbackAudio.batch);
+    let blank = output.includeAudio === true ? this.#blankAudio() : undefined;
+    if (muxer.needsAudioConfig === true && blank !== undefined) {
+      muxer.configureAudio(blank);
     }
     if (typeof dateNow !== 'number') {
       dateNow = Date.now();
@@ -1268,35 +1305,49 @@ export default class Streamer {
       this.#statsWrite(output, Streamer.MEDIA_TYPE.VIDEO, dateNow);
       muxer.writeVideo(fallbackFrame, dateNow);
     }
-    if (
-      output.includeAudio === true &&
-      muxer.hasAudio === true &&
-      muxer.blocked('audio') !== true &&
-      Buffer.isBuffer(this.#transport?.audio?.blank) === true
-    ) {
+    if (blank !== undefined && muxer.hasAudio === true && muxer.blocked('audio') !== true) {
       this.#statsWrite(output, Streamer.MEDIA_TYPE.AUDIO, dateNow);
-      muxer.writeAudio(this.#fallbackAudio.batch, dateNow);
+      muxer.writeAudio(muxer.silentAudio ?? blank, dateNow);
     }
     muxer.tick(dateNow);
   }
 
   #processBufferedOutput(output, now) {
     let timeline = this.#timeline;
-    let muxer = output.muxer;
+    let { muxer, audioGap, stats } = output;
+    let recording = output.type === Streamer.STREAM_TYPE.RECORD;
+    // A muted AAC camera may never send an ADTS header to complete RTSP setup.
+    if (this.audioEnabled !== true && muxer.needsAudioConfig === true) {
+      let source = this.#transport.audio;
+      let format = this.#lastMediaTime.audioConfig ?? (source.sampleRate === undefined ? this.#blankAudio() : source);
+      if (format !== undefined) {
+        muxer.configureAudio(format);
+      }
+    }
+    let sampleRate = muxer.silentAudio?.sampleRate ?? this.#transport.audio.sampleRate;
     let audioEnabled = output.includeAudio === true && muxer.hasAudio === true;
+    let paused =
+      audioEnabled === true &&
+      (this.audioEnabled !== true || now - this.#lastMediaTime.audioReceivedAt > StreamTransport.AUDIO_INTERRUPTION_MS);
     let budget = performance.now() + 2;
     let processed = 0;
 
     // Expired readers rejoin bounded retention instead of pinning older media.
-    if (output.videoCursor < timeline.start('video')) {
-      output.videoCursor = timeline.start('video');
+    let videoStart = timeline.start('video');
+    let audioStart = timeline.start('audio');
+    if (audioGap !== undefined && (output.videoCursor < videoStart || output.audioCursor < audioStart)) {
+      // Abandon expired gaps but retain the end of samples already sent on this RTP clock.
+      audioGap.start = undefined;
+    }
+    if (output.videoCursor < videoStart) {
+      output.videoCursor = videoStart;
       output.seenKeyFrame = false;
-      if (this.ffmpegDebug === true) {
-        output.stats.drops.bufferTrimmed++;
+      if (stats !== undefined) {
+        stats.drops.bufferTrimmed++;
       }
     }
 
-    output.audioCursor = Math.max(output.audioCursor, timeline.start('audio'));
+    output.audioCursor = Math.max(output.audioCursor, audioStart);
     let video = timeline.get('video', output.videoCursor);
     let audio = audioEnabled === true ? timeline.get('audio', output.audioCursor) : undefined;
     let anchor = Math.min(video?.time ?? Infinity, audio?.time ?? Infinity);
@@ -1319,79 +1370,95 @@ export default class Streamer {
 
     // Each turn has its own monotonic budget. Commit accepted frames directly;
     // network writes cannot be rolled back by copying cursor state afterward.
-    while (
-      (video !== undefined || audio !== undefined) &&
-      processed < MAX_BUFFERED_ITEMS_PER_OUTPUT_PER_TICK &&
-      performance.now() < budget
-    ) {
+    while (video !== undefined || audio !== undefined) {
       // Prebuffer frames share a send-now deadline. Merge by delivery time,
       // preserving video decode order and excluding audio before its starting IDR.
-      let useVideo = audio === undefined || (video !== undefined && video.time <= audio.time);
-      let item = useVideo === true ? video : audio;
-      let type = useVideo === true ? 'video' : 'audio';
-      let due = item.index < (output.prebufferEnd[type] ?? 0) ? now : output.wallclockBaseTime + item.time - output.sourceBaseTime;
-      if (due > now) {
-        break;
+      let item = audio === undefined || (video !== undefined && video.time <= audio.time) ? video : audio;
+      let { type, time, presentationTime } = item;
+      let due = item.index < (output.prebufferEnd[type] ?? 0) ? now : output.wallclockBaseTime + time - output.sourceBaseTime;
+      if (due > now || processed >= MAX_BUFFERED_ITEMS_PER_OUTPUT_PER_TICK || performance.now() >= budget) {
+        return Math.max(1, Math.min(1000, due - now));
       }
-      if (muxer.blocked(type) === true) {
-        // PLAY/drain wakes this receiver; do not spin on an already-due frame.
-        return 1000;
-      }
-
       processed++;
 
-      if (useVideo === true) {
-        if (output.seenKeyFrame === true || item.keyFrame === true) {
-          let bootstrap =
-            output.seenKeyFrame === true && output.config === item.config
-              ? undefined
-              : {
-                  sps: item.hasSPS === true ? undefined : item.config?.sps,
-                  pps: item.hasPPS === true ? undefined : item.config?.pps,
-                };
-          let writable = muxer.writeVideo(item.nals, item.presentationTime, bootstrap);
-          if (writable === false && this.ffmpegDebug === true) {
-            output.stats.diagnostics.videoBackpressureStops++;
-          }
-          if (output.type === Streamer.STREAM_TYPE.RECORD && output.seenKeyFrame !== true) {
-            output.recordingStartTime = item.presentationTime;
-          }
-          output.seenKeyFrame = true;
-          output.config = item.config;
-          this.#statsWrite(output, type, now);
-        } else if (output.stats !== undefined) {
-          output.stats.drops.videoBeforeKeyframe++;
+      // Silence consumes the same write budget as real media. Leave the source
+      // cursors alone so other receivers can still play delayed packets.
+      let fill = audio === undefined ? paused : audioGap?.silenceEnd !== undefined;
+      if (fill === true && audioGap.start !== undefined) {
+        // Count samples from a fixed anchor. Adding fractional AAC durations
+        // repeatedly to epoch milliseconds would eventually lose RTP ticks.
+        let next = audioGap.start + (audioGap.samples * 1000) / sampleRate;
+        let blank = muxer.silentAudio ?? this.#blankAudio();
+        let samples = blank?.frames[0].samples;
+        if (time - next > this.#bufferDuration) {
+          audioGap.start = undefined;
+        } else if (samples > 0 && Math.round(((time - next) * sampleRate) / 1000) >= samples && muxer.blocked('audio') !== true) {
+          muxer.writeAudio(blank, next);
+          audioGap.samples += samples;
+          audioGap.silenceEnd = audioGap.start + (audioGap.samples * 1000) / sampleRate;
+          this.#statsWrite(output, 'audio', now);
+          continue;
         }
+      }
 
+      if (muxer.blocked(type) === true) {
+        return 1000; // PLAY/drain wakes this receiver.
+      }
+
+      // Consume the selected item once, including frames skipped before the IDR.
+      let writable = true;
+      if (item === video) {
         output.videoCursor++;
         video = timeline.get('video', output.videoCursor);
-      } else {
-        // A late audio packet can precede the selected IDR in source time even
-        // after video has started. Keep the same cut regardless of arrival order.
-        if (
-          output.type !== Streamer.STREAM_TYPE.RECORD ||
-          (output.seenKeyFrame === true && item.presentationTime >= output.recordingStartTime)
-        ) {
-          muxer.writeAudio(item.data, item.presentationTime);
-          this.#statsWrite(output, type, now);
-        } else if (output.stats !== undefined) {
-          output.stats.drops.audioBeforeKeyframe++;
+        let starting = output.seenKeyFrame !== true;
+        if (starting === true && item.keyFrame !== true) {
+          if (stats !== undefined) {
+            stats.drops.videoBeforeKeyframe++;
+          }
+          continue;
         }
 
+        let bootstrap = undefined;
+        if (starting === true || output.config !== item.config) {
+          bootstrap = {
+            sps: item.hasSPS === true ? undefined : item.config?.sps,
+            pps: item.hasPPS === true ? undefined : item.config?.pps,
+          };
+        }
+        writable = muxer.writeVideo(item.nals, presentationTime, bootstrap);
+        if (starting === true && recording === true) {
+          output.recordingStartTime = presentationTime;
+        }
+        if (paused === true && audio === undefined && audioGap.start === undefined) {
+          audioGap.start = Math.max(time, audioGap.silenceEnd ?? time);
+          audioGap.samples = 0;
+        }
+        output.seenKeyFrame = true;
+        output.config = item.config;
+      } else {
         output.audioCursor++;
         audio = timeline.get('audio', output.audioCursor);
+        if (recording === true && (output.seenKeyFrame !== true || presentationTime < output.recordingStartTime)) {
+          if (stats !== undefined) {
+            stats.drops.audioBeforeKeyframe++;
+          }
+          continue;
+        }
+        if (audioGap.silenceEnd !== undefined && Math.round(((presentationTime - audioGap.silenceEnd) * sampleRate) / 1000) < 0) {
+          continue;
+        }
+
+        muxer.writeAudio(item.data, presentationTime);
+        // Opus has one variable-duration frame, ADTS batches have equal-sized blocks.
+        let samples = item.data.frames[0].samples;
+        audioGap.start = samples === undefined ? undefined : presentationTime;
+        audioGap.samples = (samples ?? 0) * item.data.frames.length;
+        audioGap.silenceEnd = undefined;
       }
+      this.#statsWrite(output, type, now, writable);
     }
 
-    // Schedule from the next unconsumed item. A frame already delivered must
-    // not leave a 1 ms wakeup behind when the remaining media is due later.
-    let pending = audio === undefined || (video !== undefined && video.time <= audio.time) ? video : audio;
-    if (pending === undefined) {
-      return 1000;
-    }
-    let track = pending === video ? 'video' : 'audio';
-    let due = pending.index < (output.prebufferEnd[track] ?? 0) ? now : output.wallclockBaseTime + pending.time - output.sourceBaseTime;
-    return Math.max(1, Math.min(1000, due - now));
+    return 1000;
   }
 
   #processOutput(now) {

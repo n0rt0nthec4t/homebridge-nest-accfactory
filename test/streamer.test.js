@@ -608,13 +608,18 @@ test('talkback still forwards bytes and sends its end marker after inactivity', 
   let { streamer, transport } = setup(context);
   let sent = [];
   transport.sendAudio = async (data) => sent.push([...data]);
-  let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'talk', options: { includeAudio: true } });
+  let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+    sessionID: 'talk',
+    options: { includeAudio: true, talkback: { port: 12001, payloadType: 110 } },
+  });
   let startLive = context.mock.fn(() => []);
   output.start({ startLive }, {});
   let settings = startLive.mock.calls[0].arguments[0];
   assert.equal(settings.input, hooks.instances[0].input);
   assert.equal(settings.ports, hooks.instances[0].ports);
   settings.talkback.write(Buffer.from([1, 2]));
+  await streamer.onUpdate({ audio_enabled: false });
+  settings.talkback.write(Buffer.from([3, 4]));
   advance(context, 1000);
   assert.deepEqual(sent, [[1, 2], []]);
   await streamer.stopEverything();
@@ -944,6 +949,246 @@ test('reconnect resets decoder startup without replacing the RTP endpoint', asyn
   assert.equal(media(hooks.instances[0]).length, count + 3);
   assert.equal(await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'recovery' }), output);
 });
+
+for (let codec of ['opus', 'aac']) {
+  test('Muted ' + codec + ' starts silent live and HKSV tracks, rejects queued audio and resumes in place', async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let { adts } = await import('./helpers/aac-fixtures.js');
+    let { streamer, transport } = setup(context, { audio_enabled: false });
+    let aac = codec === 'aac';
+    let blank = aac ? adts(Buffer.from([1])) : Buffer.from([0xf8, 0xff, 0xfe]);
+    Object.assign(transport.audio, { codec, blank, channels: 2, sampleRate: aac ? 44100 : 48000 });
+    let send = (time, byte) => {
+      let data = Buffer.from([0xf8, byte]);
+      transport.emitMedia({ type: 'audio', timestamp: time, data: aac ? adts(data, { frequency: 4, channels: 2 }) : data });
+    };
+    let payloads = (muxer) => media(muxer, 'audio').map((packet) => packet.data.subarray(aac ? 16 : 12));
+    let live = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'live', options: { includeAudio: true } });
+    let startLive = context.mock.fn(() => []);
+    live.start({ startLive }, {});
+    assert.equal(startLive.mock.calls[0].arguments[0].talkback, null);
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true } });
+    addVideo(transport);
+    addVideo(transport, 100100, false);
+    advance(context, 450);
+    for (let muxer of hooks.instances) {
+      assert.ok(payloads(muxer).length >= 4);
+      assert.ok(payloads(muxer).every((data) => data.equals(aac ? Buffer.from('211004608c1c', 'hex') : blank)));
+    }
+    send(100120, 1);
+    await streamer.onUpdate({ audio_enabled: true });
+    send(100080, 2);
+    send(100200, 3);
+    addVideo(transport, 100200, false);
+    advance(context, 100);
+    send(100400, 4);
+    await streamer.onUpdate({ audio_enabled: false });
+    send(100500, 5);
+    addVideo(transport, 100600, false);
+    advance(context, 500);
+    await streamer.onUpdate({ audio_enabled: true });
+    send(100550, 6);
+    send(100700, 7);
+    addVideo(transport, 100700, false);
+    advance(context, 500);
+    assert.equal(hooks.instances.length, 2);
+    for (let muxer of hooks.instances) {
+      let real = payloads(muxer).filter((data) => data.length === 2);
+      assert.deepEqual(real, [Buffer.from([0xf8, 3]), Buffer.from([0xf8, 7])]);
+      assert.ok(media(muxer).length >= 5);
+    }
+  });
+}
+
+for (let recovery of ['reconnect', 'eviction']) {
+  test('HKSV resets microphone playout after ' + recovery, async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let { streamer, transport } = setup(context, {}, { bufferDuration: 2000 });
+    transport.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
+    transport.audio.frameDuration = 20;
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true } });
+    let muxer = hooks.instances[0];
+    let payload = Buffer.from([0xf8, 1]);
+    let sendAudio = (timestamp) => transport.emitMedia({ type: 'audio', codec: 'opus', timestamp, data: payload });
+    addVideo(transport);
+    sendAudio(100000);
+    advance(context, 500);
+    addVideo(transport, 100500);
+    advance(context, 350);
+    let before = media(muxer, 'audio').length;
+    assert.equal(before, 25);
+
+    if (recovery === 'reconnect') {
+      transport.setState(StreamTransport.STATE.RECONNECTING);
+      transport.setState(StreamTransport.STATE.READY);
+      addVideo(transport, 0);
+      sendAudio(0);
+    } else {
+      // Evict the blocked frame. The first retained delta cannot start a recording.
+      let blocked = context.mock.method(muxer, 'blocked', () => true);
+      addVideo(transport, 100900, false);
+      advance(context, 500);
+      addVideo(transport, 101500, false);
+      addVideo(transport, 103000);
+      advance(context, 2000);
+      blocked.mock.restore();
+      addVideo(transport, 103100, false);
+      advance(context, 500);
+      assert.equal(media(muxer, 'audio').length, before + 5);
+      sendAudio(103100);
+    }
+    advance(context, 500);
+    assert.deepEqual(media(muxer, 'audio').at(-1).data.subarray(12), payload);
+    assert.equal(hooks.instances.length, 1);
+  });
+}
+
+for (let delay of [100, 500]) {
+  test('Live and HKSV preserve continuous Opus arriving ' + delay + ' ms behind video', async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let { streamer, transport } = setup(context);
+    transport.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
+    transport.audio.frameDuration = 20;
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'live', options: { includeAudio: true } });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true } });
+    let payload = Buffer.from([0xf8, 1]);
+    for (let elapsed = 0; elapsed < 5000; elapsed += 20) {
+      if (elapsed % 40 === 0) {
+        addVideo(transport, 100000 + elapsed, elapsed % 1000 === 0);
+      }
+      if (elapsed >= delay) {
+        transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 100000 + elapsed - delay, data: payload });
+      }
+      advance(context, 20);
+    }
+    advance(context, 600);
+    for (let muxer of hooks.instances) {
+      let packets = media(muxer, 'audio');
+      assert.equal(packets.length, (5000 - delay) / 20);
+      assert.ok(packets.every((packet) => packet.data.subarray(12).equals(payload)));
+    }
+  });
+}
+
+test('Live and HKSV carry Opus silence during a microphone pause and resume on the same connection', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context, {}, { bufferDuration: 8000 });
+  transport.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
+  transport.audio.frameDuration = 20;
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'live', options: { includeAudio: true } });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true } });
+  let payload = Buffer.from([0xf8, 1]);
+  addVideo(transport);
+  transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 100000, data: payload });
+  for (let elapsed = 100; elapsed <= 15000; elapsed += 100) {
+    advance(context, 100);
+    addVideo(transport, 100000 + elapsed, elapsed % 1000 === 0);
+  }
+  for (let muxer of hooks.instances) {
+    assert.deepEqual(media(muxer, 'audio').at(-1).data.subarray(12), transport.audio.blank);
+  }
+  transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 115000, data: payload });
+  advance(context, 600);
+  assert.equal(hooks.instances.length, 2);
+  for (let muxer of hooks.instances) {
+    let packets = media(muxer, 'audio');
+    assert.equal(packets.length, 751);
+    assert.deepEqual(packets.at(-1).data.subarray(12), payload);
+    for (let index = 1; index < packets.length; index++) {
+      assert.equal((packets[index].data.readUInt32BE(4) - packets[index - 1].data.readUInt32BE(4)) >>> 0, 960);
+    }
+  }
+});
+
+test('HKSV starts silence at its IDR and retains late audio for the next recording', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context, {}, { bufferDuration: 8000 });
+  transport.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
+  transport.audio.frameDuration = 20;
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'video', options: { includeAudio: false } });
+  let sendAudio = (timestamp) => transport.emitMedia({ type: 'audio', codec: 'opus', timestamp, data: Buffer.from([0xf8, 1]) });
+  addVideo(transport);
+  sendAudio(100000);
+  for (let elapsed = 100; elapsed <= 2000; elapsed += 100) {
+    advance(context, 100);
+    addVideo(transport, 100000 + elapsed, elapsed % 1000 === 0);
+  }
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true, recordTime: 101000 } });
+  advance(context, 500);
+  sendAudio(101500);
+  advance(context, 100);
+  assert.equal(media(hooks.instances[0], 'audio').length, 0);
+  let packets = media(hooks.instances[1], 'audio');
+  assert.equal(packets.length, 50);
+  assert.ok(packets.every((packet) => packet.data.subarray(12).equals(transport.audio.blank)));
+
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_RECORD, { sessionID: 'clip' });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'next', options: { includeAudio: true, recordTime: 101000 } });
+  advance(context, 100);
+  let replay = media(hooks.instances[2], 'audio');
+  assert.equal(replay.length, 1);
+  assert.deepEqual(replay[0].data.subarray(12), Buffer.from([0xf8, 1]));
+});
+
+test('HKSV joins an AAC interruption after the last source packet has expired', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { adts } = await import('./helpers/aac-fixtures.js');
+  let { streamer, transport } = setup(context, {}, { bufferDuration: 2000 });
+  transport.audio.codec = 'aac';
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  let data = adts(Buffer.from([0x21, 1]), { frequency: 4, channels: 2 });
+  addVideo(transport);
+  transport.emitMedia({ type: 'audio', timestamp: 100000, data });
+  for (let elapsed = 100; elapsed <= 4000; elapsed += 100) {
+    advance(context, 100);
+    addVideo(transport, 100000 + elapsed, elapsed % 1000 === 0);
+  }
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true, recordTime: 103000 } });
+  advance(context, 500);
+  let muxer = hooks.instances[0];
+  assert.equal(muxer.needsAudioConfig, false);
+  assert.equal(media(muxer, 'audio').length, 43);
+  transport.emitMedia({ type: 'audio', timestamp: 104000, data });
+  advance(context, 100);
+  assert.deepEqual(media(muxer, 'audio').at(-1).data.subarray(16), data.subarray(7));
+});
+
+for (let [rate, frequency, channels] of [[48000, 3, 1], [44100, 4, 2], [16000, 8, 1]]) {
+  test('Live and HKSV restore batched AAC after audio loss at ' + rate + ' Hz', async (context) => {
+    let epoch = 1794042908232;
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: epoch });
+    let { adts } = await import('./helpers/aac-fixtures.js');
+    let { streamer, transport } = setup(context);
+    // The receiver must learn its format from ADTS even when the advertised fallback differs.
+    Object.assign(transport.audio, { codec: 'aac', channels: 1, sampleRate: 48000, blank: adts(Buffer.from([1])) });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'live', options: { includeAudio: true } });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true } });
+    let frame = adts(Buffer.from([0x21, 0x10]), { frequency, channels });
+    let data = Buffer.concat([frame, frame]);
+    addVideo(transport, epoch);
+    transport.emitMedia({ type: 'audio', timestamp: epoch, data });
+    let frames = Math.floor((rate * 12) / 1024);
+    let duration = (frames * 1024 * 1000) / rate;
+    for (let elapsed = 100; elapsed < duration; elapsed += 100) {
+      advance(context, 100);
+      addVideo(transport, epoch + elapsed, elapsed % 1000 === 0);
+    }
+    transport.emitMedia({ type: 'audio', timestamp: epoch + duration, data });
+    advance(context, 700);
+    assert.equal(hooks.instances.length, 2);
+    for (let muxer of hooks.instances) {
+      let packets = media(muxer, 'audio');
+      assert.equal(packets.length, frames + 2);
+      assert.deepEqual(packets[2].data.subarray(16), Buffer.from(channels === 1 ? '01182007' : '211004608c1c', 'hex'));
+      assert.deepEqual(packets.at(-1).data.subarray(16), frame.subarray(7));
+      for (let index = 1; index < packets.length; index++) {
+        assert.equal((packets[index].data.readUInt32BE(4) - packets[index - 1].data.readUInt32BE(4)) >>> 0, 1024);
+      }
+    }
+  });
+}
 
 for (let [sourceStart, repeated] of [
   [100000, false],

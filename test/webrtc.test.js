@@ -616,6 +616,48 @@ for (let consumers of [true, false]) {
     assert.equal(flow.transport.stats.lifecycle.reconnectReasons.stall, 1);
   });
 }
+for (let resume of ['paused', 'continuous', 'caught up', 'muted']) {
+  test('WebRTC microphone interruption with audio clock ' + resume, async (context) => {
+    let flow = await videoFlow(context);
+    let audio = { codec: { payloadType: 111 }, onReceiveRtp: event(), onReceiveRtcp: event() };
+    flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(audio);
+    let sequence = 0;
+    let sendAudio = (ms) =>
+      audio.onReceiveRtp.emit({
+        header: { payloadType: 111, ssrc: 20, sequenceNumber: sequence++, timestamp: ms * 48 },
+        payload: Buffer.from([0xf8, 0xff, 0xfe]),
+      });
+    flow.track.onReceiveRtcp.emit(senderReport(10, 0, 1000000));
+    audio.onReceiveRtcp.emit(senderReport(20, 0, 1000000));
+    flow.keyframe(0);
+    sendAudio(0);
+
+    // Video continues while the microphone is off. At 15s its RTP clock
+    // either continued, paused, or catches up after a delayed packet.
+    for (let second = 1; second <= 15; second++) {
+      context.mock.timers.tick(1000);
+      flow.emit(Buffer.from([0x41, 2]), second * 90000);
+    }
+    if (resume !== 'muted') {
+      sendAudio(resume === 'continuous' ? 15000 : 20);
+      for (let elapsed = 20; elapsed <= 200; elapsed += 20) {
+        context.mock.timers.tick(20);
+        flow.emit(Buffer.from([0x41, 2]), (15000 + elapsed) * 90);
+        sendAudio((resume === 'paused' ? 20 : 15000) + elapsed);
+      }
+    }
+    context.mock.timers.tick(160);
+    assert.equal(flow.peers[0].closed, 0);
+    let frames = flow.media.filter((item) => item.type === 'audio');
+    if (resume === 'muted') {
+      assert.equal(frames.length, 1);
+    } else {
+      assert.equal(frames.at(-1).timestamp, flow.media.filter((item) => item.type === 'video').at(-1).timestamp);
+      assert.equal(frames.at(-1).timestamp - frames.at(-2).timestamp, 20);
+    }
+  });
+}
+
 test('WebRTC rejected stream extension closes the old peer and opens one replacement', async (context) => {
   let flow = setup(context, { extend: { status: 14 } });
   await flow.transport.open();

@@ -94,7 +94,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.16'; // Code version
+  static VERSION = '2026.12.17'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -235,7 +235,9 @@ export default class NestCamera extends HomeKitDevice {
                 ? this.hap.Characteristic.CameraOperatingModeIndicator.DISABLE
                 : this.hap.Characteristic.CameraOperatingModeIndicator.ENABLE,
             onSet: async (value) => {
-              let brightness = value === this.hap.Characteristic.CameraOperatingModeIndicator.ENABLE ? 'auto' : 'low';
+              // Homebridge 2.4 delivers Boolean writes despite the numeric indicator constants.
+              let enabled = value === true || value === this.hap.Characteristic.CameraOperatingModeIndicator.ENABLE;
+              let brightness = enabled === true ? 'auto' : 'low';
               if (brightness !== this.deviceData.status_led_brightness) {
                 await this.set({ uuid: this.deviceData.nest_google_device_uuid, status_led_brightness: brightness });
                 this.log?.info?.('Status LED on "%s" was turned %s', this.deviceData.description, brightness === 'low' ? 'off' : 'on');
@@ -747,8 +749,10 @@ export default class NestCamera extends HomeKitDevice {
       return;
     }
 
+    // HomeKit chooses the MP4 tracks. Streamer supplies silence while muted.
     let includeAudio =
-      this.deviceData.audio_enabled === true &&
+      this.deviceData.has_microphone !== false &&
+      this.streamer.codecs.audio !== undefined &&
       this.controller?.recordingManagement?.recordingManagementService?.getCharacteristic(this.hap.Characteristic.RecordingAudioActive)
         ?.value === this.hap.Characteristic.RecordingAudioActive.ENABLE;
 
@@ -1049,10 +1053,12 @@ export default class NestCamera extends HomeKitDevice {
         return callback?.();
       }
 
-      let includeAudio = this.deviceData.audio_enabled === true && this.streamer?.codecs?.audio !== undefined;
+      let includeAudio =
+        request.audio?.codec !== undefined && this.deviceData.has_microphone !== false && this.streamer.codecs.audio !== undefined;
 
       let enableTalkback =
         includeAudio === true &&
+        this.deviceData.audio_enabled === true &&
         this.deviceData.has_speaker === true &&
         this.deviceData.has_microphone === true &&
         this.ffmpeg.supportsEncoder('libfdk_aac') === true &&
