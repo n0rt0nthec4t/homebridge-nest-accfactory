@@ -212,6 +212,11 @@
             "ffmpegTranscode": {
               "type": "boolean"
             },
+            "modernCamera": {
+              "type": "boolean",
+              "default": false,
+              "description": "Use HEVC streaming on iOS 27 with Homebridge 2.6 and compatible FFmpeg. Recording keeps one encoder running. Restart required."
+            },
             "hotwaterBoostTime": {
               "type": "string",
               "description": "How long hot-water boost runs when started from Apple Home"

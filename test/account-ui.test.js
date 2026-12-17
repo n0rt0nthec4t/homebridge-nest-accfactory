@@ -3160,6 +3160,13 @@ test('device video options share global labels and help without changing scope o
     );
   }
   assert.deepEqual(flow.config, before, 'rendering shared copy does not save inherited defaults');
+  let modern = deviceRows.find((row) => row['data-option'] === 'modernCamera').querySelector('input');
+  assert.equal(modern.checked, false);
+  modern.checked = true;
+  await modern.emit('change');
+  await setImmediate();
+  assert.equal(flow.config.devices[0].modernCamera, true);
+  assert.equal(Object.hasOwn(flow.config.options, 'modernCamera'), false);
   let hardware = deviceRows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input');
   hardware.checked = true;
   await hardware.emit('change');

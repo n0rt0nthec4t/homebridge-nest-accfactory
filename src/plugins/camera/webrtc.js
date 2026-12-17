@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -29,6 +29,7 @@ import Streamer from './streamer.js';
 import StreamTransport from './streamtransport.js';
 import { createFoyerTransport } from '../../api/homegraph.js';
 import H264 from './h264.js';
+import RTPMuxer from './rtpmuxer.js';
 
 // Define constants
 import { GOOGLE_HOME_FOYER_PREFIX } from '../../consts.js';
@@ -721,14 +722,6 @@ export default class WebRTC extends StreamTransport {
       talk.id = RTP_OPUS_AUDIO_PAYLOAD_TYPE;
     }
 
-    if (typeof talk.sampleRate !== 'number') {
-      talk.sampleRate = this.talkback.sampleRate;
-    }
-
-    if (typeof talk.packetTime !== 'number') {
-      talk.packetTime = 20;
-    }
-
     if (talkingBuffer.length > 0) {
       // If talkback is not active yet, ask the remote device to enable it.
       if (talk.active !== true) {
@@ -811,10 +804,9 @@ export default class WebRTC extends StreamTransport {
       let packet = new werift.RtpPacket(header, talkingBuffer);
       this.#audioTransceiver.sender.sendRtp(packet.serialize());
 
-      // Advance RTP timestamp for next packet.
-      // Example:
-      // 20ms @ 48kHz = 960 samples.
-      talk.rtp.timestamp = (talk.rtp.timestamp + Math.round((talk.sampleRate * talk.packetTime) / 1000)) >>> 0;
+      // Remote HomeKit talkers may send 40 ms Opus frames. Preserve their duration on the outgoing 48 kHz clock.
+      let samples = RTPMuxer.normalizeAudio(talkingBuffer, 'opus').frames[0].samples ?? 960;
+      talk.rtp.timestamp = (talk.rtp.timestamp + samples) >>> 0;
       return;
     }
 

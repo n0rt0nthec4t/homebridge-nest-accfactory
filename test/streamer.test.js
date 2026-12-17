@@ -2854,3 +2854,49 @@ test('Streamer closes the old account before replacing transport credentials and
   assert.equal(close < replacement, true);
   assert.equal(update.mock.calls[0].arguments[0].apiAccess.accountUUID, 'second');
 });
+
+test('modern talkback paces remote Opus and retires only its speaker on mute or release', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  let sent = [];
+  transport.sendAudio = async (data) => sent.push([...data]);
+  let releases = [];
+  let talker = { defer: (fn) => releases.push(fn) };
+  assert.equal(streamer.startOpusTalkback(talker), undefined);
+  transport.talkback.codec = 'opus';
+  await transport.open();
+  let first = streamer.startOpusTalkback(talker);
+  let second = streamer.startOpusTalkback(talker);
+  let packet = (time) => {
+    let bytes = Buffer.alloc(15);
+    bytes[0] = 128;
+    bytes[1] = 110;
+    bytes.writeUInt32BE(time, 4);
+    bytes.set([0xf8, 0xff, 0xfe], 12);
+    return bytes;
+  };
+  first.write(Buffer.alloc(2));
+  first.write(Buffer.alloc(15, 0x9f));
+  first.write(packet(0));
+  first.write(packet(0));
+  first.write(packet(1920));
+  second.write(packet(0));
+  assert.equal(sent.length, 1);
+  advance(context, 50);
+  assert.deepEqual(sent, [
+    [248, 255, 254],
+    [248, 255, 254],
+  ]);
+  first.write(packet(3840));
+  await streamer.onUpdate({ audio_enabled: false });
+  advance(context, 100);
+  assert.deepEqual(sent.slice(2), [[]]);
+  await streamer.onUpdate({ audio_enabled: true });
+  second.write(packet(0));
+  releases[0]();
+  first.write(packet(4800));
+  assert.equal(sent.length, 4);
+  advance(context, 1200);
+  releases[1]();
+  assert.deepEqual(sent.slice(3), [[248, 255, 254], []]);
+});

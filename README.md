@@ -252,6 +252,14 @@ For manual configuration, add this option to your existing plugin entry:
 
 To use hardware acceleration, enable `ffmpegHWAccel`. This depends on your computer and FFmpeg installation. The plugin checks whether it can use the hardware and falls back to software encoding where supported.
 
+### Experimental HEVC camera support
+
+For an iOS 27 home, enable **Modern HomeKit camera (experimental)** in the individual camera settings and restart Homebridge. The default is off. This path was tested with Homebridge 2.6.0-beta.24 and HAP-NodeJS 2.4.0-beta.24. That beta requires Node.js 22.20 or later on Node 22, or Node 24 or 26. Use a test bridge first. The accessory keeps its identity, but the camera services change. Turn this setting off and restart on the newer Homebridge version before downgrading.
+
+The camera needs a microphone and FFmpeg with Opus and HEVC encoding. The plugin uses `libx265` in software, or Apple VideoToolbox when hardware acceleration is enabled and its HEVC check succeeds. If the required camera API or encoder is unavailable at setup, the plugin uses the existing camera services. The plugin cannot detect the software versions in your Apple home.
+
+Nest supplies H.264, so this mode always transcodes video. Each active quality tier uses one encoder shared by viewers on that tier. When HomeKit permits recording, HAP keeps the high tier running with a four-second prebuffer. This increases CPU usage and can keep a battery camera awake. The other tiers start on demand. Live audio and recording use Opus. Talkback in this mode is available on WebRTC cameras only. Leave the setting off if you need NexusTalk talkback.
+
 ## HomeKit Secure Video (HKSV)
 
 **HomeKit Secure Video (HKSV)** support is enabled for compatible Nest cameras and doorbells. Camera streaming and recording require the [FFmpeg prerequisites](#ffmpeg).
@@ -428,6 +436,7 @@ Options for individual devices include:
 | `logHotWaterEvents` | Log Heat Link hot water requests and boost, heating activity and target changes | Inherits global setting |
 | `logMotionEvents` | Log supported camera, doorbell and Nest Protect motion events | Inherits global setting |
 | `logThermostatEvents` | Log thermostat mode and target temperature changes, including their source | Inherits global setting |
+| `modernCamera` | Use experimental HEVC streaming and recording on an iOS 27 home. Restart after changing this option | `false` |
 | `maxStreams` | Maximum simultaneous live views for this camera or doorbell (1–4); HKSV is separate | Inherits global setting |
 | `motionCooldown` | How long motion remains active after the latest event | `30s` |
 | `name` | Optional label to help identify this device entry | — |

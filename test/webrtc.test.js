@@ -518,6 +518,9 @@ test('WebRTC talkback sends real RTP packets with sequential headers and a 48kHz
   assert.equal(packets[0].readUInt32BE(8), 1234);
   assert.equal((packets[1].readUInt32BE(4) - packets[0].readUInt32BE(4)) >>> 0, 960);
   assert.deepEqual(packets[0].subarray(12), Buffer.from([1, 2]));
+  await flow.transport.sendAudio(Buffer.from([0xf9, 1, 2]));
+  await flow.transport.sendAudio(Buffer.from([0xf8, 1]));
+  assert.equal((packets[3].readUInt32BE(4) - packets[2].readUInt32BE(4)) >>> 0, 1920);
   await flow.transport.sendAudio(Buffer.alloc(0));
   assert.equal(flow.calls('SendTalkback').at(-1).command, 'COMMAND_STOP');
 });

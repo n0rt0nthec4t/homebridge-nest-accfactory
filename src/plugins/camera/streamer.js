@@ -16,7 +16,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -27,6 +27,7 @@ import { setTimeout, clearTimeout } from 'node:timers';
 import fs from 'fs';
 import path from 'node:path';
 import { PassThrough } from 'stream';
+import { RtpPacket } from 'werift';
 
 // Define our modules
 import MediaTimeline from './mediatimeline.js';
@@ -95,6 +96,7 @@ export default class Streamer {
   nest_google_device_uuid = undefined; // Account/source routing identity used to detect source replacement
 
   // Internal data only for this class
+  #endTalkback = undefined; // Current modern speaker owner, released on mute or source replacement.
   #resolveCameraIds = undefined; // Account-scoped GET callback, never persisted in device data.
   #apiAccess = undefined;
   #connectGeneration = 0; // A stop invalidates pending ID resolution without cancelling another camera's request.
@@ -239,6 +241,7 @@ export default class Streamer {
     if (deviceData.audio_enabled !== undefined && this.audioEnabled !== (deviceData.audio_enabled === true)) {
       this.audioEnabled = deviceData.audio_enabled === true;
       if (this.audioEnabled === false) {
+        this.#endTalkback?.();
         // Discard queued audio immediately, including pre-roll for future recordings.
         this.#timeline?.clear('audio');
         for (let output of this.#outputs.values()) {
@@ -249,6 +252,10 @@ export default class Streamer {
         this.#lastMediaTime.audioFloor = this.#lastMediaTime.video;
         this.#lastMediaTime.audioReceivedAt = -Infinity;
       }
+    }
+
+    if (this.videoEnabled !== true || this.online !== true || this.migrating === true) {
+      this.#endTalkback?.();
     }
 
     // Detect when a camera becomes available again after being offline.
@@ -907,6 +914,87 @@ export default class Streamer {
     return await output.closing;
   }
 
+  // HAP supplies authenticated, unencrypted Opus RTP. Only one viewer can speak to a Nest camera at once.
+  startOpusTalkback(talker) {
+    if (this.codecs.talkback !== Streamer.CODEC_TYPE.OPUS) {
+      return;
+    }
+    let released = false;
+    let idle = undefined;
+    let pending = new Set();
+    let previous = undefined;
+    let due = 0;
+    let stop = () => {
+      if (this.#endTalkback !== stop) {
+        return;
+      }
+      this.#endTalkback = undefined;
+      clearTimeout(idle);
+      for (let timer of pending) {
+        clearTimeout(timer);
+      }
+      pending.clear();
+      previous = undefined;
+      this.#transport.sendAudio(Buffer.alloc(0));
+    };
+    talker.defer(() => {
+      released = true;
+      stop();
+    });
+    return {
+      write: (packet) => {
+        if (
+          released === true ||
+          this.audioEnabled !== true ||
+          this.videoEnabled !== true ||
+          this.online !== true ||
+          this.migrating === true ||
+          this.#transport.ready !== true ||
+          (this.#endTalkback !== undefined && this.#endTalkback !== stop) ||
+          Buffer.isBuffer(packet) !== true ||
+          packet.length < 13 ||
+          packet.length > 4096 ||
+          packet[0] >> 6 !== 2
+        ) {
+          return;
+        }
+        let rtp = undefined;
+        try {
+          rtp = RtpPacket.deSerialize(packet);
+        } catch {
+          return;
+        }
+        if (rtp.payload.length === 0) {
+          return;
+        }
+        // A remote hub can deliver a burst. Pace its 48 kHz clock and discard stale or excessive backlog.
+        let now = performance.now();
+        let delta = previous === undefined ? 1 : (rtp.header.timestamp - previous) >>> 0;
+        if (delta === 0 || delta >= 0x80000000 || pending.size >= 16) {
+          return;
+        }
+        let next = previous === undefined || delta > 12000 ? now : Math.max(now, due + delta / 48);
+        if (next - now > 250) {
+          return;
+        }
+        this.#endTalkback = stop;
+        previous = rtp.header.timestamp;
+        due = next;
+        clearTimeout(idle);
+        idle = setTimeout(stop, TIMERS.TALKBACK_AUDIO.interval);
+        if (due === now) {
+          this.#transport.sendAudio(rtp.payload);
+        } else {
+          let timer = setTimeout(() => {
+            pending.delete(timer);
+            this.#transport.sendAudio(rtp.payload);
+          }, due - now);
+          pending.add(timer);
+        }
+      },
+    };
+  }
+
   isBuffering() {
     return this.#bufferEnabled === true;
   }
@@ -1169,6 +1257,7 @@ export default class Streamer {
   }
 
   #resetSourceState() {
+    this.#endTalkback?.();
     this.#waitingForKeyframe = false;
     this.#lastMediaTime = {};
     this.#lastVideoTimestamp = undefined;

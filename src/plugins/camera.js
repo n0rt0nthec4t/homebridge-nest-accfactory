@@ -20,6 +20,7 @@
 // Define node.js modules
 import { Buffer } from 'node:buffer';
 import dgram from 'node:dgram';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -94,7 +95,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.17'; // Code version
+  static VERSION = '2026.12.18'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -103,6 +104,7 @@ export default class NestCamera extends HomeKitDevice {
   ffmpeg = undefined; // FFMpeg object class
 
   // Internal data only for this class
+  #modern = false;
   #liveSessions = new Map(); // Track active HomeKit live stream sessions (ports, crypto, talkback routing)
   #recordingSessions = new Map(); // Exact recording owners from RTP preparation through FFmpeg completion
   #recordingConfig = {}; // HomeKit Secure Video recording configuration
@@ -182,10 +184,28 @@ export default class NestCamera extends HomeKitDevice {
     // A failed initial UPDATE can retry ADD on this same instance. Its controller
     // and services already belong to the accessory, so keep their HomeKit identity.
     if (this.controller === undefined) {
-      if (this.deviceData.type === DEVICE_TYPE.DOORBELL) {
-        this.controller = new this.hap.DoorbellController(this.generateControllerOptions());
-      } else {
-        this.controller = new this.hap.CameraController(this.generateControllerOptions());
+      let Controller = this.deviceData.type === DEVICE_TYPE.DOORBELL ? this.hap.DoorbellController : this.hap.CameraController;
+      if (this.deviceData.modernCamera === true) {
+        let options = this.modernControllerOptions();
+        if (options !== undefined) {
+          try {
+            this.controller = new Controller(options);
+            this.#modern = true;
+          } catch {
+            this.log?.warn?.('HAP rejected modern camera options for "%s". Using legacy video', this.deviceData.description);
+          }
+        } else {
+          this.log?.warn?.(
+            'Using legacy video for "%s". Modern cameras require HAP 2.4, a microphone, HEVC and Opus',
+            this.deviceData.description,
+          );
+        }
+      }
+      this.controller ??= new Controller(this.generateControllerOptions());
+      if (this.#modern === true) {
+        // Wait for the first UPDATE to install the account-bound source before HAP requests a tier.
+        this.controller.updateSourceState('away');
+        this.postSetupDetail('Experimental HomeKit camera with HEVC video tiers');
       }
       this.accessory.configureController(this.controller);
     }
@@ -195,7 +215,6 @@ export default class NestCamera extends HomeKitDevice {
       // Apple Home from sending the mode writes needed to turn it back on.
       this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ManuallyDisabled);
       this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ImageRotation);
-
     }
 
     // Setup battery service if required and not already present on the accessory
@@ -314,8 +333,8 @@ export default class NestCamera extends HomeKitDevice {
           ? ' (on battery)'
           : ''),
     );
-    this.deviceData.ffmpeg.hwaccel === true && this.postSetupDetail('Hardware video acceleration');
-    this.deviceData.ffmpeg.transcode === true && this.postSetupDetail('Video transcoding');
+    this.#modern === false && this.deviceData.ffmpeg.hwaccel === true && this.postSetupDetail('Hardware video acceleration');
+    this.#modern === false && this.deviceData.ffmpeg.transcode === true && this.postSetupDetail('Video transcoding');
 
     // Setup repeat polling for camera events.
     // This is time-sensitive and we want to trigger HomeKit automations as close to real-time as possible
@@ -325,6 +344,9 @@ export default class NestCamera extends HomeKitDevice {
   async onRemove() {
     // Retire snapshots before asynchronous teardown can deliver a late image.
     this.#snapshotRead = null;
+    if (this.#modern === true) {
+      this.controller?.updateSourceState('away');
+    }
 
     // Clean up our camera object since this device is being removed
     // Stop all streamer logic (buffering, output, etc)
@@ -357,6 +379,7 @@ export default class NestCamera extends HomeKitDevice {
     this.batteryService = undefined;
     this.streamer = undefined;
     this.controller = undefined;
+    this.#modern = false;
     this.ffmpeg = undefined;
   }
 
@@ -413,6 +436,9 @@ export default class NestCamera extends HomeKitDevice {
     if (this.deviceData.migrating !== true && deviceData.migrating === true) {
       // Migration happening between Nest <-> Google Home apps. We'll stop any active streams, close the current streaming object
       this?.log?.warn?.('Migration between Nest <-> Google Home apps has started for "%s"', deviceData.description);
+      if (this.#modern === true) {
+        this.controller.updateSourceState('away');
+      }
       await this.streamer?.stopEverything?.();
       this.streamer = undefined;
     }
@@ -428,6 +454,9 @@ export default class NestCamera extends HomeKitDevice {
       JSON.stringify(deviceData.streaming_protocols) !== JSON.stringify(this.deviceData.streaming_protocols)
     ) {
       this?.log?.warn?.('Available streaming protocols have changed for "%s"', deviceData.description);
+      if (this.#modern === true) {
+        this.controller.updateSourceState('away');
+      }
       await this.streamer.stopEverything();
       this.streamer = undefined;
     }
@@ -436,6 +465,7 @@ export default class NestCamera extends HomeKitDevice {
       this.streamer = this.#createStreamer(deviceData, this.deviceData.migrating === true ? ' after migration' : '');
 
       if (
+        this.#modern === false &&
         this?.streamer?.isBuffering() === false &&
         this?.controller?.recordingManagement?.recordingManagementService !== undefined &&
         this.controller.recordingManagement.recordingManagementService.getCharacteristic(this.hap.Characteristic.Active).value ===
@@ -449,6 +479,14 @@ export default class NestCamera extends HomeKitDevice {
 
     // Pass updated auth/host details through to an already-created streamer.
     await this.streamer?.onUpdate?.(deviceData);
+
+    if (this.#modern === true) {
+      this.controller.updateSourceState(
+        this.streamer !== undefined && deviceData.online === true && deviceData.streaming_enabled === true && deviceData.migrating !== true
+          ? 'available'
+          : 'away',
+      );
+    }
 
     // Source availability must not overwrite HomeKit's selected privacy mode.
     // Keeping that mode intact lets HAP request our local off/offline images.
@@ -596,6 +634,9 @@ export default class NestCamera extends HomeKitDevice {
   async onShutdown() {
     // Do not admit new snapshot work while the camera is shutting down.
     this.#snapshotRead = null;
+    if (this.#modern === true) {
+      this.controller?.updateSourceState('away');
+    }
 
     // Clear any motion
     if (this.motionService !== undefined) {
@@ -671,6 +712,7 @@ export default class NestCamera extends HomeKitDevice {
       // If HKSV recording is enabled, ensure prebuffering is running again.
       // This allows us to capture footage leading up to any motion event.
       if (
+        this.#modern === false &&
         this?.streamer?.isBuffering?.() === false &&
         this?.controller?.recordingManagement?.recordingManagementService !== undefined &&
         this.controller.recordingManagement.recordingManagementService.getCharacteristic(this.hap.Characteristic.Active).value ===
@@ -1191,6 +1233,140 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     callback?.(); // do callback if defined
+  }
+
+  // HAP 2.4 owns sessions and recording for this form. Never supply legacy delegates alongside it.
+  modernControllerOptions() {
+    let hap = this.hap;
+    if (
+      this.deviceData.has_microphone !== true ||
+      hap.CameraVideoQuality === undefined ||
+      hap.CameraSensorIntent === undefined ||
+      typeof hap.CameraController?.prototype?.updateSourceState !== 'function' ||
+      this.ffmpeg?.supportsEncoder('libopus') !== true
+    ) {
+      return;
+    }
+    let encoder = this.ffmpeg.selectHEVCEncoder(this.deviceData.ffmpeg.hwaccel);
+    if (encoder === undefined) {
+      return;
+    }
+
+    // Bound the maximum output cost per tier. Preserve portrait and square shapes as well as the Hello's 4:3.
+    let sizes = {
+      [4 / 3]: [
+        [1152, 864],
+        [960, 720],
+        [320, 240],
+      ],
+      [3 / 4]: [
+        [864, 1152],
+        [720, 960],
+        [240, 320],
+      ],
+      [9 / 16]: [
+        [1080, 1920],
+        [720, 1280],
+        [360, 640],
+      ],
+      1: [
+        [1080, 1080],
+        [720, 720],
+        [360, 360],
+      ],
+    }[this.deviceData.aspect_ratio] ?? [
+      [1920, 1080],
+      [1280, 720],
+      [640, 360],
+    ];
+    let quality = hap.CameraVideoQuality;
+    let tiers = sizes.map(([width, height], index) => ({
+      id: index + 1,
+      width,
+      height,
+      quality: [quality.HIGH, quality.MEDIUM, quality.LOW][index],
+      frameRate: index === 2 ? 15 : 30,
+      bitrate: [width * height >= 1920 * 1080 ? 1700 : 1400, 760, 180][index],
+      use: index === 0 ? 'both' : 'view',
+    }));
+    let sensor = {
+      uuid: hap.uuid.generate('Nest camera sensor ' + this.deviceData.serialNumber),
+      dimensions: { width: tiers[0].width, height: tiers[0].height },
+      intent: hap.CameraSensorIntent.MAIN,
+      tiers,
+      audio: { bitrate: 24 },
+    };
+    let delegate = {
+      tierDemandStarted: (stream, signal) => this.#startTier(stream, signal, encoder),
+    };
+    if (this.deviceData.has_speaker === true && this.deviceData.streaming_protocols?.includes(STREAMING_PROTOCOL.WEBRTC) === true) {
+      delegate.talkbackStarted = (talker) => this.streamer?.startOpusTalkback(talker);
+    }
+    return {
+      sensors: { motion: this.motionService },
+      cameraCapabilities: {
+        videoSensors: [sensor],
+        recording: { prebuffer: PREBUFFER_LENGTH },
+        snapshot: (request) =>
+          new Promise((resolve, reject) => {
+            this.handleSnapshotRequest(request, (error, image) => (error ? reject(error) : resolve(image))).catch(reject);
+          }),
+        streaming: {
+          maxSessions: this.deviceData.maxStreams,
+          delegate,
+        },
+        webrtc: { maxSessions: this.deviceData.maxStreams },
+      },
+    };
+  }
+
+  async #startTier(stream, signal, encoder) {
+    let tier = stream.tier;
+    let source = this.streamer;
+    if (source === undefined || this.#snapshotRead === null) {
+      throw new Error('Camera source unavailable');
+    }
+    // A replacement can arrive before an old tier has finished closing. Use an independent output owner per demand.
+    let sessionID = 'tier-' + tier.id + '-' + randomUUID();
+    let includeAudio = tier.sound === true;
+    let output = await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_LIVE, {
+      sessionID,
+      options: {
+        includeAudio,
+        signal,
+        waitForReady: 2000,
+        onClose: (error) => {
+          if (error !== undefined) {
+            stream.fail('Camera tier ended unexpectedly');
+          }
+        },
+      },
+    });
+    if (output === undefined) {
+      throw new Error('Camera tier unavailable');
+    }
+    if (signal.aborted === true) {
+      await output.stop();
+      return;
+    }
+    stream.defer(() => output.stop());
+    if (source !== this.streamer || this.#snapshotRead === null) {
+      throw new Error('Camera source changed');
+    }
+    this.log?.debug?.(
+      'HomeKit requested %dx%d @ %d fps for "%s" using %s',
+      tier.width,
+      tier.height,
+      tier.frameRate,
+      this.deviceData.description,
+      encoder,
+    );
+    output.start(this.ffmpeg, {
+      tier,
+      encoder,
+      sourceAudio: source.codecs.audio,
+      onData: (chunk) => stream.write(chunk),
+    });
   }
 
   generateControllerOptions() {
@@ -2024,6 +2200,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         // Insert any extra options we've read in from configuration file for this device
         tempDevice.eveHistory = eveHistory;
         tempDevice.doorbellCooldown = parseDurationToSeconds(deviceOptions?.doorbellCooldown, { defaultValue: 60, min: 0, max: 300 });
+        tempDevice.modernCamera = deviceOptions?.modernCamera === true;
         tempDevice.motionCooldown = parseDurationToSeconds(deviceOptions?.motionCooldown, { defaultValue: 30, min: 0, max: 300 });
         // Explicit camera settings override global preferences. Encoder availability
         // still limits what can be enabled for live view and recording.

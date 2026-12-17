@@ -132,6 +132,57 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
+  for (let name of ['camera', 'doorbell', 'floodlight']) {
+    test(name + ' opts into modern services only on a capable HAP host', async (context) => {
+      let { device } = await setup(context, name, { modernCamera: true, aspect_ratio: 4 / 3 });
+      let identity = device.accessory.UUID;
+      if (hap.CameraVideoQuality === undefined) {
+        assertSingleLiveFragment(device);
+        return;
+      }
+      assert.ok(device.accessory.getService(hap.Service.CameraMultiTierRTPStreamManagement));
+      assert.ok(device.accessory.getService(hap.Service.CameraWebRTCStreamManagement));
+      assert.ok(device.accessory.getService(hap.Service.CameraRecordingManagement));
+      assert.equal(device.accessory.getService(hap.Service.CameraRTPStreamManagement), undefined);
+      if (name === 'doorbell') {
+        assert.ok(device.accessory.getService(hap.Service.Doorbell));
+        device.controller.ringDoorbell();
+      }
+      let state = context.mock.method(device.controller, 'updateSourceState');
+      await device.update({ streaming_enabled: false });
+      assert.equal(state.mock.calls.at(-1).arguments[0], 'away');
+      await device.update({ streaming_enabled: true });
+      assert.equal(state.mock.calls.at(-1).arguments[0], 'available');
+      assert.equal(device.streamer.isBuffering(), false);
+      assert.equal(device.accessory.UUID, identity);
+    });
+  }
+
+  if (hap.CameraVideoQuality !== undefined) {
+    for (let modernCamera of [true, false]) {
+      test('cached doorbell switches camera services with modernCamera=' + modernCamera, async (context) => {
+        let cached = undefined;
+        let { device } = await setup(context, 'doorbell', { modernCamera }, (accessory, camera) => {
+          let options = modernCamera === true ? camera.generateControllerOptions() : camera.modernControllerOptions();
+          accessory.configureController(new hap.DoorbellController(options));
+          let restored = hap.Accessory.deserialize(hap.Accessory.serialize(accessory));
+          cached = { uuid: restored.UUID, doorbell: restored.getService(hap.Service.Doorbell) };
+          return restored;
+        });
+        assert.equal(device.accessory.UUID, cached.uuid);
+        assert.equal(device.accessory.getService(hap.Service.Doorbell), cached.doorbell);
+        assert.equal(device.accessory.getService(hap.Service.CameraMultiTierRTPStreamManagement) !== undefined, modernCamera);
+        assert.equal(device.accessory.getService(hap.Service.CameraRTPStreamManagement) === undefined, modernCamera);
+        let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
+        await active.handleSetRequest(C.HomeKitCameraActive.OFF);
+        await device.update({ streaming_enabled: false });
+        await device.update({ streaming_enabled: true });
+        assert.equal(device.controller.streamingAllowed, false);
+        assert.equal(device.controller.recordingAllowed, false);
+      });
+    }
+  }
+
   function assertSingleLiveFragment(device) {
     let service = device.accessory.getService(hap.Service.CameraRTPStreamManagement);
     let encoded = Buffer.from(service.getCharacteristic(C.SupportedVideoStreamConfiguration).value, 'base64');
@@ -302,7 +353,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       let service = controller.recordingManagement.operatingModeService;
       await device.update({ streaming_enabled: false, audio_enabled: false, events: [] });
       assert.equal(service.getCharacteristic(C.HomeKitCameraActive).value, C.HomeKitCameraActive.ON);
-      assert.equal(controller.rtpStreamManagementDisabledThroughOperatingMode(), false);
+      assert.equal(controller.streamManagements[0].streamingIsDisabled(), false);
       let upstream = context.mock.method(device, 'get', async () => {
         throw new Error('Off camera must not request a snapshot');
       });
@@ -319,7 +370,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(controller.microphoneService.getCharacteristic(C.Mute).value, true);
       await device.update({ streaming_enabled: true, audio_enabled: true });
       assert.equal(service.getCharacteristic(C.HomeKitCameraActive).value, C.HomeKitCameraActive.ON);
-      assert.equal(controller.rtpStreamManagementDisabledThroughOperatingMode(), false);
+      assert.equal(controller.streamManagements[0].streamingIsDisabled(), false);
       assert.deepEqual(info.mock.calls.at(-1).arguments, ['Camera on "%s" was turned %s', name, 'on']);
       assert.equal(controller.microphoneService.getCharacteristic(C.Mute).value, false);
       assert.equal(device.controller, controller);
@@ -369,7 +420,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     for (let enabled of [false, true]) {
       await device.update({ streaming_enabled: enabled });
       assert.equal(active.value, C.HomeKitCameraActive.OFF);
-      assert.equal(device.controller.rtpStreamManagementDisabledThroughOperatingMode(), true);
+      assert.equal(device.controller.streamManagements[0].streamingIsDisabled(), true);
       await assert.rejects(
         device.controller.handleSnapshotRequest(480, 640, 'camera'),
         (error) => error === hap.HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
@@ -388,7 +439,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     await active.handleSetRequest(C.HomeKitCameraActive.ON);
     assert.equal(device.deviceData.streaming_enabled, true);
     assert.equal(active.value, C.HomeKitCameraActive.ON);
-    assert.equal(device.controller.rtpStreamManagementDisabledThroughOperatingMode(), false);
+    assert.equal(device.controller.streamManagements[0].streamingIsDisabled(), false);
     assert.deepEqual(writes, [{ uuid: 'DEVICE_CAMERA', streaming_enabled: true }]);
     await active.handleSetRequest(C.HomeKitCameraActive.ON);
     assert.equal(writes.length, 1, 'a repeated accepted power request must not send another command');
@@ -2411,6 +2462,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value['audioSettings.microphoneEnabled'] = { boolean: true };
       let settings = { options: { ffmpeg: {}, maxStreams: 3 }, devices: [{ serialNumber: 'camera', maxStreams: 1 }] };
       assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 1);
+      assert.equal(processRawData(undefined, raw, settings).CAMERA.data.modernCamera, false);
+      settings.devices[0].modernCamera = true;
+      assert.equal(processRawData(undefined, raw, settings).CAMERA.data.modernCamera, true);
       settings.devices[0].maxStreams = 4;
       assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 4);
       settings.devices[0].maxStreams = 5;

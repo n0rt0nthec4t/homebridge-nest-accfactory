@@ -16,7 +16,7 @@
 // after exit; requested stop may discard an incomplete tail. Camera owns the HKSV
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.12
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -201,7 +201,123 @@ export default class FFmpeg extends EventEmitter {
     return { ...encoding, inputArguments: [...encoding.inputArguments], outputArguments };
   }
 
+  // Only opt-in cameras need an HEVC hardware probe. Reuse results across cameras with the same binary.
+  selectHEVCEncoder(hardware = false) {
+    if (hardware === true && this.supportsEncoder('hevc_videotoolbox') === true) {
+      let key = JSON.stringify(['hevc_videotoolbox', this.#getBinaryMetadata() ?? [this.#binary, process.env.PATH]]);
+      let usable = FFmpeg.#hardwareProbeCache.get(key);
+      if (usable === undefined) {
+        let probe = child_process.spawnSync(
+          this.#binary,
+          [
+            '-loglevel',
+            'error',
+            '-nostdin',
+            '-f',
+            'lavfi',
+            '-i',
+            'color=s=1152x864:r=30',
+            '-frames:v',
+            '1',
+            '-c:v',
+            'hevc_videotoolbox',
+            '-allow_sw',
+            '0',
+            '-realtime',
+            '1',
+            '-bf',
+            '0',
+            '-f',
+            'hevc',
+            'pipe:1',
+          ],
+          { timeout: HARDWARE_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 65536 },
+        );
+        usable = probe.status === 0 && probe.stdout?.length > 0;
+        if (FFmpeg.#hardwareProbeCache.size >= HARDWARE_PROBE_CACHE_CAPACITY) {
+          FFmpeg.#hardwareProbeCache.delete(FFmpeg.#hardwareProbeCache.keys().next().value);
+        }
+        FFmpeg.#hardwareProbeCache.set(key, usable);
+      }
+      if (usable === true) {
+        return 'hevc_videotoolbox';
+      }
+    }
+    return this.supportsEncoder('libx265') === true ? 'libx265' : undefined;
+  }
+
+  // A single fragmented MP4 feeds every HAP consumer of this tier, including its recording buffer.
+  #startTier({ id, input, tier, encoder, sourceAudio, onData }) {
+    let { width, height, frameRate, bitrate, sound } = tier;
+    let args = [
+      ...this.#mediaInput(input, sourceAudio, { inputArguments: ['-analyzeduration', '200000'] }),
+      '-map',
+      '0:v:0',
+      '-vf',
+      'scale=' +
+        width +
+        ':' +
+        height +
+        ':force_original_aspect_ratio=decrease:force_divisible_by=2,pad=' +
+        width +
+        ':' +
+        height +
+        ':(ow-iw)/2:(oh-ih)/2,setsar=1,fps=' +
+        frameRate,
+      '-c:v',
+      encoder,
+      ...(encoder === 'hevc_videotoolbox'
+        ? ['-allow_sw', '0', '-realtime', '1', '-bf', '0']
+        : ['-preset', 'ultrafast', '-tune', 'zerolatency', '-x265-params', 'pools=none:frame-threads=1:wpp=0']),
+      '-pix_fmt',
+      'yuv420p',
+      '-tag:v',
+      'hvc1',
+      '-g',
+      String(frameRate * 2),
+      '-b:v',
+      bitrate + 'k',
+      '-maxrate',
+      (tier.peakBitrate ?? bitrate) + 'k',
+      '-bufsize',
+      bitrate * 2 + 'k',
+      ...(sound === true
+        ? [
+            '-map',
+            '0:a:0',
+            '-codec:a',
+            'libopus',
+            '-application',
+            'lowdelay',
+            '-frame_duration',
+            '20',
+            '-ar',
+            '24000',
+            '-ac',
+            '1',
+            '-b:a',
+            '24k',
+          ]
+        : []),
+      '-movflags',
+      'empty_moov+default_base_moof',
+      '-frag_duration',
+      '200000',
+      '-write_prft',
+      'wallclock',
+      '-f',
+      'mp4',
+      'pipe:1',
+    ];
+    let handle = this.start({ id, args });
+    handle.stdout.on('data', onData);
+    return handle;
+  }
+
   startLive({
+    tier,
+    encoder,
+    onData,
     id,
     input,
     ports,
@@ -216,6 +332,9 @@ export default class FFmpeg extends EventEmitter {
     onStderr,
     onCommand,
   }) {
+    if (tier !== undefined) {
+      return [this.#startTier({ id, input, tier, encoder, sourceAudio, onData })];
+    }
     let encoding = this.getH264EncoderOptions(hardware);
     let args = [
       // Opus SDP and RTP describe the source audio; limit analysis when forwarding H264 live.

@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.02
+// Code version 2026.12.18
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -1694,3 +1694,51 @@ for (let reason of ['timeout', 'abort', 'shutdown']) {
     assert.equal((await ffmpeg.shutdown()).length, reason === 'shutdown' ? 1 : 0);
   });
 }
+
+test('HEVC requires a working VideoToolbox encoder and caches successful and failed probes', (t) => {
+  let probes = 0;
+  t.mock.method(child_process, 'spawnSync', (binary, args, options) => {
+    if (args.includes('hevc_videotoolbox') === true) {
+      probes++;
+      assert.equal(args[args.indexOf('-allow_sw') + 1], '0');
+      assert.ok(options.timeout > 0);
+      return { status: 0, stdout: Buffer.alloc(binary.endsWith('unavailable') ? 0 : 10) };
+    }
+    return { status: 0, stdout: '' };
+  });
+  for (let [name, expected] of [
+    ['available', 'hevc_videotoolbox'],
+    ['unavailable', 'libx265'],
+  ]) {
+    let manager = new FFmpeg('ffmpeg-hevc-' + name);
+    t.mock.method(manager, 'supportsEncoder', () => true);
+    assert.equal(manager.selectHEVCEncoder(false), 'libx265');
+    assert.equal(manager.selectHEVCEncoder(true), expected);
+    assert.equal(manager.selectHEVCEncoder(true), expected);
+  }
+  assert.equal(probes, 2);
+});
+
+test('HEVC tiers send fragmented MP4 without legacy SRTP or an unwanted audio track', (t) => {
+  let { ffmpeg } = createMockFFmpeg(t);
+  let start = t.mock.method(ffmpeg, 'start', () => ({ stdout: new PassThrough() }));
+  for (let encoder of ['libx265', 'hevc_videotoolbox']) {
+    for (let sound of [false, true]) {
+      ffmpeg.startLive({
+        encoder,
+        input: { url: 'rtsp://127.0.0.1:1234/input' },
+        sourceAudio: 'aac',
+        onData() {},
+        tier: { width: 320, height: 240, frameRate: 15, bitrate: 180, peakBitrate: 190, sound },
+      });
+      let { args } = start.mock.calls.at(-1).arguments[0];
+      assert.equal(args.includes(encoder), true);
+      assert.equal(args.includes('libopus'), sound);
+      assert.equal(args.includes('0:a:0'), sound);
+      assert.equal(args.includes('-srtp_out_params'), false);
+      assert.equal(args[args.indexOf('-maxrate') + 1], '190k');
+      assert.equal(args[args.indexOf('-write_prft') + 1], 'wallclock');
+      assert.deepEqual(args.slice(-3), ['-f', 'mp4', 'pipe:1']);
+    }
+  }
+});

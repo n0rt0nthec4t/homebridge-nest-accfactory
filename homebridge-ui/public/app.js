@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 
 // Define our modules
@@ -1455,6 +1455,7 @@ export async function startSettings(homebridge, document) {
   // their numeric editor limits and display units separate from saved values.
   let deviceLabels = {
     eveHistory: 'Device history',
+    modernCamera: 'Modern HomeKit camera (experimental)',
     motionCooldown: 'Motion cooldown',
     doorbellCooldown: 'Doorbell cooldown',
     humiditySensor: 'Humidity sensor',
@@ -1631,7 +1632,7 @@ export async function startSettings(homebridge, document) {
       let camera = [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(identity?.type);
       let keys =
         camera === true
-          ? ['motionCooldown', 'maxStreams', 'logMotionEvents', 'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']
+          ? ['motionCooldown', 'maxStreams', 'logMotionEvents', 'modernCamera', 'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']
           : identity?.type === DEVICE_TYPE.THERMOSTAT
             ? ['humiditySensor', 'fanDuration', 'logThermostatEvents']
             : identity?.type === DEVICE_TYPE.HEATLINK

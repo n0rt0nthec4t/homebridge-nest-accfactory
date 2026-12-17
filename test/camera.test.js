@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.17
+// Code version 2026.12.18
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -128,6 +128,10 @@ test('Protobuf cameras default to two live viewers and forward configured counts
     options: { ffmpeg: { valid: true, hwaccel: true, debug: true }, ffmpegHWAccel: true, ffmpegTranscode: true },
     devices: [{ serialNumber: 'CAMERA', ffmpegDebug: false, ffmpegHWAccel: false, ffmpegTranscode: false }],
   };
+  for (let value of [true, false, 'true', undefined]) {
+    settings.devices[0].modernCamera = value;
+    assert.equal(processRawData(log, raw, settings, undefined, changed).CAMERA.data.modernCamera, value === true);
+  }
   let video = processRawData(log, raw, settings, undefined, changed).CAMERA.data.ffmpeg;
   assert.equal(video.debug, false);
   assert.equal(video.hwaccel, false);
@@ -334,6 +338,63 @@ function setup(t) {
   });
   return { camera, processes, handles, prepare, start, video, sockets, outputs };
 }
+
+test('modern tiers share the existing camera source and release only their own output', async (t) => {
+  let { camera, handles, outputs } = setup(t);
+  assert.equal(camera.modernControllerOptions(), undefined);
+  Object.assign(camera.hap, {
+    CameraVideoQuality: { HIGH: 1, MEDIUM: 2, LOW: 3 },
+    CameraSensorIntent: { MAIN: 1 },
+    CameraController: { prototype: { updateSourceState() {} } },
+    uuid: hap.uuid,
+  });
+  Object.assign(camera.deviceData, { maxStreams: 3, aspect_ratio: 4 / 3, has_microphone: true });
+  let supported = new Set(['libopus']);
+  t.mock.method(camera.ffmpeg, 'supportsEncoder', (name) => supported.has(name));
+  assert.equal(camera.modernControllerOptions(), undefined);
+  supported.add('libx265');
+  let { streaming, recording, videoSensors, snapshot } = camera.modernControllerOptions().cameraCapabilities;
+  assert.equal(streaming.maxSessions, 3);
+  assert.equal(recording.prebuffer, 4000);
+  assert.deepEqual(
+    videoSensors[0].tiers.map((tier) => [tier.width, tier.height, tier.frameRate, tier.use]),
+    [
+      [1152, 864, 30, 'both'],
+      [960, 720, 30, 'view'],
+      [320, 240, 15, 'view'],
+    ],
+  );
+  assert.equal(streaming.delegate.talkbackStarted, undefined);
+  Object.assign(camera.deviceData, { has_speaker: true, streaming_protocols: ['PROTOCOL_WEBRTC'] });
+  camera.streamer.startOpusTalkback = t.mock.fn();
+  camera.modernControllerOptions().cameraCapabilities.streaming.delegate.talkbackStarted({});
+  assert.equal(camera.streamer.startOpusTalkback.mock.callCount(), 1);
+  let jpeg = Buffer.from('picture');
+  t.mock.method(camera, 'handleSnapshotRequest', async (request, callback) => callback(null, jpeg));
+  assert.equal(await snapshot({}), jpeg);
+  let releases = [];
+  let tier = { ...videoSensors[0].tiers[2], sound: true };
+  let stream = { tier, defer: (fn) => releases.push(fn), write: t.mock.fn(), fail: t.mock.fn() };
+  let start = streaming.delegate.tierDemandStarted;
+  await start(stream, new AbortController().signal);
+  await start(stream, new AbortController().signal);
+  assert.notEqual(camera.message.mock.calls[0].arguments[2].sessionID, camera.message.mock.calls[1].arguments[2].sessionID);
+  handles[1].stdout.emit('data', jpeg);
+  assert.equal(stream.write.mock.calls[0].arguments[0], jpeg);
+  await releases[0]();
+  assert.equal(outputs[0].stopped, true);
+  assert.equal(outputs[1].stopped, false);
+  camera.message.mock.calls[1].arguments[2].options.onClose(new Error('hidden'));
+  assert.deepEqual(stream.fail.mock.calls[0].arguments, ['Camera tier ended unexpectedly']);
+  await releases[1]();
+  let cancelled = new AbortController();
+  cancelled.abort();
+  await start(stream, cancelled.signal);
+  assert.equal(outputs[2].stopped, true);
+  assert.equal(handles.length, 2);
+  camera.streamer = undefined;
+  await assert.rejects(start(stream, new AbortController().signal), /source unavailable/);
+});
 
 test('stream preparation leaves mapped source addresses and local address selection to HAP', async (t) => {
   let { camera, prepare } = setup(t);

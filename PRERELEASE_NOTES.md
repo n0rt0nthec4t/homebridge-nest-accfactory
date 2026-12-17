@@ -10,6 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Cameras, doorbells and floodlights can opt into experimental HEVC streaming and HomeKit Secure Video on iOS 27 with Homebridge 2.6 and HAP-NodeJS 2.4. Enable `modernCamera` on one device and restart. A shared Nest stream supplies three quality tiers. Recording keeps the high tier encoding continuously while enabled. Modern talkback currently requires a WebRTC camera. Leave the option off for the existing camera services and NexusTalk talkback.
 - Debug logging now shows the live video resolution and frame rate HomeKit requests for each camera.
 
 ### Changed

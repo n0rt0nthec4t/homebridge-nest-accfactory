@@ -13,12 +13,16 @@ import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
 import StreamTransport from '../src/plugins/camera/streamtransport.js';
 import { UDPPorts } from '../src/utils.js';
+import hap from './helpers/homebridge-hap.js';
 import { importSource } from './helpers/import-source.js';
 import { nexusPacket, nexusSocket } from './helpers/nexustalk-fixtures.js';
 
 let { default: Streamer } = await importSource(new URL('../src/plugins/camera/streamer.js', import.meta.url));
 let { default: NexusTalk } = await importSource(new URL('../src/plugins/camera/nexustalk.js', import.meta.url));
 let { default: WebRTC } = await importSource(new URL('../src/plugins/camera/webrtc.js', import.meta.url));
+
+let { default: Camera } = await importSource(new URL('../src/plugins/camera.js', import.meta.url));
+let { default: HomeKitDevice } = await importSource(new URL('../src/HomeKitDevice/HomeKitDevice.js', import.meta.url));
 
 const binary = process.env.FFMPEG_TEST_BINARY;
 let frames = undefined;
@@ -2017,3 +2021,166 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
     },
   );
 }
+
+for (let sourceAudio of ['opus', 'aac']) {
+  test(
+    'modern HEVC tier carries decodable video and Opus from ' + sourceAudio,
+    {
+      skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false,
+      timeout: 15000,
+    },
+    async (context) => {
+      let manager = new FFmpeg(binary);
+      let hardware = process.env.FFMPEG_TEST_HEVC_HARDWARE === 'true';
+      let encoder = manager.selectHEVCEncoder(hardware);
+      if (hardware === true) {
+        assert.equal(encoder, 'hevc_videotoolbox');
+      }
+      if (encoder === undefined) {
+        return context.skip('No HEVC encoder');
+      }
+      let transport = new StreamTransport();
+      Object.assign(transport.audio, { codec: sourceAudio, sampleRate: 48000, channels: 1 });
+      transport.open = async () => transport.setState(StreamTransport.STATE.READY);
+      transport.close = async () => transport.setState(StreamTransport.STATE.CLOSED);
+      let streamer = new Streamer('modern-media', { online: true, streaming_enabled: true, audio_enabled: true }, { transport });
+      context.after(async () => {
+        await streamer.stopEverything();
+        await manager.shutdown();
+      });
+      let frames = videoFrames();
+      let audio = sourceAudio === 'aac' ? aacFrames() : undefined;
+      let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'tier', options: { includeAudio: true } });
+      let chunks = [];
+      let handle = undefined;
+      context.mock.method(manager, 'start', (options) => {
+        handle = FFmpeg.prototype.start.call(manager, options);
+        return handle;
+      });
+      output.start(manager, {
+        tier: { width: 320, height: 240, bitrate: 180, frameRate: 15, sound: true },
+        encoder,
+        sourceAudio,
+        onData: (chunk) => chunks.push(chunk),
+      });
+      let now = Date.now();
+      let sample = 0;
+      let step = audio === undefined ? 20 : 1024 / 48;
+      for (let i = 0; i < 100 && handle.active === true; i++) {
+        await delay(Math.max(0, now + (i * 1000) / 30 - Date.now()));
+        let data = frames[i % 60];
+        transport.emitMedia({ type: 'video', codec: 'h264', data, keyFrame: i % 30 === 0, timestamp: now + (i * 1000) / 30 });
+        while (sample * step <= (i * 1000) / 30) {
+          transport.emitMedia({ type: 'audio', codec: sourceAudio, data: audio?.[sample] ?? opusSilence, timestamp: now + sample * step });
+          sample++;
+        }
+      }
+      assert.equal(handle.active, true, handle.diagnosticLines.join(' '));
+      let bytes = Buffer.concat(chunks);
+      assert.ok(bytes.includes('hvc1') && bytes.includes('Opus') && bytes.includes('prft'), handle.diagnosticLines.join(' '));
+      let decoded = spawnSync(
+        binary,
+        ['-v', 'error', '-xerror', '-i', 'pipe:0', '-map', '0:v', '-map', '0:a', '-f', 'framemd5', 'pipe:1'],
+        { input: bytes, timeout: 5000 },
+      );
+      assert.equal(decoded.status, 0, decoded.stderr.toString());
+      assert.match(decoded.stdout.toString(), /^0,\s+/m);
+      assert.match(decoded.stdout.toString(), /^1,\s+/m);
+      await output.stop();
+    },
+  );
+}
+
+test(
+  'modern HAP shares a tier between viewers and a transport across tiers',
+  {
+    skip:
+      binary === undefined || hap.CameraVideoQuality === undefined ? 'Requires the modern HAP camera API and FFMPEG_TEST_BINARY' : false,
+    timeout: 15000,
+  },
+  async (t) => {
+    let oldName = HomeKitDevice.PLUGIN_NAME;
+    HomeKitDevice.PLUGIN_NAME = 'nest-synthetic';
+    t.after(() => {
+      HomeKitDevice.PLUGIN_NAME = oldName;
+    });
+    let data = {
+      manufacturer: 'Nest',
+      softwareVersion: '1.0.0',
+      nest_google_device_uuid: 'TEST123',
+      serialNumber: 'TEST123',
+      description: 'Synthetic',
+      model: 'Nest Hello',
+      type: Camera.TYPE,
+      online: true,
+      streaming_enabled: true,
+      audio_enabled: true,
+      has_speaker: true,
+      has_microphone: true,
+      streaming_protocols: ['PROTOCOL_WEBRTC'],
+      modernCamera: true,
+      maxStreams: 3,
+      aspect_ratio: 4 / 3,
+      ffmpeg: { valid: true, binary, hwaccel: false },
+    };
+    let camera = new Camera(undefined, { version: 2.7, hap }, data);
+    camera.accessory = new hap.Accessory('Simulated', hap.uuid.generate(data.serialNumber));
+    if (camera.ffmpeg.selectHEVCEncoder() === undefined) {
+      return t.skip('No software HEVC encoder');
+    }
+    camera.onAdd();
+    let transport = new StreamTransport();
+    Object.assign(transport.audio, { codec: 'opus', sampleRate: 48000, channels: 1 });
+    transport.open = t.mock.fn(async () => transport.setState(StreamTransport.STATE.READY));
+    transport.close = async () => transport.setState(StreamTransport.STATE.CLOSED);
+    camera.streamer = new Streamer('test', data, { transport });
+    camera.controller.updateSourceState('available');
+    t.after(() => camera.remove());
+    // HAP's internal tier table stands in for remote HomeKit clients. No accessory is published.
+    let table = [...camera.controller.tierTables.values()][0];
+    let start = t.mock.method(camera.ffmpeg, 'startLive');
+    let failures = 0;
+    let received = [0, 0, 0, 0];
+    let holds = [3, 3, 1, 1].map((id, i) =>
+      table.joinFrames(
+        table.videoTiers.get(id),
+        i === 3 ? 'audio' : 'video',
+        {
+          tierFailed() {
+            failures++;
+          },
+        },
+        {
+          take() {
+            received[i]++;
+          },
+        },
+      ),
+    );
+    let answers = await Promise.all(holds.map((h) => h.answer()));
+    assert.deepEqual(answers, Array(4).fill('started'));
+    let frames = videoFrames();
+    let now = Date.now();
+    let sample = 0;
+    for (let i = 0; i < 150; i++) {
+      await delay(Math.max(0, now + (i * 1000) / 30 - Date.now()));
+      transport.emitMedia({ type: 'video', codec: 'h264', data: frames[i % 60], keyFrame: i % 30 === 0, timestamp: now + (i * 1000) / 30 });
+      while (sample * 20 <= (i * 1000) / 30) {
+        transport.emitMedia({ type: 'audio', codec: 'opus', data: opusSilence, timestamp: now + sample++ * 20 });
+      }
+      if (i === 85) {
+        holds[0].release();
+      }
+    }
+
+    for (let h of holds) {
+      h.release();
+    }
+    await Promise.all(holds.map((h) => h.ended()));
+    assert.equal(start.mock.callCount(), 2);
+    assert.equal(transport.open.mock.callCount(), 1);
+    assert.ok(received.every((x) => x > 0) && received[1] > received[0]);
+    assert.equal(failures, 0);
+    assert.equal(camera.streamer.isStreaming(), false);
+  },
+);
