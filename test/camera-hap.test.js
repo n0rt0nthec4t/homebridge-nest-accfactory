@@ -132,6 +132,14 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
+  function assertSingleLiveFragment(device) {
+    let service = device.accessory.getService(hap.Service.CameraRTPStreamManagement);
+    let encoded = Buffer.from(service.getCharacteristic(C.SupportedVideoStreamConfiguration).value, 'base64');
+    // The outer TLV8 header gives the type and the length of the first codec fragment.
+    assert.equal(encoded[0], 1);
+    assert.equal(encoded[1], encoded.length - 2, 'Live video modes must fit in one TLV8 fragment');
+  }
+
   // Exercise the advertised controller options for every camera-family plugin.
   for (let name of ['camera', 'doorbell', 'floodlight']) {
     for (let [ratio, live, recording] of [
@@ -157,10 +165,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let { device } = await setup(context, name, { aspect_ratio: ratio });
         let options = device.generateControllerOptions();
         let modes = (sizes, rates) => sizes.flatMap((size) => rates.map((fps) => [...size.split('x').map(Number), fps]));
-        let expectedLive = modes(live, [30, 24, 15]);
-        if (live.includes('320x240') === false) {
-          expectedLive.push([320, 240, 15]);
-        }
+        assertSingleLiveFragment(device);
+        let expectedLive = modes(live, [30]);
+        expectedLive.push([320, 240, 15]);
         assert.deepEqual(options.streamingOptions.video.resolutions, expectedLive);
         assert.deepEqual(options.recording.options.video.resolutions, modes(recording, [30, 24, 15]));
       });
@@ -171,6 +178,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     test('invalid or unusable aspect ratio ' + aspectRatio + ' retains the widescreen fallback', async (context) => {
       let { device } = await setup(context, 'camera', { aspect_ratio: aspectRatio });
       let options = device.generateControllerOptions();
+      assertSingleLiveFragment(device);
       device.deviceData.aspect_ratio = 16 / 9;
       let fallback = device.generateControllerOptions();
       assert.deepEqual(options.streamingOptions.video.resolutions, fallback.streamingOptions.video.resolutions);
@@ -207,6 +215,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('unlisted aspect ratios retain proportional even dimensions', async (context) => {
     let { device } = await setup(context, 'camera', { aspect_ratio: 5 / 4 });
     let options = device.generateControllerOptions();
+    assertSingleLiveFragment(device);
+    assert.equal(options.streamingOptions.video.resolutions.length, 14);
+    assert.deepEqual(options.streamingOptions.video.resolutions.at(-1), [320, 240, 15]);
     assert.deepEqual(options.streamingOptions.video.resolutions[0], [1800, 1440, 30]);
     assert.deepEqual(options.recording.options.video.resolutions[0], [1500, 1200, 30]);
   });

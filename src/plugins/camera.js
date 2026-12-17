@@ -1208,7 +1208,8 @@ export default class NestCamera extends HomeKitDevice {
         if (width <= 0 || width > 2560) {
           continue;
         }
-        resolutions.push([width, height, 30], [width, height, 24], [width, height, 15]);
+        // Keep live modes in one TLV8 fragment. Watch negotiation can fail when its mode crosses byte 255.
+        resolutions.push([width, height, 30]);
 
         // Bound HKSV by picture area in either orientation. Keep preview sizes live-only.
         if (width * height <= 1920 * 1080 && Math.min(width, height) >= 360) {
@@ -1221,16 +1222,14 @@ export default class NestCamera extends HomeKitDevice {
       }
       if (ratio === 3 / 4) {
         // List landscape compatibility modes after the portrait modes: 320×240 for live view and 1280×720 for HKSV.
-        resolutions.push([320, 240, 30], [320, 240, 24], [320, 240, 15]);
+        resolutions.push([320, 240, 30]);
         recordingResolutions.push([1280, 720, 30], [1280, 720, 24], [1280, 720, 15]);
       }
       break;
     }
 
     // Apple Watch requires this live option even on non-4:3 cameras.
-    if (resolutions.some(([width, height, fps]) => width === 320 && height === 240 && fps === 15) === false) {
-      resolutions.push([320, 240, 15]);
-    }
+    resolutions.push([320, 240, 15]);
 
     let recordingProfiles = [this.hap.H264Profile.BASELINE, this.hap.H264Profile.MAIN];
     let levels = [this.hap.H264Level.LEVEL3_1, this.hap.H264Level.LEVEL3_2, this.hap.H264Level.LEVEL4_0];

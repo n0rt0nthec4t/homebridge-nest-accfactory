@@ -8,6 +8,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.23] - 2026-12-17
+
+### Fixed
+
+- Apple Watch could show “No Response” before a camera or doorbell started streaming. Cameras, doorbells and floodlights now advertise each existing live resolution at 30 fps, plus 320×240 at 15 fps for Apple Watch. Removing the other 15 and 24 fps variants keeps the live video configuration within a single 255-byte TLV8 fragment. Source frame timing and HomeKit Secure Video (HKSV) recording modes are unchanged.
+- Number controls in device settings now step from the displayed default or inherited value for camera viewer limits, cooldowns and Heat Link temperatures. Clearing an override restores the inherited value.
+
+### Regression testing requested
+
+Apple Watch live view worked with a first-generation wired Nest Hello during development. Please test other camera and doorbell models, especially portrait doorbells.
+
+- Open live view on Apple Watch, iPhone, Mac and Apple TV, both from a cold start and while another device is already streaming.
+- Check that the picture has the correct orientation and aspect ratio, two-way audio works, and new HKSV recordings play back correctly.
+
+If you see a regression, please report the camera model, viewing device and OS version, Homebridge version, and whether the same test worked on beta.22. Remove credentials and stream keys from any logs before sharing.
+
 ## [1.0.0-beta.22] - 2026-12-17
 
 ### Fixed
@@ -1808,7 +1824,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.22...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.23...HEAD
+[1.0.0-beta.23]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.22...v1.0.0-beta.23
 [1.0.0-beta.22]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.21...v1.0.0-beta.22
 [1.0.0-beta.21]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.20...v1.0.0-beta.21
 [1.0.0-beta.20]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.19...v1.0.0-beta.20

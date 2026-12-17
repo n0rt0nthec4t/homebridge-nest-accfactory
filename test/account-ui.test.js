@@ -1943,6 +1943,7 @@ test('device gallery preserves serial identity and descriptive names and exposes
   assert.equal(cooldown.min, 0);
   assert.equal(cooldown.max, 300);
   assert.equal(cooldown.step, '1');
+  assert.equal(Number(cooldown.value), 60);
   cooldown.value = '30';
   await cooldown.emit('input');
   await setImmediate();
@@ -2084,6 +2085,8 @@ test('cooldown rows preserve legacy durations and reject invalid edits alongside
   await cooldown.emit('input');
   await setImmediate();
   assert.equal(flow.config.devices[0].motionCooldown, '0');
+  await cooldown.emit('pointerdown');
+  assert.equal(cooldown.value, '0');
   cooldown.value = '';
   await cooldown.emit('input');
   await setImmediate();
@@ -2120,7 +2123,7 @@ test('camera live-view override is an optional bounded number and stores a numer
   assert.equal(limit.min, 1);
   assert.equal(limit.max, 4);
   assert.equal(limit.step, '1');
-  assert.equal(limit.value, '');
+  assert.equal(Number(limit.value), 2);
   assert.equal(limit.placeholder, '2');
   assert.equal(
     rows[1].querySelectorAll('label').some((label) => label.textContent === 'Maximum simultaneous viewers'),
@@ -2134,6 +2137,48 @@ test('camera live-view override is an optional bounded number and stores a numer
   await limit.emit('input');
   await setImmediate();
   assert.equal(Object.hasOwn(flow.config.devices[0], 'maxStreams'), false);
+});
+
+test('numeric device controls start at inherited values and restore them after clearing an override', async () => {
+  let discover = async () => ({ status: 'success', devices: [{ serialNumber: 'BELL', name: 'Entry', type: 'Doorbell' }] });
+  let flow = await deviceSettings(discover, [], undefined, { options: { maxStreams: 3 } });
+  await flow.get('discover-devices').emit();
+  let rows = (await openDevice(flow)).querySelectorAll('.setting-row');
+  let input = (key) => rows.find((row) => row['data-option'] === key).querySelector('input');
+  let viewers = input('maxStreams');
+  let cooldown = input('doorbellCooldown');
+  assert.equal(Number(viewers.value), 3);
+  assert.equal(Number(input('motionCooldown').value), 30);
+  assert.equal(Number(cooldown.value), 60);
+  await viewers.emit('blur');
+  assert.deepEqual(flow.config.devices, []);
+  viewers.value = String(Number(viewers.value) + Number(viewers.step));
+  await viewers.emit('input');
+  cooldown.value = String(Number(cooldown.value) - Number(cooldown.step));
+  await cooldown.emit('input');
+  assert.equal(flow.config.devices[0].maxStreams, 4);
+  assert.equal(flow.config.devices[0].doorbellCooldown, '59');
+  viewers.value = '';
+  await viewers.emit('input');
+  await viewers.emit('change');
+  await viewers.emit('keydown', { key: '5' });
+  assert.equal(viewers.value, '');
+  await viewers.emit('keydown', { key: 'ArrowDown' });
+  assert.equal(Number(viewers.value), 3);
+  viewers.value = '';
+  await viewers.emit('pointerdown');
+  assert.equal(Number(viewers.value), 3);
+  viewers.value = '';
+  await viewers.emit('blur');
+  assert.equal(Number(viewers.value), 3);
+  assert.equal(Object.hasOwn(flow.config.devices[0], 'maxStreams'), false);
+  await flow.get('native-save').emit();
+  let reopened = await deviceSettings(discover, flow.persisted.devices, undefined, { options: flow.persisted.options });
+  await reopened.get('discover-devices').emit();
+  rows = (await openDevice(reopened)).querySelectorAll('.setting-row');
+  assert.equal(Number(input('maxStreams').value), 3);
+  assert.equal(Number(input('doorbellCooldown').value), 59);
+  assert.equal(Object.hasOwn(reopened.config.devices[0], 'maxStreams'), false);
 });
 
 test('thermostat fan duration selects supported presets while external module configuration stays hidden and intact', async () => {

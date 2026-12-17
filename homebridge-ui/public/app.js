@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.15
+// Code version 2026.12.17
 // Mark Hulskamp
 
 // Define our modules
@@ -740,15 +740,30 @@ export async function startSettings(homebridge, document) {
       }
       if (numeric === true) {
         input.step = definition.type === 'integer' ? '1' : (definition.multipleOf ?? 'any');
+        if (definition.default !== undefined) {
+          // Native steppers use the value, not the placeholder. Clearing removes
+          // the override; restore the displayed default without staging an edit.
+          input.placeholder = String(definition.default);
+          let restoreDefault = () => {
+            if (input.value === '' && input.validity?.valid !== false) {
+              input.value = definition.default;
+            }
+          };
+          input.addEventListener('blur', restoreDefault);
+          // A cleared field can be stepped again before it loses focus.
+          input.addEventListener('pointerdown', restoreDefault);
+          input.addEventListener('keydown', (event) => {
+            if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+              restoreDefault();
+            }
+          });
+        }
       }
       if (definition.minimum !== undefined) {
         input.min = definition.minimum;
       }
       if (definition.maximum !== undefined) {
         input.max = definition.maximum;
-      }
-      if (definition.placeholder !== undefined) {
-        input.placeholder = definition.placeholder;
       }
     }
     if (definition.type !== 'boolean') {
@@ -1479,15 +1494,14 @@ export async function startSettings(homebridge, document) {
         value = String(presets.reduce((a, b) => (Math.abs(seconds - a) < Math.abs(seconds - b) ? a : b)) / 60);
       }
     } else if (cooldowns[key] !== undefined) {
-      Object.assign(definition, { type: 'integer', minimum: 0, maximum: 300, placeholder: String(cooldowns[key]) });
+      Object.assign(definition, { type: 'integer', minimum: 0, maximum: 300, default: cooldowns[key] });
       if (value !== undefined) {
         value = parseDurationToSeconds(value, { defaultValue: cooldowns[key], min: 0, max: 300 });
       }
     } else if (temperatures[key] !== undefined) {
-      Object.assign(definition, { type: 'number', multipleOf: 0.5, placeholder: String(temperatures[key]) });
+      Object.assign(definition, { type: 'number', multipleOf: 0.5, default: temperatures[key] });
     } else if (key === 'maxStreams') {
-      definition.placeholder = String(block().options?.maxStreams ?? optionDefinitions.maxStreams.default);
-      value = device[key];
+      definition.default = block().options?.maxStreams ?? optionDefinitions.maxStreams.default;
     }
     field(grid, key, deviceLabels[key] ?? shared.title, definition, value, (next) => {
       if (next !== undefined && deviceDefinitions[key].type === 'string') {
