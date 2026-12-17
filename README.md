@@ -21,11 +21,14 @@
 
 Bring your supported Nest devices into Apple Home through Homebridge, with HomeKit Secure Video for compatible cameras and doorbells. Connect multiple accounts and customise settings for individual devices.
 
-[Getting Started](#getting-started) · [Supported Devices](#supported-devices) · [Configuration](#configuration) · [FFmpeg](#ffmpeg) · [HomeKit Secure Video](#homekit-secure-video-hksv) · [Additional HomeKit Features](#additional-homekit-features) · [Configuration Reference](#configuration-reference) · [Support](#support-policy)
+> [!NOTE]
+> **1.1.x alpha development branch** — This branch adds [experimental HEVC streaming and recording](#experimental-hevc-camera-support) for iOS 27 homes. Cameras keep their existing settings and streaming behaviour unless you enable the new mode for an individual device.
+
+[Getting Started](#getting-started) · [Supported Devices](#supported-devices) · [Configuration](#configuration) · [FFmpeg](#ffmpeg) · [Modern Cameras](#experimental-hevc-camera-support) · [HomeKit Secure Video](#homekit-secure-video-hksv) · [Additional HomeKit Features](#additional-homekit-features) · [Configuration Reference](#configuration-reference) · [Support](#support-policy)
 
 ## Getting Started
 
-1. Install `homebridge-nest-accfactory` from the **Plugins** page in the Homebridge UI.
+1. For the published plugin, install `homebridge-nest-accfactory` from the **Plugins** page in the Homebridge UI. To test this unreleased branch, follow the [development setup](CONTRIBUTING.md#development-setup) from a checkout of `1.1.x-alpha`, run `npm run build` and load the built plugin on your test bridge.
 2. Open the plugin settings and add your [Google or Nest account credentials](#configuration).
 3. For cameras and doorbells, check that [FFmpeg is installed](#ffmpeg).
 4. Save the configuration and restart Homebridge, or the plugin's child bridge if configured.
@@ -33,7 +36,7 @@ Bring your supported Nest devices into Apple Home through Homebridge, with HomeK
 
 ### Requirements
 
-- **Homebridge 2.4 or later:** Homebridge 2.5 or later is recommended.
+- **Homebridge 2.4 or later within 2.x**. Homebridge 2.5 or later is recommended. The optional [modern camera mode](#experimental-hevc-camera-support) requires Homebridge 2.6 with HAP-NodeJS 2.4 or later.
 - **Node.js 22, 24 or 26:** Node.js 22 requires version 22.13.0 or later. Support for Node.js 22 ends on 30 April 2027. Ensure your Homebridge version supports your chosen Node.js version.
 - A Nest or Google account with access to the supported devices.
 - **FFmpeg 8.0 or later** for cameras and doorbells. See [FFmpeg setup](#ffmpeg) for a compatible build.
@@ -69,7 +72,7 @@ Select the authentication method appropriate for your account and installed plug
 
 | Account type | Authentication credentials |
 | --- | --- |
-| Google Home **(v1.0.0 betas only)** | Refresh Token and optional Device ID |
+| Google Home **(experimental)** | Refresh Token and optional Device ID |
 | Google (Nest) | Issue Token URL and Cookie |
 | Nest | Access Token |
 
@@ -83,7 +86,7 @@ Advanced settings can also be configured directly in `config.json`. See the [con
 ### Google Home
 
 > [!IMPORTANT]
-> Only the v1.0.0 beta releases of Nest Accfactory support Google Home sign in. This experimental option is unavailable in the current stable release.
+> Google Home sign-in is available in the 1.0.0 betas and this 1.1.x alpha. You can keep your existing account settings when testing modern cameras.
 
 Google Home authentication uses a refresh token obtained through Google Single Sign-On (SSO).
 
@@ -252,13 +255,38 @@ For manual configuration, add this option to your existing plugin entry:
 
 To use hardware acceleration, enable `ffmpegHWAccel`. This depends on your computer and FFmpeg installation. The plugin checks whether it can use the hardware and falls back to software encoding where supported.
 
-### Experimental HEVC camera support
+## Experimental HEVC camera support
 
-For an iOS 27 home, enable **Modern HomeKit camera (experimental)** in the individual camera settings and restart Homebridge. The default is off. This path was tested with Homebridge 2.6.0-beta.24 and HAP-NodeJS 2.4.0-beta.24. That beta requires Node.js 22.20 or later on Node 22, or Node 24 or 26. Use a test bridge first. The accessory keeps its identity, but the camera services change. Turn this setting off and restart on the newer Homebridge version before downgrading.
+The 1.1.x alpha lets you switch individual cameras, doorbells and floodlight cameras to the new HomeKit camera services. **Modern mode is off by default.** You can test one camera and leave the others on the existing services.
 
-The camera needs a microphone and FFmpeg with Opus and HEVC encoding. The plugin uses `libx265` in software, or Apple VideoToolbox when hardware acceleration is enabled and its HEVC check succeeds. If the required camera API or encoder is unavailable at setup, the plugin uses the existing camera services. The plugin cannot detect the software versions in your Apple home.
+| Feature | Default mode | Modern mode |
+| --- | --- | --- |
+| Live video | H.264 passthrough unless you enable `ffmpegTranscode` | HEVC at three quality levels. Viewers at the same quality share an encoder. |
+| Recording | The plugin buffers H.264 and prepares clips for HomeKit | HAP-NodeJS keeps four seconds of high-quality HEVC video buffered while recording is enabled |
+| Two-way audio | WebRTC and NexusTalk on supported cameras | WebRTC only |
 
-Nest supplies H.264, so this mode always transcodes video. Each active quality tier uses one encoder shared by viewers on that tier. When HomeKit permits recording, HAP keeps the high tier running with a four-second prebuffer. This increases CPU usage and can keep a battery camera awake. The other tiers start on demand. Live audio and recording use Opus. Talkback in this mode is available on WebRTC cameras only. Leave the setting off if you need NexusTalk talkback.
+> [!IMPORTANT]
+> **Recording can keep the camera and encoder running continuously.** This uses CPU even when nobody is watching and can drain a battery camera. Apple Home still saves event clips. The medium and low quality encoders run only when requested.
+
+### Before you enable it
+
+- Use an iOS 27 or later home. The plugin cannot check the software versions of your Apple devices.
+- Use Homebridge 2.6 with HAP-NodeJS 2.4 or later. Automated tests used Homebridge `2.6.0-beta.24`, HAP-NodeJS `2.4.0-beta.24` and Node.js `26.15.0`. That HAP beta supports Node.js 22.20 or later on Node 22, Node 24 and Node 26.
+- Choose a camera with a microphone. Keep the [standard FFmpeg requirements](#ffmpeg) and add an HEVC encoder. The plugin uses `libx265` for software encoding. On macOS, enabling `ffmpegHWAccel` allows the plugin to use `hevc_videotoolbox` after a successful test encode.
+- For Docker, check the FFmpeg binary **inside the Homebridge container**. Run `ffmpeg -hide_banner -encoders | grep libx265` to check software encoder availability.
+
+### Enable and verify one camera
+
+1. In the plugin settings, open **Devices** and select the camera. Use **Refresh homes and devices** if needed.
+2. Enable **Modern HomeKit camera (experimental)**, save and restart Homebridge or the plugin's child bridge.
+3. Look for `Experimental HomeKit camera with HEVC video tiers` in the startup log. If setup falls back to the existing services, the log will say `Using legacy video`.
+4. Try live view in Apple Home, then check remote viewing and [event recordings](#homekit-secure-video-hksv) separately. The automated tests use synthetic media. Playback on physical Apple devices and recording uploads still need verification.
+
+For manual configuration, add `"modernCamera": true` to the camera's existing entry in the plugin's `devices` array. If the camera has no entry yet, add one using its serial number.
+
+### Return to the default mode
+
+Turn off **Modern HomeKit camera (experimental)** and restart the bridge. The accessory keeps its UUID while HomeKit replaces its streaming services. **Do this before downgrading Homebridge** so the newer HAP version can restore the default services.
 
 ## HomeKit Secure Video (HKSV)
 
@@ -370,7 +398,7 @@ These settings apply to all devices. Most can be customised using device overrid
 | `ffmpegDebug` | Collect camera troubleshooting details; also enable `debug` to see the logs | `false` |
 | `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | `false` |
 | `ffmpegPath` | Location of FFmpeg. Leave unset for automatic detection | Automatic detection |
-| `ffmpegTranscode` | Transcode live video for compatibility. Increases CPU usage | `false` |
+| `ffmpegTranscode` | Transcode H.264 live video for compatibility. Modern mode always transcodes to HEVC | `false` |
 | `logHotWaterEvents` | Log Heat Link hot water requests and boost, heating activity and target changes unless overridden per device | `false` |
 | `logMotionEvents` | Log supported camera, doorbell and Nest Protect motion events unless overridden per device | `true` |
 | `logThermostatEvents` | Log thermostat mode and target temperature changes with their source unless overridden per device | `false` |
@@ -426,7 +454,7 @@ Options for individual devices include:
 | `fanDuration` | Thermostat fan runtime, rounded to a supported Nest preset | Reported by device |
 | `ffmpegDebug` | Collect camera troubleshooting details; also enable global `debug` to see the logs | Inherits global setting |
 | `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | Inherits global setting |
-| `ffmpegTranscode` | Transcode live video for compatibility. Increases CPU usage | Inherits global setting |
+| `ffmpegTranscode` | Transcode H.264 live video for compatibility. Modern mode always transcodes to HEVC | Inherits global setting |
 | `heatLinkSerialNumber` | Physical Heat Link serial to use when missing; set on the parent thermostat entry in JSON | Reported by device |
 | `heatLinkSoftwareVersion` | Heat Link firmware version to use when missing; set on the parent thermostat entry in JSON | Reported by device |
 | `hotwaterBoostTime` | Heat Link hot water boost duration, rounded to 30, 60 or 120 minutes | `30m` |
@@ -486,7 +514,7 @@ Please include the following details:
 - What happened instead and the steps needed to repeat the problem.
 - Original log lines showing the problem and any errors. Remove credentials, cookies, tokens, sign in URLs, personal details and device identifiers before posting. A summary alone is insufficient.
 
-For camera problems, also include your FFmpeg version and whether the problem affects live view, recordings or two way audio.
+For camera problems, include your FFmpeg and HAP-NodeJS versions, whether modern mode was active, and whether the problem affects local viewing, remote viewing, recordings or two-way audio. When testing this branch, include the Git commit because the package version may still show the previous beta.
 
 <details>
 
@@ -499,7 +527,8 @@ For camera timing problems:
 1. Turn on global `debug` in the plugin settings.
 2. Turn on `ffmpegDebug` globally or for the affected camera.
 3. Reproduce the problem, then close the live view or recording.
-4. Include the `Media stream summary`, `Media timing`, `Media delivery` and `Media source` lines from the log. `Media source` counters cover the shared source session up to that point, including all viewers; its gap maxima measure time between complete frames emitted by the transport, before output scheduling.
+4. Include the `HomeKit requested` line if present. In modern mode this identifies the quality tier and encoder when a tier starts. Additional viewers can join an existing tier without another start message.
+5. When the stream ends, include the `Media stream summary`, `Media timing`, `Media delivery` and `Media source` lines from the log. `Media source` counters cover the shared source session up to that point, including all viewers; its gap maxima measure time between complete frames emitted by the transport, before output scheduling.
 
 Enable `supportDump` separately if requested for a Nest/Google account or device data problem. Turn these troubleshooting options off when finished. Support dumps hide sensitive API data, but other logs can still contain device names and identifiers. Check all logs before sharing them.
 
