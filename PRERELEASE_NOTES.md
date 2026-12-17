@@ -8,6 +8,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Debug logging now shows the live video resolution and frame rate HomeKit requests for each camera.
+
+### Changed
+
+- Camera stream preparation now leaves the source address unchanged. HAP-NodeJS continues to select the local address for the requested IP version.
+
 ## [1.0.0-beta.23] - 2026-12-17
 
 ### Fixed

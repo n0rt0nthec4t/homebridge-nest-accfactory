@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.16
+// Code version 2026.12.17
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -334,6 +334,33 @@ function setup(t) {
   });
   return { camera, processes, handles, prepare, start, video, sockets, outputs };
 }
+
+test('stream preparation leaves mapped source addresses and local address selection to HAP', async (t) => {
+  let { camera, prepare } = setup(t);
+  prepare.sourceAddress = '::ffff:127.0.0.1';
+  let callback = t.mock.fn();
+  await camera.prepareStream(prepare, callback);
+  assert.equal(callback.mock.callCount(), 1);
+  let [error, response] = callback.mock.calls[0].arguments;
+  assert.ifError(error);
+  assert.equal(prepare.sourceAddress, '::ffff:127.0.0.1');
+  assert.deepEqual(Object.keys(response).sort(), ['audio', 'video']);
+  assert.ok(response.audio.port > 0);
+  assert.ok(response.video.port > 0);
+});
+
+test('live START logs the requested mode without session or SRTP details', async (t) => {
+  let { camera, prepare, start } = setup(t);
+  camera.log.debug = t.mock.fn();
+  Object.assign(start.video, { width: 320, height: 240, fps: 15 });
+  await camera.handleStreamRequest(start, () => {});
+  await camera.prepareStream(prepare, () => {});
+  assert.equal(camera.log.debug.mock.callCount(), 0);
+  await camera.handleStreamRequest(start, () => {});
+  let requests = camera.log.debug.mock.calls.filter((call) => call.arguments[0].startsWith('HomeKit requested live video') === true);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].arguments, ['HomeKit requested live video %dx%d @ %d fps for "%s"', 320, 240, 15, 'Camera']);
+});
 
 test('camera cleans up live source and HomeKit on failed FFmpeg spawn', async (t) => {
   let { camera, handles, processes, prepare, start } = setup(t);

@@ -1005,13 +1005,7 @@ export default class NestCamera extends HomeKitDevice {
       audioSSRC: this.hap.CameraController.generateSynchronisationSource(),
     };
 
-    // Converts ipv4-mapped ipv6 into pure ipv4
-    if (request.addressVersion === 'ipv4' && request.sourceAddress.startsWith('::ffff:') === true) {
-      request.sourceAddress = request.sourceAddress.replace('::ffff:', '');
-    }
-
     let response = {
-      address: request.sourceAddress, // IP Address version must match
       video: {
         port: sessionInfo.localVideoPort,
         ssrc: sessionInfo.videoSSRC,
@@ -1035,6 +1029,14 @@ export default class NestCamera extends HomeKitDevice {
     let session = this.#liveSessions.get(request.sessionID);
 
     if (request.type === this.hap.StreamRequestTypes.START && session !== undefined) {
+      this.log?.debug?.(
+        'HomeKit requested live video %dx%d @ %d fps for "%s"',
+        request.video?.width,
+        request.video?.height,
+        request.video?.fps,
+        this.deviceData.description,
+      );
+
       if (this.streamer === undefined) {
         // We have no streamer object configured, so cannot do live streams!!
         this?.log?.error?.(
