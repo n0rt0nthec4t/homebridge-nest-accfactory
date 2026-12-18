@@ -269,6 +269,9 @@ Supported Nest cameras, doorbells and floodlights use H.264 by default. Live vid
 >
 > HKSV3 requires Homebridge 2.6.0-beta.24 or later, a camera microphone and FFmpeg with HEVC encoding. Use version 27 or later on all Apple home hubs and viewing devices.
 
+> [!WARNING]
+> Save any important clips before switching between standard HKSV and HKSV3. Existing recordings may no longer appear in the Apple Home timeline after you switch.
+
 ## Doorbell Rings and Quiet Time
 
 Doorbell presses trigger alerts in Apple Home unless Quiet Time is active in the Nest or Google Home app.
