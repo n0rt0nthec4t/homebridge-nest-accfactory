@@ -523,6 +523,61 @@ test('Google refresh retains field-test endpoints and reports retry success at d
   );
 });
 
+test('Account retry after transient failure logs recovery at success level before returning to debug refreshes', async (context) => {
+  let logs = [];
+  let fail = false;
+  let log = Object.fromEntries(['info', 'debug', 'error', 'success'].map((level) => [level, (...args) => logs.push([level, ...args])]));
+  let { manager, uuid, connection } = setup(context, [account], { log });
+  context.mock.method(network, 'request', async (method, url) => {
+    if (fail === true) {
+      throw { status: 503 };
+    }
+    return response(url.endsWith('/session') === true ? session : { items: [{ session_token: 'camera-cookie' }] });
+  });
+
+  await startAndAuthenticate(manager, uuid);
+  assert.equal(connection.authorised, true);
+  assert.equal(
+    logs.some((entry) => entry[0] === 'success' && String(entry[1]).startsWith('Successfully authorised using Nest')),
+    true,
+  );
+
+  fail = true;
+  logs.length = 0;
+  await connection.session.connect(true);
+  assert.equal(connection.authorised, false);
+  assert.equal(connection.allowRetry, true);
+  assert.equal(
+    logs.some((entry) => entry[0] === 'error' && String(entry[1]).startsWith('Token refresh failed using Nest')),
+    true,
+  );
+
+  fail = false;
+  logs.length = 0;
+  context.mock.timers.tick(15000);
+  await setImmediate();
+  assert.equal(connection.authorised, true);
+  assert.equal(
+    logs.some((entry) => entry[0] === 'success' && String(entry[1]).startsWith('Successfully authorised using Nest')),
+    true,
+  );
+  assert.equal(
+    logs.some((entry) => String(entry[1]).startsWith('Successfully performed token refresh')),
+    false,
+  );
+
+  logs.length = 0;
+  await connection.session.connect(true);
+  assert.equal(
+    logs.some((entry) => entry[0] === 'debug' && String(entry[1]).startsWith('Successfully performed token refresh using Nest')),
+    true,
+  );
+  assert.equal(
+    logs.some((entry) => entry[0] === 'success'),
+    false,
+  );
+});
+
 for (let failure of [new Error('Fixture scheduler failure'), 'Fixture non-error scheduler failure']) {
   test('scheduler logs unexpected failures and falls back from invalid retry delays: ' + failure, async (context) => {
     let logs = [];

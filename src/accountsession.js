@@ -556,9 +556,10 @@ export default class AccountSession extends EventEmitter {
       Number.isFinite(Number(refreshSeconds)) === true ? Math.max(60, Number(refreshSeconds)) : AUTH_REFRESH_FALLBACK;
     let wasAuthorised = account?.authorised === true;
 
+    let isRoutineRefresh = isRetry === true && wasAuthorised === true;
     let accountLabel = account.type === ACCOUNT_TYPE.GOOGLE_HOME ? 'Google Home' : account.type === ACCOUNT_TYPE.GOOGLE ? 'Google' : 'Nest';
-    this.#log?.[isRetry === true ? 'debug' : 'success']?.(
-      (isRetry === true ? 'Successfully performed token refresh using ' : 'Successfully authorised using ') +
+    this.#log?.[isRoutineRefresh === true ? 'debug' : 'success']?.(
+      (isRoutineRefresh === true ? 'Successfully performed token refresh using ' : 'Successfully authorised using ') +
         accountLabel +
         ' account for account "%s"',
       account.name,
