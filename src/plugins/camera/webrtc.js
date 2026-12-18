@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -29,6 +29,7 @@ import Streamer from './streamer.js';
 import StreamTransport from './streamtransport.js';
 import { createFoyerTransport } from '../../api/homegraph.js';
 import H264 from './h264.js';
+import { getOpusPacketSamples } from 'werift/nonstandard';
 
 // Define constants
 import { GOOGLE_HOME_FOYER_PREFIX } from '../../consts.js';
@@ -64,6 +65,8 @@ const VIDEO_REMB_BITRATE = 4_000_000; // Raise the sender's conservative startup
 
 // WebRTC object
 export default class WebRTC extends StreamTransport {
+  static TALKBACK_CODEC = StreamTransport.CODEC_TYPE.OPUS;
+
   token = undefined; // oauth2 token
   fieldTest = undefined;
 
@@ -102,7 +105,7 @@ export default class WebRTC extends StreamTransport {
     // FFmpeg still expects the advertised audio track during local fallback
     // video. A valid 20 ms Opus silence packet lets it start without a source.
     this.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
-    this.talkback.codec = StreamTransport.CODEC_TYPE.OPUS;
+    this.talkback.codec = WebRTC.TALKBACK_CODEC;
     this.talkback.sampleRate = 48000;
     this.talkback.channels = 2;
 
@@ -387,7 +390,7 @@ export default class WebRTC extends StreamTransport {
 
       if (state === 'connected' || state === 'completed') {
         if (this.connected !== true && this.ready !== true) {
-          this.setState(StreamTransport.STATE.CONNECTED, { sessionId: this.#streamId });
+          this.setState(StreamTransport.STATE.CONNECTED);
         }
         return;
       }
@@ -448,7 +451,7 @@ export default class WebRTC extends StreamTransport {
     let closingStreamId = this.#streamId;
     let closingDeviceId = this.#streamingDeviceId;
     let closingGoogleDeviceId = this.#googleHomeDeviceUUID;
-    let talkbackActive = this.#tracks?.talkback?.active === true;
+    let closingTalk = this.#tracks.talkback;
 
     try {
       // Preserve final Werift transport/media counters before closing the peer
@@ -461,7 +464,7 @@ export default class WebRTC extends StreamTransport {
       // During reconnect we keep SOURCE_RECONNECTING so the lifecycle state
       // does not bounce backwards during transport teardown.
       if (this.#reconnectPending !== true) {
-        this.setState(StreamTransport.STATE.CLOSING, { sessionId: closingStreamId });
+        this.setState(StreamTransport.STATE.CLOSING);
       }
 
       // Stop timers first so we stop producing any new work immediately.
@@ -487,7 +490,9 @@ export default class WebRTC extends StreamTransport {
       this.#clockSynchronized = false;
       this.#clockSyncRejected = false;
 
-      if (closingStreamId !== undefined && talkbackActive === true) {
+      if (closingTalk.stopping !== undefined) {
+        await closingTalk.stopping;
+      } else if (closingStreamId !== undefined && closingTalk.rtp !== undefined) {
         await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'SendTalkback', {
           googleDeviceId: {
             value: closingGoogleDeviceId,
@@ -498,8 +503,6 @@ export default class WebRTC extends StreamTransport {
       }
 
       if (closingStreamId !== undefined) {
-        this?.log?.debug?.('Notifying remote about closing connection for uuid "%s"', this.uuid);
-
         // Tell remote to end the stream session
         await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'JoinStream', {
           command: 'end',
@@ -548,7 +551,7 @@ export default class WebRTC extends StreamTransport {
       // A requested source close is complete even when Streamer retains outputs for fallback video.
       // Leaving CLOSING here prevents open() from reconnecting when the camera becomes available again.
       if (this.#reconnectPending !== true) {
-        this.setState(StreamTransport.STATE.CLOSED, { sessionId: closingStreamId });
+        this.setState(StreamTransport.STATE.CLOSED);
       }
     } finally {
       this.#closeInProgress = false;
@@ -702,6 +705,7 @@ export default class WebRTC extends StreamTransport {
   async doSendAudio(talkingBuffer) {
     if (
       Buffer.isBuffer(talkingBuffer) !== true ||
+      this.#closeInProgress === true ||
       this.#googleHomeDeviceUUID === undefined ||
       this.#streamId === undefined ||
       typeof this.#audioTransceiver?.sender?.sendRtp !== 'function'
@@ -709,145 +713,90 @@ export default class WebRTC extends StreamTransport {
       return;
     }
 
-    // Ensure talkback state exists.
-    if (typeof this.#tracks.talkback !== 'object' || this.#tracks.talkback === null) {
-      this.#tracks.talkback = {};
-    }
-
     let talk = this.#tracks.talkback;
-
-    // Default RTP/codec settings for outbound Opus talkback.
-    if (typeof talk.id !== 'number') {
-      talk.id = RTP_OPUS_AUDIO_PAYLOAD_TYPE;
+    // A STOP belongs to the previous speaker. Keep only the newest packet from
+    // its successor, and discard even that if the successor releases the speaker.
+    if (talk.stopping !== undefined || talk.stopPending === true) {
+      talk.nextPacket = talkingBuffer.length > 0 ? talkingBuffer : undefined;
+      return;
     }
-
-    if (typeof talk.sampleRate !== 'number') {
-      talk.sampleRate = this.talkback.sampleRate;
+    if (talk.starting === true) {
+      talk.stopPending = talkingBuffer.length === 0;
+      return;
     }
-
-    if (typeof talk.packetTime !== 'number') {
-      talk.packetTime = 20;
-    }
-
-    if (talkingBuffer.length > 0) {
-      // If talkback is not active yet, ask the remote device to enable it.
-      if (talk.active !== true) {
-        // Avoid issuing duplicate async start requests if HomeKit feeds
-        // audio faster than Google Home Foyer responds.
-        if (talk.starting === true) {
-          return;
-        }
-
-        talk.starting = true;
-
-        let homeFoyerResponse = await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'SendTalkback', {
-          googleDeviceId: { value: this.#googleHomeDeviceUUID },
-          streamId: this.#streamId,
-          command: 'COMMAND_START',
-        });
-
-        talk.starting = false;
-
-        // Teardown replaces the talkback state before a new peer can start.
-        // A late START response must not send old audio or a deferred STOP to its replacement.
-        if (this.#tracks.talkback !== talk) {
-          return;
-        }
-
-        // Failed to enable talkback on the remote side.
-        if (homeFoyerResponse?.status !== 0) {
-          this?.log?.debug?.('Error starting talkback for uuid "%s"', this.uuid);
-
-          talk.active = undefined;
-          talk.stopPending = false;
-          talk.rtp = undefined;
-          return;
-        }
-
-        talk.active = true;
-        this?.log?.debug?.('Talking started on uuid "%s"', this.uuid);
-
-        // Edge case:
-        // HomeKit may stop talking while the async start request was still
-        // in-flight. If that happened, immediately stop cleanly.
-        if (talk.stopPending === true) {
-          talk.stopPending = false;
-
-          await this.sendAudio(Buffer.alloc(0));
-          return;
-        }
+    if (talkingBuffer.length === 0) {
+      if (talk.rtp !== undefined) {
+        await this.#stopTalkback(talk);
       }
+      return;
+    }
 
-      // Safety guard in case talkback never became active.
-      if (talk.active !== true) {
+    if (talk.rtp === undefined) {
+      talk.starting = true;
+      let started = await this.#talkbackCommand('COMMAND_START');
+      talk.starting = false;
+      if (this.#tracks.talkback !== talk || this.#closeInProgress === true) {
         return;
       }
-
-      // Initialise RTP packet state if not already done.
-      // We maintain RTP continuity so the remote endpoint accepts packets.
-      if (typeof talk.rtp !== 'object' || talk.rtp === null) {
-        talk.rtp = {};
+      if (started === false) {
+        talk.stopPending = false;
+        talk.nextPacket = undefined;
+        return;
       }
-
-      if (typeof talk.rtp.sequenceNumber !== 'number') {
-        talk.rtp.sequenceNumber = 0;
+      this.log?.debug?.('Talking started on uuid "%s"', this.uuid);
+      if (talk.stopPending === true) {
+        await this.#stopTalkback(talk);
+        return;
       }
-
-      if (typeof talk.rtp.timestamp !== 'number') {
-        // RTP timestamps are sample-clock based, not wall-clock.
-        talk.rtp.timestamp = Math.floor(Math.random() * 0xffffffff);
-      }
-
-      // Build RTP header for outbound Opus payload.
-      let header = new werift.RtpHeader();
-      header.ssrc = this.#audioTransceiver.sender.ssrc;
-      header.payloadType = talk.id;
-      header.sequenceNumber = talk.rtp.sequenceNumber++ & RTP_SEQUENCE_MASK;
-      header.timestamp = talk.rtp.timestamp >>> 0;
-      header.marker = true;
-      header.payloadOffset = RTP_PACKET_HEADER_SIZE;
-
-      // Send outbound RTP packet to the WebRTC sender.
-      let packet = new werift.RtpPacket(header, talkingBuffer);
-      this.#audioTransceiver.sender.sendRtp(packet.serialize());
-
-      // Advance RTP timestamp for next packet.
-      // Example:
-      // 20ms @ 48kHz = 960 samples.
-      talk.rtp.timestamp = (talk.rtp.timestamp + Math.round((talk.sampleRate * talk.packetTime) / 1000)) >>> 0;
-      return;
+      talk.rtp = { sequenceNumber: 0, timestamp: Math.floor(Math.random() * 0xffffffff) };
     }
 
-    // No active or pending talkback session to stop.
-    if (talk.active !== true && talk.starting !== true) {
-      return;
-    }
+    let header = new werift.RtpHeader();
+    header.ssrc = this.#audioTransceiver.sender.ssrc;
+    header.payloadType = RTP_OPUS_AUDIO_PAYLOAD_TYPE;
+    header.sequenceNumber = talk.rtp.sequenceNumber++ & RTP_SEQUENCE_MASK;
+    header.timestamp = talk.rtp.timestamp;
+    header.marker = true;
+    header.payloadOffset = RTP_PACKET_HEADER_SIZE;
+    // Advance the 48 kHz clock before sending, even if a 20 or 40 ms packet is delayed or lost.
+    talk.rtp.timestamp = (talk.rtp.timestamp + (getOpusPacketSamples(talkingBuffer) ?? 960)) >>> 0;
+    await this.#audioTransceiver.sender.sendRtp(new werift.RtpPacket(header, talkingBuffer).serialize());
+  }
 
-    // If the async start request is still in-flight, defer the stop until
-    // the start completes so we avoid racing START and STOP commands.
-    if (talk.starting === true) {
-      talk.stopPending = true;
-      return;
-    }
-
-    // Notify the remote endpoint to disable talkback.
-    let homeFoyerResponse = await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'SendTalkback', {
-      googleDeviceId: { value: this.#googleHomeDeviceUUID },
-      streamId: this.#streamId,
-      command: 'COMMAND_STOP',
-    });
-
-    if (homeFoyerResponse?.status !== 0) {
-      this?.log?.debug?.('Error stopping talkback for uuid "%s"', this.uuid);
-    } else {
-      this?.log?.debug?.('Talking ended on uuid "%s"', this.uuid);
-    }
-
-    // Reset talkback state ready for next session.
-    talk.active = undefined;
-    talk.starting = false;
+  async #stopTalkback(talk) {
     talk.stopPending = false;
     talk.rtp = undefined;
+    talk.stopping = this.#talkbackCommand('COMMAND_STOP');
+    let stopped = await talk.stopping;
+    talk.stopping = undefined;
+    if (this.#tracks.talkback !== talk || this.#closeInProgress === true) {
+      return;
+    }
+    if (stopped === true) {
+      this.log?.debug?.('Talking ended on uuid "%s"', this.uuid);
+    }
+    let next = talk.nextPacket;
+    talk.nextPacket = undefined;
+    if (next !== undefined) {
+      await this.sendAudio(next);
+    }
+  }
+
+  async #talkbackCommand(command) {
+    try {
+      let response = await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'SendTalkback', {
+        googleDeviceId: { value: this.#googleHomeDeviceUUID },
+        streamId: this.#streamId,
+        command,
+      });
+      if (response?.status === 0) {
+        return true;
+      }
+    } catch {
+      // A rejected command must release the same pending state as an unsuccessful reply.
+    }
+    this.log?.debug?.('Error %s talkback for uuid "%s"', command === 'COMMAND_START' ? 'starting' : 'stopping', this.uuid);
+    return false;
   }
 
   #handlePlaybackBegin(mediaType) {
@@ -914,10 +863,10 @@ export default class WebRTC extends StreamTransport {
       return;
     }
     track.clock.report = { ssrc: packet.ssrc, ntpTimestamp: packet.senderInfo.ntpTimestamp, rtpTimestamp: packet.senderInfo.rtpTimestamp };
-    this.#synchronizePlaybackClocks();
+    this.#synchronisePlaybackClocks();
   }
 
-  #synchronizePlaybackClocks() {
+  #synchronisePlaybackClocks() {
     let tracks = [this.#tracks.video, this.#tracks.audio];
     if (
       this.#clockSynchronized === true ||
@@ -959,25 +908,27 @@ export default class WebRTC extends StreamTransport {
 
     // Keep the first rejected proposal and the accepted mapping for diagnosis,
     // without logging every repeated unusable sender-report pair.
-    this?.log?.debug?.(
-      'WebRTC source clock synchronisation for uuid "%s": %j',
-      this.uuid,
-      tracks.map((track, index) => ({
-        track: index === 0 ? 'video' : 'audio',
-        ssrc: track.clock.report.ssrc,
-        clockRate: track.sampleRate,
-        reportNtp: track.clock.report.ntpTimestamp.toString(),
-        reportRtp: track.clock.report.rtpTimestamp,
-        currentRtp: track.clock.rtpTimestamp,
-        ntpDeltaMs: (Number(track.clock.report.ntpTimestamp - ntpOrigin) * 1000) / 0x100000000,
-        rtpDeltaMs:
-          ((((track.clock.rtpTimestamp ?? track.clock.report.rtpTimestamp) - track.clock.report.rtpTimestamp) | 0) * 1000) /
-          track.sampleRate,
-        previousTimeMs: track.clock.timestamp,
-        mappedTimeMs: localOrigin + sourceTimes[index],
-        adjustmentMs: track.clock.timestamp === undefined ? undefined : localOrigin + sourceTimes[index] - track.clock.timestamp,
-      })),
-    );
+    if (this.ffmpegDebug === true) {
+      this?.log?.debug?.(
+        'WebRTC source clock synchronisation for uuid "%s": %j',
+        this.uuid,
+        tracks.map((track, index) => ({
+          track: index === 0 ? 'video' : 'audio',
+          ssrc: track.clock.report.ssrc,
+          clockRate: track.sampleRate,
+          reportNtp: track.clock.report.ntpTimestamp.toString(),
+          reportRtp: track.clock.report.rtpTimestamp,
+          currentRtp: track.clock.rtpTimestamp,
+          ntpDeltaMs: (Number(track.clock.report.ntpTimestamp - ntpOrigin) * 1000) / 0x100000000,
+          rtpDeltaMs:
+            ((((track.clock.rtpTimestamp ?? track.clock.report.rtpTimestamp) - track.clock.report.rtpTimestamp) | 0) * 1000) /
+            track.sampleRate,
+          previousTimeMs: track.clock.timestamp,
+          mappedTimeMs: localOrigin + sourceTimes[index],
+          adjustmentMs: track.clock.timestamp === undefined ? undefined : localOrigin + sourceTimes[index] - track.clock.timestamp,
+        })),
+      );
+    }
 
     if (rejected === true) {
       this?.log?.debug?.(
@@ -1009,7 +960,7 @@ export default class WebRTC extends StreamTransport {
       // estimate. Subsequent timing always follows RTP ticks, including rollover.
       clock.rtpTimestamp = rtpTimestamp;
       clock.timestamp = receivedAt;
-      this.#synchronizePlaybackClocks();
+      this.#synchronisePlaybackClocks();
     }
     let deltaTicks = (rtpTimestamp - clock.rtpTimestamp) | 0;
     if (deltaTicks === 0 && clock.lastTimestamp !== undefined) {
@@ -1600,7 +1551,7 @@ export default class WebRTC extends StreamTransport {
 
     // Mark source ready once the first decodable keyframe is emitted
     if (pendingKeyFrame === true && this.ready !== true && this.closed !== true) {
-      this.setState(StreamTransport.STATE.READY, { sessionId: this.#streamId });
+      this.setState(StreamTransport.STATE.READY);
     }
 
     if (
@@ -1993,6 +1944,6 @@ export default class WebRTC extends StreamTransport {
 
     this.#reconnectPending = true;
 
-    this.setState(StreamTransport.STATE.RECONNECTING, { reason: reason, sessionId: this.#streamId });
+    this.setState(StreamTransport.STATE.RECONNECTING, { reason });
   }
 }

@@ -137,6 +137,12 @@
             "type": "boolean",
             "default": false
           },
+          "modernCamera": {
+            "type": "boolean",
+            "default": false,
+            "title": "HomeKit Secure Video 3 (experimental)",
+            "description": "Enable next-generation HomeKit camera support with HEVC video for live viewing and recordings. NexusTalk cameras with speakers require Speex encoding for two-way audio. Use software version 27 or later on your home hub and the Apple devices you use to view this camera. This may increase CPU usage on your Homebridge server."
+          },
           "logMotionEvents": {
             "type": "boolean",
             "default": true
@@ -210,6 +216,9 @@
               "type": "boolean"
             },
             "ffmpegTranscode": {
+              "type": "boolean"
+            },
+            "modernCamera": {
               "type": "boolean"
             },
             "hotwaterBoostTime": {

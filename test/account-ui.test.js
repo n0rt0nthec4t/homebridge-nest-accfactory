@@ -400,6 +400,9 @@ test('settings host checks both account types and edits Nest credentials using t
     showSchemaForm() {},
     hideSchemaForm() {},
     request: async (route, payload) => {
+      if (route === '/camera/supportsHKSV3') {
+        return false;
+      }
       requests.push({ route, payload });
       return deferredCheck ?? { status: checkedStatus };
     },
@@ -736,7 +739,10 @@ for (let changedField of ['refreshToken', 'deviceId', undefined]) {
         },
         hideSchemaForm() {},
         showSchemaForm() {},
-        request: () => {
+        request: (route) => {
+          if (route === '/camera/supportsHKSV3') {
+            return false;
+          }
           requests += 1;
           return new Promise((resolve) => {
             finishCheck = resolve;
@@ -1115,6 +1121,9 @@ for (let [type, field, initial] of [
         showSchemaForm() {},
         fixScrollHeight() {},
         request: async (route, payload) => {
+          if (route === '/camera/supportsHKSV3') {
+            return false;
+          }
           requests.push({ route, payload });
           return await reply;
         },
@@ -1387,6 +1396,9 @@ async function deviceSettings(discover, devices = [{ serialNumber: 'MANUAL', cus
         config = next;
       },
       request: async (route, payload) => {
+        if (route === '/camera/supportsHKSV3') {
+          return startup.cameraSupport?.();
+        }
         requests.push({ route, payload });
         let checked = (await request?.(route, payload)) ?? { status: 'success' };
         if (
@@ -3127,10 +3139,84 @@ test('device controls distinguish explicit overrides and restore inheritance whe
   assert.equal(Object.hasOwn(flow.config.devices[0], 'maxStreams'), false);
 });
 
+test('HKSV3 settings stay hidden without a positive capability check and preserve saved overrides', async () => {
+  for (let cameraSupport of [
+    undefined,
+    async () => false,
+    async () => 'true',
+    async () => {
+      throw new Error('HAP unavailable');
+    },
+  ]) {
+    let flow = await deviceSettings(
+      async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] }),
+      [{ serialNumber: 'CAMERA', modernCamera: false }],
+      undefined,
+      { cameraSupport, options: { modernCamera: true } },
+    );
+    await flow.get('discover-devices').emit();
+    for (let id of ['options-fields', 'devices-list']) {
+      assert.equal(flow.get(id).querySelectorAll('.setting-row').some((row) => row['data-option'] === 'modernCamera'), false);
+    }
+    assert.equal(flow.config.options.modernCamera, true);
+    assert.equal(flow.config.devices[0].modernCamera, false);
+  }
+});
+
+test('a camera inherits the global HKSV3 switch until explicitly disabled, including after reopening settings', async () => {
+  let discover = async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] });
+  let cameraSupport = async () => true;
+  let flow = await deviceSettings(discover, [{ serialNumber: 'CAMERA', ffmpegTranscode: false }], undefined, {
+    cameraSupport,
+    options: { ffmpegTranscode: true },
+  });
+  let transcode = (id) => flow.get(id).querySelectorAll('.setting-row').find((row) => row['data-option'] === 'ffmpegTranscode');
+  let control = (id) =>
+    flow.get(id).querySelectorAll('.setting-row').find((row) => row['data-option'] === 'modernCamera').querySelector('input');
+  await flow.get('discover-devices').emit();
+  let global = control('options-fields');
+  assert.equal(global.checked, false);
+  assert.equal(transcode('options-fields').hidden, false);
+  global.checked = true;
+  await global.emit('change');
+  await setImmediate();
+  assert.equal(flow.config.options.modernCamera, true);
+  assert.equal(Object.hasOwn(flow.config.devices[0], 'modernCamera'), false);
+  await openDevice(flow);
+  let device = control('devices-list');
+  assert.equal(device.checked, true);
+  assert.equal(transcode('options-fields').hidden, true);
+  assert.equal(transcode('devices-list').hidden, true);
+  device.checked = false;
+  await device.emit('change');
+  await setImmediate();
+  assert.equal(flow.config.devices[0].modernCamera, false);
+  assert.equal(transcode('devices-list').hidden, false);
+  assert.equal(transcode('options-fields').hidden, true);
+  await flow.get('native-save').emit();
+  flow = await deviceSettings(discover, flow.persisted.devices, undefined, { cameraSupport, options: flow.persisted.options });
+  await flow.get('discover-devices').emit();
+  await openDevice(flow);
+  assert.equal(control('options-fields').checked, true);
+  assert.equal(control('devices-list').checked, false);
+  assert.equal(transcode('devices-list').hidden, false);
+  assert.equal(transcode('devices-list').querySelector('input').checked, false);
+  assert.equal(transcode('options-fields').hidden, true);
+  global = control('options-fields');
+  global.checked = false;
+  await global.emit('change');
+  await setImmediate();
+  assert.equal(transcode('options-fields').hidden, false);
+  assert.equal(transcode('options-fields').querySelector('input').checked, true);
+  assert.equal(flow.config.devices[0].ffmpegTranscode, false);
+});
+
 test('device video options share global labels and help without changing scope or defaults', async () => {
   let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] }),
     [{ serialNumber: 'CAMERA', custom: 'preserved' }],
+    undefined,
+    { cameraSupport: async () => true },
   );
   await flow.get('discover-devices').emit();
   let before = structuredClone(flow.config);
@@ -3146,6 +3232,7 @@ test('device video options share global labels and help without changing scope o
     ffmpegDebug: 'Video processing logging',
     ffmpegHWAccel: 'Video hardware acceleration',
     ffmpegTranscode: 'Live video transcoding',
+    modernCamera: 'HomeKit Secure Video 3 (experimental)',
   })) {
     let global = globalRows.find((row) => row['data-option'] === key);
     let device = deviceRows.find((row) => row['data-option'] === key);
@@ -3160,6 +3247,13 @@ test('device video options share global labels and help without changing scope o
     );
   }
   assert.deepEqual(flow.config, before, 'rendering shared copy does not save inherited defaults');
+  let modern = deviceRows.find((row) => row['data-option'] === 'modernCamera').querySelector('input');
+  assert.equal(modern.checked, false);
+  modern.checked = true;
+  await modern.emit('change');
+  await setImmediate();
+  assert.equal(flow.config.devices[0].modernCamera, true);
+  assert.equal(Object.hasOwn(flow.config.options, 'modernCamera'), false);
   let hardware = deviceRows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input');
   hardware.checked = true;
   await hardware.emit('change');
@@ -6250,6 +6344,30 @@ function ffmpegFields(flow) {
     transcode: rows.find((row) => row['data-option'] === 'ffmpegTranscode').querySelector('input'),
   };
 }
+
+test('FFmpeg UI follows the effective codec when only HEVC hardware is available', async () => {
+  let flow = await deviceSettings(
+    async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Front', type: 'Camera' }] }),
+    [{ serialNumber: 'CAMERA', modernCamera: false, ffmpegHWAccel: true }],
+    async () => ({ status: 'ready', version: '8.0', hardware: false, hardwareHEVC: true }),
+    { cameraSupport: async () => true, options: { modernCamera: true } },
+  );
+  await flow.get('discover-devices').emit();
+  await openDevice(flow);
+  let fields = ffmpegFields(flow);
+  let rows = flow.get('devices-list').querySelectorAll('.setting-row');
+  let camera = rows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input');
+  let modern = rows.find((row) => row['data-option'] === 'modernCamera').querySelector('input');
+  await fields.check.emit();
+  assert.deepEqual(flow.requests.at(-1), { route: '/ffmpeg/check', payload: { path: '', hevc: true } });
+  assert.equal(fields.hardware.disabled, false);
+  assert.equal(camera.disabled, true);
+  modern.checked = true;
+  await modern.emit('change');
+  await setImmediate();
+  assert.equal(camera.disabled, false);
+  assert.equal(flow.config.devices[0].ffmpegHWAccel, true);
+});
 
 for (let hardware of [false, true]) {
   test('FFmpeg UI applies verified hardware availability globally and per camera without changing preferences: ' + hardware, async () => {

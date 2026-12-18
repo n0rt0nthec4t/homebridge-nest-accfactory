@@ -1,9 +1,12 @@
 // Verify settings-server account/discovery routes and real FFmpeg worker results.
 // Fixture setup remains local to the contract it supports.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { importSource } from './helpers/import-source.js';
+import hap from './helpers/homebridge-hap.js';
 import { Worker } from 'node:worker_threads';
 
 // account ui server fixtures and contracts.
@@ -14,6 +17,7 @@ import { Worker } from 'node:worker_threads';
   let fake = await import(boundary);
   let location = new URL('../homebridge-ui/server.js', import.meta.url);
   let source = (await readFile(location, 'utf8'))
+    .replace('\'../dist/plugins/camera.js\'', JSON.stringify(new URL('../src/plugins/camera.js', import.meta.url).href))
     .replace('\'@homebridge/plugin-ui-utils\'', JSON.stringify(boundary))
     .replace('\'node:timers\'', JSON.stringify(boundary))
     .replace('\'node:worker_threads\'', JSON.stringify(boundary))
@@ -35,9 +39,37 @@ import { Worker } from 'node:worker_threads';
     fake.runtime.status = 'success';
   }
   test('settings server exposes account checks and bounded discovery through the account registry', () => {
-    assert.deepEqual([...fake.server.routes.keys()], ['/accounts/test', '/accounts/discover', '/ffmpeg/check']);
+    assert.deepEqual([...fake.server.routes.keys()], ['/accounts/test', '/accounts/discover', '/ffmpeg/check', '/camera/supportsHKSV3']);
+    assert.equal(fake.server.routes.get('/camera/supportsHKSV3')(), hap.CameraVideoQuality !== undefined);
     assert.doesNotMatch(source, /GoogleProtobufAPI|HomeGraphAPI/);
   });
+
+  test('linked plugin settings resolve the UI host’s nested HAP ahead of the development copy', async (t) => {
+    let previous = process.env.UIX_BASE_PATH;
+    let host = await mkdtemp(join(tmpdir(), 'nest-ui-host-'));
+    t.after(async () => {
+      if (previous === undefined) {
+        delete process.env.UIX_BASE_PATH;
+      } else {
+        process.env.UIX_BASE_PATH = previous;
+      }
+      await rm(host, { recursive: true, force: true });
+    });
+    let bridge = join(host, 'node_modules', 'homebridge');
+    let nested = join(bridge, 'node_modules', '@homebridge', 'hap-nodejs');
+    await mkdir(nested, { recursive: true });
+    await writeFile(join(bridge, 'index.js'), '');
+    await writeFile(join(nested, 'index.js'), [
+      'module.exports = {',
+      '  CameraVideoQuality: { HIGH: 0 }, CameraSensorIntent: { MAIN: 0 },',
+      '  CameraController: class { updateSourceState() {} },',
+      '  Service: { CameraBufferManagement: class {}, CameraClientCertificateManagement: class {}, CameraKeyManagement: class {} }',
+      '};',
+    ].join('\n'));
+    process.env.UIX_BASE_PATH = join(host, 'node_modules', 'homebridge-config-ui-x');
+    assert.equal(fake.server.routes.get('/camera/supportsHKSV3')(), true);
+  });
+
   for (let type of ['google', 'nest', 'googlehome']) {
     for (let status of ['success', 'failed', 'timeout']) {
       test(type + ' connection check returns only its status: ' + status, async () => {

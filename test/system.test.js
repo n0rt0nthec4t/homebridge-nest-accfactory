@@ -619,6 +619,31 @@ import { importSource } from './helpers/import-source.js';
     });
   }
 
+  test('only shutdown suppresses the pending camera snapshot failure', async (context) => {
+    let flow = await platformHarness(context, {
+      type: DEVICE_TYPE.CAMERA,
+      map: () => ({ FIXTURE: { full: true, data: { ...data, nest_google_device_uuid: 'DEVICE_TEST' } } }),
+    });
+    let pending = Promise.withResolvers();
+    let started = Promise.withResolvers();
+    context.mock.method(flow.connection.googleProtobufAPI, 'get', () => {
+      started.resolve();
+      return pending.promise;
+    });
+    for (let shutdown of [false, true]) {
+      let request = flow.device.get({ uuid: 'DEVICE_TEST', camera_snapshot: true });
+      await started.promise;
+      let stopping = shutdown === true ? flow.shutdown() : undefined;
+      pending.reject(new Error('fixture snapshot error'));
+      await stopping;
+      assert.equal((await request).camera_snapshot, undefined);
+      assert.equal(flow.logs.some((line) => line.includes('fixture snapshot error')), shutdown === false);
+      flow.logs.length = 0;
+      started = Promise.withResolvers();
+      pending = Promise.withResolvers();
+    }
+  });
+
   test('HomeGraph native IDs are scoped by account/source/kind and routed without cache keys', async (context) => {
     let selected = 'DEVICE_TEST';
     let flow = await platformHarness(context, {

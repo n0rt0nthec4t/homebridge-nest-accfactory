@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 
 // Define our modules
@@ -141,6 +141,16 @@ export async function startSettings(homebridge, document) {
   // Load the schema and complete configuration before binding controls. Clone
   // the configuration so local edits cannot mutate a host-owned object directly.
   let [configs, schema] = await Promise.all([homebridge.getPluginConfig(), homebridge.getPluginConfigSchema()]);
+
+  // A failed capability lookup only hides the optional controls. Preserve all saved preferences.
+  let modernCameraKeys = [];
+  try {
+    if ((await homebridge.request('/camera/supportsHKSV3')) === true) {
+      modernCameraKeys.push('modernCamera');
+    }
+  } catch {
+    // Older settings servers may not provide the camera route.
+  }
 
   configs = structuredClone(configs);
 
@@ -831,6 +841,9 @@ export async function startSettings(homebridge, document) {
               : input.value;
 
       set(next);
+      if (key === 'modernCamera') {
+        updateVideoControls(parent);
+      }
       showSource?.(next === undefined);
     };
     input.addEventListener('change', updateField);
@@ -840,8 +853,8 @@ export async function startSettings(homebridge, document) {
     }
 
     parent.append(wrapper);
-    if (key === 'ffmpegHWAccel') {
-      applyHardwareAvailability(wrapper);
+    if (key === 'ffmpegTranscode') {
+      updateVideoControls(parent);
     }
 
     return input;
@@ -880,8 +893,25 @@ export async function startSettings(homebridge, document) {
     schema.layout.find((section) => section.title === 'Options').items.map((entry) => [entry.key.slice(8), entry]),
   );
 
-  function applyHardwareAvailability(row) {
-    let unavailable = ffmpegResult?.status === 'ready' && ffmpegResult.hardware === false;
+  if (modernCameraKeys.length > 0) {
+    optionEntries.set('modernCamera', { key: 'options.modernCamera', ...optionDefinitions.modernCamera });
+  }
+
+  // The switch already reflects inheritance. Keep the H.264 preference for a later switch back.
+  function updateVideoControls(parent) {
+    let rows = [...parent.querySelectorAll('.setting-row')];
+    let modern = rows.find((row) => row.getAttribute('data-option') === 'modernCamera');
+    let transcode = rows.find((row) => row.getAttribute('data-option') === 'ffmpegTranscode');
+    let hevc = modern?.querySelector('input').checked === true;
+    if (transcode !== undefined) {
+      transcode.hidden = hevc;
+    }
+    let row = rows.find((entry) => entry.getAttribute('data-option') === 'ffmpegHWAccel');
+    if (row === undefined) {
+      return;
+    }
+    let available = hevc === true ? ffmpegResult?.hardwareHEVC : ffmpegResult?.hardware;
+    let unavailable = ffmpegResult?.status === 'ready' && available === false;
     row.querySelector('input').disabled = unavailable;
     row.querySelector('.form-text').textContent =
       unavailable === true ? 'Hardware encoding is not available on this system' : optionEntries.get('ffmpegHWAccel').description;
@@ -926,7 +956,7 @@ export async function startSettings(homebridge, document) {
     for (let host of [get('options-fields'), get('devices-list')]) {
       for (let row of host.querySelectorAll('.setting-row')) {
         if (row.getAttribute('data-option') === 'ffmpegHWAccel') {
-          applyHardwareAvailability(row);
+          updateVideoControls(row.parentElement);
         }
       }
     }
@@ -942,7 +972,7 @@ export async function startSettings(homebridge, document) {
     ffmpegResult = undefined;
     updateFFmpegStatus();
     try {
-      let result = await homebridge.request('/ffmpeg/check', { path });
+      let result = await homebridge.request('/ffmpeg/check', modernCameraKeys.length > 0 ? { path, hevc: true } : { path });
       if (settingsClosed === false && request === ffmpegRequest) {
         ffmpegResult = result;
       }
@@ -992,7 +1022,11 @@ export async function startSettings(homebridge, document) {
 
     // Schema definitions retain limits, defaults and presentation across editors.
     for (let [title, icon, keys] of [
-      ['Video Processing and Streaming', 'streaming', ['ffmpegPath', 'maxStreams', 'ffmpegHWAccel', 'ffmpegTranscode']],
+      [
+        'Video Processing and Streaming',
+        'streaming',
+        ['ffmpegPath', 'maxStreams', ...modernCameraKeys, 'ffmpegHWAccel', 'ffmpegTranscode'],
+      ],
       ['Diagnostics and Troubleshooting', 'logging', ['debug', 'ffmpegDebug', 'supportDump']],
     ]) {
       let section = node('section', 'options-group options-group-' + icon);
@@ -1631,7 +1665,7 @@ export async function startSettings(homebridge, document) {
       let camera = [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(identity?.type);
       let keys =
         camera === true
-          ? ['motionCooldown', 'maxStreams', 'logMotionEvents', 'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']
+          ? ['motionCooldown', 'maxStreams', 'logMotionEvents', ...modernCameraKeys, 'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']
           : identity?.type === DEVICE_TYPE.THERMOSTAT
             ? ['humiditySensor', 'fanDuration', 'logThermostatEvents']
             : identity?.type === DEVICE_TYPE.HEATLINK

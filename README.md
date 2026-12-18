@@ -33,10 +33,10 @@ Bring your supported Nest devices into Apple Home through Homebridge, with HomeK
 
 ### Requirements
 
-- **Homebridge 2.4 or later:** Homebridge 2.5 or later is recommended.
-- **Node.js 22, 24 or 26:** Node.js 22 requires version 22.13.0 or later. Support for Node.js 22 ends on 30 April 2027. Ensure your Homebridge version supports your chosen Node.js version.
-- A Nest or Google account with access to the supported devices.
-- **FFmpeg 8.0 or later** for cameras and doorbells. See [FFmpeg setup](#ffmpeg) for a compatible build.
+- **Homebridge 2.x** (minimum 2.4, recommended 2.5 or later). [Experimental HKSV3](#homekit-secure-video-hksv) requires 2.6.0-beta.24 or later.
+- **Node.js 22, 24 or 26** supported by your Homebridge version. Node.js 22 requires 22.13.0 or later and is supported until 30 April 2027.
+- A **Nest or Google account** with access to your devices.
+- **[FFmpeg 8.0 or later](#ffmpeg)** for cameras and doorbells only.
 
 ## Supported Devices
 
@@ -233,6 +233,8 @@ If you install FFmpeg yourself, the requirements are:
 - Encoders: `libx264`, `libfdk_aac` and `libopus`.
 - Decoder: `libspeex`.
 
+For HKSV3, use `libx265` or a supported hardware HEVC encoder. NexusTalk cameras with speakers also need the `libspeex` encoder for two-way audio.
+
 > [!TIP]
 > If FFmpeg is installed but the plugin cannot find it, set `ffmpegPath` in the plugin settings. You can provide:
 >
@@ -254,20 +256,18 @@ To use hardware acceleration, enable `ffmpegHWAccel`. This depends on your compu
 
 ## HomeKit Secure Video (HKSV)
 
-**HomeKit Secure Video (HKSV)** support is enabled for compatible Nest cameras and doorbells. Camera streaming and recording require the [FFmpeg prerequisites](#ffmpeg).
+Supported Nest cameras, doorbells and floodlights use H.264 by default. Live video and recording require [FFmpeg](#ffmpeg). Apple Home saves event clips to the timeline.
 
-To record, configure a compatible Apple home hub and an eligible iCloud+ plan, then enable recording in the camera's Apple Home settings. See [Apple's HomeKit Secure Video setup guide](https://support.apple.com/guide/icloud/mm7c90d21583/icloud).
+**Set up recording**
 
-### Recording Settings
-
-HKSV support does not enable continuous recording. Choose streaming and recording permissions in the Apple Home app for when people are home or away; enable recording there to use the HKSV timeline.
-
-### Motion Events and Recording
+1. Set up a compatible home hub and an eligible iCloud+ plan using [Apple's setup guide](https://support.apple.com/guide/icloud/mm7c90d21583/icloud).
+2. Turn on motion detection in the Nest or Google Home app so the camera can trigger recordings.
+3. In Apple Home, choose when to record while you're home or away. Select any motion or specific events such as people, animals, vehicles or packages. Apple Home uses its own video analysis to identify these events.
 
 > [!IMPORTANT]
-> Turn on motion detection for your camera in the Nest or Google Home app, as well as enabling recording in Apple Home. The plugin needs your camera to report motion before it can trigger a motion recording. Enabling recording in Apple Home alone is not enough.
-
-Choose which events to save, such as people, animals, vehicles or packages, in Apple Home. Apple Home uses its own video analysis; the plugin does not use Nest/Google's event labels to make those choices.
+> To use HEVC (H.265) for live video and recording, enable **HomeKit Secure Video 3 (experimental)** globally or per camera and restart Homebridge. Recording in this mode can increase CPU use and shorten camera battery life.
+>
+> HKSV3 requires Homebridge 2.6.0-beta.24 or later, a camera microphone and FFmpeg with HEVC encoding. Use version 27 or later on all Apple home hubs and viewing devices.
 
 ## Doorbell Rings and Quiet Time
 
@@ -367,6 +367,7 @@ These settings apply to all devices. Most can be customised using device overrid
 | `logMotionEvents` | Log supported camera, doorbell and Nest Protect motion events unless overridden per device | `true` |
 | `logThermostatEvents` | Log thermostat mode and target temperature changes with their source unless overridden per device | `false` |
 | `maxStreams` | Maximum simultaneous live views per camera (1–4); HKSV recording is separate | `2` |
+| `modernCamera` | Enable [HomeKit Secure Video 3 (experimental)](#homekit-secure-video-hksv) for supported cameras | `false` |
 | `supportDump` | Log Nest/Google device data to help investigate a problem | `false` |
 
 > [!NOTE]
@@ -429,6 +430,7 @@ Options for individual devices include:
 | `logMotionEvents` | Log supported camera, doorbell and Nest Protect motion events | Inherits global setting |
 | `logThermostatEvents` | Log thermostat mode and target temperature changes, including their source | Inherits global setting |
 | `maxStreams` | Maximum simultaneous live views for this camera or doorbell (1–4); HKSV is separate | Inherits global setting |
+| `modernCamera` | Enable [HomeKit Secure Video 3 (experimental)](#homekit-secure-video-hksv) for this device or set `false` to use H.264 | Inherits global setting |
 | `motionCooldown` | How long motion remains active after the latest event | `30s` |
 | `name` | Optional label to help identify this device entry | — |
 | `serialNumber` | Serial number of the device these settings apply to | — |

@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.12.15
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -16,6 +16,8 @@
 import { HomebridgePluginUiServer, RequestError } from '@homebridge/plugin-ui-utils';
 
 // Define node.js modules
+import { createRequire } from 'node:module';
+import { isAbsolute } from 'node:path';
 import { setTimeout, clearTimeout } from 'node:timers';
 import { isDeepStrictEqual } from 'node:util';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
@@ -25,6 +27,7 @@ import AccountSession from '../dist/accountsession.js';
 import Accounts from '../dist/accounts.js';
 import { loadDeviceModules, discoverDevices } from '../dist/devices.js';
 import { getResourceKey } from '../dist/utils.js';
+import NestCamera from '../dist/plugins/camera.js';
 import FFmpeg from '../dist/plugins/camera/ffmpeg.js';
 
 // The helper logs route names unconditionally; suppress only our routine IPC notice.
@@ -34,7 +37,7 @@ uiConsole.log = (...args) => {
   if (
     args.length === 2 &&
     args[0] === 'Incoming Request:' &&
-    ['/accounts/test', '/accounts/discover', '/ffmpeg/check'].includes(args[1]) === true
+    ['/accounts/test', '/accounts/discover', '/ffmpeg/check', '/camera/supportsHKSV3'].includes(args[1]) === true
   ) {
     return;
   }
@@ -51,6 +54,18 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
     this.onRequest('/accounts/test', (payload) => this.#checkAccount(payload, false));
     this.onRequest('/accounts/discover', (payload) => this.#checkAccount(payload, true));
     this.onRequest('/ffmpeg/check', (payload) => this.#checkFFmpeg(payload));
+    this.onRequest('/camera/supportsHKSV3', () => {
+      // A linked plugin may have its own development Homebridge. Prefer the UI host's installation
+      // and resolve its HAP dependency there. Never accept module search paths from the browser.
+      try {
+        let host = process.env.UIX_BASE_PATH;
+        let paths = isAbsolute(host ?? '') === true ? [host] : undefined;
+        let homebridge = createRequire(import.meta.url).resolve('homebridge', { paths });
+        return NestCamera.supportsHKSV3(createRequire(homebridge)('@homebridge/hap-nodejs'));
+      } catch {
+        return false;
+      }
+    });
     this.ready();
   }
 
@@ -67,15 +82,16 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
       throw new RequestError('Invalid FFmpeg path');
     }
     let path = payload.path?.trim() || undefined;
+    let hevc = payload.hevc === true;
     if (this.#ffmpegCheck !== undefined) {
-      if (this.#ffmpegCheck.path === path) {
+      if (this.#ffmpegCheck.path === path && this.#ffmpegCheck.hevc === hevc) {
         return this.#ffmpegCheck.result;
       }
       throw new RequestError('An FFmpeg check is already in progress');
     }
     // The library's synchronous probes each have deadlines. A worker keeps IPC
     // responsive and gives the complete operation an additional overall deadline.
-    let worker = new Worker(new URL(import.meta.url), { workerData: { ffmpegCheck: true, path } });
+    let worker = new Worker(new URL(import.meta.url), { workerData: { ffmpegCheck: true, path, hevc } });
     let timer = undefined;
     let result = new Promise((resolve) => {
       timer = setTimeout(() => resolve({ status: 'timeout' }), 20000);
@@ -83,7 +99,7 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
       worker.once('error', () => resolve({ status: 'failed' }));
       worker.once('exit', () => resolve({ status: 'failed' }));
     });
-    this.#ffmpegCheck = { path, result };
+    this.#ffmpegCheck = { path, hevc, result };
     try {
       return await result;
     } finally {
@@ -354,7 +370,8 @@ if (isMainThread === true) {
       requiredVersion: requirements.version,
       missing,
       // Failed compatibility does not establish hardware unavailability.
-      hardware: valid === true ? ffmpeg.supportsHardwareH264 : undefined,
+      hardware: valid === true ? ffmpeg.supportsHardwareEncoder('h264') : undefined,
+      hardwareHEVC: valid === true && workerData.hevc === true ? ffmpeg.supportsHardwareEncoder('hevc') : undefined,
     });
   } catch {
     parentPort.postMessage({ status: 'failed' });

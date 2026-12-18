@@ -934,13 +934,16 @@ for (let config of ['both', 'SPS', 'PPS']) {
 }
 test('reconnect resets decoder startup without replacing the RTP endpoint', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
-  let { streamer, transport } = setup(context);
+  let onReconnecting = context.mock.fn();
+  let { streamer, transport } = setup(context, {}, { onReconnecting });
   let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'recovery' });
   addVideo(transport);
   advance(context, 310);
   let count = media(hooks.instances[0]).length;
   transport.setState(StreamTransport.STATE.RECONNECTING);
   transport.setState(StreamTransport.STATE.READY);
+  assert.equal(onReconnecting.mock.callCount(), 1);
+  assert.equal(onReconnecting.mock.calls[0].arguments[0], streamer);
   addVideo(transport, 100300, false);
   advance(context, 200);
   assert.equal(media(hooks.instances[0]).length, count);
@@ -1467,6 +1470,8 @@ for (let diagnostics of [false, true]) {
     // The access-unit reservation queries once regardless of diagnostics.
     assert.equal(query.mock.callCount(), diagnostics === true ? 2 : 1);
     await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'queue-diagnostics' });
+    assert.equal(logs.some((entry) => entry[0].startsWith('Started %s stream')), diagnostics);
+    assert.equal(logs.some((entry) => entry[0].startsWith('Stopping %s stream')), diagnostics);
     let maximum = logs.find((entry) => entry[0].startsWith('Media delivery'));
     assert.equal(maximum?.[3].maxQueuedBytes, diagnostics === true ? queued : undefined);
     assert.equal(
@@ -2035,12 +2040,12 @@ test('blocked delivery waits for drain notification instead of repeatedly pollin
 });
 
 for (let codec of ['aac', 'opus']) {
-  test('shared ' + codec + ' audio is normalized once for retained replay and concurrent outputs', async (context) => {
+  test('shared ' + codec + ' audio is normalised once for retained replay and concurrent outputs', async (context) => {
     context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
     let { adts } = await import('./helpers/aac-fixtures.js');
     let { streamer, transport } = setup(context);
     transport.audio.codec = codec;
-    let parse = context.mock.method(RTPMuxer, 'normalizeAudio');
+    let parse = context.mock.method(RTPMuxer, 'normaliseAudio');
     await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
     addVideo(transport);
     let payload =
@@ -2056,7 +2061,7 @@ for (let codec of ['aac', 'opus']) {
     // A stale batch is discarded before parsing, including malformed stale AAC.
     transport.emitMedia({ type: 'audio', timestamp: 100100, data: Buffer.from([1]) });
     advance(context, 1000);
-    assert.equal(parse.mock.callCount(), 2, 'configuration and delivery must reuse retained normalization');
+    assert.equal(parse.mock.callCount(), 2, 'configuration and delivery must reuse retained normalisation');
     let frames = codec === 'aac' ? 2 : 1;
     assert.equal(media(hooks.instances[0], 'audio').length, frames * 2);
     assert.equal(media(hooks.instances[1], 'audio').length, frames);
@@ -2068,19 +2073,19 @@ for (let codec of ['aac', 'opus']) {
       }
     }
     let shared = parse.mock.calls[1].result;
-    assert.equal(shared.frames[0].data.buffer, payload.buffer, 'normalization must not copy payload bytes');
+    assert.equal(shared.frames[0].data.buffer, payload.buffer, 'normalisation must not copy payload bytes');
     assert.equal(shared.frames[0].data.byteOffset, payload.byteOffset + (codec === 'aac' ? 7 : 0));
   });
 }
 
 for (let codec of ['aac', 'opus']) {
-  test('fallback ' + codec + ' audio shares normalization until its source buffer changes', async (context) => {
+  test('fallback ' + codec + ' audio shares normalisation until its source buffer changes', async (context) => {
     context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
     let { adts } = await import('./helpers/aac-fixtures.js');
     let { streamer, transport } = setup(context, { online: false });
     transport.audio.codec = codec;
     transport.audio.blank = codec === 'aac' ? adts(Buffer.from([0x21, 1])) : Buffer.from([0xf8, 0xff, 0xfe]);
-    let parse = context.mock.method(RTPMuxer, 'normalizeAudio');
+    let parse = context.mock.method(RTPMuxer, 'normaliseAudio');
     for (let sessionID of ['one', 'two']) {
       await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID, options: { includeAudio: true } });
     }
@@ -2854,3 +2859,142 @@ test('Streamer closes the old account before replacing transport credentials and
   assert.equal(close < replacement, true);
   assert.equal(update.mock.calls[0].arguments[0].apiAccess.accountUUID, 'second');
 });
+
+function opusPacket(time, id = 0xff) {
+  let bytes = Buffer.alloc(15);
+  bytes[0] = 128;
+  bytes[1] = 110;
+  bytes.writeUInt32BE(time, 4);
+  bytes.set([0xf8, id, 0xfe], 12);
+  return bytes;
+}
+
+test('modern talkback plays a burst in order across a timestamp jump and cancels pending audio on close', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  context.mock.method(performance, 'now', () => Date.now());
+  let { streamer, transport } = setup(context);
+  let sent = [];
+  transport.sendAudio = async (data) => sent.push(data[1]);
+  transport.talkback.codec = 'opus';
+  await transport.open();
+  let sink = streamer.startOpusTalkback();
+  sink.write(opusPacket(0, 1));
+  sink.write(opusPacket(1920, 2));
+  sink.write(opusPacket(16320, 3));
+  sink.write(opusPacket(18240, 4));
+  advance(context, 39);
+  assert.deepEqual(sent, [1]);
+  advance(context, 1);
+  assert.deepEqual(sent, [1, 2]);
+  advance(context, 20);
+  assert.deepEqual(sent, [1, 2, 3]);
+  sink.close();
+  advance(context, 1200);
+  assert.deepEqual(sent, [1, 2, 3, undefined]);
+});
+
+test('modern talkback paces remote Opus and retires only its speaker on mute or release', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  let sent = [];
+  transport.sendAudio = async (data) => sent.push([...data]);
+  assert.equal(streamer.startOpusTalkback(), undefined);
+  transport.talkback.codec = 'opus';
+  await transport.open();
+  let first = streamer.startOpusTalkback();
+  let second = streamer.startOpusTalkback();
+  first.write(Buffer.alloc(2));
+  first.write(Buffer.alloc(15, 0x9f));
+  first.write(opusPacket(0));
+  first.write(opusPacket(0));
+  first.write(opusPacket(1920));
+  second.write(opusPacket(0));
+  assert.equal(sent.length, 1);
+  advance(context, 50);
+  assert.deepEqual(sent, [
+    [248, 255, 254],
+    [248, 255, 254],
+  ]);
+  first.write(opusPacket(3840));
+  await streamer.onUpdate({ audio_enabled: false });
+  advance(context, 100);
+  assert.deepEqual(sent.slice(2), [[]]);
+  await streamer.onUpdate({ audio_enabled: true });
+  second.write(opusPacket(0));
+  first.close();
+  first.write(opusPacket(4800));
+  assert.equal(sent.length, 4);
+  advance(context, 1200);
+  second.close();
+  assert.deepEqual(sent.slice(3), [[248, 255, 254], []]);
+});
+
+test('Speex conversion belongs to the active speaker and ignores late packets after idle or release', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  transport.talkback.codec = 'speex';
+  await transport.open();
+  let sent = [];
+  transport.sendAudio = async (data) => sent.push([...data]);
+  let converters = [];
+  let manager = {
+    supportsTalkback: (source, codec) => source === 'opus' && codec === 'speex',
+    startTalkback: ({ codec, onPacket }) => {
+      assert.equal(codec, 'speex');
+      let end = Promise.withResolvers();
+      let converter = { write: context.mock.fn(() => true), stop: context.mock.fn(end.resolve), finished: end.promise, onPacket };
+      converters.push(converter);
+      return converter;
+    },
+  };
+  assert.equal(streamer.startOpusTalkback(), undefined);
+  let first = streamer.startOpusTalkback(manager);
+  let second = streamer.startOpusTalkback(manager);
+  first.write(Buffer.alloc(3));
+  assert.equal(converters.length, 0);
+  first.write(opusPacket(0, 1));
+  second.write(opusPacket(0, 2));
+  assert.equal(converters.length, 1);
+  assert.deepEqual([...converters[0].write.mock.calls[0].arguments[0]], [248, 1, 254]);
+  converters[0].onPacket(Buffer.from([9]));
+  advance(context, 1100);
+  assert.equal(converters[0].stop.mock.callCount(), 1);
+  first.write(opusPacket(0, 3));
+  await Promise.resolve();
+  converters[0].onPacket(Buffer.from([8]));
+  converters[1].onPacket(Buffer.from([7]));
+  first.close();
+  second.write(opusPacket(0, 4));
+  first.close();
+  converters[1].onPacket(Buffer.from([6]));
+  converters[2].onPacket(Buffer.from([5]));
+  await streamer.onUpdate({ audio_enabled: false });
+  converters[2].onPacket(Buffer.from([4]));
+  assert.deepEqual(sent, [[9], [], [7], [], [5], []]);
+  assert.deepEqual(converters.map((converter) => converter.stop.mock.callCount()), [1, 1, 1]);
+});
+
+for (let failure of ['spawn', 'backpressure', 'exit']) {
+  test('talkback releases the speaker after conversion failure during ' + failure, async (context) => {
+    let { streamer, transport } = setup(context);
+    transport.talkback.codec = 'speex';
+    await transport.open();
+    let manager = {
+      supportsTalkback: () => true,
+      startTalkback: context.mock.fn(() => {
+        if (failure === 'spawn') {
+          throw new Error('Failed');
+        }
+        return { write: () => failure !== 'backpressure', finished: Promise.resolve(), stop() {} };
+      }),
+    };
+    let sink = streamer.startOpusTalkback(manager);
+    sink.write(opusPacket(0));
+    await Promise.resolve();
+    sink.write(opusPacket(960));
+    streamer.startOpusTalkback(manager).write(opusPacket(0));
+    assert.equal(manager.startTalkback.mock.callCount(), 2);
+    await Promise.resolve();
+    sink.close();
+  });
+}

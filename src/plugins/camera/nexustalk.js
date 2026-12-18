@@ -14,7 +14,7 @@
 //
 // Note: Based on foundational work from https://github.com/Brandawg93/homebridge-nest-cam
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -79,6 +79,8 @@ const MAX_PENDING_VIDEO_BYTES = 4 * 1024 * 1024;
 
 // NexusTalk object
 export default class NexusTalk extends StreamTransport {
+  static TALKBACK_CODEC = StreamTransport.CODEC_TYPE.SPEEX;
+
   nexustalk_host = undefined; // Main NexusTalk streaming host
   apiAccess = {}; // Current camera credentials and field-test selection
 
@@ -164,7 +166,7 @@ export default class NexusTalk extends StreamTransport {
     this.audio.codec = StreamTransport.CODEC_TYPE.AAC;
     this.audio.channels = 1;
     this.audio.blank = AAC_MONO_48000_BLANK;
-    this.talkback.codec = StreamTransport.CODEC_TYPE.SPEEX;
+    this.talkback.codec = NexusTalk.TALKBACK_CODEC;
     this.talkback.sampleRate = 16000;
     this.talkback.channels = 1;
 

@@ -10,7 +10,7 @@
 // resolveDeviceOptions() reads matching device/home overrides and their common
 // history/exclusion policy after identity is known; it performs no probes or mutations.
 //
-// Code version 2026.12.12
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -137,16 +137,20 @@ function processConfig(config, log) {
     }
 
     if (options.ffmpeg.valid === true) {
-      log?.debug?.(
-        'FFmpeg: v%s "%s" (hwaccel: %s)',
-        ffmpeg.version,
-        ffmpeg.binary,
-        ffmpeg.supportsHardwareH264 === true ? ffmpeg.hardwareH264Codec : 'none',
-      );
+      // HEVC hardware validation is lazy. Avoid probing just to format a disabled debug message.
+      if (options.debug === true) {
+        log.debug(
+          'FFmpeg: v%s "%s" (encoders: %s, %s)',
+          ffmpeg.version,
+          ffmpeg.binary,
+          ffmpeg.getVideoEncoderOptions('h264', true).codec,
+          ffmpeg.getVideoEncoderOptions('hevc', true)?.codec ?? 'HEVC unavailable',
+        );
+      }
 
       options.ffmpeg.binary = ffmpeg.binary;
       options.ffmpeg.version = ffmpeg.version;
-      options.ffmpeg.hwaccel = ffmpeg.supportsHardwareH264 === true;
+      options.ffmpeg.hwaccel = ffmpeg.supportsHardwareEncoder('h264') === true;
     }
   }
 

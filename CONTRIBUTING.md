@@ -135,7 +135,7 @@ Choose verification that covers the affected behaviour, including native-app and
 
 Describe what you tested and what remains unverified. For live checks, record relevant runtime, Homebridge/HAP and FFmpeg versions, device models, source API and observed outcomes. Never include credentials, cookies or tokens in fixtures, logs or issue reports.
 
-CI is configured to run checks with Node.js 22.13.0, 24 and 26 against Homebridge 2.4.0 and 2.5.0 on Ubuntu. Publish validation runs Node.js 22.13.0, 24 and 26 on Ubuntu, Windows and macOS using the locked Homebridge dependency. A separate media job runs real FFmpeg checks with Node.js 24. See `.github/workflows/test.yml`, `.github/workflows/npm-publish.yml` and `.github/workflows/media-tests.yml` for the configured jobs, and `package.json` for the declared compatibility ranges. A local pass does not establish that all CI combinations passed.
+CI is configured to run checks with Node.js 22.13.0, 24 and 26 against Homebridge 2.4.0 and 2.5.0 on Ubuntu. Publish validation runs Node.js 22.13.0, 24 and 26 on Ubuntu, Windows and macOS using the locked Homebridge dependency. The shared media workflow runs real FFmpeg checks with Node.js 24. It tests the locked Homebridge version and runs the HKSV3 controller, HEVC and talkback tests separately with Homebridge 2.6.0-beta.24. See `.github/workflows/test.yml`, `.github/workflows/npm-publish.yml` and `.github/workflows/media-tests.yml` for the configured jobs, and `package.json` for the declared compatibility ranges. A local pass does not establish that all CI combinations passed.
 
 ## Release notes
 

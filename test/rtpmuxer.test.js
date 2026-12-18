@@ -563,10 +563,10 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
     await flow.muxer.close();
   });
 
-  test('shared normalized AAC keeps receiver packet limits and whole-batch validation local', async () => {
+  test('shared normalised AAC keeps receiver packet limits and whole-batch validation local', async () => {
     let { adts } = await import('./helpers/aac-fixtures.js');
     let raw = Buffer.alloc(80, 0x21);
-    let batch = RTPMuxer.normalizeAudio(adts(raw), 'aac');
+    let batch = RTPMuxer.normaliseAudio(adts(raw), 'aac');
     let receivers = [];
     for (let maxPacketBytes of [64, 1200]) {
       let packets = [];
@@ -584,7 +584,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
     await Promise.all(receivers.map(({ muxer }) => muxer.close()));
   });
 
-  test('audio normalization rejects malformed or mixed-format AAC batches before fan-out', async () => {
+  test('audio normalisation rejects malformed or mixed-format AAC batches before fan-out', async () => {
     let { adts } = await import('./helpers/aac-fixtures.js');
     let first = adts(Buffer.from([0x21, 1]));
     for (let [data, error] of [
@@ -592,7 +592,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       [Buffer.concat([first, adts(Buffer.from([0x21, 2]), { frequency: 4 })]), /format changed/],
       [Buffer.concat(Array(257).fill(first)), /Too many/],
     ]) {
-      assert.throws(() => RTPMuxer.normalizeAudio(data, 'aac'), error);
+      assert.throws(() => RTPMuxer.normaliseAudio(data, 'aac'), error);
     }
   });
 
@@ -1448,3 +1448,20 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
     assert.equal(probes[0].close.mock.callCount(), 1);
   });
 }
+
+test('Opus talkback handles RTP rollover and rejects stale packets and excessive queued delay', () => {
+  let packet = Buffer.alloc(15);
+  packet[0] = 128;
+  packet.set([0xf8, 0xff, 0xfe], 12);
+  let frame = (timestamp, previous) => {
+    packet.writeUInt32BE(timestamp, 4);
+    return RTPMuxer.opusTalkbackFrame(packet, previous, 100);
+  };
+  let first = frame(0x100000000 - 960);
+  let next = frame(0, first);
+  assert.equal(next.due, 120);
+  assert.equal(frame(0, next), undefined);
+  assert.equal(frame(0xffffffff, next), undefined);
+  assert.equal(frame(12000, next), undefined);
+  assert.equal(frame(960, next).due, 140);
+});

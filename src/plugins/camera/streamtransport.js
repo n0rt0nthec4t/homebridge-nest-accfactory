@@ -14,7 +14,7 @@
 // and preserves fractional source timestamps. Shared jitter/recovery utilities are
 // bounded and handle RTP rollover; parameter-set reuse avoids repeated SPS parsing.
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -134,6 +134,8 @@ export default class StreamTransport {
 
     // Optional logger passed through by the owning device.
     this.log = options?.log;
+    this.description = options?.description;
+    this.ffmpegDebug = options?.ffmpegDebug === true;
 
     // Optional UUID for logging purposes (e.g. source device UUID).
     this.uuid = typeof options?.uuid === 'string' ? options.uuid : undefined;
@@ -845,12 +847,6 @@ export default class StreamTransport {
   setState(type, options = {}) {
     let now = Date.now();
     let reason = typeof options?.reason === 'string' && options.reason !== '' ? options.reason : undefined;
-    let contextText = '';
-
-    // Context is optional diagnostic metadata for the shared lifecycle log only.
-    // It is deliberately not forwarded to Streamer so the transport state
-    // contract remains state + reason, while logs can still include protocol
-    // details such as NexusTalk host redirects or WebRTC stream IDs.
 
     // Ignore invalid state values.
     if (Object.values(StreamTransport.STATE).includes(type) !== true) {
@@ -903,31 +899,19 @@ export default class StreamTransport {
 
     this.#state = type;
 
-    // Fold protocol-specific lifecycle details into the single shared state
-    // log line instead of having each transport emit extra connection logs.
-    if (typeof options?.host === 'string' && options.host !== '') {
-      contextText += ' on "' + options.host + '"';
+    // Keep routine transitions in video diagnostics. A reconnect or failure
+    // reason is useful even without the full protocol trace.
+    if (this.ffmpegDebug === true || type === StreamTransport.STATE.RECONNECTING || reason !== undefined) {
+      let detail = reason !== undefined ? ' (' + reason + ')' : '';
+      if (this.ffmpegDebug === true) {
+        if (typeof options?.fromHost === 'string' && typeof options.toHost === 'string') {
+          detail += ' from ' + options.fromHost + ' to ' + options.toHost;
+        } else if (typeof options?.host === 'string') {
+          detail += ' on ' + options.host;
+        }
+      }
+      this.log?.debug?.('Camera source %s for "%s"%s', type.replace('transport-', ''), this.description ?? this.uuid, detail);
     }
-
-    if (typeof options?.fromHost === 'string' && options.fromHost !== '') {
-      contextText += ' from "' + options.fromHost + '"';
-    }
-
-    if (typeof options?.toHost === 'string' && options.toHost !== '') {
-      contextText += ' to "' + options.toHost + '"';
-    }
-
-    if (typeof options?.sessionId !== 'undefined' && options.sessionId !== null && String(options.sessionId) !== '') {
-      contextText += ' with session ID "' + String(options.sessionId) + '"';
-    }
-
-    this?.log?.debug?.(
-      'Stream transport is "%s" for uuid "%s"%s%s',
-      type,
-      this.uuid,
-      contextText,
-      reason !== undefined ? ' (' + reason + ')' : '',
-    );
 
     // Forward transport state changes to the consumer.
     this?.consumer?.state?.(type, reason);
@@ -975,7 +959,7 @@ export default class StreamTransport {
       return;
     }
 
-    this?.log?.debug?.('Stream transport media %s %s for uuid "%s"', action, description, this.uuid);
+    this?.log?.debug?.('Camera source %s %s for "%s"', action, description, this.description ?? this.uuid);
 
     this.#reportedVideoMetadata.width = nextWidth;
     this.#reportedVideoMetadata.height = nextHeight;

@@ -16,7 +16,7 @@
 // after exit; requested stop may discard an incomplete tail. Camera owns the HKSV
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.12
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -30,6 +30,7 @@ import { Buffer } from 'node:buffer';
 import { StringDecoder } from 'node:string_decoder';
 import timers from 'node:timers';
 import EventEmitter from 'node:events';
+import { OggPager, createOpusHead, createOpusTags, getOpusPacketSamples } from 'werift/nonstandard';
 import { FFMPEG_VERSION } from '../../consts.js';
 
 // Define constants
@@ -42,6 +43,20 @@ const BINARY_PROBE_TIMEOUT_MS = 2000;
 const HARDWARE_PROBE_TIMEOUT_MS = 2000;
 const HARDWARE_PROBE_BUDGET_MS = 4000;
 const HARDWARE_PROBE_CACHE_CAPACITY = 32;
+const TIER_INPUT_ARGUMENTS = ['-analyzeduration', '200000'];
+const SOFTWARE_H264 = {
+  codec: 'libx264',
+  inputArguments: [],
+  filter: 'format=yuv420p',
+  preset: 'veryfast',
+  outputArguments: ['-preset', 'veryfast', '-bf', '0'],
+};
+const SOFTWARE_HEVC = {
+  codec: 'libx265',
+  inputArguments: TIER_INPUT_ARGUMENTS,
+  filter: 'format=yuv420p',
+  outputArguments: ['-preset', 'ultrafast', '-tune', 'zerolatency', '-x265-params', 'pools=none:frame-threads=1:wpp=0'],
+};
 const CAPABILITY_CACHE_CAPACITY = 32;
 const FRAME_CONVERSION_TIMEOUT_MS = 2000;
 const FRAME_MAX_BYTES = 8 * 1024 * 1024;
@@ -69,7 +84,7 @@ export default class FFmpeg extends EventEmitter {
   // Startup and UI checks must agree on the required recording, live-view and talkback features.
   static MINIMUM_REQUIREMENTS = Object.freeze({
     version: FFMPEG_VERSION,
-    encoders: Object.freeze(['libx264', 'libfdk_aac', 'libopus']),
+    encoders: Object.freeze([SOFTWARE_H264.codec, 'libfdk_aac', 'libopus']),
     decoders: Object.freeze(['libspeex']),
     demuxers: Object.freeze(['rtsp', 'sdp']),
     inputProtocols: Object.freeze(['tcp', 'pipe', 'udp', 'rtp']),
@@ -96,7 +111,8 @@ export default class FFmpeg extends EventEmitter {
   #binary = undefined;
   #version = undefined;
   #features = {};
-  #hardwareEncoder = undefined; // The validated configuration; undefined keeps software as the default.
+  #hardwareH264 = undefined;
+  #hardwareHEVC = undefined; // Probed only for modern cameras requesting acceleration.
 
   #sessions = new Set(); // Private records, including replacements still shutting down
   #shutdown = undefined; // A terminal instance shutdown shares one completion promise.
@@ -175,30 +191,89 @@ export default class FFmpeg extends EventEmitter {
     return this.#version;
   }
 
-  get supportsHardwareH264() {
-    return this.#hardwareEncoder !== undefined;
+  // H.264 is checked at startup. Probe optional HEVC hardware only when requested.
+  supportsHardwareEncoder(format) {
+    if (format === 'hevc') {
+      this.#hardwareHEVC ??= this.#probeHardwareEncoder(format, this.#getBinaryMetadata()) ?? null;
+      return this.#hardwareHEVC !== null;
+    }
+    return format === 'h264' && this.#hardwareH264 !== undefined;
   }
 
-  get hardwareH264Codec() {
-    return this.#hardwareEncoder?.codec;
+  // Return independent FFmpeg options for 'h264' or 'hevc', preferring verified hardware when requested.
+  // H.264 software encoding is required at startup. HEVC is optional and may return undefined.
+  getVideoEncoderOptions(format, hardware = false) {
+    let encoding = undefined;
+    if (hardware === true && this.supportsHardwareEncoder(format) === true) {
+      encoding = format === 'h264' ? this.#hardwareH264 : this.#hardwareHEVC;
+    } else if (format === 'h264') {
+      encoding = SOFTWARE_H264;
+    } else if (format === 'hevc' && this.supportsEncoder(SOFTWARE_HEVC.codec) === true) {
+      encoding = SOFTWARE_HEVC;
+    } else {
+      return;
+    }
+    return { ...encoding, inputArguments: [...encoding.inputArguments], outputArguments: [...encoding.outputArguments] };
   }
 
-  getH264EncoderOptions(useHardware = false) {
-    let encoding =
-      useHardware === true && this.#hardwareEncoder !== undefined
-        ? this.#hardwareEncoder
-        : { codec: 'libx264', inputArguments: [], filter: 'format=yuv420p', preset: 'veryfast' };
-
-    // Share encoder tuning between live transcoding and recording. Camera owns
-    // HomeKit profile/level interpretation; this class owns encoder command syntax.
-    let outputArguments = [
-      ...(encoding.codec === 'h264_v4l2m2m' ? ['-bf:v', '0'] : []),
-      ...(encoding.codec === 'h264_videotoolbox' ? ['-realtime', 'true'] : []),
-      ...(encoding.preset !== undefined ? ['-preset', encoding.preset, '-bf', '0'] : []),
-      ...(encoding.codec === 'h264_nvenc' ? ['-tune', 'll', '-zerolatency', '1'] : []),
+  // A single fragmented MP4 feeds every HAP consumer of this tier, including its recording buffer.
+  startTier({ id, input, tier, hardware = false, sourceAudio, onData, onCommand, onStderr }) {
+    let encoding = this.getVideoEncoderOptions('hevc', hardware);
+    if (encoding === undefined || typeof onData !== 'function') {
+      throw new TypeError('Invalid HEVC encoder or tier output');
+    }
+    let { frameRate, bitrate, sound } = tier;
+    let args = [
+      ...this.#mediaInput(input, sourceAudio, encoding),
+      '-map',
+      '0:v:0',
+      '-filter:v',
+      this.#scaleFilter(tier) + ',fps=' + frameRate + ',' + encoding.filter,
+      '-codec:v',
+      encoding.codec,
+      ...encoding.outputArguments,
+      '-tag:v',
+      'hvc1',
+      '-g',
+      String(frameRate * 2),
+      '-b:v',
+      bitrate + 'k',
+      '-maxrate',
+      (tier.peakBitrate ?? bitrate) + 'k',
+      '-bufsize',
+      bitrate * 2 + 'k',
+      ...(sound === true
+        ? [
+            '-map',
+            '0:a:0',
+            '-codec:a',
+            'libopus',
+            '-application',
+            'lowdelay',
+            '-frame_duration',
+            '20',
+            '-ar',
+            '24000',
+            '-ac',
+            '1',
+            '-b:a',
+            '24k',
+          ]
+        : []),
+      '-movflags',
+      'empty_moov+default_base_moof',
+      '-frag_duration',
+      '200000',
+      '-write_prft',
+      'wallclock',
+      '-f',
+      'mp4',
+      'pipe:1',
     ];
-
-    return { ...encoding, inputArguments: [...encoding.inputArguments], outputArguments };
+    onCommand?.('HEVC tier', args);
+    let handle = this.start({ id, args, onStderr });
+    handle.stdout.on('data', onData);
+    return handle;
   }
 
   startLive({
@@ -216,7 +291,7 @@ export default class FFmpeg extends EventEmitter {
     onStderr,
     onCommand,
   }) {
-    let encoding = this.getH264EncoderOptions(hardware);
+    let encoding = this.getVideoEncoderOptions('h264', hardware);
     let args = [
       // Opus SDP and RTP describe the source audio; limit analysis when forwarding H264 live.
       ...this.#mediaInput(
@@ -228,7 +303,7 @@ export default class FFmpeg extends EventEmitter {
       '0:v:0',
       ...(transcode === true
         ? [
-            ...this.#videoArguments(video, encoding),
+            ...this.#h264Arguments(video, encoding),
             '-filter:v',
             encoding.filter,
             '-fps_mode',
@@ -303,56 +378,7 @@ export default class FFmpeg extends EventEmitter {
 
     if (talkback !== undefined && talkback !== null && audio !== undefined) {
       try {
-        let talkArgs = [
-          '-hide_banner',
-          '-nostats',
-          '-protocol_whitelist',
-          'pipe,udp,rtp',
-          '-f',
-          'sdp',
-          // HomeKit sends microphone audio only during Talk; idle is not EOF.
-          '-listen_timeout',
-          '0',
-          '-codec:a',
-          'libfdk_aac',
-          '-i',
-          'pipe:0',
-          '-map',
-          '0:a',
-          ...(talkbackCodec === 'speex'
-            ? ['-codec:a', 'libspeex', '-frames_per_packet', '4', '-vad', '1', '-ac', '1', '-ar', '16k']
-            : ['-codec:a', 'libopus', '-application', 'lowdelay', '-ac', '2', '-ar', '48k']),
-          '-f',
-          'data',
-          'pipe:1',
-        ];
-
-        // RTPMuxer forwards encrypted HomeKit audio to this loopback receiver.
-        let sdp = [
-          'v=0',
-          'o=- 0 0 IN IP4 127.0.0.1',
-          's=HomeKit Audio Talkback',
-          'c=IN IP4 127.0.0.1',
-          't=0 0',
-          'm=audio ' + ports.talkback + ' RTP/AVP ' + audio.payloadType,
-          'b=AS:' + audio.bitRate,
-          'a=ptime:' + audio.packetTime,
-          'a=rtpmap:' +
-            audio.payloadType +
-            (audio.codec === 'aac-eld' ? ' MPEG4-GENERIC/' : ' opus/') +
-            audio.sampleRate +
-            '/' +
-            audio.channels,
-          'a=fmtp:' +
-            audio.payloadType +
-            (audio.codec === 'aac-eld'
-              ? ' profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=F8F0212C00BC00'
-              : ' minptime=10;useinbandfec=1'),
-          'a=crypto:1 ' + target.audioSuite + ' inline:' + target.audioSRTP.toString('base64'),
-        ].join('\r\n');
-
-        onCommand?.('talkback', talkArgs);
-        handles.push(this.start({ id: 'talk:' + id, args: talkArgs, input: sdp, output: talkback, onStderr }));
+        handles.push(this.startTalkback({ id, audio, ports, target, codec: talkbackCodec, output: talkback, onCommand, onStderr }));
       } catch (error) {
         // A failed talkback setup must not leave its live process orphaned.
         handles[0].stop('SIGKILL');
@@ -363,28 +389,190 @@ export default class FFmpeg extends EventEmitter {
     return handles;
   }
 
+  #talkbackArguments(codec) {
+    return codec === 'speex'
+      ? ['-codec:a', 'libspeex', '-frames_per_packet', '4', '-vad', '1', '-ac', '1', '-ar', '16k']
+      : ['-codec:a', 'libopus', '-application', 'lowdelay', '-ac', '2', '-ar', '48k'];
+  }
+
+  // The HomeKit input and the selected transport's speaker codec determine the complete audio path.
+  supportsTalkback(source, codec) {
+    if (codec !== 'opus' && codec !== 'speex') {
+      return false;
+    }
+    if (source === 'aac-eld') {
+      return (
+        this.supportsEncoder('libfdk_aac') === true &&
+        this.supportsDecoder('libfdk_aac') === true &&
+        this.supportsEncoder(codec === 'speex' ? 'libspeex' : 'libopus') === true
+      );
+    }
+    if (source !== 'opus') {
+      return false;
+    }
+    return (
+      codec === 'opus' ||
+      (this.supportsEncoder('libspeex') === true &&
+        (this.supportsDecoder('opus') === true || this.supportsDecoder('libopus') === true) &&
+        this.supportsDemuxer('ogg') === true &&
+        this.supportsMuxer('ogg') === true)
+    );
+  }
+
+  // Legacy sessions supply negotiated SRTP audio. Modern sessions supply paced Opus packets.
+  // Both return a managed process with stop and finished. Direct Opus passthrough needs no process.
+  startTalkback({ codec, audio, onPacket, ...options }) {
+    if (this.supportsTalkback(audio?.codec ?? 'opus', codec) !== true) {
+      throw new TypeError('Unsupported talkback conversion');
+    }
+    if (audio !== undefined) {
+      return this.#startSrtpTalkback({ ...options, audio, codec });
+    }
+    if (codec === 'opus' || typeof onPacket !== 'function') {
+      throw new TypeError('Unsupported talkback conversion');
+    }
+    return this.#startOpusTalkback(codec, onPacket);
+  }
+
+  #startSrtpTalkback({ id, audio, ports, target, codec, output, onCommand, onStderr }) {
+    let talkArgs = [
+      '-hide_banner',
+      '-nostats',
+      '-protocol_whitelist',
+      'pipe,udp,rtp',
+      '-f',
+      'sdp',
+      // HomeKit sends microphone audio only during Talk; idle is not EOF.
+      '-listen_timeout',
+      '0',
+      '-codec:a',
+      audio.codec === 'aac-eld' ? 'libfdk_aac' : 'libopus',
+      '-i',
+      'pipe:0',
+      '-map',
+      '0:a',
+      ...this.#talkbackArguments(codec),
+      '-f',
+      'data',
+      'pipe:1',
+    ];
+
+    // RTPMuxer forwards encrypted HomeKit audio to this loopback receiver.
+    let sdp = [
+      'v=0',
+      'o=- 0 0 IN IP4 127.0.0.1',
+      's=HomeKit Audio Talkback',
+      'c=IN IP4 127.0.0.1',
+      't=0 0',
+      'm=audio ' + ports.talkback + ' RTP/AVP ' + audio.payloadType,
+      'b=AS:' + audio.bitRate,
+      'a=ptime:' + audio.packetTime,
+      'a=rtpmap:' +
+        audio.payloadType +
+        (audio.codec === 'aac-eld' ? ' MPEG4-GENERIC/' : ' opus/') +
+        audio.sampleRate +
+        '/' +
+        audio.channels,
+      'a=fmtp:' +
+        audio.payloadType +
+        (audio.codec === 'aac-eld'
+          ? ' profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=F8F0212C00BC00'
+          : ' minptime=10;useinbandfec=1'),
+      'a=crypto:1 ' + target.audioSuite + ' inline:' + target.audioSRTP.toString('base64'),
+    ].join('\r\n');
+
+    onCommand?.('talkback', talkArgs);
+    return this.start({ id: 'talk:' + id, args: talkArgs, input: sdp, output, onStderr });
+  }
+
+  // Pipe one Ogg page per packet in each direction. Pipe reads alone do not preserve
+  // packet boundaries and the speaker expects exactly one encoded payload per write.
+  #startOpusTalkback(codec, onPacket) {
+    let pager = new OggPager(1);
+    let samples = 0n;
+    let page = (packet) => {
+      pager.addPacket(packet, samples);
+      return pager.flush()[0];
+    };
+    let headers = Buffer.concat([page(createOpusHead({ channels: 1, preSkip: 0 })), page(createOpusTags())]);
+    let handle = this.start({
+      args: [
+        '-hide_banner', '-nostats', '-probesize', '32', '-analyzeduration', '1',
+        '-f', 'ogg', '-i', 'pipe:0', '-map', '0:a',
+        ...this.#talkbackArguments(codec),
+        '-page_duration', '1', '-flush_packets', '1', '-f', 'ogg', 'pipe:1',
+      ],
+    });
+    this.#readTalkbackPackets(handle, onPacket);
+    if (handle.write(headers) === false) {
+      handle.stop('SIGKILL');
+      throw new Error('Could not initialise FFmpeg talkback');
+    }
+    return {
+      write: (packet) => {
+        let duration = getOpusPacketSamples(packet);
+        if (duration !== undefined) {
+          samples += BigInt(duration);
+          return handle.write(page(packet));
+        }
+        return true;
+      },
+      stop: () => handle.stop('SIGKILL'),
+      finished: handle.finished,
+    };
+  }
+
+  #readTalkbackPackets(handle, onPacket) {
+    let pending = Buffer.alloc(0);
+    let skip = 2; // Speex identification and comment packets.
+    handle.stdout.on('data', (chunk) => {
+      pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+      while (handle.active === true && pending.length >= 27) {
+        let header = 27 + pending[26];
+        if (pending.toString('ascii', 0, 4) !== 'OggS' || (pending[5] & 1) !== 0) {
+          handle.stop('SIGKILL');
+          return;
+        }
+        if (pending.length < header) {
+          return;
+        }
+        // The lacing table bounds each page to at most 255 segments of 255 bytes.
+        let end = header;
+        for (let i = 27; i < header; i++) {
+          end += pending[i];
+        }
+        if (pending.length < end) {
+          return;
+        }
+        let start = header;
+        let offset = header;
+        for (let i = 27; i < header; i++) {
+          offset += pending[i];
+          if (pending[i] < 255) {
+            if (skip > 0) {
+              skip--;
+            } else if (offset > start) {
+              onPacket(pending.subarray(start, offset));
+            }
+            start = offset;
+          }
+        }
+        pending = pending.subarray(end);
+      }
+    });
+  }
+
   startRecording({ id, input, video, includeAudio = true, sourceAudio, hardware = false, onStderr, onCommand }) {
-    let encoding = this.getH264EncoderOptions(hardware);
+    let encoding = this.getVideoEncoderOptions('h264', hardware);
     let args = [
       ...this.#mediaInput(input, sourceAudio, encoding),
       '-map',
       '0:v:0',
-      ...this.#videoArguments(video, encoding),
+      ...this.#h264Arguments(video, encoding),
       // The Pi's V4L2 encoder needs extra capture buffers for sustained HKSV output.
       ...(encoding.codec === 'h264_v4l2m2m' ? ['-num_capture_buffers', '32'] : []),
       '-filter:v',
-      // Keep negotiated dimensions across source changes without stretching the picture.
-      'scale=w=' +
-        video.width +
-        ':h=' +
-        video.height +
-        ':flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
-        'pad=' +
-        video.width +
-        ':' +
-        video.height +
-        ':(ow-iw)/2:(oh-ih)/2,setsar=1,' +
-        encoding.filter,
+      this.#scaleFilter(video, 'bilinear') + ',' + encoding.filter,
       // Preserve source cadence and timestamp precision. A frame-count GOP alone
       // cannot bound fragment duration when the camera's frame rate changes.
       '-fps_mode',
@@ -791,6 +979,8 @@ export default class FFmpeg extends EventEmitter {
 
       finished: completion.promise,
       stdout: child.stdio[1],
+      // A live input must stop on backpressure instead of growing an unbounded microphone queue.
+      write: (data) => session.active === true && child.stdin.writable === true && child.stdin.write(data),
 
       get diagnosticLines() {
         // Return a fresh snapshot of recent nonempty lines, including unfinished output and startup errors.
@@ -973,7 +1163,17 @@ export default class FFmpeg extends EventEmitter {
     ];
   }
 
-  #videoArguments(video, encoding) {
+  // Fit the complete picture to the negotiated canvas. Each output owns its cadence and pixel format.
+  #scaleFilter({ width, height }, flags) {
+    return (
+      'scale=w=' + width + ':h=' + height +
+      (flags === undefined ? '' : ':flags=' + flags) +
+      ':force_original_aspect_ratio=decrease:force_divisible_by=2,pad=' +
+      width + ':' + height + ':(ow-iw)/2:(oh-ih)/2,setsar=1'
+    );
+  }
+
+  #h264Arguments(video, encoding) {
     // V4L2 expects numeric profiles and omits the explicit level used elsewhere.
     return [
       '-codec:v',
@@ -1092,7 +1292,7 @@ export default class FFmpeg extends EventEmitter {
     if (cached !== undefined && cached.identity === identity) {
       this.#version = cached.version;
       this.#features = cached.features;
-      this.#probeHardwareEncoder(binaryMetadata);
+      this.#hardwareH264 = this.#probeHardwareEncoder('h264', binaryMetadata);
       return;
     }
 
@@ -1161,7 +1361,7 @@ export default class FFmpeg extends EventEmitter {
       }
       FFmpeg.#capabilityCache.set(binaryMetadata[0], { identity, version: this.#version, features: this.#features });
     }
-    this.#probeHardwareEncoder(binaryMetadata);
+    this.#hardwareH264 = this.#probeHardwareEncoder('h264', binaryMetadata);
   }
 
   #getBinaryMetadata() {
@@ -1194,7 +1394,7 @@ export default class FFmpeg extends EventEmitter {
     }
   }
 
-  #discoverHardwareEncoders() {
+  #discoverHardwareEncoders(format) {
     let platform = os.platform();
     let renderDevices = [];
     let videoEncoder = undefined;
@@ -1228,69 +1428,78 @@ export default class FFmpeg extends EventEmitter {
         }
       }
 
-      try {
-        videoEncoder = fs.readdirSync('/sys/class/video4linux').find((device) => {
-          if (/^video\d+$/.test(device) === false) {
-            return false;
-          }
-
-          try {
-            let name = fs.readFileSync('/sys/class/video4linux/' + device + '/name', 'utf8').trim();
-            if ((isPi === true ? name === 'bcm2835-codec-encode' : /encode/i.test(name) === true) === false) {
+      if (format === 'h264' && this.supportsEncoder('h264_v4l2m2m') === true) {
+        try {
+          videoEncoder = fs.readdirSync('/sys/class/video4linux').find((device) => {
+            if (/^video\d+$/.test(device) === false) {
               return false;
             }
 
-            fs.accessSync('/dev/' + device, fs.constants.R_OK | fs.constants.W_OK);
-            return true;
-          } catch {
-            return false;
-          }
-        });
-      } catch {
-        // Camera/decoder nodes and missing encoder metadata are not encoding capabilities.
-      }
-    }
+            try {
+              let name = fs.readFileSync('/sys/class/video4linux/' + device + '/name', 'utf8').trim();
+              if ((isPi === true ? name === 'bcm2835-codec-encode' : /encode/i.test(name) === true) === false) {
+                return false;
+              }
 
-    let candidates = [];
-    if (platform === 'darwin') {
-      candidates.push({ codec: 'h264_videotoolbox', inputArguments: [], filter: 'format=yuv420p', preset: undefined });
-    } else if (platform === 'win32') {
-      candidates.push({ codec: 'h264_qsv', inputArguments: [], filter: 'format=nv12', preset: 'veryfast' });
-    } else if (platform === 'linux') {
-      if (isPi === false) {
-        candidates.push({ codec: 'h264_nvenc', inputArguments: [], filter: 'format=yuv420p', preset: 'p4' });
-        for (let device of renderDevices) {
-          candidates.push({ codec: 'h264_qsv', inputArguments: ['-qsv_device', device], filter: 'format=nv12', preset: 'veryfast' });
-        }
-        for (let device of renderDevices) {
-          candidates.push({
-            codec: 'h264_vaapi',
-            inputArguments: ['-vaapi_device', device],
-            filter: 'format=nv12,hwupload',
-            preset: undefined,
+              fs.accessSync('/dev/' + device, fs.constants.R_OK | fs.constants.W_OK);
+              return true;
+            } catch {
+              return false;
+            }
           });
+        } catch {
+          // Camera/decoder nodes and missing encoder metadata are not encoding capabilities.
         }
-      }
-      if (videoEncoder !== undefined) {
-        candidates.push({ codec: 'h264_v4l2m2m', inputArguments: [], filter: 'format=yuv420p', preset: undefined });
       }
     }
 
-    return {
-      platform,
-      videoEncoder,
-      candidates: candidates.filter((candidate) => this.supportsEncoder(candidate.codec) === true),
+    // Keep backend-specific device arguments and tuning together. Probe the same filter
+    // and encoder settings that will be used when the output starts.
+    let candidates = [];
+    let hevc = format === 'hevc';
+    let add = (backend, filter, inputArguments, outputArguments, preset) => {
+      let codec = format + '_' + backend;
+      if (this.supportsEncoder(codec) === true) {
+        candidates.push({
+          codec,
+          filter,
+          inputArguments: hevc === true ? [...TIER_INPUT_ARGUMENTS, ...inputArguments] : inputArguments,
+          outputArguments: preset === undefined ? outputArguments : ['-preset', preset, '-bf', '0', ...outputArguments],
+          preset,
+        });
+      }
     };
+
+    if (platform === 'darwin') {
+      add('videotoolbox', 'format=yuv420p', [], hevc === true ? ['-allow_sw', '0', '-realtime', '1', '-bf', '0'] : ['-realtime', 'true']);
+    } else if (platform === 'win32' || (platform === 'linux' && isPi === false)) {
+      if (platform === 'win32') {
+        add('qsv', 'format=nv12', [], [], 'veryfast');
+      }
+      add('nvenc', 'format=yuv420p', [], ['-tune', 'll', '-zerolatency', '1'], 'p4');
+      for (let device of renderDevices) {
+        add('qsv', 'format=nv12', ['-qsv_device', device], [], 'veryfast');
+      }
+      for (let device of renderDevices) {
+        add('vaapi', 'format=nv12,hwupload', ['-vaapi_device', device], hevc === true ? ['-bf', '0'] : []);
+      }
+    }
+    if (format === 'h264' && videoEncoder !== undefined) {
+      add('v4l2m2m', 'format=yuv420p', [], ['-bf:v', '0']);
+    }
+    return { platform, videoEncoder, candidates };
   }
 
-  // Validate an actual encode, rather than treating compiled encoders or graphics nodes as hardware evidence.
-  #probeHardwareEncoder(binaryMetadata) {
-    let codecs = ['h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2m2m', 'h264_videotoolbox'];
-    if (codecs.some((codec) => this.supportsEncoder(codec) === true) === false) {
+  // Validate actual output with a bounded budget for each independently requested codec.
+  #probeHardwareEncoder(format, binaryMetadata) {
+    let backends = ['nvenc', 'qsv', 'vaapi', 'videotoolbox'];
+    if (format === 'h264') {
+      backends.push('v4l2m2m');
+    }
+    if (backends.some((backend) => this.supportsEncoder(format + '_' + backend)) === false) {
       return;
     }
-
-    let { platform, videoEncoder, candidates } = this.#discoverHardwareEncoders();
+    let { platform, videoEncoder, candidates } = this.#discoverHardwareEncoders(format);
     if (candidates.length === 0) {
       return;
     }
@@ -1298,6 +1507,7 @@ export default class FFmpeg extends EventEmitter {
     // Hardware availability is cached separately from compiled capabilities.
     // Unresolved commands retain the existing PATH-based hardware cache identity.
     let cacheKey = JSON.stringify([
+      format,
       binaryMetadata ?? [this.#binary, process.env.PATH],
       platform,
       this.#version,
@@ -1327,24 +1537,19 @@ export default class FFmpeg extends EventEmitter {
             '-f',
             'lavfi',
             '-i',
-            'color=c=black:s=320x240:r=15',
+            format === 'hevc' ? 'color=c=black:s=1152x864:r=30' : 'color=c=black:s=320x240:r=15',
             '-frames:v',
             '1',
             '-an',
-            '-codec:v',
-            candidate.codec,
+            ...(format === 'hevc'
+              ? ['-codec:v', candidate.codec, ...candidate.outputArguments]
+              : this.#h264Arguments({ profile: 'baseline', level: '3.1' }, candidate)),
             '-filter:v',
             candidate.filter,
-            '-profile:v',
-            candidate.codec === 'h264_v4l2m2m' ? '66' : 'baseline',
-            ...(candidate.codec === 'h264_v4l2m2m' ? [] : ['-level:v', '3.1']),
-            '-bf:v',
-            '0',
-            ...(candidate.preset !== undefined ? ['-preset', candidate.preset] : []),
             '-b:v',
             '500k',
             '-f',
-            'h264',
+            format,
             'pipe:1',
           ],
           {
@@ -1369,7 +1574,7 @@ export default class FFmpeg extends EventEmitter {
       FFmpeg.#hardwareProbeCache.set(cacheKey, selection);
     }
 
-    this.#hardwareEncoder = selection ?? undefined;
+    return selection ?? undefined;
   }
 
   // Locate ffmpeg binary when no explicit path is provided.

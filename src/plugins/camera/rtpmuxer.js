@@ -5,8 +5,8 @@
 //
 // Responsibilities:
 // - Packetize H264 access units and compressed Opus or AAC-LC audio
-// - Normalize encoded audio once for shared retention, without decoding
-// - Carry normalized NexusTalk AAC through AAC-hbr
+// - Normalise encoded audio once for shared retention, without decoding
+// - Carry normalised NexusTalk AAC through AAC-hbr
 // - Learn AAC configuration from source headers before publishing receiver SDP
 // - Preserve source media intervals using per-track RTP clocks
 // - Join new source generations with one common A/V offset after prior audio ends
@@ -27,7 +27,7 @@
 // type. After prepare, ports exposes the internal audioControl and talkback ports
 // for FFmpeg arguments. FFmpeg retains SRTP and codec handling.
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -37,12 +37,16 @@ import { Buffer } from 'node:buffer';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import timers from 'node:timers';
+import { RtpPacket } from 'werift';
+import { getOpusPacketSamples } from 'werift/nonstandard';
 
 // Define our modules
 import H264 from './h264.js';
 import { UDPPorts } from '../../utils.js';
 
 // Define constants
+const OPUS_TICKS_PER_MS = 48; // Opus RTP always uses a 48 kHz clock.
+const MAX_TALKBACK_DELAY_MS = 250;
 const RECEIVER_ADMISSION_TIMEOUT_MS = 5000;
 const MAX_PENDING_RECEIVERS = 4;
 const MAX_CONTROL_BYTES = 128 * 1024;
@@ -75,7 +79,7 @@ export default class RTPMuxer {
   #playing = false;
   #adtsAudio = false;
   #audioPending = false;
-  silentAudio = undefined; // Normalized silence matching this receiver's negotiated AAC format.
+  silentAudio = undefined; // Normalised silence matching this receiver's negotiated AAC format.
   #audioTiming = undefined; // Opt-in counters only; no audio bytes or per-packet history retained.
   #videoTiming = undefined; // Opt-in PTS range, including backwards presentation order.
   #nextAudioTimestamp = undefined; // Expected next RTP timestamp, including 32-bit rollover.
@@ -561,9 +565,9 @@ export default class RTPMuxer {
       return;
     }
     try {
-      // Streamer supplies the shared normalized batch. Standalone callers may
+      // Streamer supplies the shared normalised batch. Standalone callers may
       // still supply ADTS bytes; both paths describe the same AAC clock and SDP.
-      let header = Buffer.isBuffer(data) === true ? RTPMuxer.normalizeAudio(data, 'aac') : data;
+      let header = Buffer.isBuffer(data) === true ? RTPMuxer.normaliseAudio(data, 'aac') : data;
       // A muted NexusTalk source may announce its format without sending ADTS.
       // Use the channel's sample clock for silence until real frames resume.
       if (header?.codec === 'aac' && header.configWord === undefined) {
@@ -597,11 +601,45 @@ export default class RTPMuxer {
     }
   }
 
-  // Normalize a complete source batch before fan-out. Payloads are buffer views;
+  // HAP supplies unencrypted RTP, sometimes in bursts. A forward clock jump starts a new
+  // timing segment after the last accepted packet, never ahead of audio still awaiting playback.
+  static opusTalkbackFrame(packet, previous, now) {
+    if (Buffer.isBuffer(packet) !== true || packet.length < 13 || packet.length > 4096 || packet[0] >> 6 !== 2) {
+      return;
+    }
+    let rtp = undefined;
+    try {
+      rtp = RtpPacket.deSerialize(packet);
+    } catch {
+      return;
+    }
+    if (rtp.payload.length === 0) {
+      return;
+    }
+
+    let timestamp = rtp.header.timestamp;
+    let due = now;
+    if (previous !== undefined) {
+      let ticks = (timestamp - previous.timestamp) >>> 0;
+      if (ticks === 0 || ticks >= 0x80000000) {
+        return;
+      }
+      if (ticks > MAX_TALKBACK_DELAY_MS * OPUS_TICKS_PER_MS) {
+        ticks = getOpusPacketSamples(previous.payload) ?? 960;
+      }
+      due = Math.max(now, previous.due + ticks / OPUS_TICKS_PER_MS);
+      if (due - now > MAX_TALKBACK_DELAY_MS) {
+        return;
+      }
+    }
+    return { timestamp, due, payload: rtp.payload };
+  }
+
+  // Normalise a complete source batch before fan-out. Payloads are buffer views;
   // Returns { codec, frames: [{ data, samples }] }, plus sampleRate, channels and
   // configWord for ADTS input. Frames carry sample counts, not decoded PCM.
   // Unknown Opus durations stay undefined for reconnect and diagnostic fallback.
-  static normalizeAudio(data, codec) {
+  static normaliseAudio(data, codec) {
     if (Buffer.isBuffer(data) !== true || data.length === 0 || data.length > MAX_ACCESS_UNIT_BYTES) {
       throw new TypeError(codec === 'aac' ? 'Invalid ADTS audio delivery unit' : 'Expected bounded audio bytes');
     }
@@ -627,17 +665,7 @@ export default class RTPMuxer {
     if (codec !== 'opus' && codec !== 'aac-lc') {
       throw new TypeError('Expected compressed Opus or AAC-LC audio');
     }
-    let samples = 1024;
-    if (codec === 'opus') {
-      // RFC 6716: TOC configuration gives frame duration and packing code gives
-      // frame count. This reads headers only; invalid/unknown counts stay unknown.
-      let config = data[0] >> 3;
-      let code = data[0] & 3;
-      let frames = code === 0 ? 1 : code === 3 ? (data.length > 1 ? data[1] & 63 : 0) : 2;
-      let frameSamples =
-        config >= 16 ? 120 * 2 ** (config & 3) : config >= 12 ? 480 * 2 ** (config & 1) : [480, 960, 1920, 2880][config & 3];
-      samples = frames > 0 && frames * frameSamples <= 5760 ? frames * frameSamples : undefined;
-    }
+    let samples = codec === 'opus' ? getOpusPacketSamples(data) : 1024;
     return { codec, frames: [{ data, samples }] };
   }
 
@@ -826,7 +854,7 @@ export default class RTPMuxer {
     }
     try {
       let batch =
-        Buffer.isBuffer(data) === true ? RTPMuxer.normalizeAudio(data, this.#adtsAudio === true ? 'aac' : this.#output.audio?.codec) : data;
+        Buffer.isBuffer(data) === true ? RTPMuxer.normaliseAudio(data, this.#adtsAudio === true ? 'aac' : this.#output.audio?.codec) : data;
       if (
         batch?.codec !== this.#output.audio?.codec ||
         Array.isArray(batch?.frames) !== true ||

@@ -518,9 +518,34 @@ test('WebRTC talkback sends real RTP packets with sequential headers and a 48kHz
   assert.equal(packets[0].readUInt32BE(8), 1234);
   assert.equal((packets[1].readUInt32BE(4) - packets[0].readUInt32BE(4)) >>> 0, 960);
   assert.deepEqual(packets[0].subarray(12), Buffer.from([1, 2]));
+  await flow.transport.sendAudio(Buffer.from([0xf9, 1, 2]));
+  await flow.transport.sendAudio(Buffer.from([0xf8, 1]));
+  assert.equal((packets[3].readUInt32BE(4) - packets[2].readUInt32BE(4)) >>> 0, 1920);
   await flow.transport.sendAudio(Buffer.alloc(0));
   assert.equal(flow.calls('SendTalkback').at(-1).command, 'COMMAND_STOP');
 });
+test('WebRTC handles a rejected talkback packet and preserves the next RTP timestamp', async (context) => {
+  let flow = setup(context);
+  await flow.transport.open();
+  let sender = flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').sender;
+  sender.ssrc = 1234;
+  let packets = [];
+  let logs = [];
+  flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
+  sender.sendRtp = async (packet) => {
+    packets.push(packet);
+    if (packets.length === 1) {
+      throw new Error('fixture packet failure');
+    }
+  };
+
+  await flow.transport.sendAudio(Buffer.from([0xf8, 1]));
+  assert.equal(logs.some((line) => line.includes('talkback send failed') && line.includes('fixture packet failure')), true);
+  await flow.transport.sendAudio(Buffer.from([0xf8, 2]));
+  assert.equal(packets[1].readUInt16BE(2), 1);
+  assert.equal((packets[1].readUInt32BE(4) - packets[0].readUInt32BE(4)) >>> 0, 960);
+});
+
 for (let failure of ['start', 'stop']) {
   test('WebRTC talkback ' + failure + ' rejection resets state for the next attempt', async (context) => {
     let attempts = 0;
@@ -1471,6 +1496,7 @@ for (let [earlyReports, offset, videoOrigin = 0, audioOrigin = 456000, startupDe
       audioOrigin,
     async (context) => {
       let flow = await videoFlow(context);
+      flow.transport.ffmpegDebug = true;
       let clockLogs = [];
       flow.transport.log = { debug: (...args) => clockLogs.push(args) };
       let audio = { ssrc: 20, codec: { payloadType: 111 }, onReceiveRtp: event(), onReceiveRtcp: event() };
@@ -1544,6 +1570,7 @@ for (let earlyReports of [false, true]) {
       'WebRTC rejects excessive clock corrections and retries later reports; early=' + earlyReports + ' offset=' + offset,
       async (context) => {
         let flow = await videoFlow(context);
+        flow.transport.ffmpegDebug = earlyReports;
         let logs = [];
         flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
         let audio = { ssrc: 20, codec: { payloadType: 111 }, onReceiveRtp: event(), onReceiveRtcp: event() };
@@ -1585,8 +1612,8 @@ for (let earlyReports of [false, true]) {
         report(0);
         assert.equal(
           logs.filter((line) => line.startsWith('WebRTC source clock synchronisation')).length,
-          2,
-          'log the first rejected proposal and the later accepted mapping',
+          earlyReports === true ? 2 : 0,
+          'only video diagnostics log clock mappings',
         );
         sendAudio(2, 49920);
         flow.emit(Buffer.from([0x41, 3]), 93600);
@@ -1898,4 +1925,58 @@ test('viewers sharing a ready WebRTC session reuse rate-limited keyframe feedbac
   context.mock.timers.tick(1500);
   flow.transport.requestKeyframe();
   assert.equal(pli.mock.callCount(), 2);
+});
+
+for (let action of ['resume', 'release', 'close', 'reject']) {
+  test('WebRTC speaker handover during a pending STOP handles ' + action, async (t) => {
+    let pending = Promise.withResolvers();
+    let flow = setup(t, { SendTalkback: (request) => request.command === 'COMMAND_STOP' ? pending.promise : { status: 0 } });
+    await flow.transport.open();
+    let sender = flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').sender;
+    sender.ssrc = 1234;
+    let packets = [];
+    sender.sendRtp = (data) => packets.push(data.at(-1));
+    await flow.transport.sendAudio(Buffer.from([0xf8, 1]));
+    let stopping = flow.transport.sendAudio(Buffer.alloc(0));
+    await flow.transport.sendAudio(Buffer.from([0xf8, 2]));
+    await flow.transport.sendAudio(Buffer.from([0xf8, 3]));
+    assert.deepEqual(packets, [1]);
+    if (action === 'release') {
+      await flow.transport.sendAudio(Buffer.alloc(0));
+    }
+    let closing = action === 'close' ? flow.transport.close() : undefined;
+    if (action === 'reject') {
+      pending.reject(new Error('fixture'));
+    } else {
+      pending.resolve({ status: 0 });
+    }
+    await Promise.all([stopping, closing]);
+    let resume = action === 'resume' || action === 'reject';
+    assert.deepEqual(packets, resume === true ? [1, 3] : [1]);
+    assert.deepEqual(
+      flow.calls('SendTalkback').map((request) => request.command),
+      resume === true ? ['COMMAND_START', 'COMMAND_STOP', 'COMMAND_START'] : ['COMMAND_START', 'COMMAND_STOP'],
+    );
+  });
+}
+
+test('WebRTC defers a replacement speaker through both pending START and STOP', async (t) => {
+  let start = Promise.withResolvers();
+  let stop = Promise.withResolvers();
+  let flow = setup(t, { SendTalkback: (request) => request.command === 'COMMAND_START' ? start.promise : stop.promise });
+  await flow.transport.open();
+  let sender = flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').sender;
+  sender.ssrc = 1234;
+  let packets = [];
+  sender.sendRtp = (data) => packets.push(data.at(-1));
+  let first = flow.transport.sendAudio(Buffer.from([0xf8, 1]));
+  await flow.transport.sendAudio(Buffer.alloc(0));
+  await flow.transport.sendAudio(Buffer.from([0xf8, 2]));
+  start.resolve({ status: 0 });
+  await setImmediate();
+  assert.deepEqual(packets, []);
+  stop.resolve({ status: 0 });
+  await first;
+  assert.deepEqual(packets, [2]);
+  assert.deepEqual(flow.calls('SendTalkback').map((call) => call.command), ['COMMAND_START', 'COMMAND_STOP', 'COMMAND_START']);
 });

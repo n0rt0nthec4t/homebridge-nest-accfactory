@@ -8,13 +8,33 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.24] - 2026-12-18
+
+**After upgrading**, check that new recordings appear in the Home timeline and play back, especially on portrait doorbells previously recording at 720p and 24 fps.
+
 ### Added
 
-- Debug logging now shows the live video resolution and frame rate HomeKit requests for each camera.
+- **HomeKit Secure Video 3 (experimental)** uses HEVC for live video and recordings on supported cameras, doorbells and floodlights. H.264 remains the default.
+  - Requires **Homebridge 2.6.0-beta.24 or later**, a camera microphone and FFmpeg with HEVC and Opus encoders. NexusTalk cameras with speakers also need Speex encoding.
+  - Use **version 27 or later** on all home hubs (tvOS or HomePod software) and viewing devices (iOS, iPadOS, macOS, watchOS or tvOS).
+  - Enable HKSV3 globally or per camera, then restart Homebridge. Try one camera first. Recording keeps an encoder running continuously, which can increase CPU use and shorten camera battery life.
+  - **Known issue** — One previously paired doorbell streamed live video after switching to HKSV3 but only started recording after Homebridge recreated the accessory. Please verify recording after switching modes.
+- Camera setup reports hardware acceleration. Debug logs show video formats, local and remote HKSV3 views, recording outcomes and snapshot refusals. Enable **Video processing logging** for redacted FFmpeg commands and session timing.
 
 ### Changed
 
-- Camera stream preparation now leaves the source address unchanged. HAP-NodeJS continues to select the local address for the requested IP version.
+- Cameras now advertise fewer H.264 resolutions to HomeKit and offer all H.264 recording modes at 30 fps. Apple Watch live view retains 320×240 at 15 fps.
+- FFmpeg checks H.264 and HEVC hardware encoding independently and uses software encoding when needed and available.
+- HKSV3 allows up to 30 seconds for active streams to recover after a connection drops. Closing a view during startup cancels unused encoders.
+- The plugin now leaves the local address selected by HAP-NodeJS unchanged during stream setup.
+
+### Fixed
+
+- A failed WebRTC talkback packet no longer leaves Homebridge with an unhandled promise rejection.
+- Cameras upgraded from before 0.4.0 now keep their HomeKit operating mode service across restarts, even if recording was previously disabled.
+- HKSV3 camera power, status light and night vision changes now reach Nest from either HomeKit operating mode service.
+- Prevented “Motion Enabled” and “Contributing Sensors” warnings on previously paired cameras and unnecessary snapshot errors during shutdown.
+- HomeKit offers two-way audio only when FFmpeg supports the speaker codec. WebRTC finishes the previous talkback session before starting another.
 
 ## [1.0.0-beta.23] - 2026-12-17
 
@@ -1832,7 +1852,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.23...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.24...HEAD
+[1.0.0-beta.24]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.23...v1.0.0-beta.24
 [1.0.0-beta.23]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.22...v1.0.0-beta.23
 [1.0.0-beta.22]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.21...v1.0.0-beta.22
 [1.0.0-beta.21]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.20...v1.0.0-beta.21

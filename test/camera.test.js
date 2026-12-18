@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.17
+// Code version 2026.12.18
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -43,8 +43,8 @@ let streamModule =
 let replacements = {
   '../HomeKitDevice.js': baseModule,
   './camera/streamer.js': streamModule,
-  './camera/nexustalk.js': 'data:text/javascript,export default class {}',
-  './camera/webrtc.js': 'data:text/javascript,export default class {}',
+  './camera/nexustalk.js': 'data:text/javascript,export default class { static TALKBACK_CODEC = "speex"; }',
+  './camera/webrtc.js': 'data:text/javascript,export default class { static TALKBACK_CODEC = "opus"; }',
 };
 let location = new URL('../src/plugins/camera.js', import.meta.url);
 let source = await readFile(location, 'utf8');
@@ -104,6 +104,19 @@ test('camera fallback images cache existing JPEG buffers without caching missing
   void missingCamera;
 });
 
+test('HKSV3 detection requires both modern streaming and recording services on the supplied HAP instance', () => {
+  assert.equal(Camera.supportsHKSV3(undefined), false);
+  let host = {
+    CameraVideoQuality: { HIGH: 0 },
+    CameraSensorIntent: { MAIN: 0 },
+    CameraController: { prototype: { updateSourceState() {} } },
+    Service: { CameraBufferManagement: class {}, CameraClientCertificateManagement: class {}, CameraKeyManagement: class {} },
+  };
+  assert.equal(Camera.supportsHKSV3(host), true);
+  delete host.Service.CameraKeyManagement;
+  assert.equal(Camera.supportsHKSV3(host), false);
+});
+
 test('Protobuf cameras default to two live viewers and forward configured counts independently of HKSV', (t) => {
   t.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Mock probe') }));
   let log = { warn() {}, info() {}, debug() {} };
@@ -128,6 +141,15 @@ test('Protobuf cameras default to two live viewers and forward configured counts
     options: { ffmpeg: { valid: true, hwaccel: true, debug: true }, ffmpegHWAccel: true, ffmpegTranscode: true },
     devices: [{ serialNumber: 'CAMERA', ffmpegDebug: false, ffmpegHWAccel: false, ffmpegTranscode: false }],
   };
+  for (let value of [true, false, 'true', undefined]) {
+    settings.devices[0].modernCamera = value;
+    assert.equal(processRawData(log, raw, settings, undefined, changed).CAMERA.data.modernCamera, value === true);
+  }
+  settings.options.modernCamera = true;
+  delete settings.devices[0].modernCamera;
+  assert.equal(processRawData(log, raw, settings, undefined, changed).CAMERA.data.modernCamera, true);
+  settings.devices[0].modernCamera = false;
+  assert.equal(processRawData(log, raw, settings, undefined, changed).CAMERA.data.modernCamera, false);
   let video = processRawData(log, raw, settings, undefined, changed).CAMERA.data.ffmpeg;
   assert.equal(video.debug, false);
   assert.equal(video.hwaccel, false);
@@ -288,7 +310,13 @@ function setup(t) {
           },
           start: (manager, requirements) => {
             let settings = { ...requirements, id: request.sessionID, input: result.input, ports: result.ports, talkback: result.talkback };
-            owned = action === 'start_record' ? [manager.startRecording(settings)] : manager.startLive(settings);
+            if (action === 'start_record') {
+              owned = [manager.startRecording(settings)];
+            } else if (requirements.tier !== undefined) {
+              owned = [manager.startTier(settings)];
+            } else {
+              owned = manager.startLive(settings);
+            }
             output.fragments = () => manager.fragments(owned[0], request.options.signal);
             for (let handle of owned) {
               handle.finished.then((result) => {
@@ -335,6 +363,100 @@ function setup(t) {
   return { camera, processes, handles, prepare, start, video, sockets, outputs };
 }
 
+test('modern tiers share the existing camera source and release only their own output', async (t) => {
+  let { camera, handles, outputs } = setup(t);
+  assert.equal(camera.generateHKSV3ControllerOptions(), undefined);
+  Object.assign(camera.hap, {
+    Service: { CameraBufferManagement: class {}, CameraClientCertificateManagement: class {}, CameraKeyManagement: class {} },
+    CameraVideoQuality: { HIGH: 1, MEDIUM: 2, LOW: 3 },
+    CameraSensorIntent: { MAIN: 1 },
+    CameraController: { prototype: { updateSourceState() {} } },
+    uuid: hap.uuid,
+  });
+  Object.assign(camera.deviceData, { maxStreams: 3, aspect_ratio: 4 / 3, has_microphone: true });
+  let supported = new Set(['libopus']);
+  t.mock.method(camera.ffmpeg, 'supportsEncoder', (name) => supported.has(name));
+  assert.equal(camera.generateHKSV3ControllerOptions(), undefined);
+  supported.add('libx265');
+  camera.deviceData.streaming_protocols = ['PROTOCOL_NEXUSTALK'];
+  assert.equal(camera.generateHKSV3ControllerOptions().cameraCapabilities.streaming.delegate.talkbackStarted, undefined);
+  camera.deviceData.has_speaker = true;
+  assert.equal(camera.generateHKSV3ControllerOptions(), undefined);
+  camera.deviceData.has_speaker = false;
+  camera.deviceData.streaming_protocols = ['PROTOCOL_NEXUSTALK', 'PROTOCOL_WEBRTC'];
+  let { streaming, recording, videoSensors, snapshot } = camera.generateHKSV3ControllerOptions().cameraCapabilities;
+  assert.equal(streaming.maxSessions, 3);
+  assert.equal(recording.prebuffer, 4000);
+  assert.deepEqual(
+    videoSensors[0].tiers.map((tier) => [tier.width, tier.height, tier.frameRate, tier.use]),
+    [
+      [1152, 864, 30, 'both'],
+      [960, 720, 30, 'view'],
+      [320, 240, 15, 'view'],
+    ],
+  );
+  assert.equal(streaming.delegate.talkbackStarted, undefined);
+  Object.assign(camera.deviceData, { has_speaker: true, streaming_protocols: ['PROTOCOL_WEBRTC'] });
+  let sink = { write: t.mock.fn(), close: t.mock.fn() };
+  camera.streamer.startOpusTalkback = t.mock.fn(() => sink);
+  let talker = { defer: t.mock.fn() };
+  assert.equal(camera.generateHKSV3ControllerOptions().cameraCapabilities.streaming.delegate.talkbackStarted(talker), sink);
+  assert.equal(talker.defer.mock.calls[0].arguments[0], sink.close);
+  let jpeg = Buffer.from('picture');
+  camera.streamer.captureFrame = () => undefined;
+  camera.get = t.mock.fn(async () => ({ camera_snapshot: jpeg }));
+  await assert.rejects(snapshot({}, AbortSignal.abort()), { name: 'AbortError' });
+  assert.equal(camera.get.mock.callCount(), 0);
+  assert.equal(await snapshot({}), jpeg);
+  assert.equal(camera.get.mock.callCount(), 1);
+  let releases = [];
+  let tier = { ...videoSensors[0].tiers[2], sound: true };
+  let stream = { tier, reason: 'view', defer: (fn) => releases.push(fn), write: t.mock.fn(), fail: t.mock.fn() };
+  let start = streaming.delegate.tierDemandStarted;
+  camera.deviceData.ffmpeg.debug = true;
+  camera.log.debug = t.mock.fn();
+  assert.equal(start(stream, new AbortController().signal), undefined);
+  await setImmediate();
+  let command = camera.log.debug.mock.calls.find((call) => call.arguments[1] === 'HEVC tier');
+  assert.match(command.arguments[3], /libx265/);
+  assert.doesNotMatch(command.arguments[3], /rtsp:|12345/);
+  camera.deviceData.ffmpeg.debug = false;
+  camera.log.debug.mock.resetCalls();
+  assert.equal(start(stream, new AbortController().signal), undefined);
+  await setImmediate();
+  assert.notEqual(camera.message.mock.calls[0].arguments[2].sessionID, camera.message.mock.calls[1].arguments[2].sessionID);
+  handles[1].stdout.emit('data', jpeg);
+  assert.equal(stream.write.mock.calls[0].arguments[0], jpeg);
+  await releases[0]();
+  assert.equal(outputs[0].stopped, true);
+  assert.equal(outputs[1].stopped, false);
+  assert.deepEqual(camera.log.debug.mock.calls.map((call) => call.arguments.slice(1)), [
+    [3, 'view', 320, 240, 15, 'Camera', 'libx265'],
+    [3, 'Camera'],
+  ]);
+  camera.message.mock.calls[1].arguments[2].options.onClose(new Error('hidden'));
+  assert.deepEqual(stream.fail.mock.calls[0].arguments, ['Camera tier ended unexpectedly']);
+  await releases[1]();
+  let cancelled = new AbortController();
+  cancelled.abort();
+  start(stream, cancelled.signal);
+  assert.equal(camera.message.mock.callCount(), 2);
+  let pending = Promise.withResolvers();
+  camera.message.mock.mockImplementationOnce(() => pending.promise);
+  start(stream, new AbortController().signal);
+  releases.at(-1)();
+  assert.equal(camera.message.mock.calls.at(-1).arguments[2].options.signal.aborted, true);
+  pending.resolve({ input: {} });
+  await setImmediate();
+  assert.equal(outputs[2].stopped, true);
+  assert.equal(handles.length, 2);
+  assert.equal(stream.fail.mock.callCount(), 1);
+  camera.streamer = undefined;
+  start(stream, new AbortController().signal);
+  await setImmediate();
+  assert.deepEqual(stream.fail.mock.calls.at(-1).arguments, ['Camera tier failed to start']);
+});
+
 test('stream preparation leaves mapped source addresses and local address selection to HAP', async (t) => {
   let { camera, prepare } = setup(t);
   prepare.sourceAddress = '::ffff:127.0.0.1';
@@ -357,9 +479,37 @@ test('live START logs the requested mode without session or SRTP details', async
   await camera.prepareStream(prepare, () => {});
   assert.equal(camera.log.debug.mock.callCount(), 0);
   await camera.handleStreamRequest(start, () => {});
+  assert.equal(camera.log.debug.mock.calls.some((call) => call.arguments[0].includes('FFmpeg')), false);
   let requests = camera.log.debug.mock.calls.filter((call) => call.arguments[0].startsWith('HomeKit requested live video') === true);
   assert.equal(requests.length, 1);
   assert.deepEqual(requests[0].arguments, ['HomeKit requested live video %dx%d @ %d fps for "%s"', 320, 240, 15, 'Camera']);
+});
+
+test('video diagnostics redact viewer addresses, RTSP paths and SRTP key material', async (t) => {
+  let { camera, prepare, start } = setup(t);
+  camera.deviceData.ffmpeg.debug = true;
+  camera.log.debug = t.mock.fn();
+  prepare.video.srtp_key.fill(0x61);
+  await camera.prepareStream(prepare, () => {});
+  await camera.handleStreamRequest(start, () => {});
+  let command = camera.log.debug.mock.calls.find((call) => call.arguments[1] === 'live streaming');
+  assert.match(command.arguments[3], /-srtp_out_params \*\*REDACTED\*\*/);
+  assert.doesNotMatch(command.arguments[3], /rtsp:|srtp:|127\.0\.0\.1|12345|YWFhYWFh/);
+});
+
+test('HKSV logs only the selected mode and camera name and stays quiet on reset', (t) => {
+  let { camera } = setup(t);
+  camera.log.debug = t.mock.fn();
+  camera.updateRecordingConfiguration({ videoCodec: { resolution: [1280, 720, 30], parameters: { bitRate: 2000 } } });
+  camera.updateRecordingConfiguration(undefined);
+  assert.equal(camera.log.debug.mock.callCount(), 1);
+  assert.deepEqual(camera.log.debug.mock.calls[0].arguments, [
+    'HomeKit selected HKSV recording %dx%d @ %d fps for "%s"',
+    1280,
+    720,
+    30,
+    'Camera',
+  ]);
 });
 
 test('camera cleans up live source and HomeKit on failed FFmpeg spawn', async (t) => {
@@ -528,7 +678,11 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
         h264_videotoolbox: ['-realtime', 'true'],
       }[codec],
     };
-    t.mock.method(camera.ffmpeg, 'getH264EncoderOptions', () => encoding);
+    t.mock.method(camera.ffmpeg, 'getVideoEncoderOptions', (format, hardware) => {
+      assert.equal(format, 'h264');
+      assert.equal(hardware, true);
+      return encoding;
+    });
     camera.deviceData.ffmpeg = { hwaccel: true, transcode: true };
     start.video = { ...start.video, profile: camera.hap.H264Profile.HIGH, level: 1, max_bit_rate: 2000 };
     await camera.prepareStream(prepare, () => {});
@@ -578,12 +732,40 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
   });
 }
 
+for (let [protocol, codec, missing] of [
+  ['PROTOCOL_NEXUSTALK', 'speex', 'libspeex'],
+  ['PROTOCOL_WEBRTC', 'opus', 'libopus'],
+  ['PROTOCOL_NEXUSTALK', 'speex', 'decoder'],
+]) {
+  test('legacy ' + codec + ' talkback stays unavailable at setup and live START without ' + missing, async (context) => {
+    let { camera, processes, prepare, start } = setup(context);
+    Object.assign(camera.deviceData, { audio_enabled: true, has_microphone: true, has_speaker: true, streaming_protocols: [protocol] });
+    camera.streamer.codecs = { audio: codec === 'opus' ? 'opus' : 'aac', talkback: codec };
+    context.mock.method(camera.ffmpeg, 'supportsEncoder', (name) => name !== missing);
+    context.mock.method(camera.ffmpeg, 'supportsDecoder', () => missing !== 'decoder');
+    let original = camera.hap;
+    camera.hap = hap;
+    assert.equal(camera.generateControllerOptions().streamingOptions.audio.twoWayAudio, false);
+    camera.hap = original;
+    camera.hap.AudioStreamingCodecType = { AAC_ELD: 'aac' };
+    start.audio = { pt: 110, codec: 'aac', max_bit_rate: 24, packet_time: 20, sample_rate: 16, channel: 1 };
+    await camera.prepareStream(prepare, () => {});
+    await camera.handleStreamRequest(start, () => {});
+    let options = camera.message.mock.calls[0].arguments[2].options;
+    assert.equal(options.includeAudio, true);
+    assert.equal(options.talkback, undefined);
+    assert.equal(processes.length, 1);
+    await camera.handleStreamRequest({ sessionID: 'one', type: 'stop' });
+  });
+}
+
 test('muted live view maps the negotiated audio track without requesting talkback', async (context) => {
   let { camera, processes, prepare, start } = setup(context);
   Object.assign(camera.deviceData, { audio_enabled: false, has_microphone: true, has_speaker: true });
   camera.streamer.codecs = { audio: 'opus', talkback: 'opus' };
   camera.hap.AudioStreamingCodecType = { AAC_ELD: 'aac' };
   context.mock.method(camera.ffmpeg, 'supportsEncoder', () => true);
+  context.mock.method(camera.ffmpeg, 'supportsDecoder', () => true);
   start.audio = { pt: 110, codec: 'aac', max_bit_rate: 24, packet_time: 20, sample_rate: 16, channel: 1 };
   await camera.prepareStream(prepare, () => {});
   await camera.handleStreamRequest(start, () => {});
@@ -604,6 +786,7 @@ for (let codec of ['opus', 'speex']) {
     camera.streamer.codecs = { audio: 'aac', talkback: codec };
     camera.hap.AudioStreamingCodecType = { AAC_ELD: 'aac', OPUS: 'opus' };
     context.mock.method(camera.ffmpeg, 'supportsEncoder', () => true);
+    context.mock.method(camera.ffmpeg, 'supportsDecoder', (decoder) => decoder === 'libfdk_aac');
     let audio = new PassThrough();
     let talkback = new PassThrough();
     camera.message = context.mock.fn(async () => ({
@@ -1193,6 +1376,7 @@ test('camera routes commands only to its current streamer after transport replac
 test('muting a Protobuf microphone preserves advertised talkback capability', (context) => {
   context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('fabricated probe') }));
   context.mock.method(FFmpeg.prototype, 'supportsEncoder', () => true);
+  context.mock.method(FFmpeg.prototype, 'supportsDecoder', (decoder) => decoder === 'libfdk_aac');
   let log = { warn() {}, info() {}, debug() {} };
   let results = [];
   for (let enabled of [false, true]) {

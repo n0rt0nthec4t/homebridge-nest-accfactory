@@ -164,13 +164,17 @@ export async function platformHarness(context, options = {}) {
   for (let accessory of options.cachedAccessories ?? []) {
     platform.configureAccessory(accessory);
   }
+  let shutdown = async () => {
+    for (let callback of callbacks.get('shutdown') ?? []) {
+      await callback();
+    }
+    callbacks.delete('shutdown');
+  };
   context.after(async () => {
     for (let device of runtime.devices) {
       await device.remove();
     }
-    for (let callback of callbacks.get('shutdown') ?? []) {
-      await callback();
-    }
+    await shutdown();
     await setImmediate();
     clearTimers();
   });
@@ -193,6 +197,7 @@ export async function platformHarness(context, options = {}) {
   await send(id, options.value ?? { fixture: {} });
   return {
     platform,
+    shutdown,
     connection,
     accounts,
     registered,

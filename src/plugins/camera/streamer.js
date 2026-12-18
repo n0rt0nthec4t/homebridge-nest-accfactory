@@ -16,7 +16,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.17
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -37,6 +37,7 @@ import RTPMuxer from './rtpmuxer.js';
 // Define constants
 import { TIMERS, RESOURCE_FRAMES, RESOURCE_PATH, LOG_LEVELS, __dirname } from '../../consts.js';
 
+const MAX_TALKBACK_PACKETS = 16;
 const MAX_BUFFERED_ITEMS_PER_OUTPUT_PER_TICK = 20; // Prevent one output starving others
 const STREAM_FRAME_INTERVAL = 1000 / 30; // 30fps approx
 const CAMERA_FRAME_CACHE = new Map(); // Read-only parsed fallback NALs shared across streamers.
@@ -95,6 +96,7 @@ export default class Streamer {
   nest_google_device_uuid = undefined; // Account/source routing identity used to detect source replacement
 
   // Internal data only for this class
+  #speaker = undefined; // Only the active talker owns playback and the transport end marker.
   #resolveCameraIds = undefined; // Account-scoped GET callback, never persisted in device data.
   #apiAccess = undefined;
   #connectGeneration = 0; // A stop invalidates pending ID resolution without cancelling another camera's request.
@@ -113,7 +115,7 @@ export default class Streamer {
   #lastVideoTimestamp = undefined; // Previous access unit PTS in decode order
   #lastVideoReceivedAt = undefined; // Monotonic arrival time of the latest retained video
   #lastKeyframeAt = undefined; // Last received keyframe arrival at Streamer
-  #fallbackAudio = undefined; // Shared normalized silence, keyed by source buffer and codec
+  #fallbackAudio = undefined; // Shared normalised silence, keyed by source buffer and codec
   #lastKeyframeBytes = undefined; // Size of last accepted keyframe
   #connectOptions = {}; // Store options from connect to use on reconnects
   #lifecycleQueue = Promise.resolve(); // Serializes source connect/close operations to avoid lifecycle races
@@ -201,6 +203,13 @@ export default class Streamer {
         // Transport state changes (connecting, ready, reconnecting, etc).
         state: (state, reason) => {
           this.onMessage(state, { reason: reason });
+          if (
+            state === StreamTransport.STATE.RECONNECTING &&
+            this.online === true && this.videoEnabled === true && this.migrating === false &&
+            this.isStreaming() === true
+          ) {
+            options.onReconnecting?.(this);
+          }
         },
 
         // Whether there are active outputs consuming media.
@@ -249,6 +258,10 @@ export default class Streamer {
         this.#lastMediaTime.audioFloor = this.#lastMediaTime.video;
         this.#lastMediaTime.audioReceivedAt = -Infinity;
       }
+    }
+
+    if (this.#talkbackEnabled === false) {
+      this.#stopTalkback();
     }
 
     // Detect when a camera becomes available again after being offline.
@@ -397,6 +410,7 @@ export default class Streamer {
   }
 
   async stopEverything() {
+    this.#stopTalkback();
     let stopped = [];
 
     // Capture active work before cleanup so the shutdown log reflects what
@@ -445,7 +459,7 @@ export default class Streamer {
   }
 
   #retainMedia(media) {
-    // StreamTransport has validated and normalized this complete frame. This
+    // StreamTransport has validated and normalised this complete frame. This
     // private consumer only owns retention and per-output playout protection.
     if (this.hasActiveStreams() !== true) {
       return;
@@ -486,7 +500,7 @@ export default class Streamer {
       try {
         // Parse once for every retained batch, not once for each live/recording
         // receiver. Keep the batch together so its complete-unit bounds survive.
-        data = RTPMuxer.normalizeAudio(data, codec);
+        data = RTPMuxer.normaliseAudio(data, codec);
       } catch (error) {
         this.log?.debug?.('Invalid source audio for device uuid "%s": %s', this.#transport?.uuid, String(error));
         for (let output of this.#outputs.values()) {
@@ -711,7 +725,7 @@ export default class Streamer {
     Object.assign(output, {
       // Delivery belongs to this output; only talkback remains a byte stream.
       talkback: talkback,
-      talkbackTimeout: undefined,
+      speaker: undefined,
 
       // Whether audio should be written for this output.
       includeAudio: includeAudio,
@@ -765,24 +779,11 @@ export default class Streamer {
       this.#transport.requestKeyframe?.();
     }
 
-    // Attach talkback handling for live streams.
     if (talkback !== null) {
-      talkback.on('data', (data) => {
-        if (this.audioEnabled !== true) {
-          return;
-        }
-        this.#transport?.sendAudio?.(data);
-
-        clearTimeout(output.talkbackTimeout);
-        output.talkbackTimeout = setTimeout(() => {
-          this.#transport?.sendAudio?.(Buffer.alloc(0));
-        }, TIMERS.TALKBACK_AUDIO.interval);
-      });
-
-      talkback.on('close', () => {
-        clearTimeout(output?.talkbackTimeout);
-        this.#transport?.sendAudio?.(Buffer.alloc(0));
-      });
+      // FFmpeg already decoded the RTP framing and paced the return audio.
+      output.speaker = this.#createTalkback(false);
+      talkback.on('data', output.speaker.write);
+      talkback.on('close', output.speaker.close);
     }
 
     // Only fully prepared records participate in delivery scheduling.
@@ -802,7 +803,9 @@ export default class Streamer {
       }
     }
 
-    this?.log?.debug?.('Started %s stream from device uuid "%s" and session id "%s"', type, this.#transport?.uuid, sessionID);
+    if (this.ffmpegDebug === true) {
+      this?.log?.debug?.('Started %s stream from device uuid "%s" and session id "%s"', type, this.#transport?.uuid, sessionID);
+    }
 
     return Object.freeze({
       start: (manager, requirements) => {
@@ -812,7 +815,14 @@ export default class Streamer {
         }
 
         let settings = { ...requirements, id: sessionID, input: muxer.input, ports: muxer.ports, talkback };
-        let handles = type === Streamer.STREAM_TYPE.RECORD ? [manager.startRecording(settings)] : manager.startLive(settings);
+        let handles = undefined;
+        if (type === Streamer.STREAM_TYPE.RECORD) {
+          handles = [manager.startRecording(settings)];
+        } else if (requirements.tier !== undefined) {
+          handles = [manager.startTier(settings)];
+        } else {
+          handles = manager.startLive(settings);
+        }
         output.fragments = type === Streamer.STREAM_TYPE.RECORD ? () => manager.fragments(handles[0], output.signal) : undefined;
 
         for (let [index, handle] of handles.entries()) {
@@ -890,7 +900,9 @@ export default class Streamer {
     output.closing = Promise.resolve().then(async () => {
       let closingOutput = this.#cleanupOutput(output);
       output.callback?.(error);
-      this?.log?.debug?.('Stopping %s stream from device uuid "%s" and session id "%s"', type, this.#transport?.uuid, output.sessionID);
+      if (this.ffmpegDebug === true) {
+        this?.log?.debug?.('Stopping %s stream from device uuid "%s" and session id "%s"', type, this.#transport?.uuid, output.sessionID);
+      }
       let results = await Promise.all([closingOutput, closingSource]);
       if (wasActive === true && output.stats !== undefined) {
         this.#outputStats(output, Date.now(), results[0].slice(1), error);
@@ -905,6 +917,141 @@ export default class Streamer {
       }
     });
     return await output.closing;
+  }
+
+  get #talkbackEnabled() {
+    return this.audioEnabled === true && this.videoEnabled === true && this.online === true && this.migrating !== true;
+  }
+
+  startOpusTalkback(manager) {
+    let codec = this.codecs.talkback;
+    if (codec === Streamer.CODEC_TYPE.OPUS) {
+      return this.#createTalkback(true);
+    }
+    if (manager?.supportsTalkback('opus', codec) === true) {
+      return this.#createTalkback(true, manager);
+    }
+  }
+
+  // A silent viewer must not reserve the speaker. Acquire it on the first usable packet.
+  #createTalkback(rtp, manager) {
+    let speaker = {
+      manager,
+      converter: undefined,
+      closed: false,
+      queue: [],
+      previous: undefined,
+      idle: undefined,
+      timer: undefined,
+    };
+    return {
+      write: (data) => this.#writeTalkback(speaker, data, rtp),
+      close: () => {
+        speaker.closed = true;
+        this.#stopTalkback(speaker);
+      },
+    };
+  }
+
+  #writeTalkback(speaker, data, rtp) {
+    if (
+      speaker.closed === true ||
+      (this.#speaker !== undefined && this.#speaker !== speaker) ||
+      this.#talkbackEnabled === false
+    ) {
+      return;
+    }
+    let now = performance.now();
+    if (rtp === true) {
+      if (this.#transport.ready !== true || speaker.queue.length >= MAX_TALKBACK_PACKETS) {
+        return;
+      }
+      let frame = RTPMuxer.opusTalkbackFrame(data, speaker.previous, now);
+      if (frame === undefined) {
+        return;
+      }
+      speaker.previous = frame;
+      speaker.queue.push(frame);
+    }
+
+    this.#speaker = speaker;
+    clearTimeout(speaker.idle);
+    speaker.idle = setTimeout(() => this.#stopTalkback(speaker), TIMERS.TALKBACK_AUDIO.interval);
+    if (rtp === false) {
+      this.#transport.sendAudio(data);
+    } else if (speaker.timer === undefined) {
+      this.#playTalkback(speaker, now);
+    }
+  }
+
+  // Only the queue head can schedule a wake-up. A packet arriving during a burst cannot overtake it.
+  #playTalkback(speaker, now) {
+    while (this.#speaker === speaker && speaker.queue.length > 0) {
+      let frame = speaker.queue[0];
+      if (frame.due > now) {
+        speaker.timer = setTimeout(() => {
+          speaker.timer = undefined;
+          this.#playTalkback(speaker, Math.max(frame.due, performance.now()));
+        }, Math.ceil(frame.due - now));
+        return;
+      }
+      speaker.queue.shift();
+      if (speaker.manager === undefined) {
+        this.#transport.sendAudio(frame.payload);
+      } else {
+        this.#convertTalkback(speaker, frame.payload);
+      }
+    }
+  }
+
+  // A converter belongs to one period of speech. The same talker can resume
+  // after idle while the previous converter is still closing.
+  #convertTalkback(speaker, payload) {
+    try {
+      if (speaker.converter === undefined) {
+        let converter = speaker.manager.startTalkback({
+          codec: this.codecs.talkback,
+          onPacket: (packet) => {
+            if (this.#speaker === speaker && speaker.converter === converter && this.#transport.ready === true) {
+              this.#transport.sendAudio(packet);
+            }
+          },
+        });
+        speaker.converter = converter;
+        converter.finished.then(() => {
+          if (speaker.converter === converter) {
+            this.#failTalkback(speaker);
+          }
+        });
+      }
+      if (speaker.converter.write(payload) === false) {
+        this.#failTalkback(speaker);
+      }
+    } catch {
+      this.#failTalkback(speaker);
+    }
+  }
+
+  #failTalkback(speaker) {
+    speaker.closed = true;
+    this.#stopTalkback(speaker);
+    this.log?.warn?.('FFmpeg talkback conversion failed for camera "%s"', this.#transport?.uuid);
+  }
+
+  #stopTalkback(speaker = this.#speaker) {
+    if (speaker === undefined || this.#speaker !== speaker) {
+      return;
+    }
+    this.#speaker = undefined;
+    clearTimeout(speaker.timer);
+    clearTimeout(speaker.idle);
+    speaker.timer = undefined;
+    speaker.previous = undefined;
+    speaker.queue.length = 0;
+    let converter = speaker.converter;
+    speaker.converter = undefined;
+    converter?.stop();
+    this.#transport.sendAudio(Buffer.alloc(0));
   }
 
   isBuffering() {
@@ -1148,7 +1295,7 @@ export default class Streamer {
       return;
     }
 
-    clearTimeout(output?.talkbackTimeout);
+    output.speaker?.close();
     output?.talkback?.removeAllListeners?.();
     output?.talkback?.end?.();
     for (let process of output.processes) {
@@ -1169,6 +1316,7 @@ export default class Streamer {
   }
 
   #resetSourceState() {
+    this.#stopTalkback();
     this.#waitingForKeyframe = false;
     this.#lastMediaTime = {};
     this.#lastVideoTimestamp = undefined;
@@ -1283,7 +1431,7 @@ export default class Streamer {
       return;
     }
     if (this.#fallbackAudio?.source !== blank || this.#fallbackAudio?.codec !== codec) {
-      this.#fallbackAudio = { source: blank, codec, batch: RTPMuxer.normalizeAudio(blank, codec) };
+      this.#fallbackAudio = { source: blank, codec, batch: RTPMuxer.normaliseAudio(blank, codec) };
     }
     return this.#fallbackAudio.batch;
   }

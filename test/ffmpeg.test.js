@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.02
+// Code version 2026.12.18
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -11,6 +11,7 @@ import process from 'node:process';
 import timers from 'node:timers';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { OggPager } from 'werift/nonstandard';
 
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
 
@@ -89,11 +90,11 @@ test('hardware selection requires encoded output and preserves Pi encoder-node d
       });
       let binary = 'ffmpeg-' + scenario.name.replace(/ /g, '-');
       let ffmpeg = new FFmpeg(binary);
-      assert.equal(ffmpeg.hardwareH264Codec, scenario.codec);
-      assert.equal(ffmpeg.supportsHardwareH264, scenario.codec !== undefined);
+      assert.equal(ffmpeg.getVideoEncoderOptions('h264', true).codec, scenario.codec ?? 'libx264');
+      assert.equal(ffmpeg.supportsHardwareEncoder('h264'), scenario.codec !== undefined);
       assert.equal(ffmpeg.supportsEncoder('libx264'), true);
-      assert.equal(ffmpeg.getH264EncoderOptions(false).codec, 'libx264');
-      let original = ffmpeg.getH264EncoderOptions(true);
+      assert.equal(ffmpeg.getVideoEncoderOptions('h264').codec, 'libx264');
+      let original = ffmpeg.getVideoEncoderOptions('h264', true);
       assert.deepEqual(
         original.outputArguments,
         {
@@ -103,28 +104,28 @@ test('hardware selection requires encoded output and preserves Pi encoder-node d
           h264_nvenc: ['-preset', 'p4', '-bf', '0', '-tune', 'll', '-zerolatency', '1'],
         }[original.codec],
       );
-      assert.deepEqual(ffmpeg.getH264EncoderOptions(false).outputArguments, ['-preset', 'veryfast', '-bf', '0']);
-      let changed = ffmpeg.getH264EncoderOptions(true);
+      assert.deepEqual(ffmpeg.getVideoEncoderOptions('h264').outputArguments, ['-preset', 'veryfast', '-bf', '0']);
+      let changed = ffmpeg.getVideoEncoderOptions('h264', true);
       changed.codec = 'changed';
       changed.filter = 'changed';
       changed.preset = 'changed';
       changed.inputArguments.push('changed');
       changed.outputArguments.push('changed');
-      assert.deepEqual(ffmpeg.getH264EncoderOptions(true), original, 'Callers cannot mutate the selected configuration');
+      assert.deepEqual(ffmpeg.getVideoEncoderOptions('h264', true), original, 'Callers cannot mutate the selected configuration');
       if (scenario.codec === 'h264_vaapi') {
-        let encoding = ffmpeg.getH264EncoderOptions(true);
+        let encoding = ffmpeg.getVideoEncoderOptions('h264', true);
         assert.deepEqual(encoding.inputArguments, ['-vaapi_device', '/dev/dri/renderD129']);
         assert.equal(encoding.filter, 'format=nv12,hwupload');
         encoding.inputArguments.push('mutated');
-        assert.equal(ffmpeg.getH264EncoderOptions(true).inputArguments.length, 2);
+        assert.equal(ffmpeg.getVideoEncoderOptions('h264', true).inputArguments.length, 2);
       }
       if (scenario.codec === undefined) {
-        assert.equal(ffmpeg.getH264EncoderOptions(true).codec, 'libx264');
+        assert.equal(ffmpeg.getVideoEncoderOptions('h264', true).codec, 'libx264');
       }
       let calls = probe.mock.callCount();
       let repeated = new FFmpeg(binary);
-      assert.equal(repeated.hardwareH264Codec, scenario.codec);
-      assert.deepEqual(repeated.getH264EncoderOptions(true), original, 'Returned options cannot mutate another camera manager');
+      assert.equal(repeated.supportsHardwareEncoder('h264'), scenario.codec !== undefined);
+      assert.deepEqual(repeated.getVideoEncoderOptions('h264', true), original, 'Returned options cannot mutate another camera manager');
       assert.equal(probe.mock.callCount(), calls + 6, 'Camera managers must reuse hardware validation');
     });
   }
@@ -152,10 +153,10 @@ for (let platform of ['darwin', 'win32']) {
         return { status: 0, stdout: '' };
       });
       let ffmpeg = new FFmpeg('ffmpeg-' + platform + '-' + outcome.replace(/ /g, '-'));
-      assert.equal(ffmpeg.hardwareH264Codec, outcome === 'success' ? codec : undefined);
-      assert.equal(ffmpeg.getH264EncoderOptions(true).codec, outcome === 'success' ? codec : 'libx264');
+      assert.equal(ffmpeg.supportsHardwareEncoder('h264'), outcome === 'success');
+      assert.equal(ffmpeg.getVideoEncoderOptions('h264', true).codec, outcome === 'success' ? codec : 'libx264');
       assert.deepEqual(
-        ffmpeg.getH264EncoderOptions(true).outputArguments,
+        ffmpeg.getVideoEncoderOptions('h264', true).outputArguments,
         outcome === 'success' && platform === 'darwin' ? ['-realtime', 'true'] : ['-preset', 'veryfast', '-bf', '0'],
       );
     });
@@ -181,12 +182,12 @@ test('hardware validation cache is invalidated when the executable changes', (t)
     }
     return { status: 0, stdout: '' };
   });
-  assert.equal(new FFmpeg('/fixture/cache-revision/ffmpeg').supportsHardwareH264, true);
-  assert.equal(new FFmpeg('/fixture/cache-revision/ffmpeg').supportsHardwareH264, true);
+  assert.equal(new FFmpeg('/fixture/cache-revision/ffmpeg').supportsHardwareEncoder('h264'), true);
+  assert.equal(new FFmpeg('/fixture/cache-revision/ffmpeg').supportsHardwareEncoder('h264'), true);
   assert.equal(validations, 1);
   revision = 2;
-  assert.equal(new FFmpeg('/fixture/cache-revision/ffmpeg').supportsHardwareH264, false);
-  assert.equal(new FFmpeg('/fixture/cache-revision/ffmpeg').getH264EncoderOptions(true).codec, 'libx264');
+  assert.equal(new FFmpeg('/fixture/cache-revision/ffmpeg').supportsHardwareEncoder('h264'), false);
+  assert.equal(new FFmpeg('/fixture/cache-revision/ffmpeg').getVideoEncoderOptions('h264', true).codec, 'libx264');
   assert.equal(validations, 2);
 });
 
@@ -213,8 +214,8 @@ test('hardware validation stops at the total deadline and caches the software fa
     }
     return { status: 0, stdout: '' };
   });
-  assert.equal(new FFmpeg('ffmpeg-total-deadline').supportsHardwareH264, false);
-  assert.equal(new FFmpeg('ffmpeg-total-deadline').getH264EncoderOptions(true).codec, 'libx264');
+  assert.equal(new FFmpeg('ffmpeg-total-deadline').supportsHardwareEncoder('h264'), false);
+  assert.equal(new FFmpeg('ffmpeg-total-deadline').getVideoEncoderOptions('h264', true).codec, 'libx264');
   assert.deepEqual(codecs, ['h264_nvenc', 'h264_qsv']);
   assert.equal(elapsed, 4000);
 });
@@ -805,8 +806,10 @@ test('inaccessible DRM metadata disables QSV without failing construction or sof
   }));
   let ffmpeg = new FFmpeg('ffmpeg');
   assert.equal(ffmpeg.hasMinimumSupport({ encoders: ['libx264'] }), true);
-  assert.equal(ffmpeg.supportsHardwareH264, false);
-  assert.equal(ffmpeg.hardwareH264Codec, undefined);
+  assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
+  assert.equal(ffmpeg.getVideoEncoderOptions('hevc'), undefined);
+  assert.equal(ffmpeg.getVideoEncoderOptions('unknown', true), undefined);
+  assert.throws(() => ffmpeg.startTier({ onData() {} }), /Invalid HEVC encoder/);
 });
 
 for (let platform of ['darwin', 'linux', 'win32']) {
@@ -867,7 +870,7 @@ test('missing explicit executable skips probes and cannot advertise required cod
   let ffmpeg = new FFmpeg('/fixture/missing/ffmpeg');
   assert.equal(ffmpeg.version, undefined);
   assert.equal(ffmpeg.hasMinimumSupport(), false);
-  assert.equal(ffmpeg.supportsHardwareH264, false);
+  assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
   assert.equal(probe.mock.callCount(), 0);
 });
 
@@ -881,7 +884,7 @@ for (let result of [
     let ffmpeg = new FFmpeg('fixture-invalid-version');
     assert.equal(ffmpeg.version, undefined);
     assert.equal(ffmpeg.hasMinimumSupport({ encoders: ['libx264'] }), false);
-    assert.equal(ffmpeg.supportsHardwareH264, false);
+    assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
   });
 }
 
@@ -910,7 +913,7 @@ for (let command of ['-encoders', '-decoders', '-muxers', '-demuxers', '-protoco
       assert.equal(ffmpeg.supportsMuxer('mp4'), command !== '-muxers');
       assert.equal(ffmpeg.supportsDemuxer('rtsp'), command !== '-demuxers');
       assert.equal(ffmpeg.supportsProtocol('tcp', 'input'), command !== '-protocols');
-      assert.equal(ffmpeg.supportsHardwareH264, false);
+      assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
     });
   }
 }
@@ -965,8 +968,8 @@ test('hardware discovery rejects inaccessible render nodes and malformed video e
   });
   let ffmpeg = new FFmpeg('fixture-rejected-hardware-nodes');
   assert.deepEqual(devices, ['/dev/dri/renderD129']);
-  assert.equal(ffmpeg.supportsHardwareH264, false);
-  assert.equal(ffmpeg.getH264EncoderOptions(true).codec, 'libx264');
+  assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
+  assert.equal(ffmpeg.getVideoEncoderOptions('h264', true).codec, 'libx264');
 });
 
 test('bounded hardware probe cache evicts old binaries while reusing recent validation', (context) => {
@@ -986,11 +989,11 @@ test('bounded hardware probe cache evicts old binaries while reusing recent vali
     };
   });
   for (let index = 0; index < 33; index++) {
-    assert.equal(new FFmpeg('fixture-cache-capacity-' + index).supportsHardwareH264, true);
+    assert.equal(new FFmpeg('fixture-cache-capacity-' + index).supportsHardwareEncoder('h264'), true);
   }
-  assert.equal(new FFmpeg('fixture-cache-capacity-32').supportsHardwareH264, true);
+  assert.equal(new FFmpeg('fixture-cache-capacity-32').supportsHardwareEncoder('h264'), true);
   assert.equal(validations.get('fixture-cache-capacity-32'), 1);
-  assert.equal(new FFmpeg('fixture-cache-capacity-0').supportsHardwareH264, true);
+  assert.equal(new FFmpeg('fixture-cache-capacity-0').supportsHardwareEncoder('h264'), true);
   assert.equal(validations.get('fixture-cache-capacity-0'), 2);
 });
 
@@ -1694,3 +1697,132 @@ for (let reason of ['timeout', 'abort', 'shutdown']) {
     assert.equal((await ffmpeg.shutdown()).length, reason === 'shutdown' ? 1 : 0);
   });
 }
+
+test('HEVC requires a working VideoToolbox encoder and caches successful and failed probes', (t) => {
+  t.mock.method(os, 'platform', () => 'darwin');
+  let probes = 0;
+  t.mock.method(child_process, 'spawnSync', (binary, args, options) => {
+    if (args.includes('hevc_videotoolbox') === true) {
+      probes++;
+      assert.equal(args[args.indexOf('-allow_sw') + 1], '0');
+      assert.ok(options.timeout > 0);
+      return { status: 0, stdout: Buffer.alloc(binary.endsWith('unavailable') ? 0 : 10) };
+    }
+    return { status: 0, stdout: '' };
+  });
+  for (let [name, expected] of [
+    ['available', 'hevc_videotoolbox'],
+    ['unavailable', 'libx265'],
+  ]) {
+    let manager = new FFmpeg('ffmpeg-hevc-' + name);
+    t.mock.method(manager, 'supportsEncoder', () => true);
+    assert.equal(manager.getVideoEncoderOptions('hevc')?.codec, 'libx265');
+    assert.equal(manager.getVideoEncoderOptions('hevc', true)?.codec, expected);
+    assert.equal(manager.getVideoEncoderOptions('hevc', true)?.codec, expected);
+  }
+  assert.equal(probes, 2);
+});
+
+for (let [platform, encoder, filter, device] of [
+  ['darwin', 'hevc_videotoolbox', 'format=yuv420p'],
+  ['linux', 'hevc_nvenc', 'format=yuv420p'],
+  ['win32', 'hevc_qsv', 'format=nv12'],
+  ['linux', 'hevc_qsv', 'format=nv12', '-qsv_device'],
+  ['linux', 'hevc_vaapi', 'format=nv12,hwupload', '-vaapi_device'],
+  ['linux', 'libx265', 'format=yuv420p'],
+]) {
+  test('HEVC tiers select independently of H264 on ' + platform + ' with ' + encoder, (t) => {
+    t.mock.method(os, 'platform', () => platform);
+    t.mock.method(fs, 'readFileSync', () => 'Generic');
+    t.mock.method(fs, 'readdirSync', (dir) => (dir === '/dev/dri' ? ['renderD128'] : []));
+    t.mock.method(fs, 'accessSync', () => {});
+    let probes = [];
+    t.mock.method(child_process, 'spawnSync', (binary, args) => {
+      if (args.includes('-frames:v') === true) {
+        probes.push(args);
+        return { status: 0, stdout: Buffer.from([1]) };
+      }
+      return { status: 0, stdout: '' };
+    });
+    let ffmpeg = new FFmpeg('ffmpeg-tier-' + platform + encoder);
+    t.mock.method(ffmpeg, 'supportsEncoder', (name) => name === encoder || name === 'libx265');
+    let start = t.mock.method(ffmpeg, 'start', () => ({ stdout: new PassThrough() }));
+    assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
+    assert.equal(ffmpeg.getVideoEncoderOptions('hevc')?.codec, 'libx265');
+    assert.equal(probes.length, 0);
+    assert.equal(ffmpeg.getVideoEncoderOptions('hevc', true)?.codec, encoder);
+    assert.equal(ffmpeg.supportsHardwareEncoder('hevc'), encoder !== 'libx265');
+    assert.equal(probes.length, encoder === 'libx265' ? 0 : 1);
+    let changed = ffmpeg.getVideoEncoderOptions('hevc', true);
+    changed.inputArguments.push('changed');
+    changed.outputArguments.push('changed');
+    assert.throws(() => ffmpeg.startTier({ hardware: true }), TypeError);
+    assert.equal(start.mock.callCount(), 0);
+    for (let sound of [false, true]) {
+      let onCommand = t.mock.fn();
+      ffmpeg.startTier({
+        hardware: true,
+        onCommand,
+        input: { url: 'rtsp://127.0.0.1:1234/input' },
+        sourceAudio: 'aac',
+        onData() {},
+        tier: { width: 320, height: 240, frameRate: 15, bitrate: 180, peakBitrate: 190, sound },
+      });
+      let { args } = start.mock.calls.at(-1).arguments[0];
+      assert.deepEqual(onCommand.mock.calls[0].arguments, ['HEVC tier', args]);
+      assert.ok(args[args.indexOf('-filter:v') + 1].endsWith(',fps=15,' + filter));
+      if (device !== undefined) {
+        for (let command of [probes[0], args]) {
+          assert.ok(command.indexOf(device) >= 0 && command.indexOf(device) < command.indexOf('-i'));
+          assert.equal(command[command.indexOf(device) + 1], '/dev/dri/renderD128');
+        }
+      }
+      assert.equal(args.includes(encoder), true);
+      assert.equal(args.includes('changed'), false);
+      assert.equal(args.includes('libopus'), sound);
+      assert.equal(args.includes('0:a:0'), sound);
+      assert.equal(args.includes('-srtp_out_params'), false);
+      assert.equal(args[args.indexOf('-maxrate') + 1], '190k');
+      assert.equal(args[args.indexOf('-write_prft') + 1], 'wallclock');
+      assert.deepEqual(args.slice(-3), ['-f', 'mp4', 'pipe:1']);
+    }
+  });
+}
+
+test('talkback requires a complete conversion path and preserves Speex packets across arbitrary pipe reads', async (t) => {
+  let { ffmpeg, children } = createMockFFmpeg(t);
+  assert.equal(ffmpeg.supportsTalkback('opus', 'opus'), true);
+  assert.equal(ffmpeg.supportsTalkback('opus', 'speex'), false);
+  assert.throws(() => ffmpeg.startTalkback({ codec: 'speex', onPacket() {} }), /Unsupported/);
+  assert.equal(children.length, 0);
+  t.mock.method(ffmpeg, 'supportsEncoder', (codec) => codec === 'libspeex');
+  t.mock.method(ffmpeg, 'supportsDecoder', (codec) => codec === 'libopus');
+  t.mock.method(ffmpeg, 'supportsDemuxer', (format) => format === 'ogg');
+  assert.equal(ffmpeg.supportsTalkback('opus', 'speex'), false);
+  t.mock.method(ffmpeg, 'supportsMuxer', (format) => format === 'ogg');
+  let packets = [];
+  let conversion = ffmpeg.startTalkback({ codec: 'speex', onPacket: (packet) => packets.push(packet) });
+  let child = children[0];
+  child.emit('spawn');
+  assert.equal(conversion.write(Buffer.from([248, 255, 254])), true);
+  assert.equal(child.stdin.read().toString('ascii', 0, 4), 'OggS');
+  let pager = new OggPager(1);
+  pager.addPacket(Buffer.from('Speex   '), 0n);
+  let header = pager.flush()[0];
+  pager.addPacket(Buffer.from('comment'), 0n);
+  let comment = pager.flush()[0];
+  let payload = Buffer.alloc(280, 42);
+  pager.addPacket(payload, 1280n);
+  pager.addPacket(Buffer.from([1, 2]), 2560n);
+  let page = pager.flush()[0];
+  child.stdout.write(header.subarray(0, 3));
+  child.stdout.write(Buffer.concat([header.subarray(3), comment, page.subarray(0, 27)]));
+  child.stdout.write(page.subarray(27, 80));
+  assert.equal(packets.length, 0);
+  child.stdout.write(page.subarray(80));
+  assert.deepEqual(packets, [payload, Buffer.from([1, 2])]);
+  child.stdout.write(Buffer.alloc(27));
+  assert.equal(child.kill.mock.callCount(), 1);
+  closeConversion(child);
+  await conversion.finished;
+});

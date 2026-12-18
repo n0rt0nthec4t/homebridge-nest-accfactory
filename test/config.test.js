@@ -437,12 +437,12 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
   test('configuration publishes a successfully probed hardware encoder and debug details', (context) => {
     // Simulate a usable VideoToolbox encoder at the process boundary; no hardware is exercised.
     context.mock.method(os, 'platform', () => 'darwin');
-    context.mock.method(child_process, 'spawnSync', (binary, args) => ({
+    let spawn = context.mock.method(child_process, 'spawnSync', (binary, args) => ({
       status: 0,
       stdout:
         {
           '-version': 'ffmpeg version 8.0 ',
-          '-encoders': ' V..... libx264\n A..... libfdk_aac\n A..... libopus\n V..... h264_videotoolbox',
+          '-encoders': ' V..... libx264\n A..... libfdk_aac\n A..... libopus\n V..... h264_videotoolbox\n V..... hevc_videotoolbox',
           '-decoders': ' A..... libspeex',
           '-demuxers': ' D rtsp\n D sdp',
           '-protocols': 'Input:\n  tcp\n  pipe\n  udp\n  rtp\nOutput:\n  pipe\n  udp\n  rtp\n  srtp',
@@ -455,10 +455,12 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
     assert.equal(config.options.ffmpeg.valid, true);
     assert.equal(config.options.ffmpeg.hwaccel, true);
     assert.equal(config.options.ffmpeg.binary, 'fixture-config-hardware-ffmpeg');
-    assert.equal(messages.at(-1).at(-1), 'h264_videotoolbox');
+    assert.match(messages.at(-1)[0], /\(encoders: %s, %s\)/);
+    assert.deepEqual(messages.at(-1).slice(-2), ['h264_videotoolbox', 'hevc_videotoolbox']);
     // Debug logging is deliberately disabled on the runtime logger when not requested.
     let quiet = { info: () => assert.fail('disabled debug must stay silent'), warn() {} };
-    processConfig({ options: { debug: false } }, quiet, {});
+    processConfig({ options: { debug: false, ffmpegPath: 'fixture-quiet-hardware' } }, quiet, {});
+    assert.equal(spawn.mock.calls.filter((call) => call.arguments[1].includes('hevc_videotoolbox')).length, 1);
     quiet.debug('Fixture message');
   });
 

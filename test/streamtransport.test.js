@@ -244,7 +244,8 @@ test('transport initializes diagnostic counters and contains failing consumer ca
     };
     assert.equal(await transport[method](), method === 'open' ? false : undefined);
   }
-  assert.equal(logs.length, 6);
+  assert.equal(logs.length, 5);
+  assert.equal(logs.every(([message]) => message.includes('failed')), true);
 });
 
 // Exercise bounded queues at the public transport boundary, including rollover and delayed release.
@@ -517,4 +518,26 @@ test('explicit source FPS reports immediately without waiting for inferred start
   transport.updateVideoMetadata({ width: 1280, height: 720, fps: 15 });
   assert.equal(logs.length, 1);
   assert.equal(logs[0][2], '1280x720 @ 15fps');
+});
+
+test('ordinary camera logs keep source format and recovery without routine session details', () => {
+  let logs = [];
+  let transport = new StreamTransport({
+    uuid: 'private-device',
+    description: 'Front Door',
+    log: { debug: (...args) => logs.push(args) },
+  });
+  for (let state of [StreamTransport.STATE.CONNECTING, StreamTransport.STATE.CONNECTED, StreamTransport.STATE.READY]) {
+    transport.setState(state, { sessionId: 'private-session' });
+  }
+  transport.updateVideoMetadata({ width: 1152, height: 864, fps: 30 });
+  transport.setState(StreamTransport.STATE.RECONNECTING, { reason: 'timeout' });
+  assert.deepEqual(logs.map((line) => line.slice(1)), [
+    ['is', '1152x864 @ 30fps', 'Front Door'],
+    ['reconnecting', 'Front Door', ' (timeout)'],
+  ]);
+  transport.ffmpegDebug = true;
+  transport.setState(StreamTransport.STATE.CONNECTED, { sessionId: 'private-session' });
+  assert.equal(logs.length, 3);
+  assert.doesNotMatch(JSON.stringify(logs), /private-/);
 });

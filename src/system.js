@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.15
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 
@@ -705,6 +705,10 @@ export default class NestAccfactory {
         }
         values[key] = await api.get(resource.resourceId, key, parameters);
       } catch (error) {
+        // Shutdown disconnects accounts and cancels outstanding camera snapshots.
+        if (key === 'camera_snapshot' && this.#accounts === undefined) {
+          continue;
+        }
         let request = { camera_snapshot: 'Camera snapshot', location_weather: 'Weather', camera_events: 'Camera events' }[key] ?? key;
         this.log?.debug?.(
           '%s request failed for device uuid "%s". Error was "%s"',
