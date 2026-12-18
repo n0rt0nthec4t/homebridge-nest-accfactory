@@ -223,24 +223,18 @@ To temporarily skip an account, enable its `exclude` setting. Leave `fieldTest` 
 
 ## FFmpeg
 
-FFmpeg handles live camera video, recordings and two way audio. You only need it if you use cameras or doorbells.
+Only cameras and doorbells need FFmpeg for live video, recordings and two-way audio. The plugin checks FFmpeg automatically and reports any missing requirements in the Homebridge log.
 
-The plugin automatically detects FFmpeg and validates its required capabilities. If it cannot find a suitable installation, the Homebridge log explains what is missing. The [ffmpeg-for-homebridge](https://github.com/homebridge/ffmpeg-for-homebridge) project provides prebuilt downloads.
+> [!IMPORTANT]
+> **FFmpeg 8.0 or later** is required. If you choose your own build, check that it includes the `libx264`, `libfdk_aac` and `libopus` encoders and the `h264` decoder. Prebuilt versions are available from [ffmpeg-for-homebridge](https://github.com/homebridge/ffmpeg-for-homebridge).
 
-If you install FFmpeg yourself, the requirements are:
-
-- FFmpeg version **8.0** or later.
-- Encoders: `libx264`, `libfdk_aac` and `libopus`.
-- Decoder: `libspeex`.
-
-For HKSV3, use `libx265` or a supported hardware HEVC encoder. NexusTalk cameras with speakers also need the `libspeex` encoder for two-way audio.
+> [!NOTE]
+> **HomeKit Secure Video 3 (HKSV3)** also requires `libx265` or a supported hardware HEVC encoder.
+>
+> **NexusTalk cameras with speakers** need the `libspeex` encoder for two-way audio. Without it, they use standard HKSV with one-way audio.
 
 > [!TIP]
-> If FFmpeg is installed but the plugin cannot find it, set `ffmpegPath` in the plugin settings. You can provide:
->
-> - The full path to FFmpeg, such as `/usr/local/bin/ffmpeg`
-> - The folder containing it, such as `/opt/homebrew/bin`
-> - A command name your system can run, such as `ffmpeg`
+> If the plugin cannot find FFmpeg, set `ffmpegPath` in the plugin settings. You can use the full path (`/usr/local/bin/ffmpeg`), the containing folder (`/opt/homebrew/bin`) or a command name (`ffmpeg`).
 
 For manual configuration, add this option to your existing plugin entry:
 
