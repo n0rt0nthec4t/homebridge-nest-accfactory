@@ -44,18 +44,21 @@ import { Worker } from 'node:worker_threads';
     assert.doesNotMatch(source, /GoogleProtobufAPI|HomeGraphAPI/);
   });
 
-  test('linked plugin settings resolve the UI host’s nested HAP ahead of the development copy', async (t) => {
-    let previous = process.env.UIX_BASE_PATH;
+  test('HKSV3 detection follows the UI host and falls back to a separate Homebridge plugin directory', async (t) => {
+    let previous = { UIX_BASE_PATH: process.env.UIX_BASE_PATH, UIX_CUSTOM_PLUGIN_PATH: process.env.UIX_CUSTOM_PLUGIN_PATH };
     let host = await mkdtemp(join(tmpdir(), 'nest-ui-host-'));
     t.after(async () => {
-      if (previous === undefined) {
-        delete process.env.UIX_BASE_PATH;
-      } else {
-        process.env.UIX_BASE_PATH = previous;
+      for (let [key, value] of Object.entries(previous)) {
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
       }
       await rm(host, { recursive: true, force: true });
     });
-    let bridge = join(host, 'node_modules', 'homebridge');
+    let modules = join(host, 'plugins', 'node_modules');
+    let bridge = join(modules, 'homebridge');
     let nested = join(bridge, 'node_modules', '@homebridge', 'hap-nodejs');
     await mkdir(nested, { recursive: true });
     await writeFile(join(bridge, 'index.js'), '');
@@ -66,8 +69,24 @@ import { Worker } from 'node:worker_threads';
       '  Service: { CameraBufferManagement: class {}, CameraClientCertificateManagement: class {}, CameraKeyManagement: class {} }',
       '};',
     ].join('\n'));
-    process.env.UIX_BASE_PATH = join(host, 'node_modules', 'homebridge-config-ui-x');
-    assert.equal(fake.server.routes.get('/camera/supportsHKSV3')(), true);
+    let supports = fake.server.routes.get('/camera/supportsHKSV3');
+    process.env.UIX_BASE_PATH = join(modules, 'homebridge-config-ui-x');
+    delete process.env.UIX_CUSTOM_PLUGIN_PATH;
+    assert.equal(supports(), true);
+
+    // Docker can install the UI separately from Homebridge and its nested HAP.
+    let separate = join(host, 'ui', 'node_modules');
+    process.env.UIX_BASE_PATH = join(separate, 'homebridge-config-ui-x');
+    process.env.UIX_CUSTOM_PLUGIN_PATH = modules;
+    assert.equal(supports(), true);
+
+    let legacy = join(host, 'legacy', 'node_modules', 'homebridge');
+    let legacyHap = join(legacy, 'node_modules', '@homebridge', 'hap-nodejs');
+    await mkdir(legacyHap, { recursive: true });
+    await writeFile(join(legacy, 'index.js'), '');
+    await writeFile(join(legacyHap, 'index.js'), 'module.exports = {};');
+    process.env.UIX_BASE_PATH = join(host, 'legacy', 'node_modules', 'homebridge-config-ui-x');
+    assert.equal(supports(), false);
   });
 
   for (let type of ['google', 'nest', 'googlehome']) {

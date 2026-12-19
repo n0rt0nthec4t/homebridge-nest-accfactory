@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- The settings UI now shows the experimental HKSV3 option when a compatible Homebridge installation is in the custom plugin directory, including Docker setups where the UI is installed separately.
+
 ## [1.0.0-beta.24] - 2026-12-18
 
 **After upgrading**, check that new recordings appear in the Home timeline and play back, especially on portrait doorbells previously recording at 720p and 24 fps.

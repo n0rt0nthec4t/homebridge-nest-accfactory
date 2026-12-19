@@ -55,12 +55,11 @@ export class NestAccfactoryUiServer extends HomebridgePluginUiServer {
     this.onRequest('/accounts/discover', (payload) => this.#checkAccount(payload, true));
     this.onRequest('/ffmpeg/check', (payload) => this.#checkFFmpeg(payload));
     this.onRequest('/camera/supportsHKSV3', () => {
-      // A linked plugin may have its own development Homebridge. Prefer the UI host's installation
-      // and resolve its HAP dependency there. Never accept module search paths from the browser.
+      // Homebridge may be installed alongside the UI or in its custom plugin directory.
+      // Resolve HAP from that Homebridge installation, never from a browser-supplied path.
       try {
-        let host = process.env.UIX_BASE_PATH;
-        let paths = isAbsolute(host ?? '') === true ? [host] : undefined;
-        let homebridge = createRequire(import.meta.url).resolve('homebridge', { paths });
+        let paths = [process.env.UIX_BASE_PATH, process.env.UIX_CUSTOM_PLUGIN_PATH].filter((path) => isAbsolute(path ?? '') === true);
+        let homebridge = createRequire(import.meta.url).resolve('homebridge', paths.length > 0 ? { paths } : undefined);
         return NestCamera.supportsHKSV3(createRequire(homebridge)('@homebridge/hap-nodejs'));
       } catch {
         return false;
