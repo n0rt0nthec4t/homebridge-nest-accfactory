@@ -22,6 +22,7 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
+import process from 'node:process';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
@@ -41,6 +42,12 @@ const LIMIT = 2 * 1024 * 1024;
 const DEVICE = Object.freeze({ model: 'iPhone17,3', os: '26.2', build: '23C55' });
 const BRIDGE = '(' + bridge.toString() + ')()';
 const ADVICE = 'https://oauthaccountmanager.googleapis.com/v1/authadvice';
+const SAFARI_PRESENTATION_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15';
+const DEFAULT_CHALLENGE_TIMEOUT_MS = 10000;
+const HTTP_TIMEOUT_MS = 20000;
+export const RETRYABLE_CATALOG_CODES = Object.freeze(new Set(['UNSUPPORTED_CLASS', 'UNKNOWN_TYPE_ENCODING']));
+export { SAFARI_PRESENTATION_USER_AGENT };
 const CHALLENGE_FAILURE_CODES = new Set([
   'WORKER_FAILED',
   'WORKER_TIMEOUT',
@@ -171,8 +178,9 @@ export class ChallengeProcessingError extends Error {
 export function workerExecArgv() {
   let moduleDir = fileURLToPath(new URL('.', import.meta.url));
   let repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+  let permissionFlag = process.allowedNodeEnvironmentFlags.has('--permission') === true ? '--permission' : '--experimental-permission';
   return [
-    '--experimental-permission',
+    permissionFlag,
     '--allow-fs-read=' + moduleDir + '**',
     '--allow-fs-read=' + repoRoot + 'package.json',
     '--allow-fs-read=' + repoRoot + 'src/**',
@@ -181,17 +189,40 @@ export function workerExecArgv() {
   ];
 }
 
-export function createChallengeRuntime({ database, appInfo, receipt, jsValueOffsets, deviceId, bundleInstanceId }) {
+function createAbortError(message) {
+  let error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+}
+
+function combineSignal(timeoutMs, signal) {
+  let timeout = AbortSignal.timeout(timeoutMs);
+  return signal === undefined ? timeout : AbortSignal.any([timeout, signal]);
+}
+
+export function createChallengeRuntime({
+  database,
+  appInfo,
+  receipt,
+  jsValueOffsets,
+  deviceId,
+  bundleInstanceId,
+  timeoutMs = DEFAULT_CHALLENGE_TIMEOUT_MS,
+}) {
+  let effectiveTimeoutMs = Number.isFinite(timeoutMs) === true && timeoutMs > 0 ? timeoutMs : DEFAULT_CHALLENGE_TIMEOUT_MS;
   // Each execution owns a worker so timeouts and failures retire its guest state.
   return {
-    async execute(setupCode, challengeCode) {
+    async execute(setupCode, challengeCode, signal = undefined) {
       if (typeof setupCode !== 'string' || typeof challengeCode !== 'string' || setupCode.length + challengeCode.length > LIMIT) {
         throw new Error('Invalid local challenge input');
+      }
+      if (signal?.aborted === true) {
+        throw createAbortError('Challenge cancelled');
       }
 
       // A VM timeout can disturb Node async hooks. The worker owns its VM and all
       // callbacks; its watchdog also covers initialization and native bridge work.
-      const worker = new Worker(new URL(import.meta.url), {
+      let worker = new Worker(new URL(import.meta.url), {
         execArgv: workerExecArgv(),
         env: {},
         resourceLimits: { maxOldGenerationSizeMb: 128 },
@@ -206,11 +237,16 @@ export function createChallengeRuntime({ database, appInfo, receipt, jsValueOffs
           challengeCode,
         },
       });
-      let timer;
+      let timer = undefined;
+      let onAbort = undefined;
       try {
         return await new Promise((resolve, reject) => {
-          const fail = (code) => reject(new ChallengeProcessingError(code));
-          timer = setTimeout(() => fail('WORKER_TIMEOUT'), 10000);
+          let fail = (code) => reject(new ChallengeProcessingError(code));
+          timer = setTimeout(() => fail('WORKER_TIMEOUT'), effectiveTimeoutMs);
+          if (signal !== undefined) {
+            onAbort = () => reject(createAbortError('Challenge cancelled'));
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
           worker.once('error', () => fail('WORKER_FAILED'));
           worker.once('exit', () => fail('WORKER_FAILED'));
           worker.once('message', (message) => {
@@ -223,6 +259,9 @@ export function createChallengeRuntime({ database, appInfo, receipt, jsValueOffs
         });
       } finally {
         clearTimeout(timer);
+        if (signal !== undefined && onAbort !== undefined) {
+          signal.removeEventListener('abort', onAbort);
+        }
         await worker.terminate();
       }
     },
@@ -392,23 +431,26 @@ export class GoogleRequestError extends Error {
 
 // Fixed URLs, no redirects, normal TLS validation and bounded response reads. Backend
 // descriptions and request bodies may contain credentials, so errors expose only stage/status.
-export async function googlePost(url, body, headers = {}, fetchImpl = fetch) {
+export async function googlePost(url, body, headers = {}, fetchImpl = fetch, signal = undefined) {
   if ([ADVICE, TOKEN].includes(url) !== true) {
     throw new Error('Unsupported Google endpoint');
   }
+  if (signal?.aborted === true) {
+    throw createAbortError('Request cancelled');
+  }
   let form = body instanceof URLSearchParams;
-  let response;
-  let code;
+  let response = undefined;
+  let code = undefined;
   try {
     response = await fetchImpl(url, {
       method: 'POST',
       redirect: 'error',
-      signal: AbortSignal.timeout(20000),
+      signal: combineSignal(HTTP_TIMEOUT_MS, signal),
       headers: { ...headers, 'Content-Type': form === true ? 'application/x-www-form-urlencoded' : 'application/json' },
       body: form === true ? body.toString() : JSON.stringify(body),
     });
-    let chunks = [],
-      length = 0;
+    let chunks = [];
+    let length = 0;
     for await (let chunk of response.body) {
       length += chunk.length;
       if (length > 2 * 1024 * 1024) {
@@ -424,7 +466,71 @@ export async function googlePost(url, body, headers = {}, fetchImpl = fetch) {
 
     return data;
   } catch {
+    if (signal?.aborted === true) {
+      throw createAbortError('Request cancelled');
+    }
     throw new GoogleRequestError(url, response?.status, code);
+  }
+}
+
+// Unwrap the thin Safari-UA-gated /embedded/setup/v2/safarivc 302 redirector
+// server-side so stock desktop browsers can open the resulting GlifSetupSafariVC
+// URL directly without UA spoofing or browser flags. The #igresponse fragment is
+// never transmitted over HTTP and is re-attached verbatim after unwrapping.
+export async function unwrapPresentationUrl(authUrl, fetchImpl = fetch, signal = undefined) {
+  if (typeof authUrl !== 'string' || authUrl.length === 0) {
+    throw new GoogleRequestError('https://accounts.google.com/embedded/setup/v2/safarivc');
+  }
+  if (signal?.aborted === true) {
+    throw createAbortError('Presentation lookup cancelled');
+  }
+  let hashIndex = authUrl.indexOf('#');
+  let baseUrl = hashIndex === -1 ? authUrl : authUrl.slice(0, hashIndex);
+  let fragment = hashIndex === -1 ? '' : authUrl.slice(hashIndex);
+  let parsed = undefined;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new GoogleRequestError('https://accounts.google.com/embedded/setup/v2/safarivc');
+  }
+  if (parsed.origin !== 'https://accounts.google.com' || parsed.pathname !== '/embedded/setup/v2/safarivc') {
+    return authUrl;
+  }
+  let response = undefined;
+  let safeEndpoint = 'https://accounts.google.com/embedded/setup/v2/safarivc';
+  try {
+    response = await fetchImpl(baseUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: combineSignal(HTTP_TIMEOUT_MS, signal),
+      headers: {
+        'User-Agent': SAFARI_PRESENTATION_USER_AGENT,
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    if (signal?.aborted === true) {
+      throw createAbortError('Presentation lookup cancelled');
+    }
+    let location = response?.headers?.get?.('location');
+    if (response.status < 300 || response.status >= 400 || typeof location !== 'string' || location.length === 0) {
+      throw new Error('Unexpected redirect response');
+    }
+    let resolved = new URL(location, baseUrl);
+    if (
+      resolved.origin !== 'https://accounts.google.com' ||
+      resolved.username !== '' ||
+      resolved.password !== '' ||
+      resolved.pathname !== '/v3/signin/identifier' ||
+      resolved.searchParams.get('flowName') !== 'GlifSetupSafariVC'
+    ) {
+      throw new Error('Unexpected redirect target');
+    }
+    return resolved.href + fragment;
+  } catch (error) {
+    if (signal?.aborted === true || error?.name === 'AbortError') {
+      throw createAbortError('Presentation lookup cancelled');
+    }
+    throw new GoogleRequestError(safeEndpoint, response?.status);
   }
 }
 
@@ -435,7 +541,7 @@ export async function googlePost(url, body, headers = {}, fetchImpl = fetch) {
  * @param {{post?: Function, flow?: 'server'}} [options] HTTP adapter and optional server-selected routing mode.
  * @returns {{advice: Function}} Enrollment using this attempt's generated device context.
  */
-export function loadRuntime({ post = googlePost, flow } = {}) {
+export function loadRuntime({ post = googlePost, flow, catalog = undefined, challengeTimeoutMs = DEFAULT_CHALLENGE_TIMEOUT_MS } = {}) {
   if (flow !== undefined && flow !== 'server') {
     throw new Error('Custom sign-in routes did not complete SSO and are no longer supported');
   }
@@ -444,26 +550,26 @@ export function loadRuntime({ post = googlePost, flow } = {}) {
   }
 
   // Keep device identity, client binding and challenge state local to this attempt.
-  const data = readContext();
-  const database = new RuntimeDatabase(data);
-  const receipt = Buffer.from(data.receipt, 'base64');
-  const schema = getProtoRoot(fileURLToPath(new URL('./iosguard.proto', import.meta.url)));
+  let data = catalog === undefined ? readContext() : catalog;
+  let database = new RuntimeDatabase(data);
+  let receipt = Buffer.from(data.receipt, 'base64');
+  let schema = getProtoRoot(fileURLToPath(new URL('./iosguard.proto', import.meta.url)));
   if (schema === undefined) {
     throw new Error('SSO schema unavailable');
   }
-  const appInfo = data.appInfo;
-  const deviceId = crypto.randomUUID().toUpperCase();
-  const bundleInstanceId = crypto.randomUUID().toUpperCase();
-  const scheme = (appInfo.CFBundleURLTypes ?? [])
+  let appInfo = data.appInfo;
+  let deviceId = crypto.randomUUID().toUpperCase();
+  let bundleInstanceId = crypto.randomUUID().toUpperCase();
+  let scheme = (appInfo.CFBundleURLTypes ?? [])
     .flatMap((entry) => entry.CFBundleURLSchemes ?? [])
     .find((value) => typeof value === 'string' && value.startsWith('com.google.sso.') === true);
   if (scheme === undefined) {
     throw new Error('Missing SSO app context');
   }
-  const clientId = scheme.split('.').at(-1) + '.apps.googleusercontent.com';
-  const redirect = scheme + ':/authCallback';
-  const mediatorClientId = '936475272427.apps.googleusercontent.com';
-  const userAgent =
+  let clientId = scheme.split('.').at(-1) + '.apps.googleusercontent.com';
+  let redirect = scheme + ':/authCallback';
+  let mediatorClientId = '936475272427.apps.googleusercontent.com';
+  let userAgent =
     appInfo.CFBundleIdentifier +
     '/' +
     appInfo.CFBundleShortVersionString +
@@ -473,13 +579,14 @@ export function loadRuntime({ post = googlePost, flow } = {}) {
     DEVICE.model.replace(',', '_') +
     ' (gzip)';
   let busy = false;
-  const challengeRuntime = createChallengeRuntime({
+  let challengeRuntime = createChallengeRuntime({
     database,
     appInfo,
     receipt,
     jsValueOffsets: data.jsValueOffsets,
     deviceId,
     bundleInstanceId,
+    timeoutMs: challengeTimeoutMs,
   });
   const encode = (name, value) =>
     schema
@@ -505,18 +612,21 @@ export function loadRuntime({ post = googlePost, flow } = {}) {
     return decode(schema.lookupType('google.iosguard.' + inner), zlib.inflateSync(envelope.data.data, { maxOutputLength: LIMIT }));
   };
   return {
-    async advice() {
+    async advice({ signal = undefined } = {}) {
       if (busy === true) {
         throw new Error('Local enrollment already in progress');
+      }
+      if (signal?.aborted === true) {
+        throw createAbortError('Challenge cancelled');
       }
       busy = true;
       let received = false;
       try {
         // Build the request before I/O; the request ID binds the encoded response
         // to this challenge, and busy prevents overlapping use of client state.
-        const bytes = crypto.randomBytes(8);
-        const requestId = { low: bytes.readUInt32LE(0), high: bytes.readUInt32LE(4), unsigned: true };
-        const body = {
+        let bytes = crypto.randomBytes(8);
+        let requestId = { low: bytes.readUInt32LE(0), high: bytes.readUInt32LE(4), unsigned: true };
+        let body = {
           external_browser: true,
           report_user_id: true,
           system_version: DEVICE.os,
@@ -553,32 +663,32 @@ export function loadRuntime({ post = googlePost, flow } = {}) {
             requestId,
           }),
         };
-        const response = await post(ADVICE, body, { 'User-Agent': userAgent, 'Accept-Language': 'en-US,en;q=0.9' });
+        let response = await post(ADVICE, body, { 'User-Agent': userAgent, 'Accept-Language': 'en-US,en;q=0.9' }, fetch, signal);
         received = true;
 
         // Decode bounded protobuf/zlib envelopes before executing any JS. An
         // immediate response bypasses the bridge but retains challenge/request IDs.
-        const setup = unpack(
+        let setup = unpack(
           'DeviceChallengeSetup',
           'DeviceChallengeSetupDecompressed',
           response.iosguard_challenge?.device_challenge_setup,
         );
-        const challenge = unpack('DeviceChallenge', 'DeviceChallengeDecompressed', response.iosguard_challenge?.device_challenge);
-        let result;
+        let challenge = unpack('DeviceChallenge', 'DeviceChallengeDecompressed', response.iosguard_challenge?.device_challenge);
+        let result = undefined;
         if (setup.jsCode !== '' && challenge.jsCode !== '') {
-          result = await challengeRuntime.execute(setup.jsCode, challenge.jsCode);
+          result = await challengeRuntime.execute(setup.jsCode, challenge.jsCode, signal);
         } else if (challenge.responseCode !== '') {
           result = challenge.responseCode;
         } else {
           throw new Error('Unsupported local challenge format');
         }
-        const igresponse = pack('IGResponse', 'DeviceResponse', {
+        let igresponse = pack('IGResponse', 'DeviceResponse', {
           igdResult: result,
           executionTimings: { part1: 0.008, part2: 0.07, part3: 0.005, part4: 0.000001 },
           deviceChallengeId: challenge.deviceChallengeId,
           requestId,
         });
-        const url = new URL(decodeURIComponent(response.uri));
+        let url = new URL(decodeURIComponent(response.uri));
         if (
           url.origin !== 'https://accounts.google.com' ||
           url.username !== '' ||
@@ -590,8 +700,8 @@ export function loadRuntime({ post = googlePost, flow } = {}) {
           throw new Error('Invalid local sign-in response');
         }
 
-        // Preserve the issued authorization entry and its PKCE binding.
-        url.hash = new URLSearchParams({ igresponse }).toString();
+        // Preserve raw URL-safe base64 padding verbatim in the protocol fragment.
+        url.hash = 'igresponse=' + igresponse;
         return {
           url: url.href,
           code_verifier: response.code_verifier,
@@ -602,6 +712,9 @@ export function loadRuntime({ post = googlePost, flow } = {}) {
           userAgent,
         };
       } catch (error) {
+        if (error?.name === 'AbortError' || signal?.aborted === true) {
+          throw createAbortError('Challenge cancelled');
+        }
         if (received === true) {
           throw new ChallengeProcessingError(error instanceof ChallengeProcessingError ? error.code : 'RESPONSE_INVALID', true);
         }
@@ -615,11 +728,29 @@ export function loadRuntime({ post = googlePost, flow } = {}) {
 
 export class CallbackInputError extends Error {}
 
+const CONSOLE_URL_PATTERN = new RegExp(
+  '(?:com\\.google\\.sso\\.[A-Za-z0-9._-]+:\\/authCallback[^\\s\'"\\u201c\\u201d<>]+' +
+    '|https:\\/\\/accounts\\.google\\.com\\/(?:CheckCookie|SafariVCRedirect)\\?[^\\s\'"\\u201c\\u201d<>]+)',
+  'g',
+);
+
+function extractCallbackInput(raw) {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\//.test(raw) === true || /\s/.test(raw) === false) {
+    return raw;
+  }
+  let matches = raw.match(CONSOLE_URL_PATTERN);
+  if (matches === null || matches.length !== 1) {
+    throw new CallbackInputError('Paste a single blocked-navigation Console line, redirect URL or authorization code.');
+  }
+  return matches[0];
+}
+
 export function callbackCode(input, advice) {
-  let value = typeof input === 'string' ? input.trim() : '';
-  if (value.length === 0 || value.length > 32768 || /[\r\n]/.test(value) === true) {
+  let raw = typeof input === 'string' ? input.trim() : '';
+  if (raw.length === 0 || raw.length > 32768 || /[\r\n]/.test(raw) === true) {
     throw new CallbackInputError('Paste a non-empty, single-line authorization code or redirect URL.');
   }
+  let value = extractCallbackInput(raw);
 
   // Google can expose CheckCookie -> SafariVCRedirect -> app callback rather
   // than navigating visibly to the custom scheme. Unwrap only these known URLs;

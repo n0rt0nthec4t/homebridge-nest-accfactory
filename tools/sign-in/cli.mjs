@@ -26,12 +26,11 @@ import { loadRuntime } from './engine.mjs';
 
 // Define constants
 const PRESENTATION_HELP = [
-  'Open this URL in a browser that presents a Safari-family user agent:',
-  '  - macOS: Safari works as-is',
-  '  - Windows/Linux: a Chromium launched with --user-agent set to a Safari',
-  '    UA and a fresh --user-data-dir (see README.md)',
-  'After signing in the browser will fail to open the final app link. Copy',
-  'the complete address-bar URL and paste it at the prompt below.',
+  'Open this URL in a plain Private / Incognito desktop browser window (no browser flags or UA overrides needed).',
+  'After signing in and completing 2FA, the browser will block the com.google.sso.* redirect while staying on Google.',
+  'Note: DevTools Console paste-back is for development and testing only; the final user-facing callback handoff',
+  'remains unresolved (see README.md). Open DevTools Console (F12), copy the single blocked-navigation line',
+  '(e.g. "Failed to launch ..." or "Prevented navigation to ..."), and paste it below.',
 ].join('\n');
 
 async function runCheck() {
@@ -57,7 +56,7 @@ async function runSignIn(urlOnly) {
   } finally {
     rl.close();
   }
-  let account = await session.complete(pasted.trim());
+  let account = await session.complete(pasted.trim(), started.sessionId);
   console.log('');
   console.log('Sign-in succeeded.');
   console.log('Refresh token: ' + account.refreshToken);
