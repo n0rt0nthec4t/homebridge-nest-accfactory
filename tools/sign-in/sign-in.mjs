@@ -57,14 +57,13 @@ export class SignInError extends Error {
   }
 }
 
-// Translate engine failures to fixed codes after construction; engine errors
-// already exclude response bodies and credentials by design. The fallback
-// differs per stage: advice-stage unknowns are request failures, exchange-stage
-// unknowns are exchange failures.
+// Translate engine failures to fixed codes after construction. Raw error.cause
+// is intentionally omitted so injected or unexpected adapter errors cannot leak
+// URLs, codes or tokens through error.cause or util.inspect(error). The
+// fallback differs per stage: advice-stage unknowns are request failures,
+// exchange-stage unknowns are exchange failures.
 function toSignInError(error, fallback) {
-  let mapped = mapError(error, fallback);
-  mapped.cause = error;
-  return mapped;
+  return mapError(error, fallback);
 }
 
 function mapError(error, fallback) {
@@ -127,6 +126,8 @@ function defaultSleep(delayMs, signal) {
  * @param {Function} [options.sleep] Injectable delay helper for tests.
  * @param {object} [options.catalog] Optional Objective-C reflection catalogue overriding bundled context.json.gz.
  * @param {number} [options.challengeTimeoutMs] Optional worker execution timeout override in milliseconds.
+ * @param {boolean} [options.requireNetworkDenial] Fail closed when the runtime lacks Permission Model --allow-net support.
+ * @param {object} [options.runtimeEnv] Optional runtime version/flags override for tests.
  * @returns {{start: Function, complete: Function, cancel: Function}} Session manager with single-use attempts.
  */
 export function createSignInSession({
@@ -139,6 +140,8 @@ export function createSignInSession({
   sleep = defaultSleep,
   catalog = undefined,
   challengeTimeoutMs = undefined,
+  requireNetworkDenial = false,
+  runtimeEnv = undefined,
 } = {}) {
   if (
     typeof post !== 'function' ||
@@ -147,6 +150,9 @@ export function createSignInSession({
     typeof sleep !== 'function'
   ) {
     throw new TypeError('Sign-in session requires post, resolveUrl, clock and sleep adapters');
+  }
+  if (typeof requireNetworkDenial !== 'boolean') {
+    throw new TypeError('requireNetworkDenial must be a boolean');
   }
   if (
     Number.isFinite(ttlMs) !== true ||
@@ -160,10 +166,14 @@ export function createSignInSession({
     throw new RangeError('Sign-in session timing and retry limits are out of range');
   }
 
-  // One pending attempt or in-flight start at a time; cleared on any terminal
-  // transition so a completed, cancelled or stale attempt can never be replayed.
+  // One pending attempt, in-flight start or active exchange at a time; cleared
+  // on any terminal transition so a completed, cancelled or stale attempt can
+  // never be replayed. Cancelled exchanges remain tracked in settlingExchanges
+  // until their adapter settles without blocking a replacement start().
   let pending = undefined;
-  let inFlight = undefined;
+  let inFlightStart = undefined;
+  let activeExchange = undefined;
+  let settlingExchanges = new Set();
 
   function clearPending() {
     pending = undefined;
@@ -191,7 +201,7 @@ export function createSignInSession({
      *   The browser presentation URL, its presentation deadline and challenge attempts used.
      */
     async start({ signal = undefined } = {}) {
-      if (inFlight !== undefined) {
+      if (inFlightStart !== undefined || activeExchange !== undefined) {
         throw new SignInError(SignInErrorCode.ACTIVE);
       }
       if (pending !== undefined) {
@@ -202,14 +212,15 @@ export function createSignInSession({
       }
       let controller = new AbortController();
       let combinedSignal = signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
-      inFlight = controller;
+      let startState = { controller, cancelled: combinedSignal.aborted === true };
+      inFlightStart = startState;
       let advice = undefined;
       let authUrl = undefined;
       let attempts = 0;
       try {
-        let runtime = loadRuntime({ post, catalog, challengeTimeoutMs });
+        let runtime = loadRuntime({ post, catalog, challengeTimeoutMs, requireNetworkDenial, runtimeEnv });
         for (let attempt = 1; attempt <= maxCatalogRetries; attempt += 1) {
-          if (combinedSignal.aborted === true) {
+          if (startState.cancelled === true || combinedSignal.aborted === true) {
             throw new SignInError(SignInErrorCode.CANCELLED);
           }
           attempts = attempt;
@@ -217,7 +228,7 @@ export function createSignInSession({
             advice = await runtime.advice({ signal: combinedSignal });
             break;
           } catch (error) {
-            if (error?.name === 'AbortError' || combinedSignal.aborted === true) {
+            if (error?.name === 'AbortError' || startState.cancelled === true || combinedSignal.aborted === true) {
               throw new SignInError(SignInErrorCode.CANCELLED);
             }
             if (
@@ -231,19 +242,22 @@ export function createSignInSession({
             throw error;
           }
         }
-        if (combinedSignal.aborted === true) {
+        if (startState.cancelled === true || combinedSignal.aborted === true) {
           throw new SignInError(SignInErrorCode.CANCELLED);
         }
         authUrl = await resolveUrl(advice.url, undefined, combinedSignal);
-        if (combinedSignal.aborted === true) {
+        if (startState.cancelled === true || combinedSignal.aborted === true) {
           throw new SignInError(SignInErrorCode.CANCELLED);
         }
       } catch (error) {
         throw toSignInError(error, SignInErrorCode.REQUEST);
       } finally {
-        if (inFlight === controller) {
-          inFlight = undefined;
+        if (inFlightStart === startState) {
+          inFlightStart = undefined;
         }
+      }
+      if (startState.cancelled === true || combinedSignal.aborted === true) {
+        throw new SignInError(SignInErrorCode.CANCELLED);
       }
       let sessionId = crypto.randomUUID();
       pending = { sessionId, advice, authUrl, expiresAt: clock() + ttlMs };
@@ -256,30 +270,65 @@ export function createSignInSession({
      * cannot discard a replacement attempt.
      * @param {string} pasted Callback URL, Console line, intermediate Google redirect URL, or bare code.
      * @param {string} [sessionId] Expected session identifier from start().
+     * @param {{signal?: AbortSignal}} [options] Optional cancellation signal.
      * @returns {Promise<{refreshToken: string, deviceId: string}>} Persistent credentials for account setup.
      */
-    async complete(pasted, sessionId = undefined) {
+    async complete(pasted, sessionId = undefined, { signal = undefined } = {}) {
       let attempt = takePending(sessionId);
       clearPending();
+      let controller = new AbortController();
+      let combinedSignal = signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
+      let exchangeState = { sessionId: attempt.sessionId, controller, cancelled: combinedSignal.aborted === true };
+      activeExchange = exchangeState;
+      settlingExchanges.add(exchangeState);
       try {
-        let account = await exchangeCode(attempt.advice, pasted, post);
+        if (exchangeState.cancelled === true || combinedSignal.aborted === true) {
+          throw new SignInError(SignInErrorCode.CANCELLED);
+        }
+        let account = await exchangeCode(attempt.advice, pasted, post, combinedSignal);
+        if (exchangeState.cancelled === true || combinedSignal.aborted === true) {
+          throw new SignInError(SignInErrorCode.CANCELLED);
+        }
         return { refreshToken: account.refreshToken, deviceId: account.deviceId };
       } catch (error) {
+        if (exchangeState.cancelled === true || combinedSignal.aborted === true || error?.name === 'AbortError') {
+          throw new SignInError(SignInErrorCode.CANCELLED);
+        }
         throw toSignInError(error, SignInErrorCode.EXCHANGE);
+      } finally {
+        settlingExchanges.delete(exchangeState);
+        if (activeExchange === exchangeState) {
+          activeExchange = undefined;
+        }
       }
     },
 
     /**
-     * Abandon the pending or in-flight attempt. Unknown session identifiers
-     * leave the active attempt untouched.
+     * Abandon the pending attempt, in-flight start or in-flight token exchange.
+     * Unknown session identifiers leave the active attempt untouched.
      * @param {string} [sessionId]
      */
     cancel(sessionId = undefined) {
-      if (inFlight !== undefined && sessionId === undefined) {
-        inFlight.abort();
+      if (inFlightStart !== undefined && sessionId === undefined) {
+        let currentStart = inFlightStart;
+        inFlightStart = undefined;
+        currentStart.cancelled = true;
+        currentStart.controller.abort();
       }
       if (pending !== undefined && (sessionId === undefined || sessionId === pending.sessionId)) {
         clearPending();
+      }
+      if (activeExchange !== undefined && (sessionId === undefined || sessionId === activeExchange.sessionId)) {
+        let currentExchange = activeExchange;
+        activeExchange = undefined;
+        currentExchange.cancelled = true;
+        currentExchange.controller.abort();
+      }
+      for (let exchangeState of settlingExchanges) {
+        if (sessionId === undefined || sessionId === exchangeState.sessionId) {
+          exchangeState.cancelled = true;
+          exchangeState.controller.abort();
+        }
       }
     },
   };

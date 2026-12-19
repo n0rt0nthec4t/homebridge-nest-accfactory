@@ -2,7 +2,7 @@
 
 Standalone Node.js session API and CLI for obtaining a Google Home SSO `refreshToken` and `deviceId` without macOS hardware. Kept isolated from the Homebridge plugin and `homebridge-ui/` while Phase 1 is validated.
 
-- **Node.js scope:** Targets **Node.js 24 and 26** (`engines.node: "^24 || ^26"`). The Homebridge plugin's existing Node.js 22 support is unaffected.
+- **Node.js scope:** Targets **Node.js 24.12+ and 26** (`engines.node: "^24.12.0 || ^26.0.0"`). `24.12.0` is the minimum Node 24 release with `--allow-inspector`. The Homebridge plugin's existing Node.js 22 support is unaffected.
 - **Exclusion from npm package:** Lives under `tools/sign-in/` and is excluded from the published plugin package.
 
 ## Status: Callback Handoff Remains Unresolved
@@ -27,10 +27,11 @@ Do not wire this module into `homebridge-ui/` until a user-facing callback hando
 ## Security and Isolation Model
 
 - Challenge JavaScript returned by Google runs inside a dedicated `worker_threads` worker with `env: {}` and `resourceLimits: { maxOldGenerationSizeMb: 128 }`.
-- The worker executes under Node's Permission Model (`--permission` on Node 24/26; `--experimental-permission` fallback on Node 22) with read access scoped strictly to `tools/sign-in/**`, `package.json`, `src/**` and `node_modules/**`, and no write, child-process, worker or network grants.
-- Inside the worker, guest code executes in a `vm.createContext` realm with `codeGeneration: { strings: true, wasm: false }` and bounded memory allocations (8 × 2 MiB host operations).
-- Each challenge has a watchdog timeout (`10 s` default, configurable via `challengeTimeoutMs`) and supports cooperative cancellation via `AbortSignal` or `session.cancel()`, terminating the worker in `finally`.
-- Public errors map to fixed codes (`SIGNIN_SESSION_ACTIVE`, `SIGNIN_SESSION_EXPIRED`, `SIGNIN_NO_SESSION`, `SIGNIN_CANCELLED`, `SIGNIN_CHALLENGE_FAILED`, `SIGNIN_REQUEST_FAILED`, `SIGNIN_CALLBACK_INVALID`, `SIGNIN_EXCHANGE_FAILED`) with static messages so credentials, authorization codes, `dsh` tokens and sign-in URLs never appear in error strings or CLI output.
+- Before spawning any worker or executing downloaded JS, `verifyWorkerRuntime()` checks the Node.js release and Permission Model flags and fails closed (`SIGNIN_CHALLENGE_FAILED` / `WORKER_UNSUPPORTED_RUNTIME`) on unsupported runtimes.
+- **All supported runtimes (`^24.12.0 || ^26.0.0`):** `--permission` restricts worker filesystem reads strictly to `tools/sign-in/**`, `package.json`, `src/**` and `node_modules/**`, and denies filesystem writes, `child_process`, nested `worker_threads`, native addons, WASI and `inspector` (`--allow-inspector` was added in Node `24.12.0`). Inside the worker, guest code executes in a `vm.createContext` realm with `codeGeneration: { strings: true, wasm: false }`, dynamic `import()` disabled, no host/network globals (`fetch`, `WebSocket`, `process`, `require`), and bounded memory allocations (8 × 2 MiB host operations).
+- **Node `^26.0.0` (`--allow-net`):** `--permission` additionally denies worker-level network/socket access (`--allow-net` was introduced in Node `25.0.0` and is absent in Node `24.x` releases through `24.24.0`). Callers that require OS/Permission-Model network denial can pass `requireNetworkDenial: true` to `createSignInSession`, which fails closed before running downloaded code on runtimes lacking `--allow-net`.
+- Each challenge has a watchdog timeout (`10 s` default, configurable via `challengeTimeoutMs`) and supports cooperative cancellation via `AbortSignal` or `session.cancel()`, terminating the worker in `finally`. `session.cancel()` also aborts and tracks in-flight token exchanges until settlement, rejecting late results even if a custom adapter ignores the abort.
+- Public `SignInError` instances map to fixed codes (`SIGNIN_SESSION_ACTIVE`, `SIGNIN_SESSION_EXPIRED`, `SIGNIN_NO_SESSION`, `SIGNIN_CANCELLED`, `SIGNIN_CHALLENGE_FAILED`, `SIGNIN_REQUEST_FAILED`, `SIGNIN_CALLBACK_INVALID`, `SIGNIN_EXCHANGE_FAILED`) with static messages and omit raw `error.cause`, so credentials, authorization codes, `dsh` tokens and sign-in URLs never appear in error strings, `util.inspect(error)` or CLI output.
 
 ## Compatibility Matrix
 

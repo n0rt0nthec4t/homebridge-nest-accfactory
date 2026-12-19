@@ -3,6 +3,7 @@
 // fabricated credentials and never contact the network.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import util from 'node:util';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import protobuf from 'protobufjs';
@@ -92,6 +93,40 @@ function fakeResponse(status, location) {
       },
     },
   };
+}
+
+const NODE24_FLAGS = new Set([
+  '--permission',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '--allow-child-process',
+  '--allow-worker',
+  '--allow-addons',
+  '--allow-wasi',
+  '--allow-inspector',
+]);
+
+function verifyRedacted(error, expectedCode) {
+  assert.ok(error instanceof SignInError);
+  assert.equal(error.code, expectedCode);
+  assert.equal(error.message, expectedCode);
+  assert.equal(error.cause, undefined);
+  let inspected = util.inspect(error, { depth: null, showHidden: true, getters: true });
+  assert.doesNotMatch(
+    inspected,
+    /fabricated|SECRET|accounts\.google\.com|oauth|safarivc|GlifSetupSafariVC|dsh|igresponse|verifier|fake-code/i,
+  );
+  return true;
+}
+
+function deferred() {
+  let resolve = undefined;
+  let reject = undefined;
+  let promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 function sessionWith(handler, options = {}) {
@@ -206,17 +241,45 @@ test('exchange rejections never disclose fabricated secrets', async () => {
     }
     let error = new Error('Google rejected request containing ' + FAKE_REFRESH);
     error.name = 'GoogleRequestError';
+    error.details = { refresh_token: FAKE_REFRESH, url: FAKE_UNWRAPPED_URL, code: 'fake-code' };
     throw error;
   });
   let session = createSignInSession({ post, resolveUrl: async (url) => url, retryDelayMs: 0 });
   await session.start();
   await assert.rejects(
     session.complete('fake-code'),
-    (error) => {
-      assert.ok(error instanceof SignInError);
-      assert.doesNotMatch(error.message, /fabricated|SECRET|accounts\.google\.com|oauth/i);
-      return true;
+    (error) => verifyRedacted(error, SignInErrorCode.EXCHANGE),
+  );
+});
+
+test('start, unwrap and callback errors omit raw cause and never leak inspected secrets', async () => {
+  let failingStart = sessionWith(() => {
+    let error = new Error('Advice failed with ' + FAKE_REFRESH + ' ' + FAKE_UNWRAPPED_URL);
+    error.details = { verifier: 'fabricated-verifier', dsh: 'SECRET_DSH' };
+    throw error;
+  });
+  await assert.rejects(
+    failingStart.start(),
+    (error) => verifyRedacted(error, SignInErrorCode.REQUEST),
+  );
+
+  let failingUnwrap = createSignInSession({
+    post: recordingPost(() => fakeAdviceBody()),
+    resolveUrl: async () => {
+      throw new Error('Unwrap failed for ' + FAKE_UNWRAPPED_URL + '#igresponse=SECRET');
     },
+    retryDelayMs: 0,
+  });
+  await assert.rejects(
+    failingUnwrap.start(),
+    (error) => verifyRedacted(error, SignInErrorCode.REQUEST),
+  );
+
+  let badCallback = sessionWith(() => fakeAdviceBody());
+  await badCallback.start();
+  await assert.rejects(
+    badCallback.complete('Uncaught error containing ' + FAKE_REFRESH + ' and fake-code'),
+    (error) => verifyRedacted(error, SignInErrorCode.CALLBACK),
   );
 });
 
@@ -224,6 +287,7 @@ test('constructor rejects missing adapters and invalid retry bounds', () => {
   assert.throws(() => createSignInSession({ post: 'not-a-function' }), TypeError);
   assert.throws(() => createSignInSession({ resolveUrl: 'not-a-function' }), TypeError);
   assert.throws(() => createSignInSession({ sleep: 'not-a-function' }), TypeError);
+  assert.throws(() => createSignInSession({ requireNetworkDenial: 'yes' }), TypeError);
   assert.throws(() => createSignInSession({ maxCatalogRetries: 0 }), RangeError);
   assert.throws(() => createSignInSession({ maxCatalogRetries: 101 }), RangeError);
   assert.throws(() => createSignInSession({ retryDelayMs: -1 }), RangeError);
@@ -353,6 +417,116 @@ test('start supports AbortSignal and cancel while in flight and frees the sessio
   await assert.rejects(firstAttempt, (error) => error.code === SignInErrorCode.CANCELLED);
   let secondAttempt = await cancellable.start();
   assert.equal(typeof secondAttempt.sessionId, 'string');
+});
+
+test('cancel during token exchange aborts signal, rejects late response and keeps session B usable', async () => {
+  let exchangeCalls = [];
+  let tokenA = deferred();
+  let post = async (url, body, _headers, _fetchImpl, signal) => {
+    if (url.includes('authadvice') === true) {
+      return fakeAdviceBody();
+    }
+    let entry = { code: body.code, signal };
+    exchangeCalls.push(entry);
+    if (body.code === 'fake-code-a') {
+      // Intentionally ignore signal to verify late responses are still rejected.
+      return await tokenA.promise;
+    }
+    return { refresh_token: FAKE_REFRESH };
+  };
+  let session = createSignInSession({ post, resolveUrl: async (url) => url, retryDelayMs: 0 });
+  let first = await session.start();
+  let pendingA = session.complete('fake-code-a', first.sessionId);
+  assert.equal(exchangeCalls.length, 1);
+  assert.equal(exchangeCalls[0].signal.aborted, false);
+
+  await assert.rejects(session.start(), (error) => error.code === SignInErrorCode.ACTIVE);
+
+  session.cancel(first.sessionId);
+  assert.equal(exchangeCalls[0].signal.aborted, true);
+
+  let second = await session.start();
+  assert.notEqual(second.sessionId, first.sessionId);
+
+  tokenA.resolve({ refresh_token: 'token-A-SECRET' });
+  await assert.rejects(pendingA, (error) => verifyRedacted(error, SignInErrorCode.CANCELLED));
+
+  let accountB = await session.complete('fake-code-b', second.sessionId);
+  assert.equal(accountB.refreshToken, FAKE_REFRESH);
+  assert.equal(typeof accountB.deviceId, 'string');
+});
+
+test('overlapping exchange settlement keeps session B active and unknown cancel leaves exchange intact', async () => {
+  let tokenA = deferred();
+  let tokenB = deferred();
+  let signals = {};
+  let post = async (url, body, _headers, _fetchImpl, signal) => {
+    if (url.includes('authadvice') === true) {
+      return fakeAdviceBody();
+    }
+    signals[body.code] = signal;
+    if (body.code === 'code-a') {
+      return await tokenA.promise;
+    }
+    return await tokenB.promise;
+  };
+  let session = createSignInSession({ post, resolveUrl: async (url) => url, retryDelayMs: 0 });
+  let first = await session.start();
+  let pendingA = session.complete('code-a', first.sessionId);
+
+  session.cancel('00000000-0000-0000-0000-000000000000');
+  assert.equal(signals['code-a'].aborted, false);
+
+  session.cancel(first.sessionId);
+  assert.equal(signals['code-a'].aborted, true);
+
+  let second = await session.start();
+  let pendingB = session.complete('code-b', second.sessionId);
+
+  tokenA.resolve({ refresh_token: 'token-A-SECRET' });
+  await assert.rejects(pendingA, (error) => verifyRedacted(error, SignInErrorCode.CANCELLED));
+  assert.equal(signals['code-b'].aborted, false);
+  await assert.rejects(session.start(), (error) => error.code === SignInErrorCode.ACTIVE);
+
+  tokenB.resolve({ refresh_token: FAKE_REFRESH });
+  let accountB = await pendingB;
+  assert.equal(accountB.refreshToken, FAKE_REFRESH);
+});
+
+test('complete supports AbortSignal option', async () => {
+  let controller = new AbortController();
+  let seenSignal = undefined;
+  let tokenGate = deferred();
+  let post = async (url, _body, _headers, _fetchImpl, signal) => {
+    if (url.includes('authadvice') === true) {
+      return fakeAdviceBody();
+    }
+    seenSignal = signal;
+    return await tokenGate.promise;
+  };
+  let session = createSignInSession({ post, resolveUrl: async (url) => url, retryDelayMs: 0 });
+  let started = await session.start();
+  let pending = session.complete('fake-code', started.sessionId, { signal: controller.signal });
+  controller.abort();
+  assert.equal(seenSignal.aborted, true);
+  tokenGate.resolve({ refresh_token: FAKE_REFRESH });
+  await assert.rejects(pending, (error) => verifyRedacted(error, SignInErrorCode.CANCELLED));
+});
+
+test('start fails closed when requireNetworkDenial is enabled without --allow-net', async () => {
+  let post = recordingPost(() => fakeAdviceBody());
+  let session = createSignInSession({
+    post,
+    resolveUrl: async (url) => url,
+    retryDelayMs: 0,
+    requireNetworkDenial: true,
+    runtimeEnv: { nodeVersion: '24.24.0', allowedFlags: NODE24_FLAGS },
+  });
+  await assert.rejects(
+    session.start(),
+    (error) => verifyRedacted(error, SignInErrorCode.CHALLENGE),
+  );
+  assert.equal(post.calls.length, 0);
 });
 
 test('callbackCode extracts blocked navigation URLs from raw Chrome and Firefox Console lines', () => {

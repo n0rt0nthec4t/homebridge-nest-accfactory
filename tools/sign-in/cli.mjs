@@ -35,7 +35,7 @@ const PRESENTATION_HELP = [
 
 async function runCheck() {
   await loadRuntime();
-  console.log('Sign-in context and iOSGuard schema OK. No Google requests made.');
+  console.log('Sign-in context, iOSGuard schema and worker permission runtime OK. No Google requests made.');
 }
 
 async function runSignIn(urlOnly) {

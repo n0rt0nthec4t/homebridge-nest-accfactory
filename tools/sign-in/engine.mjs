@@ -12,8 +12,11 @@
 // - Each enrollment attempt owns its device identity, verifier and challenge state
 // - Workers own guest execution; the caller owns native presentation and cancellation
 //
-// Provenance: ported unchanged from the archived tools/macos-sign-in Node
-// engine (removed in 6273e9e) for cross-platform use; see CHANGELOG.md.
+// Provenance: derived from the archived tools/macos-sign-in Node engine
+// (removed in 6273e9e, authored by Mark Hulskamp) and extended with Node
+// Permission Model worker confinement, server-side safarivc redirect
+// unwrapping, cancellation and Console callback extraction; see README.md
+// and CHANGELOG.md.
 //
 // Code version 2026.12.13
 'use strict';
@@ -51,6 +54,7 @@ export { SAFARI_PRESENTATION_USER_AGENT };
 const CHALLENGE_FAILURE_CODES = new Set([
   'WORKER_FAILED',
   'WORKER_TIMEOUT',
+  'WORKER_UNSUPPORTED_RUNTIME',
   'BRIDGE_FAILED',
   'SETUP_FAILED',
   'CHALLENGE_SCRIPT_FAILED',
@@ -62,6 +66,16 @@ const CHALLENGE_FAILURE_CODES = new Set([
   'UNSUPPORTED_MEMORY_READ',
   'UNKNOWN_TYPE_ENCODING',
   'RESPONSE_INVALID',
+]);
+const BASELINE_PERMISSION_FLAGS = Object.freeze([
+  '--permission',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '--allow-child-process',
+  '--allow-worker',
+  '--allow-addons',
+  '--allow-wasi',
+  '--allow-inspector',
 ]);
 
 const CONTEXT_HASH = '8b66b8796143febbe78c62deef586383ab11ca0d21f6d987beb549eb0d22f434';
@@ -167,20 +181,51 @@ export class ChallengeProcessingError extends Error {
 }
 
 // The challenge worker executes untrusted guest JS received from Google.
-// Node's Permission Model confines the worker process itself: file reads are
-// limited to the module runtime files it must import, and child-process
-// access is withheld. Network permissions are enforced automatically on Node
-// versions where the Permission Model covers net; on Node 22 it does not, and
-// isolation there rests on the guest realm exposing no host bindings. The
-// guest realm itself has no host globals; this boundary covers the worker
-// host around it.
-// Exported so contract tests assert against the real flag set.
+// verifyWorkerRuntime() validates the Node release and Permission Model flags
+// before any worker is spawned or downloaded JS executes.
+//
+// Across all supported runtimes (^24.12.0 || ^26.0.0), --permission confines
+// worker filesystem reads to the explicit module paths and denies filesystem
+// writes, child_process, nested worker_threads, native addons, WASI and
+// inspector (--allow-inspector was added in Node 24.12.0). Inside the vm
+// realm, WebAssembly, dynamic import() and host/network globals (fetch,
+// WebSocket, process, require) are absent or disabled.
+//
+// Permission-Model network denial (--allow-net) was introduced in Node 25.0.0:
+// it is enforced automatically on Node ^26.0.0 and is absent in all Node 24.x
+// releases through 24.24.0. Callers requiring OS/Permission-Model network
+// denial can set requireNetworkDenial: true to fail closed where --allow-net
+// is unavailable.
+// Exported so contract tests assert against the real flag set and preflight.
+export function verifyWorkerRuntime({
+  allowedFlags = process.allowedNodeEnvironmentFlags,
+  nodeVersion = process.versions.node,
+  requireNetworkDenial = false,
+} = {}) {
+  let match = typeof nodeVersion === 'string' ? /^(\d+)\.(\d+)\./.exec(nodeVersion) : null;
+  let major = match === null ? 0 : Number(match[1]);
+  let minor = match === null ? 0 : Number(match[2]);
+  let supportedVersion = (major === 24 && minor >= 12) || major === 26;
+  if (supportedVersion !== true || typeof allowedFlags?.has !== 'function') {
+    throw new ChallengeProcessingError('WORKER_UNSUPPORTED_RUNTIME');
+  }
+  for (let flag of BASELINE_PERMISSION_FLAGS) {
+    if (allowedFlags.has(flag) !== true) {
+      throw new ChallengeProcessingError('WORKER_UNSUPPORTED_RUNTIME');
+    }
+  }
+  let networkDenied = allowedFlags.has('--allow-net') === true;
+  if (requireNetworkDenial === true && networkDenied !== true) {
+    throw new ChallengeProcessingError('WORKER_UNSUPPORTED_RUNTIME');
+  }
+  return { networkDenied };
+}
+
 export function workerExecArgv() {
   let moduleDir = fileURLToPath(new URL('.', import.meta.url));
   let repoRoot = fileURLToPath(new URL('../../', import.meta.url));
-  let permissionFlag = process.allowedNodeEnvironmentFlags.has('--permission') === true ? '--permission' : '--experimental-permission';
   return [
-    permissionFlag,
+    '--permission',
     '--allow-fs-read=' + moduleDir + '**',
     '--allow-fs-read=' + repoRoot + 'package.json',
     '--allow-fs-read=' + repoRoot + 'src/**',
@@ -208,8 +253,12 @@ export function createChallengeRuntime({
   deviceId,
   bundleInstanceId,
   timeoutMs = DEFAULT_CHALLENGE_TIMEOUT_MS,
+  requireNetworkDenial = false,
+  runtimeEnv = undefined,
+  workerFactory = undefined,
 }) {
   let effectiveTimeoutMs = Number.isFinite(timeoutMs) === true && timeoutMs > 0 ? timeoutMs : DEFAULT_CHALLENGE_TIMEOUT_MS;
+  let createWorker = typeof workerFactory === 'function' ? workerFactory : (url, options) => new Worker(url, options);
   // Each execution owns a worker so timeouts and failures retire its guest state.
   return {
     async execute(setupCode, challengeCode, signal = undefined) {
@@ -219,10 +268,15 @@ export function createChallengeRuntime({
       if (signal?.aborted === true) {
         throw createAbortError('Challenge cancelled');
       }
+      verifyWorkerRuntime({
+        allowedFlags: runtimeEnv?.allowedFlags,
+        nodeVersion: runtimeEnv?.nodeVersion,
+        requireNetworkDenial,
+      });
 
       // A VM timeout can disturb Node async hooks. The worker owns its VM and all
       // callbacks; its watchdog also covers initialization and native bridge work.
-      let worker = new Worker(new URL(import.meta.url), {
+      let worker = createWorker(new URL(import.meta.url), {
         execArgv: workerExecArgv(),
         env: {},
         resourceLimits: { maxOldGenerationSizeMb: 128 },
@@ -278,7 +332,7 @@ export function createChallengeRealm({ database, appInfo, receipt, jsValueOffset
 
       // Track allocation across host operations, including compressed and encoded data.
       let allocated = 0;
-      let bridgeFailure;
+      let bridgeFailure = undefined;
       let stage = 'BRIDGE_FAILED';
       const reportFailure = (code) => {
         if (CHALLENGE_FAILURE_CODES.has(code) === true) {
@@ -364,7 +418,14 @@ export function createChallengeRealm({ database, appInfo, receipt, jsValueOffset
           codeGeneration: { strings: true, wasm: false },
         },
       );
-      const run = (source, filename) => vm.runInContext(source, context, { timeout: 2000, filename });
+      const run = (source, filename) =>
+        vm.runInContext(source, context, {
+          timeout: 2000,
+          filename,
+          importModuleDynamically: () => {
+            throw new Error('Dynamic import disabled');
+          },
+        });
       try {
         run(BRIDGE, 'local-objc-bridge.vm');
         stage = 'SETUP_FAILED';
@@ -541,13 +602,25 @@ export async function unwrapPresentationUrl(authUrl, fetchImpl = fetch, signal =
  * @param {{post?: Function, flow?: 'server'}} [options] HTTP adapter and optional server-selected routing mode.
  * @returns {{advice: Function}} Enrollment using this attempt's generated device context.
  */
-export function loadRuntime({ post = googlePost, flow, catalog = undefined, challengeTimeoutMs = DEFAULT_CHALLENGE_TIMEOUT_MS } = {}) {
+export function loadRuntime({
+  post = googlePost,
+  flow,
+  catalog = undefined,
+  challengeTimeoutMs = DEFAULT_CHALLENGE_TIMEOUT_MS,
+  requireNetworkDenial = false,
+  runtimeEnv = undefined,
+} = {}) {
   if (flow !== undefined && flow !== 'server') {
     throw new Error('Custom sign-in routes did not complete SSO and are no longer supported');
   }
   if (typeof post !== 'function') {
     throw new Error('Local runtime requires an HTTP adapter');
   }
+  verifyWorkerRuntime({
+    allowedFlags: runtimeEnv?.allowedFlags,
+    nodeVersion: runtimeEnv?.nodeVersion,
+    requireNetworkDenial,
+  });
 
   // Keep device identity, client binding and challenge state local to this attempt.
   let data = catalog === undefined ? readContext() : catalog;
@@ -587,6 +660,8 @@ export function loadRuntime({ post = googlePost, flow, catalog = undefined, chal
     deviceId,
     bundleInstanceId,
     timeoutMs: challengeTimeoutMs,
+    requireNetworkDenial,
+    runtimeEnv,
   });
   const encode = (name, value) =>
     schema
@@ -759,7 +834,7 @@ export function callbackCode(input, advice) {
     try {
       let expected = new URL(advice.redirect_uri);
       let expectedState = new URL(advice.url).searchParams.get('state');
-      let receivedState;
+      let receivedState = undefined;
       for (let depth = 0; depth < 5; depth += 1) {
         let url = new URL(value);
         if (url.searchParams.has('error') === true) {
@@ -839,21 +914,31 @@ export function callbackCode(input, advice) {
  * @param {object} advice Private result of runtime.advice().
  * @param {string} input Completed callback URL or authorization code.
  * @param {Function} [post] Optional HTTP adapter for tests.
+ * @param {AbortSignal} [signal] Optional cancellation signal.
  * @returns {Promise<{refreshToken: string, deviceId: string}>} Credential and generated device ID.
  */
-export async function exchangeCode(advice, input, post = googlePost) {
+export async function exchangeCode(advice, input, post = googlePost, signal = undefined) {
+  if (signal?.aborted === true) {
+    throw createAbortError('Exchange cancelled');
+  }
+  let code = callbackCode(input, advice);
   let response = await post(
     TOKEN,
     {
       client_id: advice.mediatorClientId,
-      code: callbackCode(input, advice),
+      code,
       code_verifier: advice.code_verifier,
       redirect_uri: advice.redirect_uri + '?login=code',
       grant_type: 'authorization_code',
       scope: 'https://www.google.com/accounts/OAuthLogin',
     },
     { 'User-Agent': advice.userAgent, 'Accept-Language': 'en-US,en;q=0.9' },
+    fetch,
+    signal,
   );
+  if (signal?.aborted === true) {
+    throw createAbortError('Exchange cancelled');
+  }
   if (typeof response.refresh_token !== 'string' || /^[^\s]{1,8192}$/.test(response.refresh_token) !== true) {
     throw new Error('Code exchange returned no valid refresh credential');
   }
