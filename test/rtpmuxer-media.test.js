@@ -8,8 +8,10 @@ import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { H265Packetizer } from 'werift';
 import { OggParser } from 'werift/nonstandard';
 import H264 from '../src/plugins/camera/h264.js';
+import H265 from '../src/plugins/camera/h265.js';
 import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
 import StreamTransport from '../src/plugins/camera/streamtransport.js';
@@ -202,7 +204,7 @@ test(
     let args = undefined;
     context.mock.method(manager, 'start', (settings) => {
       args = settings.args;
-      return {};
+      return { finished: Promise.resolve() };
     });
     manager.startRecording({
       id: 'resolution-change',
@@ -266,7 +268,7 @@ for (let [boundary, expected] of [
       let args = undefined;
       context.mock.method(manager, 'start', (settings) => {
         args = settings.args;
-        return {};
+        return { finished: Promise.resolve() };
       });
       manager.startRecording({
         id: 'keyframe-boundary',
@@ -1423,16 +1425,20 @@ function aacFrames(markers = false, markerTime = 4) {
   return packets;
 }
 
-for (let [sourceAudio, videoDelay, variableRate = false] of [
+for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, address = '127.0.0.1', fps = 30] of [
   ['opus', 0],
+  ['opus', 0, false, true, '::1', 15],
   ['opus', 800],
   ['opus', 3000],
   ['opus', 4000],
   ['opus', 0, true],
+  ['opus', 0, false, true],
+  ['opus', 0, true, true],
   ['aac', 0],
 ]) {
   test(
-    'HomeKit live AAC-ELD and talkback: ' + sourceAudio + ', video delay=' + videoDelay + ' ms, variable rate=' + variableRate,
+    'HomeKit live AAC-ELD and talkback: ' + sourceAudio + ', video delay=' + videoDelay + ' ms, variable rate=' + variableRate +
+      (transcode === true ? ', H264 transcoding' : '') + (address === '::1' ? ', IPv6' : ''),
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false, timeout: 15000 },
     async (context) => {
       let timestamps = [];
@@ -1442,12 +1448,13 @@ for (let [sourceAudio, videoDelay, variableRate = false] of [
       talkback.on('data', (data) => {
         talkbackBytes += data.length;
       });
-      let talkbackPort = await UDPPorts.allocate();
+      let family = address === '::1' ? 'udp6' : 'udp4';
+      let talkbackPort = await UDPPorts.allocate(family);
       context.after(() => UDPPorts.release(talkbackPort));
-      let videoSink = dgram.createSocket('udp4');
-      let audioSink = dgram.createSocket('udp4');
+      let videoSink = dgram.createSocket(family);
+      let audioSink = dgram.createSocket(family);
       for (let socket of [videoSink, audioSink]) {
-        socket.bind(0, '127.0.0.1');
+        socket.bind(0, address);
         await once(socket, 'listening');
         context.after(() => socket.close());
       }
@@ -1462,7 +1469,7 @@ for (let [sourceAudio, videoDelay, variableRate = false] of [
       audioSink.on('message', (packet) => {
         if (packet.length >= 12 && packet[0] >> 6 === 2 && (packet[1] & 0x7f) === 110) {
           // Loop the encrypted audio back as a synthetic HomeKit microphone.
-          audioSink.send(packet, talkbackPort, '127.0.0.1');
+          audioSink.send(packet, talkbackPort, address);
           // An encoded block can span packets at HomeKit's small audio MTU.
           let timestamp = packet.readUInt32BE(4);
           if (timestamp !== timestamps.at(-1)) {
@@ -1476,6 +1483,7 @@ for (let [sourceAudio, videoDelay, variableRate = false] of [
       let output = new RTPMuxer({
         audio: { codec: sourceAudio, sampleRate: 48000, channels: encodedAAC === undefined ? 2 : 1 },
         audioControl: true,
+        family,
       });
       context.after(() => output.close());
       if (encodedAAC !== undefined) {
@@ -1490,10 +1498,11 @@ for (let [sourceAudio, videoDelay, variableRate = false] of [
         talkback,
         talkbackCodec: sourceAudio === 'aac' ? 'speex' : 'opus',
         sourceAudio,
-        video: { payloadType: 99, mtu: 1378 },
+        transcode,
+        video: { width: 320, height: 240, fps, payloadType: 99, mtu: 1378, profile: 'baseline', level: '3.1', bitRate: 500 },
         audio: { codec: 'aac-eld', sampleRate: 16000, bitRate: 24, channels: 1, payloadType: 110, packetTime: 20 },
         target: {
-          address: '127.0.0.1',
+          address,
           videoPort: videoSink.address().port,
           audioPort: audioSink.address().port,
           videoSSRC: 1,
@@ -1530,7 +1539,8 @@ for (let [sourceAudio, videoDelay, variableRate = false] of [
                 ? 2000 + (index - 20) * 50
                 : 4000 + (index - 60) * 100
             : index * 75;
-        return videoDelay + timestamp;
+        // Feed 30 fps to the Watch profile so alternate frames must be dropped.
+        return fps === 15 ? index * 1000 / 30 : videoDelay + timestamp;
       });
       let events = video.map((data, index) => ({ type: 'video', data, timestamp: videoTimes[index] }));
       for (let index = 0; index < (encodedAAC?.length ?? 300); index++) {
@@ -1559,11 +1569,12 @@ for (let [sourceAudio, videoDelay, variableRate = false] of [
       let result = await finished;
       await delay(50);
       assert.equal(result.code, 0, handle.diagnosticLines.join('\n'));
-      assert.equal(videoTimestamps.size, video.length, 'Every supplied video frame must reach the RTP output');
+      let expectedTimes = fps === 15 ? videoTimes.filter((_, index) => index % 2 === 0) : videoTimes;
+      assert.equal(videoTimestamps.size, expectedTimes.length, 'Live output must honour the negotiated frame rate');
       let videoClock = [...videoTimestamps];
       // FFmpeg's separate first-frame PTS issue affects both probe settings. Verify later source cadence without rebasing it.
       for (let index = 2; index < videoClock.length; index++) {
-        assert.equal((videoClock[index] - videoClock[index - 1]) >>> 0, Math.round((videoTimes[index] - videoTimes[index - 1]) * 90));
+        assert.equal((videoClock[index] - videoClock[index - 1]) >>> 0, Math.round((expectedTimes[index] - expectedTimes[index - 1]) * 90));
       }
       assert.equal(timestamps.length > 100, true, 'Too few live audio packets to verify the clock');
       let intervals = new Set(timestamps.slice(1).map((timestamp, index) => (timestamp - timestamps[index]) >>> 0));
@@ -2023,9 +2034,16 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
   );
 }
 
-for (let sourceAudio of ['opus', 'aac']) {
+for (let [sourceAudio, tier] of [
+  ['opus', { id: 1, width: 1600, height: 1200, bitrate: 1700, frameRate: 30 }],
+  ['opus', { id: 1, width: 1200, height: 1600, bitrate: 1700, frameRate: 30 }],
+  ['opus', { id: 1, width: 1440, height: 1440, bitrate: 1700, frameRate: 30 }],
+  ['opus', { id: 3, width: 480, height: 480, bitrate: 180, frameRate: 15 }],
+  ['opus', { id: 3, width: 320, height: 240, bitrate: 180, frameRate: 15 }],
+  ['aac', { id: 3, width: 320, height: 240, bitrate: 180, frameRate: 15 }],
+]) {
   test(
-    'modern HEVC tier carries decodable video and Opus from ' + sourceAudio,
+    'modern HEVC tier ' + tier.id + ' at ' + tier.width + 'x' + tier.height + ' carries decodable video and Opus from ' + sourceAudio,
     {
       skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false,
       timeout: 15000,
@@ -2060,7 +2078,7 @@ for (let sourceAudio of ['opus', 'aac']) {
         return handle;
       });
       output.start(manager, {
-        tier: { width: 320, height: 240, bitrate: 180, frameRate: 15, sound: true },
+        tier: { ...tier, sound: true },
         hardware,
         sourceAudio,
         onData: (chunk) => chunks.push(chunk),
@@ -2068,36 +2086,67 @@ for (let sourceAudio of ['opus', 'aac']) {
       let now = Date.now();
       let sample = 0;
       let step = audio === undefined ? 20 : 1024 / 48;
-      for (let i = 0; i < 100 && handle.active === true; i++) {
-        await delay(Math.max(0, now + (i * 1000) / 30 - Date.now()));
+      // Change cadence without dropping any H.264 reference frames. Low tiers must also cap 30 fps input.
+      let elapsed = 0;
+      for (let i = 0; elapsed < 4000 && handle.active === true; i++) {
+        await delay(Math.max(0, now + elapsed - Date.now()));
         let data = frames[i % 60];
-        transport.emitMedia({ type: 'video', codec: 'h264', data, keyFrame: i % 30 === 0, timestamp: now + (i * 1000) / 30 });
-        while (sample * step <= (i * 1000) / 30) {
+        transport.emitMedia({ type: 'video', codec: 'h264', data, keyFrame: i % 30 === 0, timestamp: now + elapsed });
+        while (sample * step <= elapsed) {
           transport.emitMedia({ type: 'audio', codec: sourceAudio, data: audio?.[sample] ?? opusSilence, timestamp: now + sample * step });
           sample++;
         }
+        elapsed += 1000 / (i < 15 ? 15 : i < 45 ? 30 : 10);
       }
       assert.equal(handle.active, true, handle.diagnosticLines.join(' '));
       let bytes = Buffer.concat(chunks);
       assert.ok(bytes.includes('hvc1') && bytes.includes('Opus') && bytes.includes('prft'), handle.diagnosticLines.join(' '));
       let decoded = spawnSync(
         binary,
-        ['-v', 'error', '-xerror', '-i', 'pipe:0', '-map', '0:v', '-map', '0:a', '-f', 'framemd5', 'pipe:1'],
+        [
+          '-v', 'info', '-xerror', '-i', 'pipe:0', '-map', '0:v', '-map', '0:a', '-vf', 'showinfo',
+          '-fps_mode', 'passthrough', '-f', 'framemd5', 'pipe:1',
+        ],
         { input: bytes, timeout: 5000 },
       );
       assert.equal(decoded.status, 0, decoded.stderr.toString());
+      assert.ok(decoded.stdout.toString().includes('#dimensions 0: ' + tier.width + 'x' + tier.height));
       assert.match(decoded.stdout.toString(), /^0,\s+/m);
       assert.match(decoded.stdout.toString(), /^1,\s+/m);
+      let pictures = [...decoded.stderr.toString().matchAll(/pts_time:([\d.]+).*iskey:(\d)/g)];
+      let times = pictures.map((match) => Number(match[1]) - Number(pictures[0][1]));
+      let keys = times.filter((time, index) => pictures[index][2] === '1');
+      for (let [second, fps] of [15, tier.frameRate, 10].entries()) {
+        assert.equal(times.filter((time) => time >= second - 0.001 && time < second + 0.999).length, fps, JSON.stringify(times));
+        assert.ok(keys.some((time) => Math.abs(time - second) < 0.01), JSON.stringify(keys));
+      }
       await output.stop();
     },
   );
+}
+
+test('snapshot sizing decodes H264 and resizes the resulting JPEG', {
+  skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false,
+}, async (context) => {
+  let manager = new FFmpeg(binary);
+  context.after(() => manager.shutdown());
+  let picture = await manager.convertToJpeg(videoFrames()[0], { width: 320, height: 240 });
+  assert.deepEqual(jpegSize(picture), [320, 240]);
+  let resized = await manager.convertToJpeg(picture, { format: 'mjpeg', width: 161, height: 91 });
+  assert.deepEqual(jpegSize(resized), [161, 91]);
+});
+
+function jpegSize(picture) {
+  let marker = picture.indexOf(Buffer.from([0xff, 0xc0]));
+  assert.ok(marker >= 0);
+  return [picture.readUInt16BE(marker + 7), picture.readUInt16BE(marker + 5)];
 }
 
 test(
   'modern HAP shares a tier between viewers and a transport across tiers',
   {
     skip:
-      binary === undefined || hap.CameraVideoQuality === undefined ? 'Requires the modern HAP camera API and FFMPEG_TEST_BINARY' : false,
+      binary === undefined || Camera.supportsHKSV3(hap) === false ? 'Requires the modern HAP camera API and FFMPEG_TEST_BINARY' : false,
     timeout: 15000,
   },
   async (t) => {
@@ -2106,6 +2155,7 @@ test(
     t.after(() => {
       HomeKitDevice.PLUGIN_NAME = oldName;
     });
+    let hardware = process.env.FFMPEG_TEST_HEVC_HARDWARE === 'true';
     let data = {
       manufacturer: 'Nest',
       softwareVersion: '1.0.0',
@@ -2123,11 +2173,13 @@ test(
       modernCamera: true,
       maxStreams: 3,
       aspect_ratio: 4 / 3,
-      ffmpeg: { valid: true, binary, hwaccel: false },
+      ffmpeg: { valid: true, binary, hwaccel: hardware },
     };
     let camera = new Camera(undefined, { version: 2.7, hap }, data);
     camera.accessory = new hap.Accessory('Simulated', hap.uuid.generate(data.serialNumber));
-    if (camera.ffmpeg.getVideoEncoderOptions('hevc')?.codec === undefined) {
+    if (hardware === true) {
+      assert.equal(camera.ffmpeg.supportsHardwareEncoder('hevc'), true);
+    } else if (camera.ffmpeg.getVideoEncoderOptions('hevc')?.codec === undefined) {
       return t.skip('No software HEVC encoder');
     }
     camera.onAdd();
@@ -2143,6 +2195,7 @@ test(
     let start = t.mock.method(camera.ffmpeg, 'startTier');
     let failures = 0;
     let received = [0, 0, 0, 0];
+    let beforeReconnect = undefined;
     let holds = [3, 3, 1, 1].map((id, i) =>
       table.joinFrames(
         table.videoTiers.get(id),
@@ -2173,6 +2226,16 @@ test(
     transient.release();
     let answers = await Promise.all(holds.map((h) => h.answer()));
     assert.deepEqual(answers, Array(4).fill('started'));
+    // A new medium demand after cancellation must get its own encoder.
+    let mediumFrames = 0;
+    let medium = table.joinFrames(
+      table.videoTiers.get(2),
+      'video',
+      { tierFailed: () => failures++ },
+      { take: () => mediumFrames++ },
+    );
+    assert.equal(await medium.answer(), 'started');
+    let beforeRelease = undefined;
     let frames = videoFrames();
     let now = Date.now();
     let sample = 0;
@@ -2182,16 +2245,43 @@ test(
       while (sample * 20 <= (i * 1000) / 30) {
         transport.emitMedia({ type: 'audio', codec: 'opus', data: opusSilence, timestamp: now + sample++ * 20 });
       }
+      if (i === 120) {
+        beforeRelease = [...received];
+        holds[1].release();
+        medium.release();
+      }
       if (i === 85) {
         holds[0].release();
+        beforeReconnect = [...received];
+        camera.controller.updateSourceState('recovering');
+        transport.setState(StreamTransport.STATE.RECONNECTING);
+        transport.setState(StreamTransport.STATE.READY);
       }
     }
 
+    assert.ok(received.slice(1).every((count, index) => count > beforeReconnect[index + 1]));
+    assert.ok(mediumFrames > 0);
+    assert.ok(received[2] > beforeRelease[2]);
+    assert.equal(received[1], beforeRelease[1]);
+    assert.equal(start.mock.callCount(), 3);
+    for (let call of start.mock.calls) {
+      assert.equal(call.result.active, call.arguments[0].tier.id === 1);
+    }
+    let keyframe = camera.controller.latestKeyframe();
+    assert.ok(keyframe?.movie.length > 0);
+    let convert = t.mock.method(camera.ffmpeg, 'convertToJpeg');
+    let snapshot = camera.video.controllerOptions.cameraCapabilities.snapshot;
+    let picture = await snapshot({ keyframe, width: 320, height: 240 });
+    assert.deepEqual(jpegSize(picture), [320, 240]);
+    assert.equal(convert.mock.callCount(), 1);
+    assert.equal(convert.mock.calls[0].arguments[1].format, 'mov');
     for (let h of holds) {
       h.release();
     }
     await Promise.all(holds.map((h) => h.ended()));
-    assert.equal(start.mock.callCount(), 2);
+    for (let call of start.mock.calls) {
+      assert.equal((await call.result.finished).expected, true);
+    }
     assert.equal(transport.open.mock.callCount(), 1);
     assert.ok(received.every((x) => x > 0) && received[1] > received[0]);
     assert.equal(failures, 0);
@@ -2252,3 +2342,87 @@ for (let duration of [20, 40]) {
     assert.ok(decoded.stdout.length >= 16000 && decoded.stdout.some((byte) => byte !== 0));
   });
 }
+
+test('modern HEVC 2K frames survive RTP packetisation and reassembly', {
+  skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false,
+}, async (context) => {
+  let encoded = spawnSync(binary, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=2560x1440:rate=30', '-frames:v', '4',
+    '-c:v', 'libx265', '-preset', 'ultrafast', '-tune', 'zerolatency', '-x265-params', 'pools=none:log-level=error',
+    '-f', 'hevc', 'pipe:1',
+  ], { timeout: 15000, maxBuffer: 8 * 1024 * 1024 });
+  assert.equal(encoded.status, 0, encoded.stderr.toString());
+  let units = H265.getNALUnits(encoded.stdout);
+  let sps = H265.getSPSInfo(units.find((unit) => unit.type === H265.NALUS.TYPES.SPS).data);
+  assert.deepEqual([sps.width, sps.height], [2560, 1440]);
+
+  // This single-slice fixture ends each access unit with its picture NAL.
+  let sender = new H265Packetizer({ maxPayloadSize: 1200, sequenceNumber: 65530 });
+  let packets = [];
+  let output = new RTPMuxer({
+    videoCodec: 'h265',
+    writePacket: (data, metadata) => {
+      if (metadata.kind === 'rtp') {
+        packets.push(data);
+      }
+    },
+  });
+  context.after(() => output.close());
+  let state = {};
+  let received = [];
+  let frame = [];
+  let timestamp = 0;
+  for (let unit of units) {
+    frame.push(H265.NALUS.START_CODE, unit.data);
+    if (unit.type >= 32) {
+      continue;
+    }
+    output.writeVideo(Buffer.concat(frame), timestamp / 90);
+    for (let { header, payload } of sender.packetize(Buffer.concat(frame), timestamp)) {
+      let type = payload[0] >> 1;
+      if (type === H265.NALUS.TYPES.FU) {
+        let result = H265.acceptFu(state, payload, { sequenceNumber: header.sequenceNumber, rtpTimestamp: header.timestamp });
+        assert.equal(result.ok, true);
+        if (result.complete === true) {
+          received.push(result.data);
+        }
+      } else if (type === H265.NALUS.TYPES.AP) {
+        received.push(...H265.getAggregationUnits(payload).map((nal) => nal.data));
+      } else {
+        received.push(payload);
+      }
+    }
+    frame = [];
+    timestamp += 3000;
+  }
+  assert.deepEqual(received, units.map((unit) => unit.data));
+  let decoded = [];
+  let fragments = {};
+  for (let packet of packets) {
+    let payload = packet.subarray(12);
+    if (payload[0] >> 1 === H265.NALUS.TYPES.FU) {
+      let result = H265.acceptFu(fragments, payload, { sequenceNumber: packet.readUInt16BE(2), rtpTimestamp: packet.readUInt32BE(4) });
+      assert.equal(result.ok, true);
+      if (result.complete === true) {
+        decoded.push(result.data);
+      }
+    } else {
+      decoded.push(payload);
+    }
+  }
+  assert.deepEqual(decoded, received);
+  let manager = new FFmpeg(binary);
+  context.after(() => manager.shutdown());
+  let picture = await manager.convertToJpeg(encoded.stdout, { format: 'hevc', width: 320, height: 180 });
+  assert.deepEqual(jpegSize(picture), [320, 180]);
+  let checksums = (input) => {
+    let result = spawnSync(binary, ['-v', 'error', '-xerror', '-f', 'hevc', '-i', 'pipe:0', '-f', 'framecrc', 'pipe:1'], {
+      input, timeout: 15000,
+    });
+    assert.equal(result.status, 0, result.stderr.toString());
+    return result.stdout.toString().split('\n').filter((line) => line.startsWith('0,'));
+  };
+  let original = checksums(encoded.stdout);
+  assert.equal(original.length, 4);
+  assert.deepEqual(checksums(Buffer.concat(decoded.flatMap((nal) => [H265.NALUS.START_CODE, nal]))), original);
+});

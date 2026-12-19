@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.18
+// Code version 2026.12.19
 // Mark Hulskamp
 
 // Define our modules
@@ -842,7 +842,7 @@ export async function startSettings(homebridge, document) {
 
       set(next);
       if (key === 'modernCamera') {
-        updateVideoControls(parent);
+        updateVideoControls(parent, next === true);
       }
       showSource?.(next === undefined);
     };
@@ -898,7 +898,7 @@ export async function startSettings(homebridge, document) {
   }
 
   // The switch already reflects inheritance. Keep the H.264 preference for a later switch back.
-  function updateVideoControls(parent) {
+  function updateVideoControls(parent, enablingHKSV3 = false) {
     let rows = [...parent.querySelectorAll('.setting-row')];
     let modern = rows.find((row) => row.getAttribute('data-option') === 'modernCamera');
     let transcode = rows.find((row) => row.getAttribute('data-option') === 'ffmpegTranscode');
@@ -912,7 +912,17 @@ export async function startSettings(homebridge, document) {
     }
     let available = hevc === true ? ffmpegResult?.hardwareHEVC : ffmpegResult?.hardware;
     let unavailable = ffmpegResult?.status === 'ready' && available === false;
-    row.querySelector('input').disabled = unavailable;
+    let hardware = row.querySelector('input');
+    hardware.disabled = unavailable;
+    let preference = parent.closest('.override-row')?.settingScope?.ffmpegHWAccel ?? block().options?.ffmpegHWAccel;
+    if (preference === undefined) {
+      // Reflect the runtime default without creating an override on render or discovery.
+      hardware.checked = hevc === true && unavailable === false;
+    } else if (enablingHKSV3 === true && unavailable === false && hardware.checked === false) {
+      // Only a user enabling HKSV3 should change an explicit preference in this editor.
+      hardware.checked = true;
+      hardware.dispatchEvent(new Event('change'));
+    }
     row.querySelector('.form-text').textContent =
       unavailable === true ? 'Hardware encoding is not available on this system' : optionEntries.get('ffmpegHWAccel').description;
   }

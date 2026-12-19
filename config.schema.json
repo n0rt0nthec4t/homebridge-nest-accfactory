@@ -126,8 +126,7 @@
             "default": false
           },
           "ffmpegHWAccel": {
-            "type": "boolean",
-            "default": false
+            "type": "boolean"
           },
           "ffmpegPath": {
             "type": "string",
@@ -512,7 +511,7 @@
         {
           "key": "options.ffmpegHWAccel",
           "title": "Video hardware acceleration",
-          "description": "Use a supported hardware video encoder when available"
+          "description": "Use a supported hardware video encoder when available. Enabled by default for HKSV3"
         },
         {
           "key": "options.ffmpegTranscode",

@@ -1,7 +1,7 @@
 // Verify camera mapping, real HAP services, snapshots and HomeKit privacy/recording state.
 // Fixture setup remains local to the contract it supports.
 import assert from 'node:assert/strict';
-import { inspect } from 'node:util';
+import { format, inspect } from 'node:util';
 import { Buffer } from 'node:buffer';
 import childProcess from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -10,6 +10,8 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
 import HomeKitHistory from '../src/HomeKitHistory/HomeKitHistory.js';
+import HKSV from '../src/plugins/camera/hksv.js';
+import HKSV3 from '../src/plugins/camera/hksv3.js';
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
 import Streamer from '../src/plugins/camera/streamer.js';
 import { DATA_SOURCE, DEVICE_TYPE, TIMERS } from '../src/consts.js';
@@ -139,11 +141,43 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
+  test('HKSV3 tiers match HAP resolution classes and bitrate limits', {
+    skip: HKSV3.isSupported(hap) === false,
+  }, async (context) => {
+    // Meet both session minimums in this fixture so strict validation isolates the tier settings.
+    let { device } = await setup(context, 'doorbell', { modernCamera: true, maxStreams: 6 });
+    for (let ratio of [16 / 9, 4 / 3, 3 / 4, 9 / 16, 1]) {
+      device.deviceData.aspect_ratio = ratio;
+      let options = new HKSV3(device).controllerOptions;
+      options.cameraCapabilities.strict = true;
+      let controller = new hap.DoorbellController(options);
+      // HAP assigns the class maximum as the peak, or the target bitrate for an unlisted size.
+      let tiers = controller.streaming.tiers[0].tiers;
+      assert.deepEqual([...tiers.values()].map((tier) => tier.peakBitrate), [1800, 800, 190]);
+      for (let quality of ['optimised', 'low']) {
+        device.deviceData.media_quality = quality;
+        let reduced = new HKSV3(device).controllerOptions;
+        reduced.cameraCapabilities.strict = true;
+        let sensor = reduced.cameraCapabilities.videoSensors[0];
+        assert.deepEqual(sensor.dimensions, options.cameraCapabilities.videoSensors[0].dimensions);
+        assert.ok(sensor.tiers[0].height < sensor.dimensions.height);
+        let reducedTiers = new hap.DoorbellController(reduced).streaming.tiers[0].tiers;
+        let peaks = ratio === 4 / 3 && quality === 'low' ? [190, 190, 190] : [800, 190, 190];
+        assert.deepEqual([...reducedTiers.values()].map((tier) => tier.peakBitrate), peaks);
+        assert.deepEqual(sensor.tiers.map((tier) => tier.frameRate), [30, 30, 15]);
+        assert.ok(sensor.tiers.every((tier) => tier.width % 2 === 0 && tier.height % 2 === 0));
+        assert.ok(sensor.tiers[1].bitrate > sensor.tiers[2].bitrate);
+      }
+      delete device.deviceData.media_quality;
+    }
+  });
+
   for (let name of ['camera', 'doorbell', 'floodlight']) {
     test(name + ' opts into modern services only on a capable HAP host', async (context) => {
       let { device } = await setup(context, name, { modernCamera: true, aspect_ratio: 4 / 3 });
       let identity = device.accessory.UUID;
-      if (hap.CameraVideoQuality === undefined) {
+      assert.ok(device.video instanceof (HKSV3.isSupported(hap) === false ? HKSV : HKSV3));
+      if (HKSV3.isSupported(hap) === false) {
         assertSingleVideoFragments(device);
         return;
       }
@@ -177,7 +211,26 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       let modern = protocol === 'PROTOCOL_WEBRTC' && classes.camera.supportsHKSV3(hap) === true;
       let expected = 'HomeKit Secure Video' + (modern === true ? ' 3' : '') + (battery === true ? ' (on battery)' : '');
       assert.deepEqual(details.filter((line) => line.includes('HomeKit')), [expected]);
+      assert.deepEqual(details.filter((line) => line === 'Two-way audio'), ['Two-way audio']);
       assert.equal(details.at(-1), expected);
+    });
+  }
+
+  for (let [protocols, speaker, microphone, expected] of [
+    [['PROTOCOL_NEXUSTALK'], true, true, false],
+    [['PROTOCOL_NEXUSTALK', 'PROTOCOL_WEBRTC'], true, true, true],
+    [['PROTOCOL_WEBRTC'], false, true, false],
+    [['PROTOCOL_WEBRTC'], true, false, false],
+  ]) {
+    test('talkback without Speex for ' + protocols.join('/') + ' speaker=' + speaker + ' mic=' + microphone, async (context) => {
+      let details = [];
+      let data = { streaming_protocols: protocols, has_speaker: speaker, has_microphone: microphone };
+      await setup(context, 'camera', data, (accessory, camera) => {
+        context.mock.method(camera.ffmpeg, 'supportsEncoder', (codec) => codec !== 'libspeex');
+        context.mock.method(camera, 'postSetupDetail', (message) => details.push(message));
+        return accessory;
+      });
+      assert.equal(details.includes('Two-way audio'), expected);
     });
   }
 
@@ -199,7 +252,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 
   for (let name of ['camera', 'doorbell', 'floodlight']) {
     test(name + ' modern controls apply one device command across both operating services', {
-      skip: hap.CameraVideoQuality === undefined,
+      skip: HKSV3.isSupported(hap) === false,
     }, async (context) => {
       let { device, writes } = await setup(context, name, {
         modernCamera: true, status_led_brightness: 'low', night_vision_mode: 'auto',
@@ -237,7 +290,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 
   for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
     test('modern recovery follows only the current active source over ' + protocol, {
-      skip: hap.CameraVideoQuality === undefined,
+      skip: HKSV3.isSupported(hap) === false,
     }, async (context) => {
       let { device } = await setup(context, 'camera', { modernCamera: true, has_speaker: false, streaming_protocols: [protocol] });
       let transport = sourceTransport.latest;
@@ -263,28 +316,240 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
+  test('a remote HKSV3 view acquires an idle source before tier demand and releases it after the last viewer', {
+    skip: HKSV3.isSupported(hap) === false,
+  }, async (context) => {
+    let { device } = await setup(context, 'doorbell', { modernCamera: true });
+    let source = device.streamer;
+    let remote = { where: 'away', sessionIdentifier: 'remote' };
+    let local = { where: 'home', sessionIdentifier: 'local', tierId: 1 };
+    assert.equal(source.hasActiveStreams(), false);
+    device.controller.emit('live-view-started', remote);
+    assert.equal(source.isBuffering(), true);
+    await setImmediate();
+    assert.equal(sourceTransport.latest.ready, true);
+    device.controller.emit('live-view-started', local);
+    device.controller.emit('live-view-ended', remote);
+    assert.equal(source.isBuffering(), true);
+    device.controller.emit('live-view-ended', local);
+    await setImmediate();
+    assert.equal(source.hasActiveStreams(), false);
+    assert.equal(sourceTransport.latest.closed, true);
+
+    await source.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+    device.controller.emit('live-view-started', remote);
+    device.controller.emit('live-view-ended', remote);
+    assert.equal(source.isBuffering(), true);
+    await source.onMessage(Streamer.MESSAGE_TYPE.STOP_BUFFER);
+
+    // An unsuccessful early open must not hold the source after dismissal.
+    context.mock.method(sourceTransport.latest, 'open', async () => false, { times: 1 });
+    device.controller.emit('live-view-started', remote);
+    await setImmediate();
+    device.controller.emit('live-view-ended', remote);
+    await setImmediate();
+    assert.equal(source.hasActiveStreams(), false);
+    device.controller.emit('live-view-started', remote);
+    await setImmediate();
+    assert.equal(sourceTransport.latest.ready, true);
+    device.controller.emit('live-view-ended', remote);
+    await setImmediate();
+    assert.equal(source.hasActiveStreams(), false);
+  });
+
+  test('remote HKSV3 tier requests reach the same idle source without waiting for another tier', {
+    skip: HKSV3.isSupported(hap) === false,
+  }, async (context) => {
+    let { device } = await setup(context, 'doorbell', { modernCamera: true });
+    let { streaming, videoSensors } = device.video.controllerOptions.cameraCapabilities;
+    let remote = { where: 'away', sessionIdentifier: 'remote' };
+    device.controller.emit('live-view-started', remote);
+    await setImmediate();
+    let pending = Promise.withResolvers();
+    let requests = [];
+    let releases = [];
+    let fail = context.mock.fn();
+    let source = context.mock.method(device.streamer, 'onMessage', (action, request) => {
+      assert.equal(action, Streamer.MESSAGE_TYPE.START_LIVE);
+      requests.push(request);
+      return pending.promise;
+    });
+    for (let tier of videoSensors[0].tiers) {
+      streaming.delegate.tierDemandStarted({ tier, defer: (fn) => releases.push(fn), fail }, new AbortController().signal);
+    }
+    await setImmediate();
+    assert.equal(requests.length, 3);
+    assert.equal(new Set(requests.map((request) => request.sessionID)).size, 3);
+    assert.ok(requests.every((request) => request.options.startupBufferMs === 1000));
+    for (let release of releases) {
+      release();
+    }
+    pending.resolve(undefined);
+    await setImmediate();
+    assert.equal(fail.mock.callCount(), 0);
+    source.mock.restore();
+    device.controller.emit('live-view-ended', remote);
+    await setImmediate();
+    assert.equal(device.streamer.hasActiveStreams(), false);
+  });
+
+  test('HKSV3 honours Motion Enabled through the controller and clears motion after cooldown', {
+    skip: HKSV3.isSupported(hap) === false,
+  }, async (context) => {
+    let { device } = await setup(context, 'doorbell', { modernCamera: true });
+    let report = context.mock.method(device.controller, 'updateMotionDetected');
+    let motion = device.motionService.getCharacteristic(C.MotionDetected);
+    let enabled = device.motionService.getCharacteristic(C.MotionEnabled);
+    let now = Date.now();
+    await enabled.handleSetRequest(false, {});
+    await device.update({ events: [{ start_time: now, types: ['motion'] }] });
+    assert.equal(motion.value, false);
+    assert.deepEqual(report.mock.calls.at(-1).arguments, [true]);
+    await enabled.handleSetRequest(true, {});
+    await device.update({ events: [{ start_time: now + 1, types: ['motion'] }] });
+    assert.equal(motion.value, true);
+    await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+    assert.deepEqual(report.mock.calls.at(-1).arguments, [false]);
+    assert.equal(motion.value, false);
+  });
+
+  test('HKSV3 snapshots use fresh tier pictures and fall back to retained H.264 or HEVC', {
+    skip: HKSV3.isSupported(hap) === false,
+  }, async (context) => {
+    let { device } = await setup(context, 'camera', { modernCamera: true });
+    let snapshot = device.video.controllerOptions.cameraCapabilities.snapshot;
+    let movie = Buffer.from('tier');
+    let data = Buffer.from('retained');
+    let capture = context.mock.method(device.streamer, 'captureFrame', () => ({ data, format: 'h264', isCurrent: () => true }));
+    context.mock.method(device.ffmpeg, 'supportsDecoder', () => true);
+    context.mock.method(device.ffmpeg, 'supportsDemuxer', () => true);
+    let convert = context.mock.method(device.ffmpeg, 'convertToJpeg', async (bytes) => bytes);
+    let size = { width: 320, height: 240 };
+    let request = { ...size, keyframe: { age: 100, movie } };
+    assert.equal(await snapshot(request), movie);
+    assert.deepEqual(convert.mock.calls[0].arguments, [movie, { format: 'mov', ...size }]);
+    assert.equal(capture.mock.callCount(), 0);
+    assert.equal(await snapshot({ ...size, keyframe: { age: 3000, movie } }), data);
+    assert.deepEqual(convert.mock.calls[1].arguments, [data, { format: 'h264', ...size }]);
+    capture.mock.mockImplementationOnce(() => ({ data, format: 'hevc', isCurrent: () => true }));
+    convert.mock.mockImplementationOnce(async () => {
+      throw new Error('bad picture');
+    });
+    assert.equal(await snapshot(request), data);
+    assert.equal(capture.mock.callCount(), 2);
+    assert.deepEqual(convert.mock.calls[3].arguments, [data, { format: 'hevc', ...size }]);
+  });
+
+  for (let modernCamera of [false, true]) {
+    test((modernCamera === true ? 'HKSV3' : 'HKSV') + ' shows the offline image during snapshot outages and retries on the next request', {
+      skip: modernCamera === true && HKSV3.isSupported(hap) === false,
+    }, async (context) => {
+      let { device } = await setup(context, 'doorbell', { modernCamera });
+      let image = Buffer.from('fresh');
+      let get = context.mock.method(device, 'get', async ({ uuid }) => ({ uuid, camera_snapshot: undefined }));
+      let snapshot = modernCamera === true
+        ? () => device.video.controllerOptions.cameraCapabilities.snapshot({})
+        : async () => {
+          let result = await requestSnapshot(device);
+          assert.equal(result.error, null);
+          return result.snapshot;
+        };
+      let offline = await snapshot();
+      assert.equal(offline.readUInt16BE(), 0xffd8);
+      assert.deepEqual(await snapshot(), offline);
+      get.mock.mockImplementation(async ({ uuid }) => ({ uuid, camera_snapshot: image }));
+      assert.equal(await snapshot(), image);
+      assert.equal(get.mock.callCount(), 3);
+    });
+  }
+
+  test('concurrent API snapshots share one read and one conversion per size', async (context) => {
+    let { device } = await setup(context);
+    let image = Buffer.from('original');
+    let get = context.mock.method(device, 'get', async () => ({ camera_snapshot: image }));
+    context.mock.method(device.ffmpeg, 'supportsDecoder', () => true);
+    let convert = context.mock.method(device.ffmpeg, 'convertToJpeg', async (bytes, { format, width }) => {
+      assert.equal(bytes, image);
+      assert.equal(format, 'mjpeg');
+      return Buffer.from(String(width));
+    });
+    let pictures = await Promise.all([320, 640, 320].map((width) => device.handleSnapshotRequest({ width, height: 240 })));
+    assert.deepEqual(pictures.map((picture) => picture.toString()), ['320', '640', '320']);
+    assert.equal(get.mock.callCount(), 1);
+    assert.equal(convert.mock.callCount(), 2);
+  });
+
+  test('cancelling one resized snapshot leaves a second viewer on the same conversion', async (context) => {
+    let { device } = await setup(context);
+    let pending = Promise.withResolvers();
+    let viewer = new AbortController();
+    context.mock.method(device, 'get', async () => ({ camera_snapshot: Buffer.from('original') }));
+    context.mock.method(device.ffmpeg, 'supportsDecoder', () => true);
+    let convert = context.mock.method(device.ffmpeg, 'convertToJpeg', () => pending.promise);
+    let size = { width: 640, height: 480 };
+    let first = device.handleSnapshotRequest(size, undefined, viewer.signal);
+    let second = device.handleSnapshotRequest(size);
+    await setImmediate();
+    assert.equal(convert.mock.callCount(), 1);
+    viewer.abort();
+    await assert.rejects(first, { name: 'AbortError' });
+    let resized = Buffer.from('resized');
+    pending.resolve(resized);
+    assert.equal(await second, resized);
+  });
+
+  test('a failed JPEG resize preserves the original image but a retired read cannot deliver it', async (context) => {
+    let { device } = await setup(context);
+    let image = Buffer.from('original');
+    let pending = Promise.withResolvers();
+    context.mock.method(device, 'get', async () => ({ camera_snapshot: image }));
+    context.mock.method(device.ffmpeg, 'supportsDecoder', () => true);
+    let convert = context.mock.method(device.ffmpeg, 'convertToJpeg', () => pending.promise);
+    convert.mock.mockImplementationOnce(async () => {
+      throw new Error('resize failed');
+    });
+    let size = { width: 640, height: 480 };
+    assert.equal(await device.handleSnapshotRequest(size), image);
+    let result = device.handleSnapshotRequest(size);
+    await setImmediate();
+    await device.update({ nest_google_device_uuid: 'NEW_CAMERA' });
+    pending.resolve(image);
+    await assert.rejects(result, /Unable to obtain/);
+  });
+
   test('modern live view logs and snapshot cancellation respect individual viewers', {
-    skip: hap.CameraVideoQuality === undefined,
+    skip: HKSV3.isSupported(hap) === false,
   }, async (context) => {
     let { device } = await setup(context, 'camera', { modernCamera: true });
     let debug = context.mock.fn();
-    device.log = { debug };
+    let info = [];
+    let warnings = [];
+    device.log = { debug, info: (...args) => info.push(format(...args)), warn: (...args) => warnings.push(format(...args)) };
     device.controller.emit('live-view-started', { where: 'home', tierId: 2, sessionIdentifier: 'private' });
-    device.controller.emit('live-view-ended', { where: 'away', sessionIdentifier: 'private' });
-    assert.deepEqual(debug.mock.calls.map((call) => call.arguments.slice(1)), [
-      ['started', 'camera', 'local, tier 2'],
-      ['ended', 'camera', 'remote'],
-    ]);
-    debug.mock.resetCalls();
+    device.controller.emit('live-view-started', { where: 'away', sessionIdentifier: 'remote' });
+    device.controller.emit('live-view-ended', { where: 'away', sessionIdentifier: 'remote' });
+    assert.deepEqual(info, ['Starting live stream from "camera"']);
+    device.controller.emit('live-view-ended', { where: 'home', tierId: 2, sessionIdentifier: 'private' });
+    device.controller.emit('live-view-started', { where: 'away', sessionIdentifier: 'remote' });
+    device.controller.emit('live-view-ended', { where: 'away', sessionIdentifier: 'remote' });
     device.controller.emit('recording-started', { tierIds: [1], sensorUUID: 'private' });
-    device.controller.emit('recording-ended', { outcome: 'gap', segments: 3, sensorUUID: 'private' });
-    device.controller.emit('snapshot-refused', { cause: 'switched-off' });
-    assert.deepEqual(debug.mock.calls.map((call) => call.arguments.slice(1)), [
-      ['camera', '1'],
-      ['camera', 'gap', 3],
-      ['camera', 'switched-off'],
+    for (let outcome of ['ended', 'cancelled', 'gap', 'failed']) {
+      device.controller.emit('recording-ended', { outcome, segments: 3, sensorUUID: 'private' });
+    }
+    assert.deepEqual(info, [
+      'Starting live stream from "camera"',
+      'Live stream stopped on "camera"',
+      'Starting live stream from "camera"',
+      'Live stream stopped on "camera"',
+      'Started recording from "camera"',
+      'Completed recording from "camera"',
+      'Recording stopped for "camera"',
     ]);
-    let snapshot = device.generateHKSV3ControllerOptions().cameraCapabilities.snapshot;
+    assert.deepEqual(warnings, ['Recording interrupted for "camera" due to a gap in the video', 'Recording failed for "camera"']);
+    assert.doesNotMatch(JSON.stringify(debug.mock.calls.map((call) => call.arguments)), /private/);
+    device.controller.emit('snapshot-refused', { cause: 'switched-off' });
+    assert.deepEqual(debug.mock.calls.at(-1).arguments.slice(1), ['camera', 'switched-off']);
+    let snapshot = device.video.controllerOptions.cameraCapabilities.snapshot;
     let pending = Promise.withResolvers();
     let get = context.mock.method(device, 'get', () => pending.promise);
     let viewer = new AbortController();
@@ -317,7 +582,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.ok(device.accessory.getService(hap.Service.CameraRecordingManagement));
     if (modern === true) {
       assert.ok(device.accessory.getService(hap.Service.CameraMultiTierRTPStreamManagement));
-      assert.equal(typeof device.generateHKSV3ControllerOptions().cameraCapabilities.streaming.delegate.talkbackStarted, 'function');
+      assert.equal(typeof device.video.controllerOptions.cameraCapabilities.streaming.delegate.talkbackStarted, 'function');
     }
   });
 
@@ -335,6 +600,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     test('H.264 remains available without an HEVC encoder with modernCamera=' + modernCamera, async (context) => {
       let probe = context.mock.method(FFmpeg.prototype, 'getVideoEncoderOptions', () => undefined);
       let { device } = await setup(context, 'doorbell', { modernCamera, aspect_ratio: 4 / 3 });
+      assert.ok(device.video instanceof HKSV);
       assert.equal(probe.mock.callCount(), modernCamera === true && classes.camera.supportsHKSV3(hap) === true ? 1 : 0);
       assertSingleVideoFragments(device);
       assert.ok(device.accessory.getService(hap.Service.Doorbell));
@@ -342,7 +608,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
-  if (hap.CameraVideoQuality !== undefined) {
+  if (HKSV3.isSupported(hap) === true) {
     for (let cache of ['legacy', 'current', 'disabled']) {
       test('HKSV3 restores a ' + cache + ' motion sensor without characteristic warnings', async (context) => {
         let warnings = [];
@@ -380,7 +646,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       test('cached doorbell switches camera services with modernCamera=' + modernCamera, async (context) => {
         let cached = undefined;
         let { device } = await setup(context, 'doorbell', { modernCamera }, (accessory, camera) => {
-          let options = modernCamera === true ? camera.generateControllerOptions() : camera.generateHKSV3ControllerOptions();
+          let options = modernCamera === true ? new HKSV(camera).controllerOptions : new HKSV3(camera).controllerOptions;
           accessory.configureController(new hap.DoorbellController(options));
           let restored = hap.Accessory.deserialize(hap.Accessory.serialize(accessory));
           cached = { uuid: restored.UUID, doorbell: restored.getService(hap.Service.Doorbell) };
@@ -415,15 +681,19 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   // Exercise the advertised controller options for every camera-family plugin.
   for (let name of ['camera', 'doorbell', 'floodlight']) {
     for (let [ratio, live, recording] of [
-      [16 / 9, ['2560x1440', '1920x1080', '1280x720', '960x540', '640x360'], ['1920x1080', '1280x720', '960x540']],
-      [4 / 3, ['1600x1200', '1280x960', '960x720', '640x480'], ['1600x1200', '1280x960', '960x720']],
-      [3 / 4, ['960x1280', '768x1024', '480x640', '360x480'], ['960x1280', '768x1024', '480x640', '1280x720']],
-      [9 / 16, ['1080x1920', '720x1280', '540x960', '360x640'], ['1080x1920', '720x1280', '540x960']],
-      [1, ['1440x1440', '1080x1080', '720x720', '480x480'], ['1440x1440', '1080x1080', '720x720']],
+      [16 / 9, ['2560x1440', '1920x1080', '1280x720', '960x540', '640x360', '320x180'], ['1920x1080', '1280x720', '960x540']],
+      [
+        4 / 3,
+        ['1920x1440', '1600x1200', '1440x1080', '1280x960', '1152x864', '1024x768', '960x720', '640x480', '512x384', '480x360', '320x240'],
+        ['1600x1200', '1280x960', '960x720'],
+      ],
+      [3 / 4, ['960x1280', '768x1024', '480x640', '360x480', '240x320', '320x240'], ['960x1280', '768x1024', '480x640', '1280x720']],
+      [9 / 16, ['1080x1920', '720x1280', '540x960', '360x640', '180x320'], ['1080x1920', '720x1280', '540x960']],
+      [1, ['1440x1440', '1080x1080', '720x720', '540x540', '480x480', '320x320'], ['1440x1440', '1080x1080', '720x720']],
     ]) {
       test(name + ' advertises live and HKSV modes for aspect ratio ' + ratio, async (context) => {
         let { device } = await setup(context, name, { aspect_ratio: ratio });
-        let options = device.generateControllerOptions();
+        let options = device.video.controllerOptions;
         let modes = (sizes) => sizes.map((size) => [...size.split('x').map(Number), 30]);
         assertSingleVideoFragments(device);
         let expectedLive = modes(live);
@@ -434,13 +704,54 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     }
   }
 
+  test('Optimised widescreen cameras offer 720p for live and recording with the Watch mode intact', async (context) => {
+    let { device } = await setup(context, 'camera', { aspect_ratio: 16 / 9, media_quality: 'optimised' });
+    let options = device.video.controllerOptions;
+    assert.deepEqual(options.streamingOptions.video.resolutions[0], [1280, 720, 30]);
+    assert.deepEqual(options.streamingOptions.video.resolutions.at(-1), [320, 240, 15]);
+    assert.deepEqual(options.recording.options.video.resolutions, [[1280, 720, 30], [960, 540, 30]]);
+    device.deviceData.media_quality = 'unknown';
+    assert.equal(device.video.controllerOptions.streamingOptions.video.resolutions[0][0], 1280);
+    assert.equal(new HKSV(device).controllerOptions.streamingOptions.video.resolutions[0][0], 2560);
+  });
+
+  for (let [media_quality, height] of [['premium', 1200], ['optimised', 864], ['low', 384]]) {
+    test('Camera quality caps legacy live and recording modes at ' + height, async (context) => {
+      let { device } = await setup(context, 'doorbell', { aspect_ratio: 4 / 3, media_quality });
+      let options = device.video.controllerOptions;
+      assertSingleVideoFragments(device);
+      for (let modes of [options.streamingOptions.video.resolutions, options.recording.options.video.resolutions]) {
+        assert.deepEqual(modes[0], [height * 4 / 3, height, 30]);
+        assert.ok(modes.every((mode) => mode[1] <= height));
+      }
+      assert.deepEqual(options.streamingOptions.video.resolutions.at(-1), [320, 240, 15]);
+    });
+  }
+
+  for (let [media_quality, high, medium, rates] of [
+    ['premium', [1600, 1200], [1440, 1080], [1700, 760, 180]],
+    ['optimised', [1440, 1080], [640, 480], [760, 180, 120]],
+    ['low', [640, 480], [480, 360], [190, 150, 120]],
+  ]) {
+    test('4:3 HKSV3 uses HAP sizes at ' + media_quality, { skip: HKSV3.isSupported(hap) === false }, async (context) => {
+      let { device } = await setup(context, 'doorbell', { modernCamera: true, aspect_ratio: 4 / 3, media_quality });
+      let sensor = device.video.controllerOptions.cameraCapabilities.videoSensors[0];
+      assert.deepEqual(sensor.dimensions, { width: 1600, height: 1200 });
+      assert.deepEqual(sensor.tiers.map((tier) => [tier.width, tier.height, tier.bitrate, tier.use]), [
+        [...high, rates[0], 'both'],
+        [...medium, rates[1], 'view'],
+        [320, 240, rates[2], 'view'],
+      ]);
+    });
+  }
+
   for (let aspectRatio of [undefined, 0, NaN, Infinity, 100]) {
     test('invalid or unusable aspect ratio ' + aspectRatio + ' retains the widescreen fallback', async (context) => {
       let { device } = await setup(context, 'camera', { aspect_ratio: aspectRatio });
-      let options = device.generateControllerOptions();
+      let options = device.video.controllerOptions;
       assertSingleVideoFragments(device);
       device.deviceData.aspect_ratio = 16 / 9;
-      let fallback = device.generateControllerOptions();
+      let fallback = new HKSV(device).controllerOptions;
       assert.deepEqual(options.streamingOptions.video.resolutions, fallback.streamingOptions.video.resolutions);
       assert.deepEqual(options.recording.options.video.resolutions, fallback.recording.options.video.resolutions);
     });
@@ -461,20 +772,20 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     // Simulate the hub selecting the landscape compatibility mode on this pairing.
     let selected =
       'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNwFAAAEBKAPAAADCwECAAUCAtACAwEeAxQBAQACDwEBAQIBAAMBAQQEIAAAAA==';
-    let update = context.mock.method(device, 'updateRecordingConfiguration');
+    let update = context.mock.method(device.video, 'updateRecordingConfiguration');
     await management.recordingManagementService.getCharacteristic(C.SelectedCameraRecordingConfiguration).handleSetRequest(selected);
     assert.deepEqual(update.mock.calls.at(-1).arguments[0].videoCodec.resolution, [1280, 720, 30]);
     let saved = management.serialize();
     assert.equal(saved.selectedConfiguration, selected);
     let restarted = await setup(context, 'doorbell', { aspect_ratio: 3 / 4 });
-    let replay = context.mock.method(restarted.device, 'updateRecordingConfiguration');
+    let replay = context.mock.method(restarted.device.video, 'updateRecordingConfiguration');
     restarted.device.controller.recordingManagement.deserialize(saved);
     assert.deepEqual(replay.mock.calls.at(-1).arguments[0].videoCodec.resolution, [1280, 720, 30]);
   });
 
   test('unlisted aspect ratios retain proportional even dimensions', async (context) => {
     let { device } = await setup(context, 'camera', { aspect_ratio: 5 / 4 });
-    let options = device.generateControllerOptions();
+    let options = device.video.controllerOptions;
     assertSingleVideoFragments(device);
     assert.equal(options.streamingOptions.video.resolutions.length, 14);
     assert.deepEqual(options.streamingOptions.video.resolutions.at(-1), [320, 240, 15]);
@@ -604,7 +915,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         throw new Error('Unavailable camera must use a local image');
       });
       device.controller.recordingManagement.recordingManagementService.updateCharacteristic(C.Active, C.Active.ACTIVE);
-      await device.updateRecordingActive(true);
+      await device.video.updateRecordingActive(true);
       assert.equal(transport.ready, true);
       await device.update(unavailable);
       assert.equal(close.mock.callCount(), 1);
@@ -680,7 +991,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('Google camera off clears motion and stops an active HKSV recording', async (context) => {
     let { device } = await setup(context);
     await device.update({ events: [{ start_time: 100, end_time: 101, types: ['motion'] }] });
-    device.updateRecordingConfiguration({
+    device.video.updateRecordingConfiguration({
       videoCodec: {
         parameters: { profile: hap.H264Profile.MAIN, level: 0, bitRate: 300, iFrameInterval: 4000 },
         resolution: [1280, 720, 30],
@@ -705,7 +1016,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       }
       return original(type, request);
     });
-    let generator = device.handleRecordingStreamRequest('off-recording');
+    let generator = device.video.handleRecordingStreamRequest('off-recording');
     let next = generator.next();
     await setImmediate();
     assert.equal(signal.aborted, false);
@@ -715,7 +1026,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal((await next).done, true);
     assert.equal(start.mock.callCount(), 1);
     assert.ok(stop.mock.callCount() > 0);
-    assert.equal((await device.handleRecordingStreamRequest('still-off').next()).done, true);
+    assert.equal((await device.video.handleRecordingStreamRequest('still-off').next()).done, true);
   });
 
   test('camera HomeKit control: camera off', async (context) => {
@@ -731,7 +1042,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let device = flow.device;
         let recording = device.controller.recordingManagement.recordingManagementService.getCharacteristic(C.RecordingAudioActive);
         await device.update({ speaker_volume: 51 });
-        await device.updateRecordingActive(true);
+        await device.video.updateRecordingActive(true);
         for (let enabled of [true, false]) {
           await recording.handleSetRequest(enabled === true ? C.RecordingAudioActive.ENABLE : C.RecordingAudioActive.DISABLE);
           // Repeated writes must not change the source or retire unrelated streams.
@@ -758,7 +1069,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       let state = undefined;
       let characteristic = undefined;
       let flow = await setup(context, 'camera', {}, (accessory, device) => {
-        let controller = new hap.CameraController(device.generateControllerOptions());
+        let controller = new hap.CameraController(new HKSV(device).controllerOptions);
         accessory.configureController(controller);
         controller.recordingManagement.recordingManagementService.updateCharacteristic(
           C.RecordingAudioActive,
@@ -795,7 +1106,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let audio = device.controller.recordingManagement.recordingManagementService.getCharacteristic(C.RecordingAudioActive);
         await audio.handleSetRequest(enabled === true ? C.RecordingAudioActive.ENABLE : C.RecordingAudioActive.DISABLE);
         device.motionService.updateCharacteristic(C.MotionDetected, true);
-        device.updateRecordingConfiguration({ videoCodec: { parameters: {}, resolution: [320, 240, 15] } });
+        device.video.updateRecordingConfiguration({ videoCodec: { parameters: {}, resolution: [320, 240, 15] } });
         let start = context.mock.fn();
         let stop = context.mock.fn(async () => {});
         let original = device.streamer.onMessage.bind(device.streamer);
@@ -813,7 +1124,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
           }
           return original(type, request);
         });
-        let generator = device.handleRecordingStreamRequest('audio-matrix');
+        let generator = device.video.handleRecordingStreamRequest('audio-matrix');
         assert.equal((await generator.next()).done, false);
         assert.equal(options.includeAudio, enabled);
         assert.equal(start.mock.calls[0].arguments[1].includeAudio, options.includeAudio);
@@ -831,7 +1142,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let audio = device.controller.recordingManagement.recordingManagementService.getCharacteristic(C.RecordingAudioActive);
     await audio.handleSetRequest(C.RecordingAudioActive.ENABLE);
     device.motionService.updateCharacteristic(C.MotionDetected, true);
-    device.updateRecordingConfiguration({ videoCodec: { parameters: {}, resolution: [320, 240, 15] } });
+    device.video.updateRecordingConfiguration({ videoCodec: { parameters: {}, resolution: [320, 240, 15] } });
     let pending = Promise.withResolvers();
     let signal = undefined;
     let original = device.streamer.onMessage.bind(device.streamer);
@@ -848,7 +1159,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       }
       return original(type, request);
     });
-    let generator = device.handleRecordingStreamRequest('audio-disable');
+    let generator = device.video.handleRecordingStreamRequest('audio-disable');
     let next = generator.next();
     await setImmediate();
     assert.equal(signal.aborted, false);
@@ -929,6 +1240,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let timers = context.mock.method(device, 'addTimer');
         let resets = () => timers.mock.calls.filter((call) => call.arguments[0] === TIMERS.MOTION_COOLDOWN.name).length;
         let motion = device.motionService.getCharacteristic(C.MotionDetected);
+        let unit = start < 1e12 ? 1000 : 1;
+        let now = (start + 2) * unit;
+        context.mock.method(Date, 'now', () => now);
         let event = { id: 'motion-1', start_time: start, end_time: start + 2, types: ['motion'] };
         await device.update({ events: [event] });
         assert.equal(motion.value, true);
@@ -939,6 +1253,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         await device.update({ events: [event] });
         assert.equal(resets(), 1, 'unchanged history must not extend the cooldown, including after an empty poll');
         assert.equal(history.mock.callCount(), 1);
+        now += 2 * unit;
         event = { ...event, end_time: start + 4 };
         await device.update({ events: [event] });
         assert.equal(resets(), 2, 'an advancing end time is genuine continuation');
@@ -971,10 +1286,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       events: [{ types: ['motion'] }, { id: 'invalid-time', start_time: NaN, end_time: Infinity, types: ['motion'] }],
     });
     assert.equal(motion.value, false);
+    let now = 101000;
+    context.mock.method(Date, 'now', () => now);
     let event = { start_time: 100, end_time: 101, types: ['motion'] };
     await device.update({ events: [event] });
     assert.equal(motion.value, true);
     await device.update({ events: [{ ...event, zone_ids: [2] }] });
+    now += 1000;
     await device.update({ events: [{ ...event, end_time: 102 }] });
     await device.update({ events: [{ start_time: 103, end_time: 0, types: ['motion'] }] });
     await device.update({ events: [{ end_time: 104, types: ['motion'] }] });
@@ -1031,6 +1349,47 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal(info.mock.callCount(), 0);
   });
 
+  for (let modernCamera of [false, true]) {
+    test((modernCamera === true ? 'HKSV3' : 'HKSV') + ' records one motion end across power loss, offline and a late timer', {
+      skip: modernCamera === true && HKSV3.isSupported(hap) === false,
+    }, async (context) => {
+      let { device } = await setup(context, 'camera', { modernCamera });
+      let history = context.mock.method(device, 'history');
+      let states = () => history.mock.calls.map((call) => call.arguments[1].status);
+      let event = { start_time: Date.now(), types: ['motion'] };
+      await device.update({ events: [event] });
+      await device.update({ streaming_enabled: false });
+      await device.message(HomeKitDevice.OFFLINE);
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+      assert.deepEqual(states(), [1, 0]);
+      assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), false);
+
+      await device.message(HomeKitDevice.ONLINE);
+      await device.update({ streaming_enabled: true });
+      assert.deepEqual(states(), [1, 0]);
+      await device.update({ events: [{ ...event, start_time: event.start_time + 1 }] });
+      assert.deepEqual(states(), [1, 0, 1]);
+    });
+  }
+
+  test('queued motion expiry cannot clear a later hold', async (context) => {
+    let { device } = await setup(context);
+    let timers = context.mock.method(device, 'addTimer');
+    let timer = TIMERS.MOTION_COOLDOWN.name;
+    let motion = device.motionService.getCharacteristic(C.MotionDetected);
+    let event = { start_time: Date.now(), types: ['motion'] };
+    await device.update({ events: [event] });
+    let first = timers.mock.calls.find((call) => call.arguments[0] === timer).arguments[1].message;
+    await device.update({ events: [{ ...event, start_time: event.start_time + 1 }] });
+    let second = timers.mock.calls.findLast((call) => call.arguments[0] === timer).arguments[1].message;
+    await device.message(HomeKitDevice.TIMER, { timer, ...first });
+    assert.equal(motion.value, true);
+    assert.equal(device.hasTimer(timer), true);
+    await device.message(HomeKitDevice.TIMER, { timer, ...second });
+    assert.equal(motion.value, false);
+    assert.equal(device.hasTimer(timer), false);
+  });
+
   test('motion events, cooldown and shutdown retain the same HomeKit service', async (context) => {
     let flow = await setup(context);
     let device = flow.device;
@@ -1077,12 +1436,38 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.deepEqual(flow.writes, []);
     });
   }
+  for (let modernCamera of [false, true]) {
+    test((modernCamera === true ? 'HKSV3' : 'HKSV') + ' clears motion during migration and accepts the next episode', {
+      skip: modernCamera === true && HKSV3.isSupported(hap) === false,
+    }, async (context) => {
+      let { device } = await setup(context, 'doorbell', { modernCamera });
+      let motion = device.motionService.getCharacteristic(C.MotionDetected);
+      let controller = device.controller;
+      let event = { start_time: Date.now(), types: ['motion'] };
+      await device.update({ events: [event] });
+      assert.equal(motion.value, true);
+      assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), true);
+
+      await device.update({ migrating: true, streaming_protocols: ['PROTOCOL_NEXUSTALK'], battery_level: 78 });
+      assert.equal(device.streamer, undefined);
+      assert.equal(device.batteryService.getCharacteristic(C.BatteryLevel).value, 78);
+      assert.equal(motion.value, false);
+      assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), false);
+
+      await device.update({ migrating: false, streaming_protocols: ['PROTOCOL_WEBRTC'] });
+      assert.equal(device.controller, controller);
+      assert.equal(motion.value, false);
+      await device.update({ events: [{ ...event, start_time: event.start_time + 1 }] });
+      assert.equal(motion.value, true);
+    });
+  }
+
   test('a simultaneous migration and protocol change retires one source and restores the legacy buffer once', async (context) => {
     let { device } = await setup(context, 'doorbell');
     let controller = device.controller;
     let service = controller.recordingManagement.recordingManagementService;
     service.updateCharacteristic(C.Active, C.Active.ACTIVE);
-    await device.updateRecordingActive(true);
+    await device.video.updateRecordingActive(true);
     let original = device.streamer;
     let stop = context.mock.method(original, 'stopEverything');
     await device.update({ migrating: true, streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
@@ -1165,11 +1550,11 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let controller = flow.device.controller;
     await flow.device.update({ speaker_volume: 51 });
     assert.notEqual(flow.device.streamer, undefined);
-    await flow.device.updateRecordingActive(true);
+    await flow.device.video.updateRecordingActive(true);
     assert.equal(flow.device.streamer.isBuffering(), true);
-    await flow.device.updateRecordingActive(true);
+    await flow.device.video.updateRecordingActive(true);
     assert.equal(flow.device.controller, controller);
-    await flow.device.updateRecordingActive(false);
+    await flow.device.video.updateRecordingActive(false);
     assert.equal(flow.device.streamer.isBuffering(), false);
   });
 
@@ -1179,8 +1564,8 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       let flow = await setup(context, name, { status_led_brightness: 'auto' }, (accessory, device) => {
         let controller =
           name === 'doorbell'
-            ? new hap.DoorbellController(device.generateControllerOptions())
-            : new hap.CameraController(device.generateControllerOptions());
+            ? new hap.DoorbellController(new HKSV(device).controllerOptions)
+            : new hap.CameraController(new HKSV(device).controllerOptions);
         accessory.configureController(controller);
         let operating = controller.recordingManagement.operatingModeService;
         operating.addCharacteristic(C.CameraOperatingModeIndicator);
@@ -1240,7 +1625,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       await device.update({ events: [{ id: 'before-offline', start_time: 100, end_time: 101, types: ['motion'] }], speaker_volume: 51 });
       let management = device.controller.recordingManagement.recordingManagementService;
       management.updateCharacteristic(C.Active, active === true ? C.Active.ACTIVE : C.Active.INACTIVE);
-      await device.updateRecordingActive(true);
+      await device.video.updateRecordingActive(true);
       assert.equal(device.streamer.isBuffering(), true);
       await device.onMessage(HomeKitDevice.OFFLINE, {});
       assert.equal(device.motionService.getCharacteristic(C.MotionDetected).value, false);
@@ -1349,7 +1734,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('cached rotation characteristic is removed while retaining accessory, service and Night Vision identities', async (context) => {
     let cached = undefined;
     let { device } = await setup(context, 'camera', { video_rotation: 180, night_vision_mode: 'auto' }, (accessory, camera) => {
-      accessory.configureController(new hap.CameraController(camera.generateControllerOptions()));
+      accessory.configureController(new hap.CameraController(new HKSV(camera).controllerOptions));
       let operating = accessory.services.find((service) => service.UUID === hap.Service.CameraOperatingMode.UUID);
       operating.addCharacteristic(C.ImageRotation);
       operating.addCharacteristic(C.NightVision);
@@ -1569,28 +1954,49 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
-  test('motion debug logs describe accepted continuations without initial timing or replay noise', async (context) => {
-    let { device } = await setup(context);
+  test('Protobuf motion revisions extend the hold only through the reported end', async (context) => {
+    let { device } = await setup(context, 'camera', { logMotionEvents: true });
+    let motion = device.motionService.getCharacteristic(C.MotionDetected);
+    let history = context.mock.method(device, 'history', () => {});
     let debug = context.mock.fn();
     let info = context.mock.fn();
     device.log = { debug, info };
-    device.deviceData.logMotionEvents = true;
-    let event = { id: 'fixture-motion', start_time: 1700000000000, end_time: 1700000002000, types: ['motion', 'person'] };
+    let start = 1797227400000;
+    let now = start;
+    context.mock.method(Date, 'now', () => now);
+    let timer = context.mock.method(device, 'addTimer');
+    let event = { id: 'track', start_time: start, end_time: start, types: ['motion'] };
     await device.update({ events: [event] });
+    now += 5000;
+    await device.update({ events: [{ ...event, end_time: start + 1000 }] });
+    now += 5000;
+    await device.update({ events: [{ ...event, end_time: start + 1000 }] });
+    assert.deepEqual(
+      timer.mock.calls.filter((call) => call.arguments[0] === TIMERS.MOTION_COOLDOWN.name).map((call) => call.arguments[1].delay),
+      [30000, 26000],
+    );
     assert.equal(debug.mock.callCount(), 0);
-    assert.deepEqual(info.mock.calls[0].arguments, ['Motion detected at "%s"', device.deviceData.description]);
-    await device.update({ events: [event] });
-    assert.equal(debug.mock.callCount(), 0);
-    event = { ...event, end_time: event.end_time + 1000 };
-    await device.update({ events: [event] });
-    assert.equal(debug.mock.callCount(), 1);
-    assert.deepEqual(debug.mock.calls[0].arguments, ['Continued motion detected at "%s"', device.deviceData.description]);
     assert.equal(info.mock.callCount(), 1);
-    await device.update({ events: [event] });
-    assert.equal(debug.mock.callCount(), 1);
+    assert.equal(history.mock.callCount(), 1);
+    assert.equal(motion.value, true);
     await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
-    await device.update({ events: [{ ...event, end_time: event.end_time + 1000 }] });
-    assert.equal(debug.mock.callCount(), 1, 'expired episodes remain suppressed even when their reported end advances');
+    assert.equal(motion.value, false);
+    assert.equal(history.mock.callCount(), 2);
+    await device.update({ events: [{ ...event, end_time: start + 2000 }] });
+    assert.equal(motion.value, false);
+  });
+
+  test('zero cooldown clears motion on the next timer tick', async (context) => {
+    let { device } = await setup(context, 'camera', { motionCooldown: 0 });
+    let motion = device.motionService.getCharacteristic(C.MotionDetected);
+    let timer = context.mock.method(device, 'addTimer');
+    await device.update({ events: [{ start_time: Date.now(), types: ['motion'] }] });
+    assert.equal(motion.value, true);
+    let reset = timer.mock.calls.find((call) => call.arguments[0] === TIMERS.MOTION_COOLDOWN.name);
+    assert.equal(reset.arguments[1].delay, 1);
+    assert.equal(reset.result, true);
+    await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+    assert.equal(motion.value, false);
   });
 
   async function requestSnapshot(device) {
@@ -1612,7 +2018,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let data = Buffer.from([0, 0, 0, 1, 0x65, 1]);
         let image = Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]);
         let capture = context.mock.method(device.streamer, 'captureFrame', () => ({ data, isCurrent: () => true }));
-        let convert = context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async (bytes) => {
+        let convert = context.mock.method(device.ffmpeg, 'convertToJpeg', async (bytes) => {
           assert.equal(bytes, data);
           return image;
         });
@@ -1640,7 +2046,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         }
         return failure === 'unavailable' ? undefined : { data: Buffer.from([1]), isCurrent: () => failure !== 'stale' };
       });
-      let convert = context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async () => {
+      let convert = context.mock.method(device.ffmpeg, 'convertToJpeg', async () => {
         if (failure === 'decode-error') {
           throw new Error('Fixture decode failure');
         }
@@ -1675,7 +2081,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     await classes.camera.prototype.onUpdate.call(device, device.deviceData);
     let pending = Promise.withResolvers();
     context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
-    context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async () => pending.promise);
+    context.mock.method(device.ffmpeg, 'convertToJpeg', async () => pending.promise);
     let image = Buffer.from([0xff, 0xd8, 2, 0xff, 0xd9]);
     let upstream = context.mock.method(device, 'get', async () => ({ camera_snapshot: image }));
     let request = requestSnapshot(device);
@@ -1693,7 +2099,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       await classes.camera.prototype.onUpdate.call(device, device.deviceData);
       let pending = Promise.withResolvers();
       context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
-      context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async () => pending.promise);
+      context.mock.method(device.ffmpeg, 'convertToJpeg', async () => pending.promise);
       let upstream = context.mock.method(device, 'get', async () => {
         throw new Error('Unexpected API snapshot');
       });
@@ -1716,7 +2122,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       let pending = Promise.withResolvers();
       let current = true;
       context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => current }));
-      context.mock.method(device.ffmpeg, 'convertH264ToJpeg', async () => pending.promise);
+      context.mock.method(device.ffmpeg, 'convertToJpeg', async () => pending.promise);
       let requests = 0;
       await HomeKitDevice.message(device.uuid, HomeKitDevice.GET, async () => {
         requests++;
@@ -1756,7 +2162,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let pending = Promise.withResolvers();
         let image = Buffer.from([0xff, 0xd8, 3, 0xff, 0xd9]);
         let capture = context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
-        let convert = context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => pending.promise);
+        let convert = context.mock.method(device.ffmpeg, 'convertToJpeg', () => pending.promise);
         let upstream = context.mock.method(device, 'get', async () => {
           throw new Error('Unexpected API snapshot');
         });
@@ -1785,7 +2191,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let conversion = Promise.withResolvers();
     let api = Promise.withResolvers();
     context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
-    let convert = context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => conversion.promise);
+    let convert = context.mock.method(device.ffmpeg, 'convertToJpeg', () => conversion.promise);
     let upstream = context.mock.method(device, 'get', () => api.promise);
     let requests = [requestSnapshot(device), requestSnapshot(device)];
     conversion.reject(new Error('Fixture decoder failure'));
@@ -1850,7 +2256,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let pending = Promise.withResolvers();
         if (source === 'stream') {
           context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
-          context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => pending.promise);
+          context.mock.method(device.ffmpeg, 'convertToJpeg', () => pending.promise);
         }
         let upstream = context.mock.method(device, 'get', () =>
           source === 'API' ? pending.promise : Promise.reject(new Error('Unexpected fallback')),
@@ -1892,7 +2298,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         let pending = Promise.withResolvers();
         if (source === 'stream') {
           context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
-          context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => pending.promise);
+          context.mock.method(device.ffmpeg, 'convertToJpeg', () => pending.promise);
         }
         let upstream = context.mock.method(device, 'get', () => pending.promise);
         let requests = [requestSnapshot(device), requestSnapshot(device)];
@@ -1931,7 +2337,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let pending = Promise.withResolvers();
     let current = true;
     context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => current }));
-    context.mock.method(device.ffmpeg, 'convertH264ToJpeg', () => pending.promise);
+    context.mock.method(device.ffmpeg, 'convertToJpeg', () => pending.promise);
     let requests = [requestSnapshot(device), requestSnapshot(device)];
     pending.resolve(Buffer.from([0xff, 0xd8, 12, 0xff, 0xd9]));
     await Promise.resolve();
@@ -2044,6 +2450,18 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   function map(raw, changed, type) {
     return processRawData(undefined, raw, config, type, changed)?.CAMERA;
   }
+
+  test('Camera quality maps Protobuf preferences independently of the model', () => {
+    let value = structuredClone(fixtures.find((entry) => entry.name === 'camera').value);
+    let raw = { DEVICE_PROTO: { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value }, STRUCTURE_HOME: { value: {} } };
+    value.device_identity.serialNumber = 'CAMERA';
+    value.media_quality_settings = { mediaQuality: 'MEDIA_QUALITY_HIGH' };
+    assert.equal(map(raw).data.media_quality, 'premium');
+    value.media_quality_settings.mediaQuality = 'MEDIA_QUALITY_BANDWIDTH_LOW';
+    assert.equal(map(raw).data.media_quality, 'low');
+    value.media_quality_settings.mediaQuality = 'MEDIA_QUALITY_LOW_OR_MEDIUM';
+    assert.equal(map(raw).data.media_quality, undefined);
+  });
 
   test('HomeGraph speaker volume maps validated percentages and partial updates', () => {
     let raw = fixture();
@@ -2178,6 +2596,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   });
 
   for (let [key, modes] of [
+    ['media_quality', ['premium', 'optimised', 'low']],
     ['night_vision_mode', ['auto', 'on', 'off']],
     ['status_led_brightness', ['auto', 'low', 'high']],
   ]) {
@@ -2693,6 +3112,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(read().hwaccel, false);
       options.modernCamera = true;
       assert.equal(read().hwaccel, true);
+      delete device.ffmpegHWAccel;
+      assert.equal(read().hwaccel, false);
+      delete options.ffmpegHWAccel;
+      assert.equal(read().hwaccel, true);
+      device.ffmpegHWAccel = false;
+      assert.equal(read().hwaccel, false);
+      delete device.ffmpegHWAccel;
       device.modernCamera = false;
       assert.equal(read().hwaccel, false);
       assert.equal(read().transcode, true);

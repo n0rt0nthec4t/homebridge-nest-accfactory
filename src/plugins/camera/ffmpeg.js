@@ -13,15 +13,16 @@
 // escalate to SIGKILL; expected EPIPE is distinguished from other pipe failures.
 //
 // The bounded MP4 iterator reads stdout with backpressure and drains complete output
-// after exit; requested stop may discard an incomplete tail. Camera owns the HKSV
+// after exit; requested stop may discard an incomplete tail. HKSV owns the recording
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.18
+// Code version 2026.12.20
 // Mark Hulskamp
 'use strict';
 
 // Define node.js modules
 import os from 'node:os';
+import { isIP } from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -30,10 +31,10 @@ import { Buffer } from 'node:buffer';
 import { StringDecoder } from 'node:string_decoder';
 import timers from 'node:timers';
 import EventEmitter from 'node:events';
-import { OggPager, createOpusHead, createOpusTags, getOpusPacketSamples } from 'werift/nonstandard';
-import { FFMPEG_VERSION } from '../../consts.js';
 
 // Define constants
+import { FFMPEG_VERSION } from '../../consts.js';
+
 const MAX_DIAGNOSTIC_CHARACTERS = 16384;
 const MAX_DIAGNOSTIC_LINES = 20;
 
@@ -43,7 +44,8 @@ const BINARY_PROBE_TIMEOUT_MS = 2000;
 const HARDWARE_PROBE_TIMEOUT_MS = 2000;
 const HARDWARE_PROBE_BUDGET_MS = 4000;
 const HARDWARE_PROBE_CACHE_CAPACITY = 32;
-const TIER_INPUT_ARGUMENTS = ['-analyzeduration', '200000'];
+// The local RTSP feed starts at a decodable H.264 frame with source timestamps.
+const TIER_INPUT_ARGUMENTS = ['-probesize', '32', '-analyzeduration', '200000'];
 const SOFTWARE_H264 = {
   codec: 'libx264',
   inputArguments: [],
@@ -55,7 +57,7 @@ const SOFTWARE_HEVC = {
   codec: 'libx265',
   inputArguments: TIER_INPUT_ARGUMENTS,
   filter: 'format=yuv420p',
-  outputArguments: ['-preset', 'ultrafast', '-tune', 'zerolatency', '-x265-params', 'pools=none:frame-threads=1:wpp=0'],
+  outputArguments: ['-preset', 'ultrafast', '-tune', 'zerolatency', '-forced-idr', '1'],
 };
 const CAPABILITY_CACHE_CAPACITY = 32;
 const FRAME_CONVERSION_TIMEOUT_MS = 2000;
@@ -85,7 +87,8 @@ export default class FFmpeg extends EventEmitter {
   static MINIMUM_REQUIREMENTS = Object.freeze({
     version: FFMPEG_VERSION,
     encoders: Object.freeze([SOFTWARE_H264.codec, 'libfdk_aac', 'libopus']),
-    decoders: Object.freeze(['libspeex']),
+    // Both transports supply H.264. NexusTalk only needs Speex encoding for talkback.
+    decoders: Object.freeze(['h264']),
     demuxers: Object.freeze(['rtsp', 'sdp']),
     inputProtocols: Object.freeze(['tcp', 'pipe', 'udp', 'rtp']),
     outputProtocols: Object.freeze(['pipe', 'udp', 'rtp', 'srtp']),
@@ -93,6 +96,7 @@ export default class FFmpeg extends EventEmitter {
 
   static #capabilityCache = new Map(); // Private binary capabilities only; session ownership stays per manager.
   static #hardwareProbeCache = new Map(); // Bounded process-local results; session ownership stays per manager.
+  static #softwareWorkers = 0; // Shared by H.264 and HEVC encoders in this process.
 
   static SESSION_EVENT = {
     STARTED: 'started',
@@ -216,6 +220,36 @@ export default class FFmpeg extends EventEmitter {
     return { ...encoding, inputArguments: [...encoding.inputArguments], outputArguments: [...encoding.outputArguments] };
   }
 
+  // Each software encoder needs at least one worker. Running encoders retain their share until close.
+  static #videoWorkers(codec, tier) {
+    if (codec !== SOFTWARE_H264.codec && codec !== SOFTWARE_HEVC.codec) {
+      return 0;
+    }
+    let capacity = os.availableParallelism();
+    // Leave room for a concurrent H.264 live view or recording.
+    let target = Math.ceil(capacity / 2);
+    if (codec === SOFTWARE_HEVC.codec) {
+      // Reserve one worker per tier and split the rest 2:1 between high and medium.
+      let spare = Math.max(0, capacity - 3);
+      let high = Math.round(spare * 2 / 3);
+      let extra = tier.id === 1 ? high : tier.id === 2 ? spare - high : 0;
+      // Ultrafast x265 wavefront workers process rows of 32-pixel coding units.
+      target = Math.min(1 + extra, Math.ceil(tier.height / 32));
+    }
+    return Math.max(1, Math.min(target, capacity - FFmpeg.#softwareWorkers));
+  }
+
+  #startVideo(settings, workers) {
+    let handle = this.start(settings);
+    if (workers > 0) {
+      FFmpeg.#softwareWorkers += workers;
+      handle.finished.then(() => {
+        FFmpeg.#softwareWorkers -= workers;
+      });
+    }
+    return handle;
+  }
+
   // A single fragmented MP4 feeds every HAP consumer of this tier, including its recording buffer.
   startTier({ id, input, tier, hardware = false, sourceAudio, onData, onCommand, onStderr }) {
     let encoding = this.getVideoEncoderOptions('hevc', hardware);
@@ -223,25 +257,41 @@ export default class FFmpeg extends EventEmitter {
       throw new TypeError('Invalid HEVC encoder or tier output');
     }
     let { frameRate, bitrate, sound } = tier;
+    let workers = FFmpeg.#videoWorkers(encoding.codec, tier);
+    if (encoding.codec === SOFTWARE_HEVC.codec) {
+      let threading = workers > 1 ? 'pools=' + workers + ':frame-threads=1:wpp=1' : 'pools=none:frame-threads=1:wpp=0';
+
+      // Keep one frame in flight and close each GOP at the forced keyframe.
+      encoding.outputArguments.push(
+        '-x265-params',
+        threading + ':open-gop=0:scenecut=0:keyint=' + frameRate + ':min-keyint=' + frameRate,
+      );
+    }
     let args = [
       ...this.#mediaInput(input, sourceAudio, encoding),
       '-map',
       '0:v:0',
       '-filter:v',
-      this.#scaleFilter(tier) + ',fps=' + frameRate + ',' + encoding.filter,
+      this.#liveFilter(tier, frameRate, encoding.filter),
       '-codec:v',
       encoding.codec,
       ...encoding.outputArguments,
       '-tag:v',
       'hvc1',
+      '-fps_mode',
+      'passthrough',
+      '-enc_time_base:v',
+      '1:90000',
+      '-force_key_frames:v',
+      'expr:gte(t+1/90000,n_forced)',
       '-g',
-      String(frameRate * 2),
+      String(frameRate),
       '-b:v',
       bitrate + 'k',
       '-maxrate',
       (tier.peakBitrate ?? bitrate) + 'k',
       '-bufsize',
-      bitrate * 2 + 'k',
+      (tier.peakBitrate ?? bitrate) + 'k',
       ...(sound === true
         ? [
             '-map',
@@ -253,7 +303,7 @@ export default class FFmpeg extends EventEmitter {
             '-frame_duration',
             '20',
             '-ar',
-            '24000',
+            '48000',
             '-ac',
             '1',
             '-b:a',
@@ -263,15 +313,15 @@ export default class FFmpeg extends EventEmitter {
       '-movflags',
       'empty_moov+default_base_moof',
       '-frag_duration',
-      '200000',
+      String(Math.floor(1000000 / frameRate)),
       '-write_prft',
       'wallclock',
       '-f',
       'mp4',
       'pipe:1',
     ];
-    onCommand?.('HEVC tier', args);
-    let handle = this.start({ id, args, onStderr });
+    onCommand?.('video tier ' + tier.id, args);
+    let handle = this.#startVideo({ id, args, onStderr }, workers);
     handle.stdout.on('data', onData);
     return handle;
   }
@@ -291,7 +341,21 @@ export default class FFmpeg extends EventEmitter {
     onStderr,
     onCommand,
   }) {
+    let family = isIP(target.address);
+    if (family === 0) {
+      throw new TypeError('Invalid live video destination');
+    }
+    let address = family === 6 ? '[' + target.address + ']' : target.address;
+    if (
+      transcode === true &&
+      ([video.width, video.height, video.fps, video.bitRate].some((value) => Number.isSafeInteger(value) === false || value <= 0) ||
+        video.width % 2 !== 0 || video.height % 2 !== 0 ||
+        video.width > 2560 || video.height > 1920 || video.fps > 30 || video.bitRate > 65535)
+    ) {
+      throw new RangeError('Invalid live video parameters');
+    }
     let encoding = this.getVideoEncoderOptions('h264', hardware);
+    let workers = transcode === true ? FFmpeg.#videoWorkers(encoding.codec) : 0;
     let args = [
       // Opus SDP and RTP describe the source audio; limit analysis when forwarding H264 live.
       ...this.#mediaInput(
@@ -303,19 +367,21 @@ export default class FFmpeg extends EventEmitter {
       '0:v:0',
       ...(transcode === true
         ? [
-            ...this.#h264Arguments(video, encoding),
+            ...this.#h264Arguments(video, encoding, workers),
             '-filter:v',
-            encoding.filter,
+            this.#liveFilter(video, video.fps, encoding.filter),
             '-fps_mode',
             'passthrough',
+            // Keep libx264 from rounding RTP timestamps to the nominal source frame rate.
+            ...(encoding.codec === SOFTWARE_H264.codec ? ['-enc_time_base:v', '1:90000'] : []),
             '-g:v',
             '15',
             '-b:v',
-            Math.round(video.bitRate * 1.25) + 'k',
+            video.bitRate + 'k',
             '-maxrate',
-            Math.round(video.bitRate * 1.25) + 'k',
+            video.bitRate + 'k',
             '-bufsize',
-            Math.round(video.bitRate * 2.5) + 'k',
+            video.bitRate * 2 + 'k',
           ]
         : ['-codec:v', 'copy', '-fps_mode', 'passthrough']),
       '-video_track_timescale',
@@ -330,7 +396,7 @@ export default class FFmpeg extends EventEmitter {
       target.videoSuite,
       '-srtp_out_params',
       target.videoSRTP.toString('base64'),
-      'srtp://' + target.address + ':' + target.videoPort + '?rtcpport=' + target.videoPort + '&pkt_size=' + video.mtu,
+      'srtp://' + address + ':' + target.videoPort + '?rtcpport=' + target.videoPort + '&pkt_size=' + video.mtu,
       ...(audio === undefined
         ? []
         : [
@@ -361,7 +427,7 @@ export default class FFmpeg extends EventEmitter {
             '-srtp_out_params',
             target.audioSRTP.toString('base64'),
             'srtp://' +
-              target.address +
+              address +
               ':' +
               target.audioPort +
               '?rtcpport=' +
@@ -374,7 +440,7 @@ export default class FFmpeg extends EventEmitter {
 
     // Live media and return audio belong to one output, but use separate processes.
     onCommand?.('live streaming', args);
-    let handles = [this.start({ id: 'live:' + id, args, onStderr })];
+    let handles = [this.#startVideo({ id: 'live:' + id, args, onStderr }, workers)];
 
     if (talkback !== undefined && talkback !== null && audio !== undefined) {
       try {
@@ -419,19 +485,20 @@ export default class FFmpeg extends EventEmitter {
     );
   }
 
-  // Legacy sessions supply negotiated SRTP audio. Modern sessions supply paced Opus packets.
+  // Legacy sessions supply negotiated SRTP audio. Modern sessions supply an Ogg input for paced Opus packets.
   // Both return a managed process with stop and finished. Direct Opus passthrough needs no process.
-  startTalkback({ codec, audio, onPacket, ...options }) {
+  startTalkback({ codec, audio, input, onPacket, ...options }) {
     if (this.supportsTalkback(audio?.codec ?? 'opus', codec) !== true) {
       throw new TypeError('Unsupported talkback conversion');
     }
     if (audio !== undefined) {
       return this.#startSrtpTalkback({ ...options, audio, codec });
     }
-    if (codec === 'opus' || typeof onPacket !== 'function') {
+    if (codec !== 'speex' || typeof onPacket !== 'function' ||
+      Buffer.isBuffer(input?.headers) === false || typeof input.page !== 'function') {
       throw new TypeError('Unsupported talkback conversion');
     }
-    return this.#startOpusTalkback(codec, onPacket);
+    return this.#startOpusTalkback(codec, input, onPacket);
   }
 
   #startSrtpTalkback({ id, audio, ports, target, codec, output, onCommand, onStderr }) {
@@ -458,11 +525,12 @@ export default class FFmpeg extends EventEmitter {
     ];
 
     // RTPMuxer forwards encrypted HomeKit audio to this loopback receiver.
+    let loopback = isIP(target.address) === 6 ? 'IN IP6 ::1' : 'IN IP4 127.0.0.1';
     let sdp = [
       'v=0',
-      'o=- 0 0 IN IP4 127.0.0.1',
+      'o=- 0 0 ' + loopback,
       's=HomeKit Audio Talkback',
-      'c=IN IP4 127.0.0.1',
+      'c=' + loopback,
       't=0 0',
       'm=audio ' + ports.talkback + ' RTP/AVP ' + audio.payloadType,
       'b=AS:' + audio.bitRate,
@@ -487,14 +555,7 @@ export default class FFmpeg extends EventEmitter {
 
   // Pipe one Ogg page per packet in each direction. Pipe reads alone do not preserve
   // packet boundaries and the speaker expects exactly one encoded payload per write.
-  #startOpusTalkback(codec, onPacket) {
-    let pager = new OggPager(1);
-    let samples = 0n;
-    let page = (packet) => {
-      pager.addPacket(packet, samples);
-      return pager.flush()[0];
-    };
-    let headers = Buffer.concat([page(createOpusHead({ channels: 1, preSkip: 0 })), page(createOpusTags())]);
+  #startOpusTalkback(codec, input, onPacket) {
     let handle = this.start({
       args: [
         '-hide_banner', '-nostats', '-probesize', '32', '-analyzeduration', '1',
@@ -504,18 +565,14 @@ export default class FFmpeg extends EventEmitter {
       ],
     });
     this.#readTalkbackPackets(handle, onPacket);
-    if (handle.write(headers) === false) {
+    if (handle.write(input.headers) === false) {
       handle.stop('SIGKILL');
       throw new Error('Could not initialise FFmpeg talkback');
     }
     return {
       write: (packet) => {
-        let duration = getOpusPacketSamples(packet);
-        if (duration !== undefined) {
-          samples += BigInt(duration);
-          return handle.write(page(packet));
-        }
-        return true;
+        let page = input.page(packet);
+        return page === undefined || handle.write(page);
       },
       stop: () => handle.stop('SIGKILL'),
       finished: handle.finished,
@@ -564,11 +621,12 @@ export default class FFmpeg extends EventEmitter {
 
   startRecording({ id, input, video, includeAudio = true, sourceAudio, hardware = false, onStderr, onCommand }) {
     let encoding = this.getVideoEncoderOptions('h264', hardware);
+    let workers = FFmpeg.#videoWorkers(encoding.codec);
     let args = [
       ...this.#mediaInput(input, sourceAudio, encoding),
       '-map',
       '0:v:0',
-      ...this.#h264Arguments(video, encoding),
+      ...this.#h264Arguments(video, encoding, workers),
       // The Pi's V4L2 encoder needs extra capture buffers for sustained HKSV output.
       ...(encoding.codec === 'h264_v4l2m2m' ? ['-num_capture_buffers', '32'] : []),
       '-filter:v',
@@ -619,7 +677,7 @@ export default class FFmpeg extends EventEmitter {
     ];
 
     onCommand?.('recording', args);
-    return this.start({ id: 'record:' + id, args, onStderr });
+    return this.#startVideo({ id: 'record:' + id, args, onStderr }, workers);
   }
 
   async *fragments(handle, signal = undefined) {
@@ -720,14 +778,21 @@ export default class FFmpeg extends EventEmitter {
     return this.#features.protocols?.includes(direction + ':' + protocol) === true;
   }
 
-  // Convert a finite Annex-B H264 range to its last decoded JPEG. The caller
-  // owns source freshness and fallback policy; this method owns only conversion.
+  // Decode a retained H.264 or HEVC range, a single HEVC picture in MP4 or a JPEG.
+  // Fit the complete image to the requested HomeKit canvas when supplied.
   // Returns a JPEG Buffer; an optional AbortSignal cancels only this conversion.
   // Rejects invalid input, cancellation, timeout, failed or incomplete output.
-  async convertH264ToJpeg(data, { signal } = {}) {
+  async convertToJpeg(data, { format = 'h264', width, height, signal } = {}) {
     // Reject oversized input and cancellation before allocating a child process.
     if (Buffer.isBuffer(data) !== true || data.length === 0 || data.length > FRAME_MAX_BYTES) {
-      throw new TypeError('H264 conversion requires a nonempty buffer of at most 8 MiB');
+      throw new TypeError('Snapshot conversion requires a nonempty buffer of at most 8 MiB');
+    }
+    if (['h264', 'hevc', 'mov', 'mjpeg'].includes(format) === false) {
+      throw new TypeError('Invalid snapshot format');
+    }
+    let resize = width !== undefined || height !== undefined;
+    if (resize === true && [width, height].every((size) => Number.isInteger(size) && size >= 2 && size <= 4096) === false) {
+      throw new TypeError('Invalid snapshot dimensions');
     }
     signal?.throwIfAborted();
 
@@ -746,8 +811,10 @@ export default class FFmpeg extends EventEmitter {
         '1',
         '-max_pixels',
         '16777216',
+        '-protocol_whitelist',
+        'pipe',
         '-f',
-        'h264',
+        format,
         '-i',
         'pipe:0',
         '-map',
@@ -755,6 +822,7 @@ export default class FFmpeg extends EventEmitter {
         '-an',
         '-sn',
         '-dn',
+        ...(resize === true ? ['-filter:v', this.#scaleFilter({ width, height }, 'bilinear') + ',format=yuvj444p'] : []),
         '-c:v',
         'mjpeg',
         '-threads',
@@ -775,11 +843,11 @@ export default class FFmpeg extends EventEmitter {
     // the first stop reason and let the process manager await pipe closure.
     let failure = undefined;
     let abort = () => {
-      failure ??= new Error('H264 to JPEG conversion cancelled');
+      failure ??= new Error('Snapshot conversion cancelled');
       session.stop('SIGKILL');
     };
     let timer = timers.setTimeout(() => {
-      failure ??= new Error('H264 to JPEG conversion timed out');
+      failure ??= new Error('Snapshot conversion timed out');
       session.stop('SIGKILL');
     }, FRAME_CONVERSION_TIMEOUT_MS);
     signal?.addEventListener('abort', abort, { once: true });
@@ -866,7 +934,7 @@ export default class FFmpeg extends EventEmitter {
         remaining !== 0 ||
         header.toString('ascii') !== '\r\n--ffmpeg\r\n'
       ) {
-        throw new Error('H264 to JPEG conversion failed');
+        throw new Error('Snapshot conversion failed');
       }
       return picture;
     } finally {
@@ -1163,6 +1231,13 @@ export default class FFmpeg extends EventEmitter {
     ];
   }
 
+  #liveFilter(video, frameRate, format) {
+    // Keep the first source frame in each time slot without duplicating slower input.
+    let slot = (time) => 'floor((' + time + '-start_t+1/90000)*' + frameRate + ')';
+    let cadence = 'select=isnan(prev_selected_t)+gt(' + slot('t') + '\\,' + slot('prev_selected_t') + ')';
+    return cadence + ',' + this.#scaleFilter(video) + ',' + format;
+  }
+
   // Fit the complete picture to the negotiated canvas. Each output owns its cadence and pixel format.
   #scaleFilter({ width, height }, flags) {
     return (
@@ -1173,7 +1248,7 @@ export default class FFmpeg extends EventEmitter {
     );
   }
 
-  #h264Arguments(video, encoding) {
+  #h264Arguments(video, encoding, workers = 0) {
     // V4L2 expects numeric profiles and omits the explicit level used elsewhere.
     return [
       '-codec:v',
@@ -1182,6 +1257,7 @@ export default class FFmpeg extends EventEmitter {
       encoding.codec === 'h264_v4l2m2m' ? { baseline: '66', main: '77', high: '100' }[video.profile] : video.profile,
       ...(encoding.codec === 'h264_v4l2m2m' ? [] : ['-level:v', video.level]),
       ...encoding.outputArguments,
+      ...(workers > 0 ? ['-threads:v', String(workers)] : []),
     ];
   }
 

@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        homebridge: [locked, '2.6.0-beta.24']
+        homebridge: [locked, '2.6.0-beta.27']
     steps:
       - uses: actions/checkout@v5
         with:
@@ -52,7 +52,8 @@ jobs:
           import assert from 'node:assert/strict';
           import hap from './test/helpers/homebridge-hap.js';
           import FFmpeg from './src/plugins/camera/ffmpeg.js';
-          assert.ok(hap.CameraVideoQuality, 'Homebridge must provide the HKSV3 camera API');
+          import HKSV3 from './src/plugins/camera/hksv3.js';
+          assert.ok(HKSV3.isSupported(hap), 'Homebridge must provide the HKSV3 camera API');
           assert.ok(new FFmpeg(process.env.FFMPEG_TEST_BINARY).supportsEncoder('libx265'), 'FFmpeg must provide libx265');
           JS
           node --test test/camera-hap.test.js test/camera.test.js

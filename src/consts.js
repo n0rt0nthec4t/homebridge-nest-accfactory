@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.12.16
+// Code version 2026.12.20
 // Mark Hulskamp
 'use strict';
 
@@ -16,7 +16,7 @@ import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 
 // Define constants
-export const MIN_NODE_VERSION = '22.13.0'; // Minimum required Node.js version
+export const MIN_NODE_VERSION = '22.20.0'; // Minimum required Node.js version
 
 // Permanent project namespace: UUID v5 of 'homebridge-nest-accfactory' in the standard DNS namespace.
 // Keep this value if the project is renamed; existing HomeKit identities must stay stable.
@@ -136,6 +136,7 @@ export const DEVICE_CATEGORY_MAP = {
   [DEVICE_TYPE.DOORBELL]: 18,
 };
 
+export const CAMERA_PREBUFFER_LENGTH = 4000; // milliseconds
 export const FFMPEG_VERSION = '8.0';
 
 export const ACCOUNT_TYPE = {
@@ -240,6 +241,9 @@ export const GOOGLE_HOME_PREFERENCE_ITEM = {
   THERMOSTAT_HUMIDITY_SETTINGS: 441,
   PROTECT_NIGHTLY_PROMISE: 2101,
   CAMERA_AUDIO_OUTPUT_VOLUME: 915,
+  CAMERA_MEDIA_QUALITY_PREMIUM: 800,
+  CAMERA_MEDIA_QUALITY_OPTIMISED: 801,
+  CAMERA_MEDIA_QUALITY_LOW: 1850,
   CAMERA_NIGHT_VISION_AUTO: 517,
   CAMERA_NIGHT_VISION_ON: 518,
   CAMERA_NIGHT_VISION_OFF: 519,

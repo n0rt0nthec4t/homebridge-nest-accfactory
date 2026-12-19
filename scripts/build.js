@@ -16,7 +16,7 @@ import { parseDurationToSeconds } from '../src/utils.js';
 let root = fileURLToPath(new URL('../', import.meta.url));
 for (let [source, target, extensions, recursive] of [
   ['src', 'dist', ['.js'], false],
-  ['src/res', 'dist/res', ['.h264', '.jpg'], false],
+  ['src/res', 'dist/res', ['.h264', '.h265', '.jpg'], false],
   ['src/protobuf', 'dist/protobuf', ['.proto'], true],
   ['src/api', 'dist/api', ['.js'], true],
   ['src/plugins', 'dist/plugins', ['.js', '.mjs'], true],

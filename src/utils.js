@@ -8,7 +8,7 @@
 // Camera UDP allocation rejects socket failures. Endpoint owners must release
 // port reservations during teardown.
 //
-// Code version 2026.12.15
+// Code version 2026.12.19
 // Mark Hulskamp
 'use strict';
 
@@ -310,10 +310,10 @@ function buildDeviceDescription(rawData, raw) {
 }
 
 const UDPPorts = {
-  async allocate() {
-    // Let the OS choose a free IPv4 UDP port using a temporary socket.
+  async allocate(family = 'udp4') {
+    // Probe the same address family as the eventual listener.
     while (true) {
-      let socket = dgram.createSocket('udp4');
+      let socket = dgram.createSocket(family);
       let port = undefined;
       try {
         await new Promise((resolve, reject) => {

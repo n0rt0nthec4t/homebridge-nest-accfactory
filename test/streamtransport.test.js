@@ -541,3 +541,40 @@ test('ordinary camera logs keep source format and recovery without routine sessi
   assert.equal(logs.length, 3);
   assert.doesNotMatch(JSON.stringify(logs), /private-/);
 });
+
+test('frame-only H264 declarations match the default RTP endpoint and reject malformed or conflicting media', () => {
+  let frames = [];
+  let transport = new StreamTransport({ consumer: { media: (frame) => frames.push(frame) } });
+  let picture = Buffer.of(0x65, 1);
+  transport.emitMedia({ type: 'video', codec: 'H264', nals: [picture], keyFrame: true });
+  transport.emitMedia({ type: 'video', codec: 'h265', nals: [Buffer.of(38, 1, 0xaa)] });
+  for (let nal of [null, Buffer.alloc(0), Buffer.of(0xff), Buffer.of(28, 1)]) {
+    transport.emitMedia({ type: 'video', codec: 'h264', nals: [nal] });
+  }
+  transport.emitMedia({ type: 'video', codec: 'h264', nals: [picture], codecConfig: { sps: 'invalid' } });
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].codec, 'h264');
+  assert.equal(frames[0].nals[0], picture);
+});
+
+test('decoder configuration stays with the originating transport and resets on reconnect', () => {
+  let frames = [];
+  let first = new StreamTransport({ consumer: { media: (frame) => frames.push(frame) } });
+  let second = new StreamTransport({ consumer: { media: (frame) => frames.push(frame) } });
+  let picture = Buffer.of(0x65, 1);
+  let sps = sequenceParameterSet({ widthMbs: 40, heightMbs: 23 });
+  let send = (source, ...nals) => source.emitMedia({ type: 'video', codec: 'h264', nals, keyFrame: true });
+  send(first, sps, Buffer.of(0x68, 1), picture);
+  send(second, picture);
+  send(first, picture);
+  first.video.codec = 'h265';
+  first.emitMedia({ type: 'video', nals: [Buffer.of(38, 1, 0xaa)] });
+  assert.equal(frames.length, 3, 'changing the codec requires a new transport generation');
+  first.video.codec = 'h264';
+  first.setState(StreamTransport.STATE.RECONNECTING);
+  send(first, picture);
+  assert.equal(frames[0].config.sps, sps);
+  assert.equal(frames[1].config, undefined);
+  assert.equal(frames[2].config, frames[0].config);
+  assert.equal(frames[3].config, undefined);
+});

@@ -1,16 +1,11 @@
 // Nest Cameras and Doorbells - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// Owns HomeKit camera and doorbell controllers, live/recording session identity,
-// port reservations and the live RTCP watchdog. Handles motion, device controls,
-// Eve history and the recording generator used by HomeKit Secure Video.
+// Owns accessory identity, controller registration, motion, snapshots and
+// device controls. HKSV and HKSV3 supply the selected controller's video
+// delegates. Both use the same account-bound Streamer and FFmpeg manager.
 //
-// Streamer owns retained media, output scheduling, transport lifecycle and fallback
-// video. Source transports own signalling and frame assembly; FFmpeg owns commands,
-// processes and bounded recording-fragment reads. Camera adapts their outputs to
-// HomeKit requirements and return audio.
-//
-// Snapshots prefer retained video converted by FFmpeg, then the selected account
+// Snapshots use a fresh tier keyframe or retained video, then the selected account
 // API. This module owns snapshot policy and resource fallback images. Camera
 // field maps normalise source state and apply device/home configuration.
 //
@@ -19,10 +14,9 @@
 
 // Define node.js modules
 import { Buffer } from 'node:buffer';
-import dgram from 'node:dgram';
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 // Define our modules
 import { resolveDeviceOptions } from '../config.js';
@@ -31,12 +25,15 @@ import Streamer from './camera/streamer.js';
 import NexusTalk from './camera/nexustalk.js';
 import WebRTC from './camera/webrtc.js';
 import FFmpeg from './camera/ffmpeg.js';
-import { getResourceKey, processSoftwareVersion, parseDurationToSeconds, scaleValue, buildDeviceDescription, UDPPorts } from '../utils.js';
+import HKSV from './camera/hksv.js';
+import HKSV3 from './camera/hksv3.js';
+import { getResourceKey, processSoftwareVersion, parseDurationToSeconds, scaleValue, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
 import { buildDeviceIdentity } from '../devices.js';
 
 // Define constants
 import {
+  CAMERA_PREBUFFER_LENGTH,
   DATA_SOURCE,
   RESOURCE_KIND,
   PROTOBUF_RESOURCES,
@@ -49,16 +46,6 @@ import {
   LOG_LEVELS,
   REDACTED,
 } from '../consts.js';
-
-// H.264 live and recording heights at 30 fps, plus HEVC tiers in descending quality.
-// The offered modes are independent of the current Nest source quality.
-const VIDEO_MODES = new Map([
-  [16 / 9, { live: [1440, 1080, 720, 540, 360], recording: [1080, 720, 540], tiers: [[1920, 1080], [1280, 720], [640, 360]] }],
-  [4 / 3, { live: [1200, 960, 720, 480], recording: [1200, 960, 720], tiers: [[1152, 864], [960, 720], [320, 240]] }],
-  [3 / 4, { live: [1280, 1024, 640, 480], recording: [1280, 1024, 640], tiers: [[864, 1152], [720, 960], [240, 320]] }],
-  [9 / 16, { live: [1920, 1280, 960, 640], recording: [1920, 1280, 960], tiers: [[1080, 1920], [720, 1280], [360, 640]] }],
-  [1, { live: [1440, 1080, 720, 480], recording: [1440, 1080, 720], tiers: [[1080, 1080], [720, 720], [360, 360]] }],
-]);
 
 // Shared model names for protobuf resource types and HomeGraph firmware prefixes.
 // Floodlights still require related-light detection before this lookup.
@@ -79,6 +66,19 @@ const CAMERA_MODELS = [
   [/^nq-user$/, 'Cam (2nd gen, battery)'],
 ];
 
+// Legacy H.264 can use native source sizes. HEVC tiers use HAP resolution classes.
+// Heights are descending. Keep the sensor dimensions fixed across quality changes.
+const VIDEO_MODES = new Map([
+  [16 / 9, { heights: [1440, 1080, 720, 540, 360, 180], hap: [1080, 720, 360], premium: 1080, optimised: 720, low: 540 }],
+  [4 / 3, {
+    heights: [1440, 1200, 1080, 960, 864, 768, 720, 480, 384, 360, 240],
+    hap: [1200, 1080, 480, 360, 240], premium: 1200, optimised: 864, low: 384,
+  }],
+  [3 / 4, { heights: [1600, 1280, 1024, 640, 480, 320], hap: [1600, 1280, 640], premium: 1600, optimised: 1024, low: 640 }],
+  [9 / 16, { heights: [1920, 1280, 960, 640, 320], hap: [1920, 1280, 640], premium: 1920, optimised: 1280, low: 960 }],
+  [1, { heights: [1440, 1080, 720, 540, 480, 320], hap: [1440, 1080, 480], premium: 1440, optimised: 1080, low: 720 }],
+]);
+
 const STREAMING_PROTOCOL = {
   WEBRTC: 'PROTOCOL_WEBRTC',
   NEXUSTALK: 'PROTOCOL_NEXUSTALK',
@@ -90,12 +90,11 @@ const TRANSPORTS = {
   [STREAMING_PROTOCOL.NEXUSTALK]: { module: NexusTalk, label: 'NexusTalk transport' },
 };
 
-const PREBUFFER_LENGTH = 4000;
 const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across camera instances.
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.18'; // Code version
+  static VERSION = '2026.12.20'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -103,14 +102,9 @@ export default class NestCamera extends HomeKitDevice {
   batteryService = undefined; // Service for Camera/doorbell with battery
   ffmpeg = undefined; // FFMpeg object class
 
-  // Internal data only for this class
-  #hksv3 = false;
-  #liveSessions = new Map(); // Track active HomeKit live stream sessions (ports, crypto, talkback routing)
-  #recordingSessions = new Map(); // Exact recording owners from RTP preparation through FFmpeg completion
-  #recordingConfig = {}; // HomeKit Secure Video recording configuration
+  video = undefined; // The selected HomeKit video implementation
   #cameraImages = {}; // Snapshot resource images
   #snapshotRead = undefined; // Pending shared snapshot; null blocks acquisition during removal/shutdown
-  #motionCooldownActive = false; // Flag to track if motion cooldown is active
   #lastMotionEvent = { start: 0, end: 0, holdFrom: 0 }; // Retain episode identity across empty polls and cooldown expiry.
 
   constructor(accessory, api, deviceData) {
@@ -136,25 +130,13 @@ export default class NestCamera extends HomeKitDevice {
       transfer: loadImageResource(RESOURCE_IMAGES.CAMERA_TRANSFER, 'transferring'),
     };
 
-    // Create ffmpeg object if have been told valid binary
     if (typeof this.deviceData?.ffmpeg?.binary === 'string' && this.deviceData?.ffmpeg?.valid === true) {
       this.ffmpeg = new FFmpeg(this.deviceData?.ffmpeg?.binary);
     }
   }
 
-  // Check the supplied HAP implementation without creating a controller or touching the accessory.
-  static supportsHKSV3(hap) {
-    return (
-      hap?.CameraVideoQuality?.HIGH !== undefined &&
-      hap.CameraSensorIntent?.MAIN !== undefined &&
-      typeof hap.CameraController?.prototype?.updateSourceState === 'function' &&
-      typeof hap.Service?.CameraBufferManagement === 'function' &&
-      typeof hap.Service.CameraClientCertificateManagement === 'function' &&
-      typeof hap.Service.CameraKeyManagement === 'function'
-    );
-  }
+  static supportsHKSV3 = HKSV3.isSupported;
 
-  // Class functions
   onAdd() {
     // Old caches can contain zone sensors and a standalone operating mode.
     // A stale preference must never remove the recording controller's service.
@@ -178,91 +160,58 @@ export default class NestCamera extends HomeKitDevice {
     this.motionService.updateCharacteristic(this.hap.Characteristic.Active, true);
     this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
 
+    let setup = this.videoSetup();
     // A failed initial UPDATE can retry ADD on this same instance. Its controller
     // and services already belong to the accessory, so keep their HomeKit identity.
     if (this.controller === undefined) {
-      let Controller = this.deviceData.type === DEVICE_TYPE.DOORBELL ? this.hap.DoorbellController : this.hap.CameraController;
-      if (this.deviceData.modernCamera === true) {
-        let options = this.generateHKSV3ControllerOptions();
-        if (options !== undefined) {
-          try {
-            this.controller = new Controller(options);
-            this.#hksv3 = true;
-          } catch {
-            this.log?.warn?.('HAP rejected modern camera options for "%s". Using legacy video', this.deviceData.description);
-          }
-        } else {
-          this.log?.warn?.(
-            'Using legacy video for "%s". Modern cameras require HAP 2.4, a microphone, HEVC and compatible audio',
-            this.deviceData.description,
-          );
-        }
-      }
-      this.controller ??= new Controller(this.generateControllerOptions());
-      if (this.#hksv3 === true) {
-        this.#configureHKSV3Controller();
-      }
-
-      // Wait for the first UPDATE to install the account-bound source before HAP requests a tier.
-      this.controller?.updateSourceState?.('away');
-      this.accessory.configureController(this.controller);
+      this.#configureController(setup);
     }
 
-    if (this.controller !== undefined) {
-      // A cloud power switch is remotely reversible. ManuallyDisabled prevents
-      // Apple Home from sending the mode writes needed to turn it back on.
-      this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ManuallyDisabled);
-      this.removeCharacteristic(this.controller?.recordingManagement?.operatingModeService, this.hap.Characteristic.ImageRotation);
-    }
+    // Apple Home must be able to turn a cloud-disabled camera back on.
+    let recording = this.controller.recordingManagement;
+    this.removeCharacteristic(recording?.operatingModeService, this.hap.Characteristic.ManuallyDisabled);
+    this.removeCharacteristic(recording?.operatingModeService, this.hap.Characteristic.ImageRotation);
 
-    // Setup battery service if required and not already present on the accessory
     if (this.deviceData.model.includes('battery') === true && Number.isFinite(Number(this.deviceData.battery_level)) === true) {
       this.batteryService = this.addService(this.hap.Service.Battery, '', 1, { hidden: true });
     }
 
     // HAP mirrors values between the two services without calling the other
     // service's write handler. Await the command on whichever one HomeKit wrote.
-    this.#configureOperatingMode(this.controller?.recordingManagement?.operatingModeService);
-    if (this.#hksv3 === true) {
+    this.#configureOperatingMode(recording?.operatingModeService);
+    if (this.video instanceof HKSV3) {
       this.#configureOperatingMode(this.accessory.getService(this.hap.Service.CameraGlobalOperatingMode));
     }
 
-    if (this.controller?.recordingManagement?.recordingManagementService !== undefined && this.deviceData.has_microphone === true) {
-      // HAP owns and persists the HKSV audio choice, independently of the cloud microphone.
-      let recordingAudio = this.addCharacteristic(
-        this.controller.recordingManagement.recordingManagementService,
-        this.hap.Characteristic.RecordingAudioActive,
-        {
-          onSet: (value) => {
-            if (value === recordingAudio.value) {
-              return;
-            }
-            // An existing MP4 session cannot change its audio tracks in place.
-            if (value === this.hap.Characteristic.RecordingAudioActive.DISABLE) {
-              this.#cleanupRecordingSession();
-            }
-            this.log?.info?.(
-              'Audio recording on "%s" was turned %s',
-              this.deviceData.description,
-              value === this.hap.Characteristic.RecordingAudioActive.ENABLE ? 'on' : 'off',
-            );
-          },
+    // HAP persists recording audio separately from the cloud microphone.
+    let service = recording?.recordingManagementService;
+    if (service !== undefined && this.deviceData.has_microphone === true) {
+      let { RecordingAudioActive } = this.hap.Characteristic;
+      let audio = this.addCharacteristic(service, RecordingAudioActive, {
+        onSet: (value) => {
+          if (value === audio.value) {
+            return;
+          }
+          // An open MP4 cannot drop its audio track mid-recording.
+          if (value === RecordingAudioActive.DISABLE) {
+            this.video.stopRecording?.();
+          }
+          let state = value === RecordingAudioActive.ENABLE ? 'on' : 'off';
+          this.log?.info?.('Audio recording on "%s" was turned %s', this.deviceData.description, state);
         },
-      );
+      });
     }
 
     if (this.deviceData.migrating === true) {
-      // Migration happening between Nest <-> Google Home apps
       this?.log?.warn?.('Migration between Nest <-> Google Home apps is underway for "%s"', this.deviceData.description);
     }
 
-    this.deviceData?.streaming_protocols?.some?.((protocol) => TRANSPORTS[protocol]?.module !== undefined) !== true &&
+    setup.transport === undefined &&
       this?.log?.error?.(
         'No suitable streaming protocol is present for "%s". Streaming and recording will be unavailable',
         this.deviceData.description,
       );
 
-    // Extra setup details for output
     if (Number.isFinite(this.deviceData.aspect_ratio) === true) {
       let ratio = this.deviceData.aspect_ratio;
       let label = { [4 / 3]: '4:3', [16 / 9]: '16:9', [3 / 4]: '3:4', [9 / 16]: '9:16', 1: '1:1' }[ratio] ?? ratio + ':1';
@@ -274,101 +223,79 @@ export default class NestCamera extends HomeKitDevice {
     });
 
     this.deviceData.ffmpeg.hwaccel === true &&
-      this.ffmpeg?.supportsHardwareEncoder(this.#hksv3 === true ? 'hevc' : 'h264') === true &&
+      this.ffmpeg?.supportsHardwareEncoder(this.video.videoCodec) === true &&
       this.postSetupDetail('Hardware video acceleration');
-    this.#hksv3 === false && this.deviceData.ffmpeg.transcode === true && this.postSetupDetail('Video transcoding');
-    this.postSetupDetail('HomeKit Secure Video' + (this.#hksv3 === true ? ' 3' : '') + (this.batteryService ? ' (on battery)' : ''));
+    this.video instanceof HKSV && this.deviceData.ffmpeg.transcode === true && this.postSetupDetail('Video transcoding');
+    this.supportsTalkback(this.video.audioCodec, setup.transport?.TALKBACK_CODEC) === true &&
+      this.postSetupDetail('Two-way audio');
+    this.postSetupDetail(this.video.name + (this.batteryService ? ' (on battery)' : ''));
 
-    // Setup repeat polling for camera events.
-    // This is time-sensitive and we want to trigger HomeKit automations as close to real-time as possible
     this.addTimer(TIMERS.CAMERA_EVENTS.name, { interval: TIMERS.CAMERA_EVENTS.interval });
   }
 
-  #configureHKSV3Controller() {
-    // HAP restores the optional list saved by the older service. Declare missing
-    // HKSV3 types before configuration so HAP can initialise their values itself.
-    for (let type of [this.hap.Characteristic.MotionEnabled, this.hap.Characteristic.ContributingSensors]) {
-      if (typeof type === 'function' && this.motionService.optionalCharacteristics.some((item) => item.UUID === type.UUID) === false) {
-        this.motionService.addOptionalCharacteristic(type);
+  #configureController(setup) {
+    let Controller = this.deviceData.type === DEVICE_TYPE.DOORBELL ? this.hap.DoorbellController : this.hap.CameraController;
+    if (this.deviceData.modernCamera === true) {
+      let video = new HKSV3(this, setup);
+      let options = video.controllerOptions;
+      if (options !== undefined) {
+        try {
+          this.controller = new Controller(options);
+          this.video = video;
+        } catch {
+          this.log?.warn?.('HAP rejected modern camera options for "%s". Using legacy video', this.deviceData.description);
+        }
+      } else {
+        this.log?.warn?.(
+          'Using legacy video for "%s". HKSV3 requires HAP-NodeJS 2.4.0-beta.27 or later, a microphone, HEVC and compatible audio',
+          this.deviceData.description,
+        );
       }
     }
-
-    for (let action of ['started', 'ended']) {
-      this.controller.on('live-view-' + action, (view) => {
-        let route = view.where === 'home' ? 'local, tier ' + view.tierId : 'remote';
-        this.log?.debug?.('HomeKit live view %s for "%s" (%s)', action, this.deviceData.description, route);
-      });
+    if (this.controller === undefined) {
+      this.video = new HKSV(this, setup);
+      this.controller = new Controller(this.video.controllerOptions);
     }
+    this.video.configureController?.((field) => this.#updateOperatingMode(this.deviceData, field));
 
-    this.controller.on('recording-started', ({ tierIds }) => {
-      this.log?.debug?.('HKSV recording started for "%s" on tier %s', this.deviceData.description, tierIds.join(', '));
-    });
-    this.controller.on('recording-ended', ({ outcome, segments }) => {
-      this.log?.debug?.('HKSV recording ended for "%s" (%s, %d segments)', this.deviceData.description, outcome, segments);
-    });
-    this.controller.on('snapshot-refused', ({ cause }) => {
-      this.log?.debug?.('HomeKit refused a snapshot for "%s" (%s)', this.deviceData.description, cause);
-    });
-    this.controller.on('operating-mode-change', ({ field, reason }) => {
-      // Restore device settings only. HomeKit owns the user's privacy switches.
-      if (
-        (reason === 'restore' || reason === 'reset') &&
-        (field === 'nightVision' || field === 'operatingModeIndicator') &&
-        this.#snapshotRead !== null
-      ) {
-        this.#updateOperatingMode(this.deviceData, field);
-      }
-    });
+    // Wait for the first UPDATE to install the account-bound source before HAP requests a tier.
+    this.controller?.updateSourceState?.('away');
+    this.accessory.configureController(this.controller);
   }
 
   #configureOperatingMode(service) {
     if (service === undefined) {
       return;
     }
-    this.addCharacteristic(service, this.hap.Characteristic.HomeKitCameraActive, {
+    let { HomeKitCameraActive, CameraOperatingModeIndicator: Indicator, NightVision } = this.hap.Characteristic;
+    this.addCharacteristic(service, HomeKitCameraActive, {
       onSet: async (value) => {
-        if (
-          (this.deviceData.streaming_enabled === false && value === this.hap.Characteristic.HomeKitCameraActive.ON) ||
-          (this.deviceData.streaming_enabled === true && value === this.hap.Characteristic.HomeKitCameraActive.OFF)
-        ) {
-          // Camera state does not reflect requested state, so fix
-          await this.set({
-            uuid: this.deviceData.nest_google_device_uuid,
-            streaming_enabled: value === this.hap.Characteristic.HomeKitCameraActive.ON ? true : false,
-          });
-          this?.log?.info?.(
-            'Camera on "%s" was turned %s',
-            this.deviceData.description,
-            value === this.hap.Characteristic.HomeKitCameraActive.ON ? 'on' : 'off',
-          );
+        let current = this.deviceData.streaming_enabled;
+        if ((value === HomeKitCameraActive.ON && current === false) || (value === HomeKitCameraActive.OFF && current === true)) {
+          let enabled = value === HomeKitCameraActive.ON;
+          await this.set({ uuid: this.deviceData.nest_google_device_uuid, streaming_enabled: enabled });
+          this.log?.info?.('Camera on "%s" was turned %s', this.deviceData.description, enabled === true ? 'on' : 'off');
         }
       },
     });
 
     if (['auto', 'low', 'high'].includes(this.deviceData.status_led_brightness) === true) {
-      this.addCharacteristic(
-        service,
-        this.hap.Characteristic.CameraOperatingModeIndicator,
-        {
-          onGet: () =>
-            this.deviceData.status_led_brightness === 'low'
-              ? this.hap.Characteristic.CameraOperatingModeIndicator.DISABLE
-              : this.hap.Characteristic.CameraOperatingModeIndicator.ENABLE,
-          onSet: async (value) => {
-            // Homebridge 2.4 delivers Boolean writes despite the numeric indicator constants.
-            let enabled = value === true || value === this.hap.Characteristic.CameraOperatingModeIndicator.ENABLE;
-            let brightness = enabled === true ? 'auto' : 'low';
-            if (brightness !== this.deviceData.status_led_brightness) {
-              await this.set({ uuid: this.deviceData.nest_google_device_uuid, status_led_brightness: brightness });
-              this.log?.info?.('Status LED on "%s" was turned %s', this.deviceData.description, brightness === 'low' ? 'off' : 'on');
-            }
-          },
+      this.addCharacteristic(service, Indicator, {
+        onGet: () => this.deviceData.status_led_brightness === 'low' ? Indicator.DISABLE : Indicator.ENABLE,
+        onSet: async (value) => {
+          // Homebridge 2.4 delivers Boolean writes despite the numeric indicator constants.
+          let enabled = value === true || value === Indicator.ENABLE;
+          let brightness = enabled === true ? 'auto' : 'low';
+          if (brightness !== this.deviceData.status_led_brightness) {
+            await this.set({ uuid: this.deviceData.nest_google_device_uuid, status_led_brightness: brightness });
+            this.log?.info?.('Status LED on "%s" was turned %s', this.deviceData.description, enabled === true ? 'on' : 'off');
+          }
         },
-      );
+      });
     }
 
     if (['auto', 'on', 'off'].includes(this.deviceData.night_vision_mode) === true) {
-      this.addCharacteristic(service, this.hap.Characteristic.NightVision, {
+      this.addCharacteristic(service, NightVision, {
         onGet: () => ['auto', 'on'].includes(this.deviceData.night_vision_mode),
         onSet: async (value) => {
           // HomeKit enables automatic night vision; forced On remains selectable in the app.
@@ -413,201 +340,188 @@ export default class NestCamera extends HomeKitDevice {
       this.removeService(this.motionService);
     }
 
-    // Remove the camera controller
     if (this.controller !== undefined) {
       this.accessory.removeController(this.controller);
     }
 
-    // Clear references
     this.motionService = undefined;
     this.batteryService = undefined;
     this.streamer = undefined;
     this.controller = undefined;
-    this.#hksv3 = false;
+    this.video = undefined;
     this.ffmpeg = undefined;
   }
 
   async onUpdate(deviceData) {
-    if (typeof deviceData !== 'object' || deviceData?.constructor !== Object || this.controller === undefined) {
+    if (deviceData?.constructor !== Object || this.controller === undefined) {
       return;
     }
 
-    // Cloud-originated changes bypass the HomeKit setter. Log real power transitions
-    // here too; accepted HomeKit writes already update deviceData through SET.
-    if (
-      typeof this.deviceData.streaming_enabled === 'boolean' &&
-      typeof deviceData.streaming_enabled === 'boolean' &&
-      deviceData.streaming_enabled !== this.deviceData.streaming_enabled
-    ) {
-      this.log?.info?.('Camera on "%s" was turned %s', deviceData.description, deviceData.streaming_enabled === true ? 'on' : 'off');
+    let previous = this.deviceData;
+    let { streaming_enabled: enabled, battery_level: level, speaker_volume: volume } = deviceData;
+
+    // Only cloud changes reach UPDATE before the power state is committed.
+    if (typeof enabled === 'boolean' && typeof previous.streaming_enabled === 'boolean' && enabled !== previous.streaming_enabled) {
+      this.log?.info?.('Camera on "%s" was turned %s', deviceData.description, enabled === true ? 'on' : 'off');
     }
 
-    let available = deviceData.online === true && deviceData.streaming_enabled === true && deviceData.migrating !== true;
-    let protocolsChanged = JSON.stringify(deviceData.streaming_protocols) !== JSON.stringify(this.deviceData.streaming_protocols);
-    let migrationStarted = this.deviceData.migrating !== true && deviceData.migrating === true;
-    let migrationEnded = this.deviceData.migrating === true && deviceData.migrating !== true;
+    if (this.batteryService !== undefined) {
+      let { BatteryLevel, StatusLowBattery, ChargingState } = this.hap.Characteristic;
+      let low = level > LOW_BATTERY_LEVEL ? StatusLowBattery.BATTERY_LEVEL_NORMAL : StatusLowBattery.BATTERY_LEVEL_LOW;
+      this.batteryService.updateCharacteristic(BatteryLevel, level);
+      this.batteryService.updateCharacteristic(StatusLowBattery, low);
+
+      // Retain the charging estimate until the level changes or the camera reports it directly.
+      if (typeof deviceData.battery_charging === 'boolean' || level !== previous.battery_level) {
+        let charging = deviceData.battery_charging ?? (level > previous.battery_level && previous.battery_level !== 0);
+        this.batteryService.updateCharacteristic(ChargingState, charging === true ? ChargingState.CHARGING : ChargingState.NOT_CHARGING);
+      }
+    }
+
+    let available = deviceData.online === true && enabled === true && deviceData.migrating !== true;
+    await this.#updateSource(deviceData, available);
+    this.#updateOperatingMode(deviceData);
+
+    let muted = deviceData.audio_enabled === false;
+    if (this.controller.microphoneService !== undefined) {
+      this.controller.setMicrophoneMuted(muted);
+    }
+    if (this.controller.speakerService !== undefined) {
+      // Volume remains readable while the microphone is muted.
+      if (Number.isFinite(volume) === true && volume >= 0 && volume <= 100) {
+        this.controller.speakerService.updateCharacteristic(this.hap.Characteristic.Volume, volume);
+      }
+      this.controller.setSpeakerMuted(muted);
+    }
+
+    if (available === true) {
+      this.#updateMotion(deviceData);
+    }
+  }
+
+  async #updateSource(deviceData, available) {
+    let previous = this.deviceData;
+    let migrating = deviceData.migrating === true;
+    let wasMigrating = previous.migrating === true;
+    let protocolsChanged = isDeepStrictEqual(deviceData.streaming_protocols, previous.streaming_protocols) === false;
 
     // Retire the whole read across route changes and even a brief off/on cycle.
     if (
       this.#snapshotRead !== null &&
-      (available === false || protocolsChanged === true || deviceData.nest_google_device_uuid !== this.deviceData.nest_google_device_uuid)
+      (available === false || protocolsChanged === true || deviceData.nest_google_device_uuid !== previous.nest_google_device_uuid)
     ) {
       this.#snapshotRead = undefined;
     }
 
-    // Update battery status
-    if (this.batteryService !== undefined) {
-      this.batteryService.updateCharacteristic(this.hap.Characteristic.BatteryLevel, deviceData.battery_level);
-      this.batteryService.updateCharacteristic(
-        this.hap.Characteristic.StatusLowBattery,
-        deviceData.battery_level > LOW_BATTERY_LEVEL
-          ? this.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL
-          : this.hap.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW,
-      );
-
-      // Keep the last estimate across unrelated updates. Only a level change gives new evidence of charging.
-      if (typeof deviceData.battery_charging === 'boolean' || deviceData.battery_level !== this.deviceData.battery_level) {
-        let charging =
-          deviceData.battery_charging ?? (deviceData.battery_level > this.deviceData.battery_level && this.deviceData.battery_level !== 0);
-        this.batteryService.updateCharacteristic(
-          this.hap.Characteristic.ChargingState,
-          charging === true ? this.hap.Characteristic.ChargingState.CHARGING : this.hap.Characteristic.ChargingState.NOT_CHARGING,
-        );
-      }
-    }
-
-    if (migrationStarted === true) {
+    if (migrating === true && wasMigrating === false) {
       this.log?.warn?.('Migration between Nest <-> Google Home apps has started for "%s"', deviceData.description);
-    } else if (migrationEnded === true) {
+    } else if (migrating === false && wasMigrating === true) {
       this.log?.success?.('Migration between Nest <-> Google Home apps has completed for "%s"', deviceData.description);
+    } else if (protocolsChanged === true && this.streamer !== undefined) {
+      this.log?.warn?.('Available streaming protocols have changed for "%s"', deviceData.description);
     }
-    if (migrationStarted === true || (this.streamer !== undefined && protocolsChanged === true)) {
-      if (migrationStarted === false) {
-        this.log?.warn?.('Available streaming protocols have changed for "%s"', deviceData.description);
-      }
-      this.controller?.updateSourceState?.('away');
-      await this.streamer?.stopEverything?.();
+
+    // Release the old route before starting a replacement, even when both changes arrive together.
+    if (this.streamer !== undefined && (migrating === true || protocolsChanged === true)) {
+      this.controller.updateSourceState?.('away');
+      await this.streamer.stopEverything();
       this.streamer = undefined;
     }
-
-    if (this.streamer === undefined && deviceData.migrating !== true) {
-      this.streamer = this.#createStreamer(deviceData, migrationEnded === true ? ' after migration' : '');
-      await this.#resumeRecordingBuffer();
+    if (this.streamer === undefined && migrating === false) {
+      this.streamer = this.#createStreamer(deviceData, wasMigrating === true ? ' after migration' : '');
+      await this.video?.resumeRecordingBuffer?.();
     }
 
     await this.streamer?.onUpdate?.(deviceData);
-    this.controller?.updateSourceState?.(this.streamer !== undefined && available === true ? 'available' : 'away');
+    this.controller.updateSourceState?.(this.streamer !== undefined && available === true ? 'available' : 'away');
 
-    // Source availability must not overwrite HomeKit's selected privacy mode.
-    // Keeping that mode intact lets HAP request our local off/offline images.
-    // Recording, unlike the local status display, requires a usable camera.
-    if (deviceData.streaming_enabled === false || deviceData.online === false || deviceData.migrating === true) {
-      this.#cleanupRecordingSession();
-      if (this.motionService?.getCharacteristic(this.hap.Characteristic.MotionDetected).value === true) {
-        this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
-        this.#motionCooldownActive = false;
-        this.removeTimer(TIMERS.MOTION_COOLDOWN.name);
-        this.history(this.motionService, { status: 0 });
-      }
+    // Leave HomeKit privacy untouched so it can still request local status images.
+    if (deviceData.streaming_enabled === false || deviceData.online === false || migrating === true) {
+      this.video?.stopRecording?.();
+      this.#endMotion();
     }
+  }
 
-    this.#updateOperatingMode(deviceData);
-
-    if (this.controller?.microphoneService !== undefined) {
-      this.controller.setMicrophoneMuted(deviceData.audio_enabled === false);
-    }
-    if (this.controller?.speakerService !== undefined) {
-      // Output volume remains a reading even when microphone audio is disabled or unknown.
-      if (
-        typeof deviceData.speaker_volume === 'number' &&
-        Number.isFinite(deviceData.speaker_volume) === true &&
-        deviceData.speaker_volume >= 0 &&
-        deviceData.speaker_volume <= 100
-      ) {
-        this.controller.speakerService.updateCharacteristic(this.hap.Characteristic.Volume, deviceData.speaker_volume);
-      }
-
-      this.controller.setSpeakerMuted(deviceData.audio_enabled === false);
-    }
-
+  #updateMotion(deviceData) {
     // Without FFmpeg the motion sensor has no recording controller or privacy switch.
     let recording = this.controller.recordingManagement;
-    if (
-      available === false ||
-      (recording !== undefined &&
-        recording.operatingModeService?.getCharacteristic?.(this.hap.Characteristic.HomeKitCameraActive).value !==
-          this.hap.Characteristic.HomeKitCameraActive.ON)
-    ) {
+    let active = this.hap.Characteristic.HomeKitCameraActive;
+    if (recording !== undefined && recording.operatingModeService?.getCharacteristic?.(active).value !== active.ON) {
       return;
     }
+    let timer = TIMERS.MOTION_COOLDOWN.name;
     for (let event of deviceData.events || []) {
       if (event.types.includes('motion') === false) {
         continue;
       }
-      // The start identifies an episode; its end can advance when Google
-      // revises retained history. Extend active motion, but never rearm an
-      // expired episode solely because its reported end changed.
+
+      // Google can revise the end of an existing episode. Its start remains the identity.
       let start = Number.isFinite(event.start_time) === true && event.start_time > 0 ? event.start_time : event.end_time;
-      if (Number.isFinite(start) !== true || start <= 0) {
+      if (Number.isFinite(start) === false || start <= 0) {
         continue;
       }
+      let end = Number.isFinite(event.end_time) === true && event.end_time > 0 ? event.end_time : start;
       start = start < 1e12 ? start * 1000 : start;
-      let end = Number.isFinite(event.end_time) === true && event.end_time > 0 ? event.end_time : undefined;
-      end = end === undefined ? start : Math.max(start, end < 1e12 ? end * 1000 : end);
-      if (
-        start < this.#lastMotionEvent.start ||
-        (start === this.#lastMotionEvent.start && (end <= this.#lastMotionEvent.end || this.#motionCooldownActive === false))
-      ) {
+      end = Math.max(start, end < 1e12 ? end * 1000 : end);
+
+      let last = this.#lastMotionEvent;
+      if (start < last.start || (start === last.start && end <= last.end)) {
         continue;
-      }
-      let now = Date.now();
-      let delay = this.deviceData.motionCooldown * 1000;
-      let homeGraph =
-        deviceData.nest_google_device_uuid ===
-        getResourceKey(deviceData.apiAccess?.accountUUID, DATA_SOURCE.HOMEGRAPH, deviceData.apiAccess?.resourceId);
-      if (homeGraph === true && start === this.#lastMotionEvent.start) {
-        // Timeline replies can finalise an earlier detection seconds later.
-        // Only additional time actually covered by motion extends the hold.
-        this.#lastMotionEvent.end = end;
-        let holdFrom = Math.min(end, now);
-        delay -= now - holdFrom;
-        if (holdFrom <= this.#lastMotionEvent.holdFrom || delay <= 0) {
-          continue;
-        }
-        this.#lastMotionEvent.holdFrom = holdFrom;
-      } else {
-        this.#lastMotionEvent = { start, end, holdFrom: now };
-        if (this.#motionCooldownActive === true) {
-          this.log?.debug?.(
-            homeGraph === true ? 'New motion detected during cooldown at "%s"' : 'Continued motion detected at "%s"',
-            deviceData.description,
-          );
-        }
       }
 
-      if (this.#motionCooldownActive === false && this.motionService !== undefined) {
+      let now = Date.now();
+      let delay = this.deviceData.motionCooldown * 1000;
+      let cooling = this.hasTimer(timer);
+      let holdFrom = now;
+      if (start === last.start) {
+        // Only the part of a revised episode beyond the previous hold counts.
+        holdFrom = Math.min(end, now);
+        delay -= now - holdFrom;
+        if (cooling === false || holdFrom <= last.holdFrom || delay <= 0) {
+          last.end = end;
+          continue;
+        }
+      } else if (cooling === true) {
+        this.log?.debug?.('New motion detected during cooldown at "%s"', deviceData.description);
+      }
+
+      this.#lastMotionEvent = { start, end, holdFrom };
+      if (cooling === false) {
+        this.video?.reportMotion(true);
+        if (this.motionService?.getCharacteristic(this.hap.Characteristic.MotionDetected).value !== true) {
+          continue;
+        }
         if (this.deviceData.logMotionEvents === true) {
           this.log?.info?.('Motion detected at "%s"', deviceData.description);
         }
-        this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, true);
         this.history(this.motionService, { status: 1 });
       }
-      this.#motionCooldownActive = true;
-      this.addTimer(TIMERS.MOTION_COOLDOWN.name, { delay, reset: true });
+      // A zero cooldown still needs a timer tick to clear the motion sensor.
+      this.addTimer(timer, { delay: Math.max(1, delay), reset: true, message: { motion: this.#lastMotionEvent } });
     }
+  }
+
+  #endMotion() {
+    let timer = TIMERS.MOTION_COOLDOWN.name;
+    if (this.hasTimer(timer) === false && this.motionService?.getCharacteristic(this.hap.Characteristic.MotionDetected).value !== true) {
+      return;
+    }
+    this.removeTimer(timer);
+    this.video?.reportMotion(false);
+    this.history(this.motionService, { status: 0 });
   }
 
   async onShutdown() {
     // Retire pending reads and tier demands before the first asynchronous close.
     this.#snapshotRead = null;
     this.controller?.updateSourceState?.('away');
-    this.motionService?.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
+    this.removeTimer(TIMERS.MOTION_COOLDOWN.name);
+    this.video?.reportMotion(false);
 
-    await this.streamer?.stopEverything?.();
-    for (let sessionID of [...this.#liveSessions.keys()]) {
-      this.#cleanupLiveSession(sessionID);
-    }
-    this.#cleanupRecordingSession();
+    // Detach all outputs together before releasing the delegate's session state.
+    let stopping = this.streamer?.stopEverything?.();
+    this.video?.shutdown();
+    await stopping;
     await this.ffmpeg?.shutdown?.();
   }
 
@@ -616,31 +530,19 @@ export default class NestCamera extends HomeKitDevice {
       return;
     }
 
-    // HomeKit stopped sending live-video RTCP feedback; use the normal stop path.
-    if (message.timer === 'live-rtcp-' + message.sessionID && this.#liveSessions.has(message.sessionID) === true) {
-      await this.handleStreamRequest({ type: this.hap.StreamRequestTypes.STOP, sessionID: message.sessionID });
+    if (message.timer.startsWith('live-rtcp-') === true) {
+      await this.video?.onTimer?.(message);
+      return;
     }
 
-    // Handle camera events polling timer
     if (message.timer === TIMERS.CAMERA_EVENTS.name) {
       let response = await this.get({ uuid: this.deviceData.nest_google_device_uuid, camera_events: true });
-      // // Send updates (empty array if no events)
-      this.update({
-        events: Array.isArray(response?.camera_events) === true ? response.camera_events : [],
-      });
-    }
-
-    // Handle motion cooldown timer expiration
-    if (message.timer === TIMERS.MOTION_COOLDOWN.name) {
-      // Motion cooldown expired
-      if (typeof this.motionService === 'object') {
-        // Mark motion service as motion not detected
-        this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
-
-        // Log motion stopped into history
-        this.history(this.motionService, { status: 0 });
+      this.update({ events: Array.isArray(response?.camera_events) === true ? response.camera_events : [] });
+    } else if (message.timer === TIMERS.MOTION_COOLDOWN.name) {
+      // A timer already queued before a reset must not clear the replacement hold.
+      if (message.motion === undefined || message.motion === this.#lastMotionEvent) {
+        this.#endMotion();
       }
-      this.#motionCooldownActive = false;
     }
   }
 
@@ -656,7 +558,7 @@ export default class NestCamera extends HomeKitDevice {
 
     if (type === HomeKitDevice.ONLINE) {
       this.motionService?.updateCharacteristic(this.hap.Characteristic.StatusActive, true);
-      await this.#resumeRecordingBuffer();
+      await this.video?.resumeRecordingBuffer?.();
       return;
     }
 
@@ -665,204 +567,121 @@ export default class NestCamera extends HomeKitDevice {
         this.#snapshotRead = undefined;
       }
 
-      // Notified that camera is offline
-      if (this.motionService !== undefined) {
-        // Clear any existing motion status in HomeKit since camera is now offline
-        // This will also naturally stop any inflight motion-triggered recording
-        this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
-        this.motionService.updateCharacteristic(this.hap.Characteristic.StatusActive, false);
-        this.#motionCooldownActive = false;
-        this.removeTimer(TIMERS.MOTION_COOLDOWN.name);
-        this.history(this.motionService, { status: 0 });
-      }
-
-      // Stop any prebuffering/record buffering
+      this.#endMotion();
+      this.motionService?.updateCharacteristic(this.hap.Characteristic.StatusActive, false);
       await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_BUFFER, {});
-      return;
     }
   }
 
-  // Taken and adapted from:
-  // https://github.com/hjdhjd/homebridge-unifi-protect/blob/eee6a4e379272b659baa6c19986d51f5bf2cbbbc/src/protect-ffmpeg-record.ts
-  async *handleRecordingStreamRequest(sessionID) {
-    if (this.deviceData.streaming_enabled !== true || this.deviceData.online !== true || this.deviceData.migrating === true) {
-      return;
-    }
+  // One acquisition belongs to the current account and source. Concurrent
+  // viewers can share it even when HomeKit asks for different image sizes.
+  async #captureSnapshot(read, keyframe, isCurrent) {
+    let { width, height } = read;
+    let imageBuffer = undefined;
+    let streamer = this.streamer;
 
-    if (this.ffmpeg instanceof FFmpeg === false) {
-      // No valid ffmpeg binary present, so cannot do recording!!
-      this?.log?.warn?.(
-        'Received request to start recording for "%s" however we do not have an ffmpeg binary present',
-        this.deviceData.description,
-      );
-      return;
-    }
-
-    if (this.streamer === undefined) {
-      this?.log?.error?.(
-        'Received request to start recording for "%s" however we do not have any associated streaming protocol support',
-        this.deviceData.description,
-      );
-      return;
-    }
-
-    if (this.motionService !== undefined && this.motionService.getCharacteristic(this.hap.Characteristic.MotionDetected).value === false) {
-      // Should only be recording if motion detected.
-      // Sometimes when starting up, HAP-nodeJS or HomeKit triggers this even when motion isn't occurring
-      this?.log?.debug?.(
-        'Received request to commence recording for "%s" however we have not detected any motion',
-        this.deviceData.description,
-      );
-      return;
-    }
-
-    if (this.#recordingConfig?.videoCodec === undefined) {
-      this?.log?.debug?.(
-        'Received request to start recording for "%s" before HKSV recording configuration was available',
-        this.deviceData.description,
-      );
-      return;
-    }
-
-    // HomeKit chooses the MP4 tracks. Streamer supplies silence while muted.
-    let includeAudio =
-      this.deviceData.has_microphone !== false &&
-      this.streamer.codecs.audio !== undefined &&
-      this.controller?.recordingManagement?.recordingManagementService?.getCharacteristic(this.hap.Characteristic.RecordingAudioActive)
-        ?.value === this.hap.Characteristic.RecordingAudioActive.ENABLE;
-
-    // Keep one owner through RTP preparation and process startup. HomeKit close
-    // or shutdown can retire it before either asynchronous stage completes.
-    let recording = { controller: new AbortController(), output: undefined };
-    this.#cleanupRecordingSession(sessionID);
-    this.#recordingSessions.set(sessionID, recording);
-
-    try {
-      recording.output = await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_RECORD, {
-        sessionID,
-        options: {
-          includeAudio,
-          recordTime: Date.now() - PREBUFFER_LENGTH,
-          signal: recording.controller.signal,
-          onClose: (error) => {
-            if (error !== undefined) {
-              this.log?.error?.('Recording output for "%s" stopped: %s', this.deviceData.description, error.message);
-            }
-
-            // The core already owns teardown. Preserve unexpected parser errors;
-            // only a HomeKit cancellation should abort the fragment reader.
-            if (this.#recordingSessions.get(sessionID) === recording) {
-              this.#recordingSessions.delete(sessionID);
-            }
-          },
-        },
-      });
-      if (this.#recordingSessions.get(sessionID) !== recording) {
-        await recording.output?.stop();
+    // HAP can supply a single HEVC picture from a running tier. A stale
+    // picture or an unavailable decoder leaves the Nest source untouched.
+    if (
+      Buffer.isBuffer(keyframe?.movie) === true &&
+      Number.isFinite(keyframe.age) === true && keyframe.age >= 0 && keyframe.age <= 1000 &&
+      this.ffmpeg?.supportsDecoder('hevc') === true && this.ffmpeg.supportsDemuxer('mov') === true
+    ) {
+      try {
+        let picture = await this.ffmpeg.convertToJpeg(keyframe.movie, { format: 'mov', width, height });
+        if (Buffer.isBuffer(picture) === true && picture.length > 0) {
+          return picture;
+        }
+      } catch {
+        // Fall through to retained source video if the tier picture cannot be decoded.
+      }
+      if (isCurrent() === false) {
         return;
       }
+    }
 
-      let config = this.#recordingConfig.videoCodec;
-      recording.output.start(this.ffmpeg, {
-        video: {
-          ...this.#homeKitVideo(config.parameters),
-          width: config.resolution[0],
-          height: config.resolution[1],
-          fps: config.resolution[2],
-          iFrameInterval: config.parameters.iFrameInterval,
-          bitRate: config.parameters.bitRate,
-        },
-        includeAudio,
-        sourceAudio: this.streamer.codecs.audio,
-        hardware: this.deviceData.ffmpeg.hwaccel === true,
-        onCommand: (kind, args) => this.#logCommand(kind, args),
-      });
-      this.log?.info?.('Started recording from "%s" %s', this.deviceData.description, includeAudio === false ? 'without audio' : '');
+    // Capture reads existing media only. FFmpeg owns the temporary decoder;
+    // its deadline and normal camera shutdown bound the conversion lifetime.
+    try {
+      let capture = this.ffmpeg === undefined ? undefined : streamer?.captureFrame();
+      if (capture !== undefined && (capture.format !== 'hevc' ||
+        (this.ffmpeg.supportsDecoder('hevc') === true && this.ffmpeg.supportsDemuxer('hevc') === true))) {
+        imageBuffer = await this.ffmpeg.convertToJpeg(capture.data, { format: capture.format, width, height });
 
-      // Keep isLast false for HAP-NodeJS issue #966. The readable owns stdout
-      // backpressure and drains complete fragments even after FFmpeg exits.
-      for await (let data of recording.output.fragments()) {
-        // A pending read can finish after audio was disabled or this owner retired.
-        if (recording.controller.signal.aborted === true) {
-          break;
+        // Source freshness remains owned by the captured media. A replacement
+        // source must not supply the old decoder's image to waiting clients.
+        if (
+          this.streamer !== streamer ||
+          capture.isCurrent() !== true ||
+          Buffer.isBuffer(imageBuffer) !== true ||
+          imageBuffer.length === 0
+        ) {
+          imageBuffer = undefined;
+        } else {
+          // Recheck retained-frame freshness for every waiter at final delivery.
+          read.isCurrent = () => this.streamer === streamer && capture.isCurrent() === true;
         }
-        yield { data, isLast: false };
       }
-    } finally {
-      this.#cleanupRecordingSession(sessionID, recording);
-      await recording.output?.stop();
+    } catch {
+      // Unavailable retained media or a failed conversion uses the API below.
+      imageBuffer = undefined;
     }
+
+    if (imageBuffer === undefined && isCurrent() === true) {
+      // The API fallback belongs to the same operation and original route.
+      // Final delivery validates ownership again after this asynchronous read.
+      read.width = undefined;
+      read.height = undefined;
+      let result = await this.get({ uuid: read.uuid, camera_snapshot: true });
+      imageBuffer = result?.camera_snapshot;
+      // System returns the requested field without an image during an outage.
+      // Show the offline image for this read only, leaving unrouted requests as errors.
+      if (result?.uuid === read.uuid && Object.hasOwn(result ?? {}, 'camera_snapshot') === true && imageBuffer === undefined) {
+        return this.#cameraImages.offline;
+      }
+    }
+
+    return imageBuffer;
   }
 
-  async closeRecordingStream(sessionID, closeReason) {
-    // Cancel the exact HomeKit recording owner before awaiting source teardown.
-    this.#cleanupRecordingSession(sessionID);
-    await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_RECORD, {
-      sessionID: sessionID,
-    });
+  // One viewer can cancel its wait without cancelling a shared capture or resize.
+  async #waitForSnapshot(read, width, height, signal, isCurrent) {
+    let picture = read.promise;
+    if (Number.isInteger(width) === true && Number.isInteger(height) === true) {
+      picture = picture.then((image) => {
+        if (
+          signal?.aborted === true || isCurrent() === false || Buffer.isBuffer(image) === false ||
+          (read.width === width && read.height === height) || this.ffmpeg?.supportsDecoder('mjpeg') !== true
+        ) {
+          return image;
+        }
 
-    if (closeReason === this.hap.HDSProtocolSpecificErrorReason.NORMAL) {
-      this?.log?.info?.('Completed recording from "%s"', this.deviceData.description);
-    } else {
-      this?.log?.warn?.(
-        'Recording from "%s" completed with error. Reason was "%s"',
-        this.deviceData.description,
-        this.hap.HDSProtocolSpecificErrorReason?.[closeReason] || 'code ' + closeReason,
-      );
-    }
-  }
-
-  // Legacy HomeKit can already have recording enabled when a source is replaced
-  // or comes back online. HAP owns the recording buffer for modern cameras.
-  async #resumeRecordingBuffer() {
-    let service = this.controller?.recordingManagement?.recordingManagementService;
-    if (
-      this.#hksv3 === false &&
-      this.streamer?.isBuffering() === false &&
-      service !== undefined &&
-      service.getCharacteristic(this.hap.Characteristic.Active).value === this.hap.Characteristic.Active.ACTIVE
-    ) {
-      await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_BUFFER, { options: {} });
-    }
-  }
-
-  async updateRecordingActive(enableRecording) {
-    if (this.streamer === undefined) {
-      return;
-    }
-
-    if (enableRecording === true && this.streamer.isBuffering() === false) {
-      // Retain pre-event video while waiting for cloud motion notifications.
-      this?.log?.info?.('Recording was turned on for "%s"', this.deviceData.description);
-      await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_BUFFER, {
-        options: {},
+        // Bound parallel JPEG conversions for requests with distinct sizes.
+        let size = width + 'x' + height;
+        if (read.sizes.has(size) === false && read.sizes.size < 3) {
+          read.sizes.set(size, this.ffmpeg.convertToJpeg(image, { format: 'mjpeg', width, height }).catch(() => image));
+        }
+        return read.sizes.get(size) ?? image;
       });
     }
 
-    if (enableRecording === false && this.streamer.isBuffering() === true) {
-      // Stop buffering stream for this camera/doorbell
-      await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_BUFFER);
-      this?.log?.warn?.('Recording was turned off for "%s"', this.deviceData.description);
+    if (signal === undefined) {
+      return picture;
     }
-  }
-
-  updateRecordingConfiguration(recordingConfig) {
-    this.#recordingConfig = recordingConfig;
-    let resolution = recordingConfig?.videoCodec?.resolution;
-    if (Array.isArray(resolution) === true && resolution.length === 3) {
-      this.log?.debug?.(
-        'HomeKit selected HKSV recording %dx%d @ %d fps for "%s"',
-        resolution[0],
-        resolution[1],
-        resolution[2],
-        this.deviceData.description,
-      );
+    let cancelled = Promise.withResolvers();
+    let cancel = () => cancelled.resolve();
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      return await Promise.race([picture, cancelled.promise]);
+    } finally {
+      signal.removeEventListener('abort', cancel);
     }
   }
 
   async handleSnapshotRequest(snapshotRequestDetails, callback, signal) {
     let imageBuffer = undefined;
     let read = undefined;
+    let { width, height, keyframe } = snapshotRequestDetails ?? {};
 
     // Reuse the same route, availability and lifecycle checks before starting
     // work, falling back to the API and delivering each waiting response.
@@ -877,67 +696,16 @@ export default class NestCamera extends HomeKitDevice {
     if (signal?.aborted !== true && isCurrent() === true) {
       read = this.#snapshotRead;
       if (read === undefined) {
-        read = { uuid: this.deviceData.nest_google_device_uuid, waiters: 0, promise: undefined, isCurrent: undefined };
+        read = { uuid: this.deviceData.nest_google_device_uuid, waiters: 0, width, height, sizes: new Map() };
         this.#snapshotRead = read;
-        read.promise = (async () => {
-          let imageBuffer = undefined;
-          let streamer = this.streamer;
-
-          // Capture reads existing media only. FFmpeg owns the temporary decoder;
-          // its deadline and normal camera shutdown bound the conversion lifetime.
-          try {
-            let capture = this.ffmpeg === undefined ? undefined : streamer?.captureFrame();
-            if (capture !== undefined) {
-              imageBuffer = await this.ffmpeg.convertH264ToJpeg(capture.data);
-
-              // Source freshness remains owned by the captured media. A replacement
-              // source must not supply the old decoder's image to waiting clients.
-              if (
-                this.streamer !== streamer ||
-                capture.isCurrent() !== true ||
-                Buffer.isBuffer(imageBuffer) !== true ||
-                imageBuffer.length === 0
-              ) {
-                imageBuffer = undefined;
-              } else {
-                // Recheck retained-frame freshness for every waiter at final delivery.
-                read.isCurrent = () => this.streamer === streamer && capture.isCurrent() === true;
-              }
-            }
-          } catch {
-            // Unavailable retained media or a failed conversion uses the API below.
-            imageBuffer = undefined;
-          }
-
-          if (imageBuffer === undefined && isCurrent() === true) {
-            // The API fallback belongs to the same operation and original route.
-            // Final delivery validates ownership again after this asynchronous read.
-            imageBuffer = (await this.get({ uuid: read.uuid, camera_snapshot: true }))?.camera_snapshot;
-          }
-
-          return imageBuffer;
-        })();
+        read.promise = this.#captureSnapshot(read, keyframe, isCurrent);
       }
 
-      // Share the full capture/conversion/API operation, not a completed image.
       read.waiters++;
-      // Cancel only this waiter. Other viewers can still need the same image.
-      let cancel = undefined;
       try {
-        if (signal === undefined) {
-          imageBuffer = await read.promise;
-        } else {
-          let cancelled = new Promise((resolve) => {
-            cancel = () => resolve(undefined);
-            signal.addEventListener('abort', cancel, { once: true });
-          });
-          imageBuffer = await Promise.race([read.promise, cancelled]);
-        }
+        imageBuffer = await this.#waitForSnapshot(read, width, height, signal, isCurrent);
       } catch {
-        // Failed reads still pass through the camera-state images below.
-        imageBuffer = undefined;
-      } finally {
-        signal?.removeEventListener('abort', cancel);
+        // A failed read can still use the camera status image below.
       }
     }
 
@@ -949,14 +717,13 @@ export default class NestCamera extends HomeKitDevice {
       }
 
       // State images take precedence even when a shared acquisition failed.
-      imageBuffer =
-        (this.deviceData.migrating === true
-          ? this.#cameraImages.transfer
-          : this.deviceData.online === false
-            ? this.#cameraImages.offline
-            : this.deviceData.streaming_enabled === false && this.deviceData.online === true
-              ? this.#cameraImages.off
-              : undefined) ?? imageBuffer;
+      if (this.deviceData.migrating === true) {
+        imageBuffer = this.#cameraImages.transfer ?? imageBuffer;
+      } else if (this.deviceData.online === false) {
+        imageBuffer = this.#cameraImages.offline ?? imageBuffer;
+      } else if (this.deviceData.streaming_enabled === false && this.deviceData.online === true) {
+        imageBuffer = this.#cameraImages.off ?? imageBuffer;
+      }
 
       // Legacy HAP takes a callback. HKSV3 awaits the image and can cancel its own request.
       if (callback === undefined) {
@@ -988,229 +755,8 @@ export default class NestCamera extends HomeKitDevice {
     }
   }
 
-  async prepareStream(request, callback) {
-    // HomeKit has asked us to prepare ports and encryption details for video/audio streaming
-
-    if (this.#liveSessions.has(request.sessionID) === true) {
-      this.#cleanupLiveSession(request.sessionID);
-    }
-
-    let localVideoPort = undefined;
-    let rtpSplitterPort = undefined;
-    try {
-      localVideoPort = await UDPPorts.allocate();
-      rtpSplitterPort = await UDPPorts.allocate();
-    } catch (error) {
-      // Preparation may fail after selecting the first port. Release both numbers
-      // before reporting failure so subsequent sessions can reuse them.
-      UDPPorts.release(localVideoPort);
-      UDPPorts.release(rtpSplitterPort);
-      return callback(error);
-    }
-
-    // Generate streaming session information
-    let sessionInfo = {
-      address: request.targetAddress,
-      videoPort: request.video.port,
-      localVideoPort,
-      videoCryptoSuite: request.video.srtpCryptoSuite,
-      videoSRTP: Buffer.concat([request.video.srtp_key, request.video.srtp_salt]),
-      videoSSRC: this.hap.CameraController.generateSynchronisationSource(),
-
-      audioPort: request.audio.port,
-      rtpSplitterPort,
-      audioCryptoSuite: request.audio.srtpCryptoSuite,
-      audioSRTP: Buffer.concat([request.audio.srtp_key, request.audio.srtp_salt]),
-      audioSSRC: this.hap.CameraController.generateSynchronisationSource(),
-    };
-
-    let response = {
-      video: {
-        port: sessionInfo.localVideoPort,
-        ssrc: sessionInfo.videoSSRC,
-        srtp_key: request.video.srtp_key,
-        srtp_salt: request.video.srtp_salt,
-      },
-      audio: {
-        port: sessionInfo.rtpSplitterPort,
-        ssrc: sessionInfo.audioSSRC,
-        srtp_key: request.audio.srtp_key,
-        srtp_salt: request.audio.srtp_salt,
-      },
-    };
-
-    this.#liveSessions.set(request.sessionID, sessionInfo); // Store the session information
-    callback(undefined, response);
-  }
-
-  async handleStreamRequest(request, callback) {
-    // called when HomeKit asks to start/stop/reconfigure a camera/doorbell live stream
-    let session = this.#liveSessions.get(request.sessionID);
-
-    if (request.type === this.hap.StreamRequestTypes.START && session !== undefined) {
-      this.log?.debug?.(
-        'HomeKit requested live video %dx%d @ %d fps for "%s"',
-        request.video?.width,
-        request.video?.height,
-        request.video?.fps,
-        this.deviceData.description,
-      );
-
-      if (this.streamer === undefined) {
-        // We have no streamer object configured, so cannot do live streams!!
-        this?.log?.error?.(
-          'Received request to start live video for "%s" however we do not have any associated streaming protocol support',
-          this.deviceData.description,
-        );
-        return callback?.();
-      }
-
-      if (this.ffmpeg instanceof FFmpeg === false) {
-        // No valid ffmpeg binary present, so cannot do live streams!!
-        this?.log?.warn?.(
-          'Received request to start live video for "%s" however we do not have a valid ffmpeg binary',
-          this.deviceData.description,
-        );
-        return callback?.();
-      }
-
-      let includeAudio =
-        request.audio?.codec !== undefined && this.deviceData.has_microphone !== false && this.streamer.codecs.audio !== undefined;
-
-      let audioCodec = includeAudio === true && request.audio.codec === this.hap.AudioStreamingCodecType.AAC_ELD ? 'aac-eld' : 'opus';
-      let enableTalkback =
-        includeAudio === true &&
-        this.deviceData.audio_enabled === true &&
-        this.#supportsTalkback(audioCodec, this.streamer.codecs.talkback);
-
-      // Start the live streamer process
-      try {
-        session.controller = new AbortController();
-        session.output = await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_LIVE, {
-          sessionID: request.sessionID,
-          options: {
-            includeAudio,
-            talkback: enableTalkback === true ? { port: session.rtpSplitterPort, payloadType: request.audio.pt } : undefined,
-            waitForReady: 2000,
-            signal: session.controller.signal,
-            onClose: (error) => {
-              if (this.#liveSessions.get(request.sessionID) !== session) {
-                return;
-              }
-              if (error !== undefined) {
-                this.log?.error?.('Live output for "%s" stopped: %s', this.deviceData.description, error.message);
-              }
-              this.#cleanupLiveSession(request.sessionID);
-              this.controller?.forceStopStreamingSession?.(request.sessionID);
-            },
-          },
-        });
-        if (this.#liveSessions.get(request.sessionID) !== session) {
-          await session.output?.stop();
-          return callback?.();
-        }
-        session.output.start(this.ffmpeg, {
-          video: {
-            ...this.#homeKitVideo(request.video),
-            bitRate: request.video.max_bit_rate,
-            payloadType: request.video.pt,
-            mtu: request.video.mtu,
-          },
-          audio:
-            includeAudio === true
-              ? {
-                  codec: audioCodec,
-                  sampleRate: request.audio.sample_rate * 1000,
-                  bitRate: request.audio.max_bit_rate,
-                  channels: request.audio.channel,
-                  packetTime: request.audio.packet_time,
-                  payloadType: request.audio.pt,
-                }
-              : undefined,
-          target: {
-            address: session.address,
-            videoPort: session.videoPort,
-            audioPort: session.audioPort,
-            videoSSRC: session.videoSSRC,
-            audioSSRC: session.audioSSRC,
-            videoSRTP: session.videoSRTP,
-            audioSRTP: session.audioSRTP,
-            videoSuite: this.hap.SRTPCryptoSuites[session.videoCryptoSuite],
-            audioSuite: this.hap.SRTPCryptoSuites[session.audioCryptoSuite],
-          },
-          sourceAudio: this.streamer.codecs.audio,
-          talkbackCodec: this.streamer.codecs.talkback,
-          hardware: this.deviceData.ffmpeg.hwaccel === true,
-          transcode: this.deviceData.ffmpeg.transcode === true,
-          onCommand: (kind, args) => this.#logCommand(kind, args),
-        });
-
-        // Allow startup time for the first RTCP report, then require regular HomeKit feedback.
-        if (this.#liveSessions.get(request.sessionID) === session && session.rtcpSocket === undefined) {
-          let timer = 'live-rtcp-' + request.sessionID;
-          session.rtcpSocket = dgram.createSocket(session.address.includes(':') === true ? 'udp6' : 'udp4');
-          this.addTimer(timer, { delay: 30000, message: { sessionID: request.sessionID } });
-          session.rtcpSocket.on('message', (packet) => {
-            if (packet.length < 4 || packet[0] >> 6 !== 2 || packet[1] < 192 || packet[1] > 223) {
-              return;
-            }
-            this.addTimer(timer, {
-              delay: Math.max(10000, (request.video.rtcp_interval ?? 5) * 2000),
-              reset: true,
-              message: { sessionID: request.sessionID },
-            });
-          });
-          session.rtcpSocket.on('error', (error) => {
-            // Leave the watchdog armed so a failed listener cannot leave a live session running indefinitely.
-            this?.log?.warn?.('Live stream RTCP listener failed on "%s": %s', this.deviceData.description, error.message);
-          });
-          session.rtcpSocket.bind(session.localVideoPort);
-        }
-
-        // We've started the live streaming session with or without two-way audio depending on configuration
-        this?.log?.info?.(
-          'Starting live stream from "%s"%s',
-          this.deviceData.description,
-          enableTalkback === true ? ' (two-way audio enabled)' : '',
-        );
-      } catch (error) {
-        if (this.#liveSessions.get(request.sessionID) === session) {
-          this.#cleanupLiveSession(request.sessionID);
-        }
-        await session.output?.stop();
-        if (typeof callback === 'function') {
-          callback(error);
-          return;
-        }
-        throw error;
-      }
-    }
-
-    if (request.type === this.hap.StreamRequestTypes.STOP && session !== undefined) {
-      // Remove session ownership before awaiting source shutdown so a pending START cannot resume it.
-      this.#cleanupLiveSession(request.sessionID);
-      this.controller?.forceStopStreamingSession?.(request.sessionID);
-      await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_LIVE, {
-        sessionID: request.sessionID,
-      });
-
-      this?.log?.info?.('Live stream stopped on "%s"', this.deviceData.description);
-    }
-
-    if (request.type === this.hap.StreamRequestTypes.RECONFIGURE && session !== undefined) {
-      // HomeKit is requesting stream parameter adjustments
-      // Like other camera implementations, we just ignore this and continue the stream with current parameters
-      this?.log?.debug?.(
-        'Reconfiguration request ignored for live stream on "%s" - continuing with current parameters',
-        this.deviceData.description,
-      );
-    }
-
-    callback?.(); // do callback if defined
-  }
-
   // Muting temporarily stops delivery without removing the advertised speaker.
-  #supportsTalkback(source, codec) {
+  supportsTalkback(source, codec) {
     return (
       this.deviceData.has_microphone === true &&
       this.deviceData.has_speaker === true &&
@@ -1218,251 +764,50 @@ export default class NestCamera extends HomeKitDevice {
     );
   }
 
-  // HAP 2.4 owns sessions and recording for this form. Never supply legacy delegates alongside it.
-  generateHKSV3ControllerOptions() {
-    let hap = this.hap;
-    let protocol = this.#selectProtocol(this.deviceData);
-    if (
-      protocol === undefined ||
-      this.deviceData.has_microphone !== true ||
-      NestCamera.supportsHKSV3(hap) === false ||
-      this.ffmpeg?.supportsEncoder('libopus') !== true
-    ) {
-      return;
+  // Both controller candidates use the same capabilities, including on H.264 fallback.
+  videoSetup() {
+    let { aspect_ratio: ratio, media_quality: quality } = this.deviceData;
+    if (VIDEO_MODES.has(ratio) === false) {
+      ratio = 16 / 9;
+      quality = undefined;
+    } else if (['premium', 'optimised', 'low'].includes(quality) === false) {
+      quality = undefined;
     }
-    if (this.deviceData.has_speaker === true && this.#supportsTalkback('opus', TRANSPORTS[protocol].module.TALKBACK_CODEC) !== true) {
-      return;
-    }
-    let hardware = this.deviceData.ffmpeg.hwaccel === true;
-    let encoder = this.ffmpeg.getVideoEncoderOptions('hevc', hardware);
-    if (encoder === undefined) {
-      return;
-    }
-
-    let sizes = (VIDEO_MODES.get(Number(this.deviceData.aspect_ratio)) ?? VIDEO_MODES.get(16 / 9)).tiers;
-    let [highWidth, highHeight] = sizes[0];
-    let { HIGH, MEDIUM, LOW } = hap.CameraVideoQuality;
-    let qualities = [HIGH, MEDIUM, LOW];
-    let bitrates = [highWidth * highHeight >= 1920 * 1080 ? 1700 : 1400, 760, 180];
-    let tiers = sizes.map(([width, height], index) => ({
-      id: index + 1,
-      width,
-      height,
-      quality: qualities[index],
-      frameRate: index === 2 ? 15 : 30,
-      bitrate: bitrates[index],
-      use: index === 0 ? 'both' : 'view',
-    }));
-    let sensor = {
-      uuid: hap.uuid.generate('Nest camera sensor ' + this.deviceData.serialNumber),
-      dimensions: { width: highWidth, height: highHeight },
-      intent: hap.CameraSensorIntent.MAIN,
-      tiers,
-      audio: { bitrate: 24 },
-    };
-    let delegate = {
-      tierDemandStarted: (stream, signal) => {
-        // HAP defers release until this callback returns. Let it cancel a pending
-        // source open immediately, without stopping another tier on that source.
-        let demand = new AbortController();
-        let lifetime = AbortSignal.any([signal, demand.signal]);
-        stream.defer(() => demand.abort());
-        if (lifetime.aborted === false) {
-          this.#startTier(stream, lifetime, hardware, encoder.codec).catch(() => {
-            if (lifetime.aborted === false) {
-              stream.fail('Camera tier failed to start');
-            }
-          });
-        }
-      },
-    };
-    if (this.deviceData.has_speaker === true) {
-      delegate.talkbackStarted = (talker) => {
-        let sink = this.streamer?.startOpusTalkback(this.ffmpeg);
-        if (sink !== undefined) {
-          talker.defer(sink.close);
-          return sink;
-        }
-      };
-    }
+    let modes = VIDEO_MODES.get(ratio);
+    let limit = modes[quality];
     return {
-      sensors: { motion: this.motionService },
-      cameraCapabilities: {
-        videoSensors: [sensor],
-        recording: { prebuffer: PREBUFFER_LENGTH },
-        snapshot: (request, signal) => this.handleSnapshotRequest(request, undefined, signal),
-        streaming: {
-          maxSessions: this.deviceData.maxStreams,
-          delegate,
-        },
-        webrtc: { maxSessions: this.deviceData.maxStreams },
+      transport: this.#selectTransport(this.deviceData)?.module,
+      modes: {
+        ratio,
+        hap: modes.hap,
+        quality,
+        limit,
+        heights: modes.heights.filter((height) => limit === undefined || height <= limit),
       },
     };
   }
 
-  async #startTier(stream, signal, hardware, codec) {
-    let tier = stream.tier;
-    let source = this.streamer;
-    if (source === undefined || this.#snapshotRead === null) {
-      throw new Error('Camera source unavailable');
-    }
-    // A replacement can arrive before an old tier has finished closing. Use an independent output owner per demand.
-    let sessionID = 'tier-' + tier.id + '-' + randomUUID();
-    let includeAudio = tier.sound === true;
-    let started = false;
-    let output = await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_LIVE, {
-      sessionID,
-      options: {
-        includeAudio,
-        signal,
-        waitForReady: 2000,
-        onClose: (error) => {
-          if (error !== undefined && signal.aborted === false) {
-            stream.fail('Camera tier ended unexpectedly');
-          } else if (started === true) {
-            this.log?.debug?.('Stopped HomeKit tier %d for "%s"', tier.id, this.deviceData.description);
-          }
-        },
-      },
-    });
-    if (output === undefined) {
-      throw new Error('Camera tier unavailable');
-    }
-    if (signal.aborted === true) {
-      await output.stop();
-      return;
-    }
-    // Streamer owns teardown via the demand signal from preparation through playback.
-    if (source !== this.streamer || this.#snapshotRead === null) {
-      throw new Error('Camera source changed');
-    }
-    output.start(this.ffmpeg, {
-      tier,
-      hardware,
-      sourceAudio: source.codecs.audio,
-      onCommand: (kind, args) => this.#logCommand(kind, args),
-      onData: (chunk) => stream.write(chunk),
-    });
-    started = true;
-    this.log?.debug?.(
-      'Started HomeKit tier %d (%s) at %dx%d @ %d fps for "%s" using %s',
-      tier.id,
-      stream.reason,
-      tier.width,
-      tier.height,
-      tier.frameRate,
-      this.deviceData.description,
-      codec,
-    );
-  }
-
-  generateControllerOptions() {
-    let hap = this.hap;
-    let type = hap.VideoCodecType.H264;
-    let controller = { cameraStreamCount: this.deviceData.maxStreams, delegate: this };
-    if (this.ffmpeg instanceof FFmpeg === false) {
-      return {
-        ...controller,
-        streamingOptions: {
-          supportedCryptoSuites: [hap.SRTPCryptoSuites.NONE],
-          video: { resolutions: [], codec: { type, profiles: [], levels: [] } },
-          audio: { twoWayAudio: false, codecs: [] },
-        },
-        recording: undefined,
-        sensors: undefined,
-      };
-    }
-
-    let resolutions = [];
-    let recordingResolutions = [];
-    // Keep unusual reported ratios proportional. Missing or unusable metadata
-    // falls back to widescreen as it does for older camera resources.
-    for (let ratio of [this.deviceData.aspect_ratio, 16 / 9]) {
-      if (Number.isFinite(ratio) === false || ratio <= 0) {
-        continue;
-      }
-      let heights = VIDEO_MODES.get(ratio);
-      for (let height of heights?.live ?? [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180]) {
-        let width = Math.round((height * ratio) / 2) * 2;
-        if (width <= 0 || width > 2560) {
-          continue;
-        }
-        // Keep live modes in one TLV8 fragment. Watch negotiation can fail when its mode crosses byte 255.
-        resolutions.push([width, height, 30]);
-
-        // For unlisted ratios, limit recordings to 1080p by area and exclude preview sizes.
-        if (heights?.recording.includes(height) ?? (width * height <= 1920 * 1080 && Math.min(width, height) >= 360)) {
-          recordingResolutions.push([width, height, 30]);
-        }
-      }
-      if (recordingResolutions.length === 0) {
-        resolutions = [];
-        continue;
-      }
-      if (ratio === 3 / 4) {
-        // Keep a landscape HKSV option after the native portrait modes.
-        recordingResolutions.push([1280, 720, 30]);
-      }
-      break;
-    }
-
-    // Apple Watch requires this live option even on non-4:3 cameras.
-    resolutions.push([320, 240, 15]);
-
-    let profiles = [hap.H264Profile.BASELINE, hap.H264Profile.MAIN];
-    let levels = [hap.H264Level.LEVEL3_1, hap.H264Level.LEVEL3_2, hap.H264Level.LEVEL4_0];
-    let transport = TRANSPORTS[this.#selectProtocol(this.deviceData)]?.module;
-    return {
-      ...controller,
-      streamingOptions: {
-        supportedCryptoSuites: [hap.SRTPCryptoSuites.NONE, hap.SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
-        video: { resolutions, codec: { type, profiles: [...profiles, hap.H264Profile.HIGH], levels } },
-        audio: {
-          twoWayAudio: this.#supportsTalkback('aac-eld', transport?.TALKBACK_CODEC),
-          codecs: [{ type: hap.AudioStreamingCodecType.AAC_ELD, samplerate: hap.AudioStreamingSamplerate.KHZ_16, audioChannel: 1 }],
-        },
-      },
-      recording: {
-        delegate: this,
-        options: {
-          overrideEventTriggerOptions: [hap.EventTriggerOption.MOTION, hap.EventTriggerOption.DOORBELL],
-          mediaContainerConfiguration: [{ fragmentLength: 4000, type: hap.MediaContainerType.FRAGMENTED_MP4 }],
-          prebufferLength: PREBUFFER_LENGTH,
-          video: { resolutions: recordingResolutions, parameters: { profiles, levels }, type },
-          audio: {
-            codecs: [{ type: hap.AudioRecordingCodecType.AAC_LC, samplerate: hap.AudioRecordingSamplerate.KHZ_16, audioChannel: 1 }],
-          },
-        },
-      },
-      sensors: { motion: this.motionService !== undefined ? this.motionService : false },
-    };
-  }
-
-  // Controller setup and source creation must agree when a camera offers both transports.
-  #selectProtocol(deviceData) {
-    if (Array.isArray(deviceData?.streaming_protocols) === true) {
-      return [STREAMING_PROTOCOL.WEBRTC, STREAMING_PROTOCOL.NEXUSTALK].find(
-        (protocol) => TRANSPORTS[protocol]?.module !== undefined && deviceData.streaming_protocols.includes(protocol) === true,
-      );
+  #selectTransport(deviceData) {
+    let protocols = deviceData.streaming_protocols;
+    if (Array.isArray(protocols) === true) {
+      // Prefer WebRTC when a camera offers both transports.
+      let selected = [STREAMING_PROTOCOL.WEBRTC, STREAMING_PROTOCOL.NEXUSTALK].find((protocol) => protocols.includes(protocol) === true);
+      return TRANSPORTS[selected];
     }
   }
 
   #createStreamer(deviceData, reason = '') {
-    let protocol = this.#selectProtocol(deviceData);
-    let TransportClass = TRANSPORTS[protocol]?.module;
+    let transport = this.#selectTransport(deviceData);
+    let TransportClass = transport?.module;
     if (TransportClass === undefined) {
       return undefined;
     }
 
     if (typeof reason === 'string' && reason !== '') {
-      this?.log?.debug?.('Using %s for "%s"%s', TRANSPORTS[protocol]?.label ?? 'selected streamer', deviceData.description, reason);
+      this?.log?.debug?.('Using %s for "%s"%s', transport.label, deviceData.description, reason);
     }
 
-    if (
-      this.#hksv3 === true &&
-      deviceData.has_speaker === true &&
-      this.ffmpeg.supportsTalkback('opus', TransportClass.TALKBACK_CODEC) !== true
-    ) {
+    if (this.video?.supportsTransport?.(TransportClass, deviceData) === false) {
       // The published HomeKit controller stays in place until accessory setup runs again.
       this.log?.warn?.('Talkback unavailable after transport change for "%s". Restart Homebridge to use H.264', deviceData.description);
     }
@@ -1474,9 +819,9 @@ export default class NestCamera extends HomeKitDevice {
       uuid: deviceData.apiAccess?.resourceId ?? deviceData.nest_google_device_uuid,
       apiAccess: deviceData?.apiAccess,
       fieldTest: deviceData?.apiAccess?.fieldTest === true,
-      host: protocol === STREAMING_PROTOCOL.NEXUSTALK ? deviceData.nexustalk_host : undefined,
+      host: TransportClass === NexusTalk ? deviceData.nexustalk_host : undefined,
       resolveOliveToken:
-        protocol === STREAMING_PROTOCOL.NEXUSTALK
+        TransportClass === NexusTalk
           ? async (rejectedId) => {
             let uuid = this.deviceData.nest_google_device_uuid;
             let response = await this.get({ uuid, camera_olive_token: { rejectedId } });
@@ -1488,12 +833,15 @@ export default class NestCamera extends HomeKitDevice {
     return new Streamer(this.uuid, deviceData, {
       log: this.log,
       ffmpegDebug: deviceData.ffmpeg?.debug === true,
-      bufferDuration: PREBUFFER_LENGTH * 2,
+      bufferDuration: CAMERA_PREBUFFER_LENGTH * 2,
       transport: transportInstance,
       onReconnecting: (source) => {
         // 'recovering' brings an away controller back into service. Only the
         // current, available source may extend the wait for an active tier.
         if (this.streamer === source && this.#snapshotRead !== null) {
+          // RTPMuxer maps the new source onto the same clock. FFmpeg keeps
+          // writing the same MP4, so discarding a partial fragment here would corrupt it.
+          this.#snapshotRead = undefined;
           this.controller?.updateSourceState?.('recovering');
         }
       },
@@ -1501,15 +849,7 @@ export default class NestCamera extends HomeKitDevice {
     });
   }
 
-  #homeKitVideo(video) {
-    // HomeKit enums are interpreted here; encoder-specific values belong to FFmpeg.
-    return {
-      profile: video.profile === this.hap.H264Profile.HIGH ? 'high' : video.profile === this.hap.H264Profile.MAIN ? 'main' : 'baseline',
-      level: video.level === this.hap.H264Level.LEVEL4_0 ? '4.0' : video.level === this.hap.H264Level.LEVEL3_2 ? '3.2' : '3.1',
-    };
-  }
-
-  #logCommand(kind, args) {
+  logCommand(kind, args) {
     if (this.deviceData.ffmpeg?.debug !== true) {
       return;
     }
@@ -1521,35 +861,6 @@ export default class NestCamera extends HomeKitDevice {
     this.log?.debug?.('FFmpeg %s for "%s": %s', kind, this.deviceData.description, safe.join(' '));
   }
 
-  #cleanupLiveSession(sessionID) {
-    let session = this.#liveSessions.get(sessionID);
-
-    this.removeTimer('live-rtcp-' + sessionID);
-    session?.rtcpSocket?.removeAllListeners('message');
-    try {
-      session?.rtcpSocket?.close();
-    } catch {
-      // A listener whose bind failed may already be closed.
-    }
-
-    UDPPorts.release(session?.localVideoPort);
-    UDPPorts.release(session?.rtpSplitterPort);
-
-    this.#liveSessions.delete(sessionID);
-    session?.controller?.abort();
-    session?.output?.stop().catch((error) => this.log?.error?.('Live output cleanup failed: %s', error.message));
-  }
-
-  #cleanupRecordingSession(sessionID, owner) {
-    for (let [id, recording] of this.#recordingSessions) {
-      if ((sessionID === undefined || id === sessionID) && (owner === undefined || recording === owner)) {
-        // Detach ownership first: stopping a process can notify lifecycle listeners.
-        this.#recordingSessions.delete(id);
-        recording.controller.abort();
-        recording.output?.stop().catch((error) => this.log?.error?.('Recording output cleanup failed: %s', error.message));
-      }
-    }
-  }
 }
 
 // Camera field translation map
@@ -1698,6 +1009,22 @@ const CAMERA_FIELD_MAP = {
       fields: ['googleHome', 'roomId', 'structureId'],
       related: ['home'],
       translate: ({ rawData, raw }) => HomeKitDevice.makeValidHKName(buildDeviceDescription(rawData, raw)),
+    },
+  },
+
+  media_quality: {
+    google: {
+      fields: ['media_quality_settings'],
+      translate: ({ raw }) => {
+        // LOW_OR_MEDIUM does not distinguish the two smaller settings.
+        let quality = raw.value.media_quality_settings?.mediaQuality;
+        return quality === 'MEDIA_QUALITY_HIGH' ? 'premium' : quality === 'MEDIA_QUALITY_BANDWIDTH_LOW' ? 'low' : undefined;
+      },
+    },
+    prefer: 'googlehome',
+    googlehome: {
+      fields: ['cameraVideoSettings'],
+      translate: ({ raw }) => raw.value.cameraVideoSettings?.media_quality,
     },
   },
 
@@ -2161,7 +1488,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           valid: config.options.ffmpeg.valid === true,
           debug: typeof deviceOptions?.ffmpegDebug === 'boolean' ? deviceOptions.ffmpegDebug : config.options.ffmpeg.debug === true,
           // The startup probe covers H.264. Modern output selects its own validated encoder at controller setup.
-          hwaccel: hardware === true && config.options.ffmpeg.valid === true &&
+          hwaccel: (hardware ?? tempDevice.modernCamera) === true && config.options.ffmpeg.valid === true &&
             (tempDevice.modernCamera === true || config.options.ffmpeg.hwaccel === true),
           transcode: transcode === true && config.options.ffmpeg.valid === true,
         };

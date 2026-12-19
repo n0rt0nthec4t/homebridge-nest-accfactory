@@ -6126,6 +6126,17 @@ function cameraVideoPreferences(context, kind = 'CAMERA', options) {
   return flow;
 }
 
+for (let [choice, quality] of [[800, 'premium'], [801, 'optimised'], [1850, 'low'], [0, undefined]]) {
+  test('HomeGraph reads Nest Hello quality from the video page for selection ' + choice, async (context) => {
+    let flow = cameraVideoPreferences(context, 'DOORBELL');
+    flow.preferences.item.at(-1).subitems.push(...[800, 801, 1850].map((id) => ({
+      itemRef: { id }, selected: { state: id === choice || choice === 0 ? 1 : 2 },
+    })));
+    await flow.client.connect();
+    assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.media_quality, quality);
+  });
+}
+
 for (let kind of ['CAMERA', 'DOORBELL']) {
   test('identical status bursts refresh only the video page and publish only changed settings: ' + kind, async (context) => {
     let batches = [];

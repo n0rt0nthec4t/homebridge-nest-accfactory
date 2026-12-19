@@ -2,6 +2,7 @@
 // Fixture setup remains local to the contract it supports.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { OggParser } from 'werift/nonstandard';
 import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
 import { once, EventEmitter } from 'node:events';
 import net from 'node:net';
@@ -397,6 +398,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
           encodedDurationMs: 100,
           units: 5,
           unknownDurations: 0,
+          lastGapMs: 0,
           gaps: 1,
           overlaps: 1,
           maxGapMs: 120,
@@ -486,6 +488,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       muxer.writeAudio(Buffer.from([0xf8, 0xff, 0xfe]), 150);
       assert.equal(packets.length, 2);
       assert.equal(muxer.audioTiming.unknownDurations, 1);
+      assert.equal(muxer.audioTiming.lastGapMs, undefined);
       assert.equal(muxer.audioTiming.gaps, 0);
       await muxer.close();
     });
@@ -501,6 +504,8 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
     assert.equal(muxer.audioTiming.units, 3);
     assert.equal(muxer.audioTiming.gaps, 0);
     assert.equal(muxer.audioTiming.overlaps, 0);
+    muxer.writeAudio(Buffer.concat([frame, frame]), (3072 * 1000) / 44100 + 200);
+    assert.equal(muxer.audioTiming.lastGapMs, 200);
     await muxer.close();
   });
 
@@ -711,6 +716,14 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       await delay(5);
     }
   }
+
+  test('HEVC SDP advertises in-band H265 without H264 packetisation settings', async (context) => {
+    let output = new RTPMuxer({ videoCodec: 'h265' });
+    let client = await connect(context, output);
+    let description = await client.request('DESCRIBE');
+    assert.match(description.body, /a=rtpmap:96 H265\/90000/);
+    assert.doesNotMatch(description.body, /H264|packetization-mode/);
+  });
 
   test('SDP describes actual audio, and PLAY gates RTP delivery on the owned listener', { timeout: 5000 }, async (context) => {
     let output = new RTPMuxer({ audio: { codec: 'opus', sampleRate: 48000, channels: 2 } });
@@ -1182,38 +1195,40 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
     await assert.rejects(once(client, 'connect'), { code: 'ECONNREFUSED' });
   });
 
-  test('muxer-selected FFmpeg ports accept real UDP audio and control forwarding', { timeout: 5000 }, async (context) => {
-    let probe = dgram.createSocket('udp4');
-    probe.bind(0);
-    await once(probe, 'listening');
-    let port = probe.address().port;
-    await new Promise((resolve) => probe.close(resolve));
-    let muxer = new RTPMuxer({ talkback: { port, payloadType: 110 } });
-    context.after(() => muxer.close());
-    await muxer.prepare();
-    assert.equal(new Set([port, muxer.ports.audioControl, muxer.ports.talkback]).size, 3);
-    let control = dgram.createSocket('udp4');
-    let talk = dgram.createSocket('udp4');
-    let sender = dgram.createSocket('udp4');
-    context.after(() => {
-      control.close();
-      talk.close();
-      sender.close();
+  for (let [family, address] of [['udp4', '127.0.0.1'], ['udp6', '::1']]) {
+    test('muxer forwards audio and control over ' + family, { timeout: 5000 }, async (context) => {
+      let probe = dgram.createSocket(family);
+      probe.bind(0);
+      await once(probe, 'listening');
+      let port = probe.address().port;
+      await new Promise((resolve) => probe.close(resolve));
+      let muxer = new RTPMuxer({ family, talkback: { port, payloadType: 110 } });
+      context.after(() => muxer.close());
+      await muxer.prepare();
+      assert.equal(new Set([port, muxer.ports.audioControl, muxer.ports.talkback]).size, 3);
+      let control = dgram.createSocket(family);
+      let talk = dgram.createSocket(family);
+      let sender = dgram.createSocket(family);
+      context.after(() => {
+        control.close();
+        talk.close();
+        sender.close();
+      });
+      control.bind(muxer.ports.audioControl);
+      talk.bind(muxer.ports.talkback);
+      await Promise.all([once(control, 'listening'), once(talk, 'listening')]);
+      let audio = Buffer.from([0x80, 110 | 0x80, 1, 2, 3]);
+      let receivedAudio = once(talk, 'message');
+      sender.send(audio, port, address);
+      assert.deepEqual((await receivedAudio)[0], audio);
+      let report = Buffer.from([0x80, 200, 0, 1]);
+      let reports = Promise.all([once(control, 'message'), once(talk, 'message')]);
+      sender.send(report, port, address);
+      for (let received of await reports) {
+        assert.deepEqual(received[0], report);
+      }
     });
-    control.bind(muxer.ports.audioControl);
-    talk.bind(muxer.ports.talkback);
-    await Promise.all([once(control, 'listening'), once(talk, 'listening')]);
-    let audio = Buffer.from([0x80, 110 | 0x80, 1, 2, 3]);
-    let receivedAudio = once(talk, 'message');
-    sender.send(audio, port, '127.0.0.1');
-    assert.deepEqual((await receivedAudio)[0], audio);
-    let report = Buffer.from([0x80, 200, 0, 1]);
-    let reports = Promise.all([once(control, 'message'), once(talk, 'message')]);
-    sender.send(report, port, '127.0.0.1');
-    for (let received of await reports) {
-      assert.deepEqual(received[0], report);
-    }
-  });
+  }
 }
 
 // rtpmuxer talkback fixtures and contracts.
@@ -1464,4 +1479,39 @@ test('Opus talkback handles RTP rollover and rejects stale packets and excessive
   assert.equal(frame(0xffffffff, next), undefined);
   assert.equal(frame(12000, next), undefined);
   assert.equal(frame(960, next).due, 140);
+});
+
+test('HEVC rejects invalid units atomically and preserves layer, temporal ID, timestamp and final marker across fragments', () => {
+  assert.throws(() => new RTPMuxer({ videoCodec: 'vp9' }), /codec/);
+  let packets = [];
+  let output = new RTPMuxer({
+    videoCodec: 'h265',
+    maxPacketBytes: 20,
+    writePacket: (data, metadata) => metadata.kind === 'rtp' && packets.push(data),
+  });
+  let picture = Buffer.from([39, 11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  for (let invalid of [Buffer.of(38), Buffer.of(38, 0, 1), Buffer.of(98, 1, 1), Buffer.of(128, 1, 1)]) {
+    assert.throws(() => output.writeVideo([picture, invalid], 0), /H265/);
+  }
+  assert.equal(packets.length, 0);
+  output.writeVideo([picture, Buffer.of(2, 1, 5)], 10);
+  assert.deepEqual(packets.map((packet) => packet.length), [20, 20, 16, 15]);
+  assert.deepEqual(packets.slice(0, 3).map((packet) => [...packet.subarray(12, 15)]), [[99, 11, 147], [99, 11, 19], [99, 11, 83]]);
+  assert.deepEqual(packets.map((packet) => packet[1] >> 7), [0, 0, 0, 1]);
+  assert.equal(new Set(packets.map((packet) => packet.readUInt32BE(4))).size, 1);
+  assert.deepEqual(Buffer.concat(packets.slice(0, 3).map((packet) => packet.subarray(15))), picture.subarray(2));
+});
+
+test('Opus input preserves packet durations and restarts its Ogg clock for each speaker', () => {
+  let input = RTPMuxer.createOpusInput();
+  let packet = Buffer.of(0xf8, 0xff, 0xfe);
+  let first = input.page(packet);
+  assert.equal(input.page(Buffer.of(0xff)), undefined);
+  let second = input.page(Buffer.of(0xf9, 1, 2));
+  let pages = new OggParser().read(Buffer.concat([input.headers, first, second])).pages;
+  assert.deepEqual(pages.map((page) => page.granulePosition), [0, 0, 960, 2880]);
+  assert.equal(pages[0].segments[0].toString('ascii', 0, 8), 'OpusHead');
+  assert.equal(pages[1].segments[0].toString('ascii', 0, 8), 'OpusTags');
+  assert.deepEqual(pages[2].segments[0], packet);
+  assert.equal(RTPMuxer.createOpusInput().page(packet).readBigInt64LE(6), 960n);
 });

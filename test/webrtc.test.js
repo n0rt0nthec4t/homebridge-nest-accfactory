@@ -332,6 +332,16 @@ test('WebRTC video starts only at an SPS/PPS-backed IDR, then preserves 90kHz so
   assert.equal(flow.transport.video.width, 640);
   assert.equal(flow.transport.video.height, 360);
 });
+test('WebRTC accepts a fragmented SPS in the initial keyframe', async (context) => {
+  let flow = await videoFlow(context);
+  flow.emit(Buffer.concat([Buffer.of(0x7c, 0x87), flow.sps.subarray(1, 4)]), 0, false);
+  flow.emit(Buffer.concat([Buffer.of(0x7c, 0x47), flow.sps.subarray(4)]), 0, false);
+  flow.emit(flow.stap([flow.pps, Buffer.of(0x65, 1)]));
+  assert.equal(flow.transport.ready, true);
+  assert.deepEqual(flow.media[0].config.sps, flow.sps);
+  assert.equal(flow.transport.video.width, 640);
+});
+
 for (let reverse of [false, true]) {
   test('WebRTC reassembles FU-A across sequence rollover, reordered=' + reverse, async (context) => {
     let flow = await videoFlow(context);

@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.18
+// Code version 2026.12.20
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -14,6 +14,7 @@ import test from 'node:test';
 import { OggPager } from 'werift/nonstandard';
 
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
+import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
 
 const spawnProcess = child_process.spawn;
 const processes = new WeakMap();
@@ -251,14 +252,42 @@ function createMockFFmpeg(t) {
   return { ffmpeg, children, spawn };
 }
 
+test('live SRTP brackets IPv6 destinations and rejects invalid transcode settings before spawning', (context) => {
+  let { ffmpeg } = createMockFFmpeg(context);
+  let start = context.mock.method(ffmpeg, 'start', () => ({ finished: Promise.resolve() }));
+  let video = { profile: 'baseline', level: '3.1', width: 320, height: 240, fps: 15, bitRate: 180, payloadType: 99, mtu: 1378 };
+  let settings = {
+    input: { url: 'rtsp://127.0.0.1/fixture' },
+    ports: { audioControl: 12345 },
+    audio: { codec: 'aac-eld', sampleRate: 16000, bitRate: 24, channels: 1, payloadType: 110 },
+    target: {
+      address: '2001:db8::1', videoPort: 12346, audioPort: 12347, videoSRTP: Buffer.alloc(30), audioSRTP: Buffer.alloc(30),
+      videoSSRC: 1, audioSSRC: 2, videoSuite: 'AES_CM_128_HMAC_SHA1_80', audioSuite: 'AES_CM_128_HMAC_SHA1_80',
+    },
+    video,
+    transcode: true,
+  };
+  for (let invalid of [{ width: '320,invalid' }, { height: 241 }, { fps: 0 }, { bitRate: -1 }]) {
+    assert.throws(() => ffmpeg.startLive({ ...settings, video: { ...video, ...invalid } }), RangeError);
+  }
+  assert.throws(() => ffmpeg.startLive({ ...settings, target: { address: 'invalid/path' } }), TypeError);
+  assert.equal(start.mock.callCount(), 0);
+  ffmpeg.startLive(settings);
+  let args = start.mock.calls[0].arguments[0].args;
+  assert.deepEqual(args.filter((arg) => typeof arg === 'string' && arg.startsWith('srtp://')), [
+    'srtp://[2001:db8::1]:12346?rtcpport=12346&pkt_size=1378',
+    'srtp://[2001:db8::1]:12347?rtcpport=12347&localrtcpport=12345&pkt_size=188',
+  ]);
+});
+
 test('shorter input analysis applies only to live H264 passthrough with Opus source audio', (context) => {
   let { ffmpeg } = createMockFFmpeg(context);
-  let start = context.mock.method(ffmpeg, 'start', () => ({}));
+  let start = context.mock.method(ffmpeg, 'start', () => ({ finished: Promise.resolve() }));
   let settings = {
     id: 'probe',
     input: { url: 'rtsp://127.0.0.1/fixture' },
     ports: {},
-    video: { width: 1280, height: 720, fps: 30, payloadType: 99, mtu: 1378 },
+    video: { width: 1280, height: 720, fps: 30, bitRate: 800, payloadType: 99, mtu: 1378 },
     target: { address: '127.0.0.1', videoPort: 12346, videoSRTP: Buffer.alloc(30) },
   };
   for (let [sourceAudio, transcode, shortened] of [
@@ -285,7 +314,7 @@ test('HomeKit AAC-ELD block length applies only to live AAC-ELD encoding', (t) =
   let commands = [];
   t.mock.method(ffmpeg, 'start', ({ args }) => {
     commands.push(args);
-    return {};
+    return { finished: Promise.resolve() };
   });
   let video = {
     profile: 'baseline',
@@ -1581,7 +1610,7 @@ function closeConversion(child, code = 0, signal = null) {
 
 test('H264 conversion returns the last decoded JPEG through the configured process manager', async (t) => {
   let { ffmpeg, children, spawn } = createMockFFmpeg(t);
-  let conversion = ffmpeg.convertH264ToJpeg(Buffer.from([0, 0, 0, 1, 0x65, 1]));
+  let conversion = ffmpeg.convertToJpeg(Buffer.from([0, 0, 0, 1, 0x65, 1]));
   let child = children[0];
   child.emit('spawn');
   let first = Buffer.from([255, 216, 1, 255, 217]);
@@ -1607,11 +1636,14 @@ test('H264 conversion returns the last decoded JPEG through the configured proce
 test('H264 conversion rejects invalid input and already cancelled requests without spawning', async (t) => {
   let { ffmpeg, children } = createMockFFmpeg(t);
   for (let data of [undefined, 'camera', Buffer.alloc(0), Buffer.alloc(8 * 1024 * 1024 + 1)]) {
-    await assert.rejects(ffmpeg.convertH264ToJpeg(data), TypeError);
+    await assert.rejects(ffmpeg.convertToJpeg(data), TypeError);
+  }
+  for (let options of [{ format: 'http' }, { width: '640', height: 480 }, { width: 4097, height: 480 }, { width: 0 }, { height: -2 }]) {
+    await assert.rejects(ffmpeg.convertToJpeg(Buffer.from([1]), options), TypeError);
   }
   let controller = new AbortController();
   controller.abort();
-  await assert.rejects(ffmpeg.convertH264ToJpeg(Buffer.from([1]), { signal: controller.signal }), { name: 'AbortError' });
+  await assert.rejects(ffmpeg.convertToJpeg(Buffer.from([1]), { signal: controller.signal }), { name: 'AbortError' });
   assert.equal(children.length, 0);
 });
 
@@ -1630,7 +1662,7 @@ for (let failure of [
     let { ffmpeg, children } = createMockFFmpeg(t);
     let healthy = ffmpeg.start({ id: 'recording' });
     children[0].emit('spawn');
-    let conversion = ffmpeg.convertH264ToJpeg(Buffer.from([1]));
+    let conversion = ffmpeg.convertToJpeg(Buffer.from([1]));
     let rejected = assert.rejects(conversion);
     let child = children[1];
     child.kill.mock.mockImplementation((signal) => {
@@ -1674,7 +1706,7 @@ for (let reason of ['timeout', 'abort', 'shutdown']) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let { ffmpeg, children } = createMockFFmpeg(t);
     let controller = new AbortController();
-    let conversion = ffmpeg.convertH264ToJpeg(Buffer.from([1]), { signal: controller.signal });
+    let conversion = ffmpeg.convertToJpeg(Buffer.from([1]), { signal: controller.signal });
     let rejected = assert.rejects(
       conversion,
       reason === 'shutdown' ? /conversion failed/ : new RegExp(reason === 'abort' ? 'cancelled' : 'timed out'),
@@ -1697,6 +1729,109 @@ for (let reason of ['timeout', 'abort', 'shutdown']) {
     assert.equal((await ffmpeg.shutdown()).length, reason === 'shutdown' ? 1 : 0);
   });
 }
+
+test('H264 and HEVC software encoders share capacity until the owning processes close', async (context) => {
+  let { ffmpeg, children, spawn } = createMockFFmpeg(context);
+  let other = new FFmpeg('other-camera');
+  let capacity = 6;
+  context.mock.method(os, 'availableParallelism', () => capacity);
+  context.mock.method(other, 'supportsEncoder', (name) => name === 'libx265');
+  let settings = {
+    id: 'fixture',
+    input: { url: 'rtsp://127.0.0.1/fixture' },
+    video: { profile: 'baseline', level: '4.0', width: 1920, height: 1080, fps: 30, iFrameInterval: 4000, bitRate: 800 },
+    target: { address: '127.0.0.1', videoPort: 12346, videoSRTP: Buffer.alloc(30) },
+  };
+  let check = (handle, threads) => {
+    let args = spawn.mock.calls.at(-1).arguments[1];
+    let index = args.indexOf('-threads:v');
+    if (threads === 0) {
+      assert.equal(index, -1);
+    } else {
+      assert.ok(index > args.indexOf('-i'));
+      assert.equal(args[index + 1], String(threads));
+    }
+    let child = children.at(-1);
+    return async () => {
+      child.emit('close', 0, null);
+      await handle.finished;
+    };
+  };
+  let copy = check(ffmpeg.startLive(settings)[0], 0);
+  assert.equal(spawn.mock.calls.at(-1).arguments[1].includes('-enc_time_base:v'), false);
+  spawn.mock.mockImplementationOnce(() => {
+    throw new Error('spawn failed');
+  });
+  assert.throws(() => ffmpeg.startRecording(settings), /spawn failed/);
+  let recording = check(ffmpeg.startRecording(settings), 3);
+  let original = children.at(-1);
+  original.emit('spawn');
+  let high = other.startTier({ ...settings, tier: { id: 1, height: 1080, width: 1440, frameRate: 30, bitrate: 1700 }, onData() {} });
+  let highChild = children.at(-1);
+  let args = spawn.mock.calls.at(-1).arguments[1];
+  assert.match(args[args.indexOf('-x265-params') + 1], /^pools=3:/);
+  high.stop('SIGKILL');
+  let live = check(ffmpeg.startLive({ ...settings, transcode: true })[0], 1);
+  highChild.emit('close', null, 'SIGKILL');
+  await high.finished;
+  let replacement = check(ffmpeg.startRecording(settings), 2);
+  children.at(-1).emit('spawn');
+  assert.equal(original.kill.mock.callCount(), 1);
+  await Promise.all([copy(), recording(), live(), replacement()]);
+  for (let [cpus, threads] of [[1, 1], [4, 2], [6, 3], [10, 5]]) {
+    capacity = cpus;
+    let close = check(ffmpeg.startLive({ ...settings, transcode: true })[0], threads);
+    await close();
+  }
+});
+
+test('software HEVC shares extra workers across tiers and cameras until each encoder closes', async (context) => {
+  let { ffmpeg, children, spawn } = createMockFFmpeg(context);
+  let other = new FFmpeg('second-camera');
+  let capacity = 6;
+  context.mock.method(os, 'availableParallelism', () => capacity);
+  context.mock.method(FFmpeg.prototype, 'supportsEncoder', (name) => name === 'libx265');
+  let start = (manager, id) => {
+    let handle = manager.startTier({
+      input: { url: 'rtsp://127.0.0.1:1234/input' },
+      sourceAudio: 'opus',
+      tier: { id, width: 1152, height: 864, frameRate: 30, bitrate: 1400 },
+      onData() {},
+    });
+    let args = spawn.mock.calls.at(-1).arguments[1];
+    let params = args[args.indexOf('-x265-params') + 1];
+    let child = children.at(-1);
+    return {
+      params,
+      close: async () => {
+        child.emit('close', 0, null);
+        await handle.finished;
+      },
+    };
+  };
+
+  for (let [cpus, pools] of [[1, [1, 1, 1]], [3, [1, 1, 1]], [4, [2, 1, 1]], [6, [3, 2, 1]], [8, [4, 3, 1]]]) {
+    capacity = cpus;
+    let tiers = [1, 2, 3].map((id) => start(ffmpeg, id));
+    for (let [index, workers] of pools.entries()) {
+      let expected = workers === 1 ? 'pools=none:frame-threads=1:wpp=0' : 'pools=' + workers + ':frame-threads=1:wpp=1';
+      assert.equal(tiers[index].params, expected + ':open-gop=0:scenecut=0:keyint=30:min-keyint=30');
+    }
+    let concurrent = start(other, 1);
+    assert.match(concurrent.params, /^pools=none:/);
+    await concurrent.close();
+    await Promise.all(tiers.map((tier) => tier.close()));
+  }
+
+  capacity = 6;
+  spawn.mock.mockImplementationOnce(() => {
+    throw new Error('spawn failed');
+  });
+  assert.throws(() => start(ffmpeg, 1), /spawn failed/);
+  let retry = start(other, 1);
+  assert.match(retry.params, /^pools=3:/);
+  await retry.close();
+});
 
 test('HEVC requires a working VideoToolbox encoder and caches successful and failed probes', (t) => {
   t.mock.method(os, 'platform', () => 'darwin');
@@ -1746,7 +1881,7 @@ for (let [platform, encoder, filter, device] of [
     });
     let ffmpeg = new FFmpeg('ffmpeg-tier-' + platform + encoder);
     t.mock.method(ffmpeg, 'supportsEncoder', (name) => name === encoder || name === 'libx265');
-    let start = t.mock.method(ffmpeg, 'start', () => ({ stdout: new PassThrough() }));
+    let start = t.mock.method(ffmpeg, 'start', () => ({ stdout: new PassThrough(), finished: Promise.resolve() }));
     assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
     assert.equal(ffmpeg.getVideoEncoderOptions('hevc')?.codec, 'libx265');
     assert.equal(probes.length, 0);
@@ -1766,11 +1901,23 @@ for (let [platform, encoder, filter, device] of [
         input: { url: 'rtsp://127.0.0.1:1234/input' },
         sourceAudio: 'aac',
         onData() {},
-        tier: { width: 320, height: 240, frameRate: 15, bitrate: 180, peakBitrate: 190, sound },
+        tier: { id: 3, width: 320, height: 240, frameRate: 15, bitrate: 180, peakBitrate: 190, sound },
       });
       let { args } = start.mock.calls.at(-1).arguments[0];
-      assert.deepEqual(onCommand.mock.calls[0].arguments, ['HEVC tier', args]);
-      assert.ok(args[args.indexOf('-filter:v') + 1].endsWith(',fps=15,' + filter));
+      assert.deepEqual(onCommand.mock.calls[0].arguments, ['video tier 3', args]);
+      assert.ok(args.indexOf('-probesize') < args.indexOf('-i'));
+      assert.equal(args[args.indexOf('-probesize') + 1], '32');
+      assert.equal(args[args.indexOf('-g') + 1], '15');
+      assert.equal(args[args.indexOf('-frag_duration') + 1], '66666');
+      if (sound === true) {
+        assert.equal(args[args.indexOf('-ar') + 1], '48000');
+      }
+      let videoFilter = args[args.indexOf('-filter:v') + 1];
+      assert.ok(videoFilter.endsWith(',' + filter));
+      assert.doesNotMatch(videoFilter, /fps=/);
+      assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough');
+      assert.equal(args[args.indexOf('-enc_time_base:v') + 1], '1:90000');
+      assert.equal(args[args.indexOf('-force_key_frames:v') + 1], 'expr:gte(t+1/90000,n_forced)');
       if (device !== undefined) {
         for (let command of [probes[0], args]) {
           assert.ok(command.indexOf(device) >= 0 && command.indexOf(device) < command.indexOf('-i'));
@@ -1782,6 +1929,12 @@ for (let [platform, encoder, filter, device] of [
       assert.equal(args.includes('libopus'), sound);
       assert.equal(args.includes('0:a:0'), sound);
       assert.equal(args.includes('-srtp_out_params'), false);
+      assert.equal(args[args.indexOf('-bufsize') + 1], '190k');
+      assert.equal(args.includes('-forced-idr'), encoder === 'libx265');
+      assert.equal(args.includes('-x265-params'), encoder === 'libx265');
+      if (encoder === 'libx265') {
+        assert.match(args[args.indexOf('-x265-params') + 1], /open-gop=0:scenecut=0:keyint=15:min-keyint=15/);
+      }
       assert.equal(args[args.indexOf('-maxrate') + 1], '190k');
       assert.equal(args[args.indexOf('-write_prft') + 1], 'wallclock');
       assert.deepEqual(args.slice(-3), ['-f', 'mp4', 'pipe:1']);
@@ -1801,7 +1954,9 @@ test('talkback requires a complete conversion path and preserves Speex packets a
   assert.equal(ffmpeg.supportsTalkback('opus', 'speex'), false);
   t.mock.method(ffmpeg, 'supportsMuxer', (format) => format === 'ogg');
   let packets = [];
-  let conversion = ffmpeg.startTalkback({ codec: 'speex', onPacket: (packet) => packets.push(packet) });
+  assert.throws(() => ffmpeg.startTalkback({ codec: 'speex', onPacket() {} }), /Unsupported/);
+  assert.equal(children.length, 0);
+  let conversion = ffmpeg.startTalkback({ codec: 'speex', input: RTPMuxer.createOpusInput(), onPacket: (packet) => packets.push(packet) });
   let child = children[0];
   child.emit('spawn');
   assert.equal(conversion.write(Buffer.from([248, 255, 254])), true);

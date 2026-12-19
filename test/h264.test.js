@@ -27,6 +27,13 @@ test('H264 treats a raw buffer as one NAL unit', () => {
   assert.deepEqual(H264.getNALUnits(raw), [{ type: H264.NALUS.TYPES.IDR, data: raw }]);
 });
 
+test('H264 preserves trailing payload bytes across mixed Annex-B prefixes', () => {
+  let first = Buffer.of(0x65, 1, 0);
+  let last = Buffer.of(0x41, 2, 0);
+  let data = Buffer.concat([START_CODE.subarray(1), first, START_CODE, last]);
+  assert.deepEqual(H264.getNALUnits(data).map((unit) => unit.data), [first, last]);
+});
+
 test('H264 rejects malformed SPS metadata', () => {
   assert.equal(H264.getSPSInfo(Buffer.from([0x67, 0x00])), undefined);
   assert.equal(H264.getSPSInfo(Buffer.from([0x65, 0x00, 0x00, 0x00])), undefined);

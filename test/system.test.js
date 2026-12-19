@@ -437,9 +437,10 @@ import { importSource } from './helpers/import-source.js';
     context.after(() => Object.defineProperty(process.versions, 'node', original));
     for (let [version, supported] of [
       ['20.99.0', false],
-      ['22.12.99', false],
-      ['22.13.0', true],
-      ['22.13.1', true],
+      ['22.13.0', false],
+      ['22.19.99', false],
+      ['22.20.0', true],
+      ['22.20.1', true],
       ['22.100.0', true],
       ['24.0.0', true],
       ['26.0.0', true],
@@ -451,7 +452,7 @@ import { importSource } from './helpers/import-source.js';
       assert.equal(events.includes('didFinishLaunching'), supported, version);
       assert.equal(errors.length, supported === true ? 0 : 1, version);
       if (supported === false) {
-        assert.deepEqual(errors[0].slice(1), [version, '22.13.0']);
+        assert.deepEqual(errors[0].slice(1), [version, '22.20.0']);
       }
     }
   });

@@ -36,12 +36,12 @@ childProcess.spawnSync = (command, args, options) => {
     };
   }
   let outputs = {
-    '-version': 'ffmpeg version ' + (workerData.scenario === 'old' ? '7.1' : '8.0') + ' fixture',
+    '-version': 'ffmpeg version ' + (workerData.scenario === 'old' ? '7.1' : '8.1.3-Jellyfin') + ' fixture',
     '-encoders':
       ' V..... libx264\n A..... libopus\n' +
       (workerData.scenario === 'missing' ? '' : ' A..... libfdk_aac\n') +
       ' V..... h264_videotoolbox\n',
-    '-decoders': ' A..... libspeex\n',
+    '-decoders': workerData.scenario === 'missing-h264' ? ' A..... libspeex\n' : ' VFS..D h264\n',
     '-muxers': ' E mp4\n',
     '-demuxers': ' D rtsp\n D sdp\n',
     '-protocols': 'Input:\n tcp\n pipe\n udp\n rtp\nOutput:\n pipe\n udp\n rtp\n srtp\n',

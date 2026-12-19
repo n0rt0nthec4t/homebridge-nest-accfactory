@@ -8,13 +8,41 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.25] - 2026-12-20
+
+> [!IMPORTANT]
+> **The minimum Node.js 22 version is now 22.20.0.** Node.js 24 and 26 remain supported.
+>
+> Standard HomeKit Secure Video (HKSV) requires Homebridge 2.4 or later. Experimental **HKSV3** requires **Homebridge 2.6.0-beta.27 or later**.
+
+### Added
+
+- The plugin can now buffer HEVC video, extract snapshots and send HEVC to FFmpeg over RTP. Nest cameras still supply H.264.
+
+### Changed
+
+- Enabling HKSV3 turns on **Video hardware acceleration** by default. You can switch it off. Cameras using software encoding share CPU capacity within each Homebridge process.
+- HKSV3 uses HomeKit’s standard resolutions and preserves the camera’s frame rate up to 30 fps, or 15 fps for the smallest stream. Lower quality settings can reduce the bitrate. **Restart Homebridge after changing video quality in Nest or Google Home.**
+- FFmpeg checks now include H.264 decoding. Only NexusTalk cameras with speakers require `libspeex` for two-way audio and HKSV3.
+- Camera setup shows **Two-way audio** when available. Both modes use consistent live view and recording messages. Debug logs distinguish delayed audio writes from gaps in the audio itself.
+- Updated HomeKitDevice to `2026.12.20`. The module validates device changes before applying them and completes shutdown even if it cannot save the accessory state.
+
 ### Fixed
 
-- The settings UI now shows the experimental HKSV3 option when a compatible Homebridge installation is in the custom plugin directory, including Docker setups where the UI is installed separately.
+- **HKSV3** fixes frozen video when starting a remote view on an idle camera. Failed starts release the affected encoder.
+- **Standard HKSV** restores beta.23 live resolutions and fixes IPv6 live viewing and two-way audio. H.264 transcoding follows HomeKit’s requested size, bitrate and frame rate limit.
+- WebRTC streams can start when H.264 decoder settings arrive in separate packets. Cancelled streams release their ports, and reconnects clear stale callbacks.
+- **Motion detection** handles delayed Protobuf updates without repeating events or restarting the cooldown. Expired timers no longer clear newer events. A zero-second cooldown clears motion on the next timer tick.
+- Cameras report motion ending only once when they power off and go offline together. HKSV3 respects **Motion Enabled** in logs and history. Standard HKSV avoids false recording errors after motion ends.
+- Camera previews use the requested size when possible. Failed snapshots show the offline image without repeated error logs.
+- The settings UI detects HKSV3 in custom plugin directories, including Docker installations with a separate Homebridge UI.
+- Stream errors identify the cause without exposing private FFmpeg URLs or keys.
+- Homebridge now logs when an account recovers from a temporary authorisation failure. Thanks to [@no1knows](https://github.com/no1knows) for [#393](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/393).
 
 ## [1.0.0-beta.24] - 2026-12-18
 
-**After upgrading**, check that new recordings appear in the Home timeline and play back, especially on portrait doorbells previously recording at 720p and 24 fps.
+> [!WARNING]
+> **Withdrawn from testing.** Remote live video could freeze or fail to start. Please skip this plugin release.
 
 ### Added
 
@@ -1856,7 +1884,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.24...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.25...HEAD
+[1.0.0-beta.25]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.24...v1.0.0-beta.25
 [1.0.0-beta.24]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.23...v1.0.0-beta.24
 [1.0.0-beta.23]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.22...v1.0.0-beta.23
 [1.0.0-beta.22]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.21...v1.0.0-beta.22

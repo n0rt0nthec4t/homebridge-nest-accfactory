@@ -10,11 +10,11 @@
 // setState(). Fragment assembly, loss recovery and decoder-safe readiness remain
 // source responsibilities.
 //
-// Validates H264 NAL groups and encoded audio, caches matching SPS/PPS configuration
+// Validates H.264 and HEVC NAL groups and encoded audio, caches parameter sets
 // and preserves fractional source timestamps. Shared jitter/recovery utilities are
 // bounded and handle RTP rollover; parameter-set reuse avoids repeated SPS parsing.
 //
-// Code version 2026.12.18
+// Code version 2026.12.20
 // Mark Hulskamp
 'use strict';
 
@@ -23,6 +23,7 @@ import { Buffer } from 'node:buffer';
 
 // Define our modules
 import H264 from './h264.js';
+import H265 from './h265.js';
 import RingBuffer from '../../ringbuffer.js';
 
 // Define constants
@@ -59,12 +60,15 @@ export default class StreamTransport {
 
   static CODEC_TYPE = {
     H264: 'h264',
+    H265: 'h265',
     AAC: 'aac',
     OPUS: 'opus',
     SPEEX: 'speex',
     META: 'meta',
     UNKNOWN: 'undefined',
   };
+
+  static VIDEO_CODECS = new Map([[StreamTransport.CODEC_TYPE.H264, H264], [StreamTransport.CODEC_TYPE.H265, H265]]);
 
   consumer = undefined; // Consumer callback interface
   log = undefined; // Logging function object
@@ -123,7 +127,7 @@ export default class StreamTransport {
   #videoFPSSamples = 0; // Saturates once the inferred startup sample is complete
   #videoFPSEstimate = undefined; // Startup smoothing before FPS is published
   #lastVideoMetadataTimestamp = undefined; // Last source video timestamp used for FPS learning
-  #videoConfig = undefined; // Immutable parameter sets shared by frames until the source changes them
+  #videoParser = undefined; // Parameter sets belong to a single source generation
   #bitrateWindows = {}; // Per-media rolling byte counters for bitrate estimation
 
   constructor(options = {}) {
@@ -733,44 +737,22 @@ export default class StreamTransport {
     media.keyFrame = media.keyFrame === true;
 
     if (mediaType === 'video') {
-      // Sources supply raw NAL views. Annex-B input is accepted at this boundary
-      // for complete external frames and parsed once, never once per viewer.
-      media.nals ??= H264.getNALUnits(media.data).map((nal) => nal.data);
-      if (media.nals.length === 0 || media.nals.some((nal) => Buffer.isBuffer(nal) !== true || nal.length === 0)) {
+      // Select one parser per source. The RTP endpoint defaults to H.264
+      // for transports that declare the codec only on individual frames.
+      let Codec = StreamTransport.VIDEO_CODECS.get(codec);
+      if (Codec === undefined || codec !== (this.video.codec ?? StreamTransport.CODEC_TYPE.H264)) {
+        return;
+      }
+      this.#videoParser ??= new Codec();
+      if (this.#videoParser.constructor !== Codec) {
         return;
       }
 
-      media.bytes = 0;
-      let sps = media.codecConfig?.sps ?? this.#videoConfig?.sps;
-      let pps = media.codecConfig?.pps ?? this.#videoConfig?.pps;
-      media.hasSPS = false;
-      media.hasPPS = false;
-
-      for (let nal of media.nals) {
-        media.bytes += nal.length;
-        let type = nal[0] & 31;
-        if (type === H264.NALUS.TYPES.SPS) {
-          sps = nal;
-          media.hasSPS = true;
-        }
-        if (type === H264.NALUS.TYPES.PPS) {
-          pps = nal;
-          media.hasPPS = true;
-        }
+      // Accept raw NAL views or split Annex-B once for all viewers.
+      media.nals ??= Codec.getNALUnits(media.data).map((nal) => nal.data);
+      if (Array.isArray(media.nals) === false || media.nals.length === 0 || this.#videoParser.prepareFrame(media) === false) {
+        return;
       }
-
-      if (sps !== this.#videoConfig?.sps || pps !== this.#videoConfig?.pps) {
-        // Equal repeated headers reuse the configuration and its SPS parse.
-        if (
-          (sps !== this.#videoConfig?.sps && (this.#videoConfig?.sps === undefined || sps.equals(this.#videoConfig.sps) !== true)) ||
-          (pps !== this.#videoConfig?.pps && (this.#videoConfig?.pps === undefined || pps.equals(this.#videoConfig.pps) !== true))
-        ) {
-          let info = sps === undefined ? undefined : H264.getSPSInfo(sps);
-          this.#videoConfig = Object.freeze({ sps, pps, width: info?.width, height: info?.height });
-        }
-      }
-
-      media.config = this.#videoConfig;
       delete media.data;
       delete media.codecConfig;
     } else {
@@ -862,7 +844,7 @@ export default class StreamTransport {
     // New transport session/recovery attempt.
     // Runtime media metadata and media timing stats should be relearned.
     if (type === StreamTransport.STATE.CONNECTING || type === StreamTransport.STATE.RECONNECTING) {
-      this.#videoConfig = undefined;
+      this.#videoParser = undefined;
       this.resetVideoMetadata();
       this.resetMediaStats();
       this.resetMediaState();

@@ -4,7 +4,7 @@
 // RTP/RTCP delivery for complete media selected by Streamer.
 //
 // Responsibilities:
-// - Packetize H264 access units and compressed Opus or AAC-LC audio
+// - Packetise H.264 or HEVC access units and compressed Opus or AAC-LC audio
 // - Normalise encoded audio once for shared retention, without decoding
 // - Carry normalised NexusTalk AAC through AAC-hbr
 // - Learn AAC configuration from source headers before publishing receiver SDP
@@ -13,6 +13,7 @@
 // - Relate audio/video clocks through RTCP sender reports and a shared CNAME
 // - Build RTP/RTSP headers and codec payloads directly in final wire buffers
 // - Admit one receiver by its random resource URL, with bounded candidate connections and a fixed deadline
+// - Frame Opus talkback for FFmpeg conversion to NexusTalk Speex
 // - Allocate internal FFmpeg audio ports and route optional encrypted HomeKit return audio/control
 // - Wake output scheduling on PLAY/drain and report closure to the exact owner
 // - Report per-track backpressure and close all owned endpoints on output teardown
@@ -27,9 +28,13 @@
 // type. After prepare, ports exposes the internal audioControl and talkback ports
 // for FFmpeg arguments. FFmpeg retains SRTP and codec handling.
 //
-// Code version 2026.12.18
+// Code version 2026.12.20
 // Mark Hulskamp
 'use strict';
+
+// Define external modules
+import { RtpPacket } from 'werift';
+import { OggPager, createOpusHead, createOpusTags, getOpusPacketSamples } from 'werift/nonstandard';
 
 // Define node.js modules
 import { randomBytes } from 'node:crypto';
@@ -37,11 +42,10 @@ import { Buffer } from 'node:buffer';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import timers from 'node:timers';
-import { RtpPacket } from 'werift';
-import { getOpusPacketSamples } from 'werift/nonstandard';
 
 // Define our modules
 import H264 from './h264.js';
+import H265 from './h265.js';
 import { UDPPorts } from '../../utils.js';
 
 // Define constants
@@ -66,6 +70,7 @@ export default class RTPMuxer {
   #sourceOffset = 0;
   #ports = { audioControl: undefined, talkback: undefined };
   #audioControl = false;
+  #family = 'udp4';
   #output = undefined;
   #unixNow = undefined;
   #blocked = new Set(); // Tracks whose sink accepted data but needs to drain
@@ -90,10 +95,12 @@ export default class RTPMuxer {
   #candidates = new Set(); // Bounded, unvalidated local connections; none owns media delivery.
 
   constructor({
+    videoCodec = 'h264',
     audio,
     includeAudio = true,
     audioDiagnostics = false,
     audioControl = false,
+    family,
     talkback,
     writePacket,
     maxPacketBytes = 1200,
@@ -108,6 +115,10 @@ export default class RTPMuxer {
       throw new RangeError('Invalid RTP packet size');
     }
 
+    if (videoCodec !== 'h264' && videoCodec !== 'h265') {
+      throw new TypeError('Unsupported RTP video codec');
+    }
+
     // Generic AAC metadata does not tell us the decoder configuration. Keep the
     // audio track pending until a source ADTS header supplies its clock and format.
     this.#adtsAudio = includeAudio === true && audio?.codec === 'aac';
@@ -119,6 +130,9 @@ export default class RTPMuxer {
     this.#unixNow = unixNow;
     this.#onReady = onReady;
     this.#onClose = onClose;
+    if (family === 'udp6') {
+      this.#family = family;
+    }
     this.#audioControl = audioControl === true || talkback !== undefined;
     this.#talkback = talkback === undefined ? undefined : { ...talkback };
     if (audioDiagnostics === true) {
@@ -129,6 +143,7 @@ export default class RTPMuxer {
         clockDurationMs: 0,
         units: 0,
         unknownDurations: 0,
+        lastGapMs: undefined,
         gaps: 0,
         overlaps: 0,
         maxGapMs: 0,
@@ -138,6 +153,7 @@ export default class RTPMuxer {
       };
     }
     this.#output = {
+      codec: videoCodec === 'h265' ? H265 : H264,
       audio: format,
       writePacket,
       payloadBytes: maxPacketBytes - 12,
@@ -199,7 +215,7 @@ export default class RTPMuxer {
         });
       }
       if (this.#talkback !== undefined && this.#output.closed !== true) {
-        this.#talkbackSocket = dgram.createSocket('udp4');
+        this.#talkbackSocket = dgram.createSocket(this.#family);
         this.#talkbackSocket.on('message', (message) => this.#routeTalkback(message));
         this.#talkbackSocket.on('error', (error) => this.#fail(error));
         await new Promise((resolve, reject) => {
@@ -208,9 +224,9 @@ export default class RTPMuxer {
         });
       }
       if (this.#audioControl === true && this.#output.closed !== true) {
-        this.#ports.audioControl = await UDPPorts.allocate();
+        this.#ports.audioControl = await UDPPorts.allocate(this.#family);
         if (this.#talkback !== undefined && this.#output.closed !== true) {
-          this.#ports.talkback = await UDPPorts.allocate();
+          this.#ports.talkback = await UDPPorts.allocate(this.#family);
         }
       }
       Object.freeze(this.#ports);
@@ -243,6 +259,7 @@ export default class RTPMuxer {
       return;
     }
 
+    let loopback = this.#family === 'udp6' ? '::1' : '127.0.0.1';
     let packetType = message.readUInt8(1);
     let payloadType = packetType & 0x7f;
     let isRTCP = packetType === 200 || packetType === 201;
@@ -250,13 +267,13 @@ export default class RTPMuxer {
     // Mask the RTP marker bit, but classify sender/receiver reports first:
     // their full RTCP types would otherwise look like payload types 72 or 73.
     if (isRTCP !== true && payloadType === this.#talkback.payloadType) {
-      this.#talkbackSocket.send(message, this.#ports.talkback, '127.0.0.1');
+      this.#talkbackSocket.send(message, this.#ports.talkback, loopback);
       return;
     }
 
     // Reports and unknown control packets retain their routes to both receivers.
-    this.#talkbackSocket.send(message, this.#ports.audioControl, '127.0.0.1');
-    this.#talkbackSocket.send(message, this.#ports.talkback, '127.0.0.1');
+    this.#talkbackSocket.send(message, this.#ports.audioControl, loopback);
+    this.#talkbackSocket.send(message, this.#ports.talkback, loopback);
   }
 
   #accept(socket) {
@@ -514,7 +531,7 @@ export default class RTPMuxer {
   }
 
   #sdp() {
-    // SDP payload types must match the RTP headers below. H264 parameter sets
+    // SDP payload types must match the RTP headers below. Video parameter sets
     // travel in-band with Streamer's decoder-safe bootstrap rather than in SDP.
     let lines = [
       'v=0',
@@ -524,8 +541,7 @@ export default class RTPMuxer {
       't=0 0',
       'a=control:*',
       'm=video 0 RTP/AVP 96',
-      'a=rtpmap:96 H264/90000',
-      'a=fmtp:96 packetization-mode=1',
+      ...(this.#output.codec === H265 ? ['a=rtpmap:96 H265/90000'] : ['a=rtpmap:96 H264/90000', 'a=fmtp:96 packetization-mode=1']),
       'a=control:trackID=0',
     ];
     let audio = this.#output.audio;
@@ -635,6 +651,27 @@ export default class RTPMuxer {
     return { timestamp, due, payload: rtp.payload };
   }
 
+  // Each NexusTalk converter starts a fresh Ogg stream. Opus granule positions
+  // count decoded samples at 48 kHz, independent of RTP arrival time.
+  static createOpusInput() {
+    let pager = new OggPager(1);
+    let samples = 0n;
+    let flush = (packet) => {
+      pager.addPacket(packet, samples);
+      return pager.flush()[0];
+    };
+    return {
+      headers: Buffer.concat([flush(createOpusHead({ channels: 1, preSkip: 0 })), flush(createOpusTags())]),
+      page: (packet) => {
+        let duration = getOpusPacketSamples(packet);
+        if (duration !== undefined) {
+          samples += BigInt(duration);
+          return flush(packet);
+        }
+      },
+    };
+  }
+
   // Normalise a complete source batch before fan-out. Payloads are buffer views;
   // Returns { codec, frames: [{ data, samples }] }, plus sampleRate, channels and
   // configWord for ADTS input. Frames carry sample counts, not decoded PCM.
@@ -706,7 +743,7 @@ export default class RTPMuxer {
     return this.#failure;
   }
 
-  // Detached counter snapshot for stop-time diagnostics; undefined when collection is disabled.
+  // Detached snapshot for throttled gap logs and stop-time diagnostics.
   get audioTiming() {
     if (this.#audioTiming === undefined) {
       return undefined;
@@ -808,38 +845,38 @@ export default class RTPMuxer {
     }
   }
 
-  writeVideo(data, timestamp, { sps, pps } = {}) {
+  writeVideo(data, timestamp, { vps, sps, pps } = {}) {
     timestamp += this.#sourceOffset;
     this.#start(timestamp);
     if (this.blocked('video') === true) {
       throw new Error('Video output must drain before the next frame');
     }
 
-    let nalUnits = Array.isArray(data) === true ? data : H264.getNALUnits(data).map((nal) => nal.data);
-    if (nalUnits.length === 0 || nalUnits.some((nal) => (nal[0] & 0x80) !== 0 || (nal[0] & 31) < 1 || (nal[0] & 31) > 23)) {
-      throw new TypeError('Expected complete H264 access units');
+    let codec = this.#output.codec;
+    let nalUnits = Array.isArray(data) === true ? data : codec.getNALUnits(data).map((nal) => nal.data);
+    if (nalUnits.length === 0) {
+      throw new TypeError('Expected complete ' + codec.name + ' access units');
     }
 
-    // Streamer selects bootstrap data; keep those NALs in the same RTP timestamp
-    // group as the keyframe rather than emitting separate configuration frames.
-    // Bootstrap owns only its short NAL list; ordinary frames share the source
-    // array without copying it or allowing header injection to mutate retention.
-    if (sps !== undefined || pps !== undefined) {
-      nalUnits = [...nalUnits];
+    // Prepend missing decoder configuration without changing retained frames.
+    if (vps !== undefined || sps !== undefined || pps !== undefined) {
+      if (vps !== undefined && codec !== H265) {
+        throw new TypeError('Unexpected VPS for H264');
+      }
+      nalUnits = [vps, sps, pps].filter((nal) => nal !== undefined).concat(nalUnits);
     }
-    if (pps !== undefined) {
-      nalUnits.unshift(pps);
-    }
-    if (sps !== undefined) {
-      nalUnits.unshift(sps);
-    }
+    let header = codec.NALUS.HEADER_BYTES;
+    let fragmentSize = this.#output.payloadBytes - header - 1;
     let encodedBytes = 0;
     let payloadBytes = 0;
 
     for (let nal of nalUnits) {
+      if (codec.getNALType(nal) === undefined) {
+        throw new TypeError('Expected complete ' + codec.name + ' access units');
+      }
       payloadBytes += nal.length;
-      let packets = nal.length <= this.#output.payloadBytes ? 1 : Math.ceil((nal.length - 1) / (this.#output.payloadBytes - 2));
-      encodedBytes += nal.length + packets * 18;
+      let packets = nal.length <= this.#output.payloadBytes ? 1 : Math.ceil((nal.length - header) / fragmentSize);
+      encodedBytes += nal.length + packets * (17 + header);
     }
     this.#reserve(payloadBytes, encodedBytes);
     this.#writeVideo(this.#output, { timestamp, nalUnits });
@@ -889,6 +926,10 @@ export default class RTPMuxer {
         encodedBytes += frame.data.length + (batch.codec === 'opus' ? 16 : 20);
       }
       this.#reserve(payloadBytes, encodedBytes);
+      if (this.#audioTiming !== undefined) {
+        // Reset once per batch so later AAC frames retain a gap before the first.
+        this.#audioTiming.lastGapMs = this.#nextAudioTimestamp === undefined ? undefined : 0;
+      }
       let samples = 0;
       for (let frame of batch.frames) {
         this.#writeAudio(this.#output, {
@@ -989,7 +1030,7 @@ export default class RTPMuxer {
 
   #validateTime(output, track, timestamp) {
     // The shared epoch is a clock reference, not a lower bound. A track first
-    // observed later can carry earlier source time. H264 access units are sent
+    // observed later can carry earlier source time. Video access units are sent
     // in decode order, with potentially backwards PTS (RFC 3550 section 5.1).
     // Audio still requires increasing sample timestamps.
     if (output.closed === true) {
@@ -1051,7 +1092,7 @@ export default class RTPMuxer {
   }
 
   #packet(output, track, payload, timestamp, marker, { start = 0, end = payload.length, format = undefined } = {}) {
-    let prefixBytes = format === 'fu-a' ? 2 : format === 'aac' ? 4 : 0;
+    let prefixBytes = format === 'fu' ? output.codec.NALUS.HEADER_BYTES + 1 : format === 'aac' ? 4 : 0;
     let payloadBytes = prefixBytes + end - start;
     let data = this.#allocatePacket(output, track, 'rtp', 12 + payloadBytes);
     let offset = output.writePacket === undefined ? 4 : 0;
@@ -1067,9 +1108,8 @@ export default class RTPMuxer {
 
     // Write codec payload headers into their final positions. FU-A replaces the
     // original NAL header; AAC carries a 13-bit AU size and zero AU index.
-    if (format === 'fu-a') {
-      data[offset] = (payload[0] & 0xe0) | 28;
-      data[offset + 1] = (payload[0] & 0x1f) | (start === 1 ? 0x80 : 0) | (end === payload.length ? 0x40 : 0);
+    if (format === 'fu') {
+      output.codec.writeFragmentHeader(data, offset, payload, start, end);
     } else if (format === 'aac') {
       data.writeUInt16BE(16, offset);
       data.writeUInt16BE((end - start) << 3, offset + 2);
@@ -1103,14 +1143,15 @@ export default class RTPMuxer {
         continue;
       }
 
-      // Fragment oversized NAL units using RFC 6184 FU-A headers.
+      // Replace the NAL header with a payload header and one FU byte.
       // Only the final packet of the complete access unit carries the marker bit.
-      for (let offset = 1; offset < nal.length;) {
-        let end = Math.min(nal.length, offset + output.payloadBytes - 2);
+      let header = output.codec.NALUS.HEADER_BYTES;
+      for (let offset = header; offset < nal.length;) {
+        let end = Math.min(nal.length, offset + output.payloadBytes - header - 1);
         this.#packet(output, track, nal, rtpTimestamp, lastNAL === true && end === nal.length, {
           start: offset,
           end,
-          format: 'fu-a',
+          format: 'fu',
         });
         offset = end;
       }
@@ -1151,6 +1192,7 @@ export default class RTPMuxer {
         // rollover. Ignore sub-millisecond quantisation rather than reporting noise.
         let difference = ((((rtpTimestamp - this.#nextAudioTimestamp + 0x80000000) >>> 0) - 0x80000000) * 1000) / track.rate;
         if (difference >= 1) {
+          timing.lastGapMs = difference;
           timing.gaps++;
           timing.totalGapMs += difference;
           timing.maxGapMs = Math.max(timing.maxGapMs, difference);

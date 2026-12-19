@@ -1,27 +1,32 @@
 // H264 helpers
 // Part of homebridge-nest-accfactory
 //
-// H264 byte and RTP payload helpers shared by transports and output code.
+// H.264 (AVC) NAL unit and RTP payload handling.
 //
 // Provides:
 // - Annex-B and raw single-NAL parsing
-// - SPS profile, level, chroma format, and display-resolution parsing
-// - RTP payload inspection, timestamp-group completeness and FU-A reconstruction
+// - SPS metadata including profile, level, chroma format and display dimensions
+// - RTP payload inspection, timestamp-group checks and FU-A reconstruction (RFC 6184)
 //
-// Callers own packet ordering, access-unit assembly, decoder recovery, source
-// lifecycle, media timing and output pacing. RTP reconstruction updates only the
-// fragment state supplied by the caller; it does not own a transport session.
+// Callers own packet ordering, access-unit assembly, decoder recovery, media
+// timing and transport lifecycle. Each instance holds one source's decoder
+// configuration. Static RTP helpers use the caller's fragment state.
 //
-// Code version 2026.11.23
+// Code version 2026.12.20
 // Mark Hulskamp
 'use strict';
 
 // Define node.js modules
 import { Buffer } from 'node:buffer';
 
+// Define constants
+const PREFIX = Buffer.from([0x00, 0x00, 0x01]);
+
 // H264 utility object
 export default class H264 {
+  static FORMAT = 'h264';
   static NALUS = {
+    HEADER_BYTES: 1,
     START_CODE: Buffer.from([0x00, 0x00, 0x00, 0x01]),
     TYPES: {
       SLICE_NON_IDR: 1,
@@ -40,81 +45,84 @@ export default class H264 {
     },
   };
 
-  // NAL parsing
+  // Only complete single NALs belong in an access unit.
+  static getNALType(data) {
+    if (Buffer.isBuffer(data) === false || data.length === 0 || (data[0] & 0x80) !== 0) {
+      return undefined;
+    }
+    let type = data[0] & 31;
+    return type > 0 && type < H264.NALUS.TYPES.STAP_A ? type : undefined;
+  }
+
+  #config = undefined;
+
+  // Keep the transport's keyframe decision. Some sources deliver SPS/PPS
+  // separately and others already include them in the access unit.
+  prepareFrame(media) {
+    let previous = this.#config;
+    let sps = media.codecConfig?.sps ?? previous?.sps;
+    let pps = media.codecConfig?.pps ?? previous?.pps;
+    media.hasSPS = false;
+    media.hasPPS = false;
+    media.bytes = 0;
+    for (let nal of media.nals) {
+      let type = H264.getNALType(nal);
+      if (type === undefined) {
+        return false;
+      }
+      media.bytes += nal.length;
+      if (type === H264.NALUS.TYPES.SPS) {
+        sps = nal;
+        media.hasSPS = true;
+      } else if (type === H264.NALUS.TYPES.PPS) {
+        pps = nal;
+        media.hasPPS = true;
+      }
+    }
+
+    if (sps !== previous?.sps || pps !== previous?.pps) {
+      if ((sps !== undefined && H264.getNALType(sps) !== H264.NALUS.TYPES.SPS) ||
+        (pps !== undefined && H264.getNALType(pps) !== H264.NALUS.TYPES.PPS)) {
+        return false;
+      }
+      // Repeated headers may be new views of the same bytes.
+      if ((sps !== previous?.sps && previous?.sps?.equals(sps) !== true) ||
+        (pps !== previous?.pps && previous?.pps?.equals(pps) !== true)) {
+        let info = sps === undefined ? undefined : H264.getSPSInfo(sps);
+        this.#config = Object.freeze({ sps, pps, width: info?.width, height: info?.height });
+      }
+    }
+    media.config = this.#config;
+    return true;
+  }
+
+  static isKeyFrame(type) {
+    return type === H264.NALUS.TYPES.IDR;
+  }
+
   static getNALUnits(data) {
-    let nalUnits = [];
-    let index = 0;
-    let naluStart = -1;
-    let naluEnd = -1;
-    let startCodeLength = 0;
-
-    // Return raw buffers as one NAL when no Annex-B start code is present.
-    if (Buffer.isBuffer(data) !== true || data.length === 0) {
-      return nalUnits;
+    if (Buffer.isBuffer(data) === false || data.length === 0) {
+      return [];
+    }
+    // A four-byte start code contains the same prefix one byte later.
+    let prefix = data[0] === 0 && data[1] === 0 ? data.indexOf(PREFIX) : -1;
+    if (prefix !== 0 && prefix !== 1) {
+      return [{ type: data[0] & 31, data }];
     }
 
-    if (
-      data.length < 3 ||
-      data[0] !== 0x00 ||
-      data[1] !== 0x00 ||
-      (data[2] !== 0x01 && (data.length < 4 || data[2] !== 0x00 || data[3] !== 0x01))
-    ) {
-      return [{ type: data[0] & 0x1f, data: data }];
-    }
-
-    startCodeLength = data[2] === 0x01 ? 3 : 4;
-    index = startCodeLength;
-    naluStart = index;
-
-    // Single-pass scan for subsequent 3-byte or 4-byte Annex-B start codes.
-    while (index <= data.length - 3) {
-      if (data[index] === 0x00 && data[index + 1] === 0x00 && data[index + 2] === 0x01) {
-        naluEnd = index;
-
-        if (naluEnd > naluStart) {
-          nalUnits.push({
-            type: data[naluStart] & 0x1f,
-            data: data.subarray(naluStart, naluEnd),
-          });
-        }
-
-        index += 3;
-        naluStart = index;
-        continue;
+    let units = [];
+    while (prefix !== -1) {
+      let start = prefix + PREFIX.length;
+      prefix = data.indexOf(PREFIX, start);
+      let end = prefix === -1 ? data.length : prefix;
+      if (prefix > start && data[prefix - 1] === 0) {
+        end--;
       }
-
-      if (
-        index <= data.length - 4 &&
-        data[index] === 0x00 &&
-        data[index + 1] === 0x00 &&
-        data[index + 2] === 0x00 &&
-        data[index + 3] === 0x01
-      ) {
-        naluEnd = index;
-
-        if (naluEnd > naluStart) {
-          nalUnits.push({
-            type: data[naluStart] & 0x1f,
-            data: data.subarray(naluStart, naluEnd),
-          });
-        }
-
-        index += 4;
-        naluStart = index;
-        continue;
+      if (end > start) {
+        units.push({ type: data[start] & 31, data: data.subarray(start, end) });
       }
-
-      index++;
     }
-
-    if (naluStart < data.length) {
-      nalUnits.push({
-        type: data[naluStart] & 0x1f,
-        data: data.subarray(naluStart),
-      });
-    }
-
-    return nalUnits;
+    return units;
   }
 
   // SPS metadata
@@ -363,58 +371,35 @@ export default class H264 {
   }
 
   static getPayloadInfo(payload) {
-    let info = {
-      hasKeyFrame: false,
-      hasFragmentedNal: false,
-      hasFragmentStart: false,
-      hasFragmentEnd: false,
-    };
-    let nalType = 0;
-    let stapOffset = 0;
-    let stapLength = 0;
-    let stapNal = undefined;
-
-    // Inspect one RTP H264 payload for jitter/reorder decisions only.
-    if (Buffer.isBuffer(payload) !== true || payload.length === 0) {
+    let info = { hasKeyFrame: false, hasFragmentedNal: false, hasFragmentStart: false, hasFragmentEnd: false };
+    if (Buffer.isBuffer(payload) === false || payload.length === 0) {
       return info;
     }
 
-    nalType = payload[0] & 0x1f;
-
-    if (nalType === H264.NALUS.TYPES.IDR) {
-      info.hasKeyFrame = true;
-      return info;
-    }
-
-    if (nalType === H264.NALUS.TYPES.FU_A && payload.length >= 2) {
+    let type = payload[0] & 31;
+    if (type === H264.NALUS.TYPES.FU_A && payload.length >= 2) {
       info.hasFragmentedNal = true;
-      info.hasFragmentStart = (payload[1] & 0x80) === 0x80;
-      info.hasFragmentEnd = (payload[1] & 0x40) === 0x40;
-      info.hasKeyFrame = (payload[1] & 0x1f) === H264.NALUS.TYPES.IDR;
-      return info;
-    }
-
-    if (nalType === H264.NALUS.TYPES.STAP_A) {
-      stapOffset = 1;
-
-      while (stapOffset + 2 <= payload.length) {
-        stapLength = payload.readUInt16BE(stapOffset);
-        stapOffset += 2;
-
-        if (stapLength <= 0 || stapOffset + stapLength > payload.length) {
+      info.hasFragmentStart = (payload[1] & 0x80) !== 0;
+      info.hasFragmentEnd = (payload[1] & 0x40) !== 0;
+      info.hasKeyFrame = H264.isKeyFrame(payload[1] & 31);
+    } else if (type === H264.NALUS.TYPES.STAP_A) {
+      // Inspect the first byte of each complete NAL without creating a view.
+      let offset = 1;
+      while (offset + 2 <= payload.length) {
+        let length = payload.readUInt16BE(offset);
+        offset += 2;
+        if (length === 0 || offset + length > payload.length) {
           break;
         }
-
-        stapNal = payload.subarray(stapOffset, stapOffset + stapLength);
-        stapOffset += stapLength;
-
-        if (stapNal.length > 0 && (stapNal[0] & 0x1f) === H264.NALUS.TYPES.IDR) {
+        if (H264.isKeyFrame(payload[offset] & 31) === true) {
           info.hasKeyFrame = true;
           break;
         }
+        offset += length;
       }
+    } else {
+      info.hasKeyFrame = H264.isKeyFrame(type);
     }
-
     return info;
   }
 
@@ -432,127 +417,69 @@ export default class H264 {
     return group.markerSeen === true;
   }
 
-  static acceptFuA(state, payload, context = {}) {
-    let sequenceNumber = Number.isInteger(context.sequenceNumber) === true ? context.sequenceNumber : 0;
-    let rtpTimestamp = Number.isInteger(context.rtpTimestamp) === true ? context.rtpTimestamp >>> 0 : 0;
-    let receivedAt = Number.isFinite(context.receivedAt) === true ? context.receivedAt : Date.now();
-    let sequenceMask = Number.isInteger(context.sequenceMask) === true ? context.sequenceMask : 0xffff;
-    let nalHeader = Buffer.isBuffer(payload) === true && payload.length > 0 ? payload[0] : 0;
-    let nri = nalHeader & 0x60;
-    let fuHeader = 0;
-    let fuStart = false;
-    let fuEnd = false;
-    let fuNalType = 0;
-    let fuNalHeader = 0;
-    let fragment = undefined;
-    let fuPart = undefined;
-    let expectedSequenceNumber = undefined;
-    let interrupted = false;
-    let previousNalType = 0;
-    let previousParts = 0;
+  // Write directly into the outgoing RTP packet without copying the NAL.
+  static writeFragmentHeader(data, offset, payload, start, end) {
+    data[offset] = (payload[0] & 0xe0) | H264.NALUS.TYPES.FU_A;
+    data[offset + 1] = (payload[0] & 0x1f) | (start === 1 ? 0x80 : 0) | (end === payload.length ? 0x40 : 0);
+  }
 
-    // Rebuild one FU-A fragmented NAL while leaving stream recovery decisions
-    // to the caller. The returned reason tells the transport what happened.
-    if (typeof state !== 'object' || state === null || Buffer.isBuffer(payload) !== true || payload.length < 2) {
+  static acceptFu(state, payload, context = {}) {
+    if (typeof state !== 'object' || state === null || Buffer.isBuffer(payload) === false || payload.length < 2) {
       return { ok: false, reason: 'invalid' };
     }
 
-    fuHeader = payload[1];
-    fuStart = (fuHeader & 0x80) === 0x80;
-    fuEnd = (fuHeader & 0x40) === 0x40;
-    fuNalType = fuHeader & 0x1f;
-    fuNalHeader = nri | fuNalType;
-    fragment = payload.subarray(2);
-
-    if (Buffer.isBuffer(fragment) !== true || fragment.length === 0) {
-      return { ok: false, reason: 'invalid', nalType: fuNalType, start: fuStart, end: fuEnd };
+    let sequenceNumber = Number.isInteger(context.sequenceNumber) === true ? context.sequenceNumber : 0;
+    let rtpTimestamp = Number.isInteger(context.rtpTimestamp) === true ? context.rtpTimestamp >>> 0 : 0;
+    let start = (payload[1] & 0x80) !== 0;
+    let end = (payload[1] & 0x40) !== 0;
+    let nalType = payload[1] & 31;
+    if (payload.length === 2) {
+      return { ok: false, reason: 'invalid', nalType, start, end };
     }
 
-    if (fuStart === true) {
-      interrupted = Array.isArray(state.fuParts) === true && state.fuParts.length > 0;
-      previousNalType = Number.isInteger(state.fuNalType) === true ? state.fuNalType : 0;
+    let previousParts = 0;
+    let previousNalType = 0;
+    let part = undefined;
+    if (start === true) {
       previousParts = Array.isArray(state.fuParts) === true ? state.fuParts.length : 0;
-
+      previousNalType = Number.isInteger(state.fuNalType) === true ? state.fuNalType : 0;
       H264.resetFragmentState(state);
       state.fuRtpTimestamp = rtpTimestamp;
-      state.fuNalType = fuNalType;
-      state.fuFirstPacketTime = receivedAt;
-      state.fuLastSequence = sequenceNumber;
+      state.fuNalType = nalType;
+      state.fuFirstPacketTime = Number.isFinite(context.receivedAt) === true ? context.receivedAt : Date.now();
 
-      // Reconstruct only the NAL header; the core retains NALs without Annex-B framing.
-      fuPart = Buffer.allocUnsafe(1 + fragment.length);
-      fuPart.writeUInt8(fuNalHeader, 0);
-      fragment.copy(fuPart, 1);
-      state.fuParts.push(fuPart);
-      state.fuBytes += fuPart.length;
+      // Replace the FU-A header with the original NAL header.
+      part = Buffer.allocUnsafe(payload.length - 1);
+      part[0] = (payload[0] & 0x60) | nalType;
+      payload.copy(part, 1, 2);
     } else {
-      // Non-start FU-A fragments must continue the same timestamp and sequence.
-      if (
-        typeof state.fuRtpTimestamp !== 'number' ||
-        state.fuRtpTimestamp !== rtpTimestamp ||
-        typeof state.fuLastSequence !== 'number' ||
-        Array.isArray(state.fuParts) !== true ||
-        state.fuParts.length === 0
-      ) {
-        return { ok: false, reason: 'orphan', nalType: fuNalType, start: false, end: fuEnd };
+      if (state.fuRtpTimestamp !== rtpTimestamp || typeof state.fuLastSequence !== 'number' ||
+        Array.isArray(state.fuParts) === false || state.fuParts.length === 0) {
+        return { ok: false, reason: 'orphan', nalType, start, end };
       }
-
-      expectedSequenceNumber = (state.fuLastSequence + 1) & sequenceMask;
-
+      let mask = Number.isInteger(context.sequenceMask) === true ? context.sequenceMask : 0xffff;
+      let expectedSequenceNumber = (state.fuLastSequence + 1) & mask;
       if (sequenceNumber !== expectedSequenceNumber) {
-        return {
-          ok: false,
-          reason: 'gap',
-          nalType: state.fuNalType,
-          expectedSequenceNumber: expectedSequenceNumber,
-          start: false,
-          end: fuEnd,
-        };
+        return { ok: false, reason: 'gap', nalType: state.fuNalType, expectedSequenceNumber, start, end };
       }
-
-      state.fuParts.push(fragment);
-      state.fuBytes += fragment.length;
-      state.fuLastSequence = sequenceNumber;
+      part = payload.subarray(2);
     }
 
-    if (fuEnd === true) {
-      let result = undefined;
-
-      if (Array.isArray(state.fuParts) !== true || state.fuParts.length === 0 || state.fuBytes <= 0) {
-        return { ok: false, reason: 'invalid', nalType: fuNalType, start: fuStart, end: true };
+    state.fuParts.push(part);
+    state.fuBytes += part.length;
+    state.fuLastSequence = sequenceNumber;
+    let result = { ok: true, complete: end, nalType, start, end, interrupted: previousParts > 0, previousNalType, previousParts };
+    if (end === true) {
+      if (state.fuBytes <= 0) {
+        return { ok: false, reason: 'invalid', nalType, start, end };
       }
-
-      fuPart = Buffer.concat(state.fuParts, state.fuBytes);
-
-      result = {
-        ok: true,
-        complete: true,
-        nalType: fuNalType,
-        data: fuPart,
-        bytes: fuPart.length,
-        start: fuStart,
-        end: true,
-        interrupted: interrupted,
-        previousNalType: previousNalType,
-        previousParts: previousParts,
-      };
-
-      // The completed NAL is now detached from the fragment state. Clear the
-      // retained fragments immediately so the next FU-A cannot look interrupted.
+      result.data = Buffer.concat(state.fuParts, state.fuBytes);
+      result.bytes = result.data.length;
       H264.resetFragmentState(state);
-
-      return result;
     }
-
-    return {
-      ok: true,
-      complete: false,
-      nalType: fuNalType,
-      start: fuStart,
-      end: false,
-      interrupted: interrupted,
-      previousNalType: previousNalType,
-      previousParts: previousParts,
-    };
+    return result;
   }
+
+  // Retain the RTP-specific name for existing callers.
+  static acceptFuA = H264.acceptFu;
 }

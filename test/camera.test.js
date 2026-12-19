@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.18
+// Code version 2026.12.19
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -12,6 +12,9 @@ import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { URL } from 'node:url';
+import { format } from 'node:util';
+import HKSV from '../src/plugins/camera/hksv.js';
+import HKSV3 from '../src/plugins/camera/hksv3.js';
 import FFmpeg from '../src/plugins/camera/ffmpeg.js';
 import hap from './helpers/homebridge-hap.js';
 import { processConfig } from '../src/config.js';
@@ -32,17 +35,8 @@ let baseModule =
       ' }' +
       'addTimer() {} removeTimer() {} postSetupDetail() {} static makeValidHKName(name) { return name; } }',
   );
-let streamModule =
-  'data:text/javascript,' +
-  encodeURIComponent(
-    'export default class { static MESSAGE = "streamer"; ' +
-      'static MESSAGE_TYPE = { START_LIVE: "start_live", STOP_LIVE: "stop_live",' +
-      'START_RECORD: "start_record", STOP_RECORD: "stop_record", START_BUFFER: "start-buffer", STOP_BUFFER: "stop-buffer" };' +
-      'static CODEC_TYPE = { AAC: "aac", SPEEX: "speex", OPUS: "opus" }; }',
-  );
 let replacements = {
   '../HomeKitDevice.js': baseModule,
-  './camera/streamer.js': streamModule,
   './camera/nexustalk.js': 'data:text/javascript,export default class { static TALKBACK_CODEC = "speex"; }',
   './camera/webrtc.js': 'data:text/javascript,export default class { static TALKBACK_CODEC = "opus"; }',
 };
@@ -112,7 +106,19 @@ test('HKSV3 detection requires both modern streaming and recording services on t
     CameraController: { prototype: { updateSourceState() {} } },
     Service: { CameraBufferManagement: class {}, CameraClientCertificateManagement: class {}, CameraKeyManagement: class {} },
   };
-  assert.equal(Camera.supportsHKSV3(host), true);
+  assert.equal(Camera.supportsHKSV3(host), false);
+  host.HAPLibraryVersion = () => {
+    throw new Error('Version unavailable');
+  };
+  assert.equal(Camera.supportsHKSV3(host), false);
+  for (let version of ['unknown', '2.3.1', '2.4.0-beta.9', '2.4.0-beta.24', '2.4.0-beta.26']) {
+    host.HAPLibraryVersion = () => version;
+    assert.equal(Camera.supportsHKSV3(host), false, version);
+  }
+  for (let version of ['2.4.0-beta.27', '2.4.0-beta.100', '2.4.0-rc.1', '2.4.0', '2.4.1', '2.10.0']) {
+    host.HAPLibraryVersion = () => version;
+    assert.equal(Camera.supportsHKSV3(host), true, version);
+  }
   delete host.Service.CameraKeyManagement;
   assert.equal(Camera.supportsHKSV3(host), false);
 });
@@ -154,6 +160,16 @@ test('Protobuf cameras default to two live viewers and forward configured counts
   assert.equal(video.debug, false);
   assert.equal(video.hwaccel, false);
   assert.equal(video.transcode, false);
+  delete settings.options.ffmpegHWAccel;
+  delete settings.devices[0].ffmpegHWAccel;
+  let readHardware = () => processRawData(log, raw, settings, undefined, changed).CAMERA.data.ffmpeg.hwaccel;
+  assert.equal(readHardware(), false);
+  settings.devices[0].modernCamera = true;
+  assert.equal(readHardware(), true);
+  settings.options.ffmpegHWAccel = false;
+  assert.equal(readHardware(), false);
+  settings.devices[0].ffmpegHWAccel = true;
+  assert.equal(readHardware(), true);
   for (let maxStreams of [undefined, 1, 2, 3, 4]) {
     for (let hksv of [false, true]) {
       let config = processConfig({ options: { maxStreams, hksv }, devices: [{ serialNumber: 'CAMERA', hksv }] }, log, {});
@@ -162,7 +178,7 @@ test('Protobuf cameras default to two live viewers and forward configured counts
       assert.equal(result.data.maxStreams, maxStreams ?? 2);
       assert.equal(result.data.motionCooldown, 30);
       let camera = new Camera(undefined, { hap }, result.data);
-      assert.equal(camera.generateControllerOptions().cameraStreamCount, maxStreams ?? 2);
+      assert.equal(new HKSV(camera).controllerOptions.cameraStreamCount, maxStreams ?? 2);
     }
   }
   for (let [motionCooldown, expected] of [
@@ -192,7 +208,7 @@ test('Protobuf cameras default to two live viewers and forward configured counts
     let result = processRawData(log, raw, config, undefined, changed).CAMERA;
     assert.equal(result.data.maxStreams, expected);
     let camera = new Camera(undefined, { hap }, result.data);
-    assert.equal(camera.generateControllerOptions().cameraStreamCount, expected);
+    assert.equal(new HKSV(camera).controllerOptions.cameraStreamCount, expected);
   }
   // Protobuf ratios must not invent a value when metadata is absent or invalid.
   for (let [width, height, expected] of [
@@ -271,6 +287,7 @@ function setup(t) {
     handles.push(handle);
     return handle;
   });
+  camera.video = new HKSV(camera);
   camera.streamer = { codecs: {} };
   camera.controller = { forceStopStreamingSession: t.mock.fn() };
   camera.log = { error: t.mock.fn() };
@@ -286,7 +303,7 @@ function setup(t) {
       let wrapped = async (...args) => {
         let [, action, request] = args;
         let result = await handler(...args);
-        if (action !== 'start_live' && action !== 'start_record') {
+        if (action !== Streamer.MESSAGE_TYPE.START_LIVE && action !== Streamer.MESSAGE_TYPE.START_RECORD) {
           return result;
         }
         if (result === undefined) {
@@ -310,7 +327,7 @@ function setup(t) {
           },
           start: (manager, requirements) => {
             let settings = { ...requirements, id: request.sessionID, input: result.input, ports: result.ports, talkback: result.talkback };
-            if (action === 'start_record') {
+            if (action === Streamer.MESSAGE_TYPE.START_RECORD) {
               owned = [manager.startRecording(settings)];
             } else if (requirements.tier !== undefined) {
               owned = [manager.startTier(settings)];
@@ -323,7 +340,7 @@ function setup(t) {
                 if (result.expected !== true && closed === false) {
                   let error = result.error ?? new Error('FFmpeg exited unexpectedly');
                   error.message += ' ' + handle.diagnosticLines.join(' | ');
-                  request.options.onClose?.(error);
+                  request.options.onClose?.(error, result.error?.code ?? 'FFmpeg stopped unexpectedly');
                   output.stop();
                 }
               });
@@ -363,11 +380,77 @@ function setup(t) {
   return { camera, processes, handles, prepare, start, video, sockets, outputs };
 }
 
+test('the H.264 delegate uses the shared camera snapshot handler', async (t) => {
+  let { camera } = setup(t);
+  let callback = t.mock.fn();
+  let request = { width: 320, height: 240 };
+  let handler = t.mock.method(camera, 'handleSnapshotRequest', () => {});
+  await camera.video.handleSnapshotRequest(request, callback);
+  assert.deepEqual(handler.mock.calls[0].arguments, [request, callback]);
+});
+
+test('HKSV3 handles overlapping views and releases only its own controller listeners', async (t) => {
+  let { camera } = setup(t);
+  camera.video = new HKSV3(camera);
+  camera.controller = new EventEmitter();
+  camera.controller.updateMotionDetected = t.mock.fn();
+  let other = t.mock.fn();
+  camera.controller.on('live-view-started', other);
+  camera.hap.Characteristic.MotionEnabled = class {
+    static UUID = 'motion-enabled';
+  };
+  camera.hap.Characteristic.ContributingSensors = class {
+    static UUID = 'sensors';
+  };
+  camera.motionService = {
+    optionalCharacteristics: [{ UUID: 'motion-enabled' }],
+    addOptionalCharacteristic: t.mock.fn(),
+    updateCharacteristic: t.mock.fn(),
+  };
+  camera.log = { info: t.mock.fn(), debug: t.mock.fn(), warn: t.mock.fn() };
+  let messages = [];
+  camera.streamer = { hasActiveStreams: () => false, onMessage: async (type) => messages.push(type) };
+  let restore = t.mock.fn();
+  camera.video.configureController(restore);
+  assert.equal(camera.motionService.addOptionalCharacteristic.mock.callCount(), 1);
+  assert.equal(camera.motionService.addOptionalCharacteristic.mock.calls[0].arguments[0], camera.hap.Characteristic.ContributingSensors);
+  let local = { where: 'home', sessionIdentifier: 'local' };
+  let remote = { where: 'away', sessionIdentifier: 'remote' };
+  camera.controller.emit('live-view-started', remote);
+  camera.controller.emit('live-view-started', local);
+  camera.controller.emit('live-view-ended', remote);
+  assert.deepEqual(messages, [Streamer.MESSAGE_TYPE.START_BUFFER]);
+  camera.controller.emit('live-view-ended', local);
+  assert.deepEqual(messages, [Streamer.MESSAGE_TYPE.START_BUFFER, Streamer.MESSAGE_TYPE.STOP_BUFFER]);
+  assert.equal(camera.log.info.mock.callCount(), 2);
+  camera.controller.emit('recording-started');
+  for (let outcome of ['failed', 'gap', 'ended', 'cancelled']) {
+    camera.controller.emit('recording-ended', { outcome, segments: 1 });
+  }
+  assert.equal(camera.log.warn.mock.callCount(), 2);
+  assert.equal(camera.log.info.mock.callCount(), 5);
+  camera.controller.emit('snapshot-refused', { cause: 'disabled' });
+  assert.equal(camera.log.debug.mock.callCount(), 5);
+  let mode = { reason: 'restore', field: 'nightVision' };
+  camera.controller.emit('operating-mode-change', { ...mode, field: 'homeKitCameraActive' });
+  camera.controller.emit('operating-mode-change', mode);
+  await camera.onShutdown();
+  assert.deepEqual(camera.controller.updateMotionDetected.mock.calls[0].arguments, [false]);
+  camera.controller.emit('operating-mode-change', mode);
+  assert.deepEqual(restore.mock.calls.map((call) => call.arguments), [['nightVision']]);
+  assert.deepEqual(camera.controller.eventNames(), ['live-view-started']);
+  assert.deepEqual(camera.controller.listeners('live-view-started'), [other]);
+});
+
 test('modern tiers share the existing camera source and release only their own output', async (t) => {
   let { camera, handles, outputs } = setup(t);
-  assert.equal(camera.generateHKSV3ControllerOptions(), undefined);
+  camera.streamer.onMessage = camera.message.bind(camera, Streamer.MESSAGE);
+  camera.controller.updateMotionDetected = t.mock.fn();
+  camera.video = new HKSV3(camera);
+  assert.equal(camera.video.controllerOptions, undefined);
   Object.assign(camera.hap, {
     Service: { CameraBufferManagement: class {}, CameraClientCertificateManagement: class {}, CameraKeyManagement: class {} },
+    HAPLibraryVersion: () => '2.4.0-beta.27',
     CameraVideoQuality: { HIGH: 1, MEDIUM: 2, LOW: 3 },
     CameraSensorIntent: { MAIN: 1 },
     CameraController: { prototype: { updateSourceState() {} } },
@@ -376,31 +459,45 @@ test('modern tiers share the existing camera source and release only their own o
   Object.assign(camera.deviceData, { maxStreams: 3, aspect_ratio: 4 / 3, has_microphone: true });
   let supported = new Set(['libopus']);
   t.mock.method(camera.ffmpeg, 'supportsEncoder', (name) => supported.has(name));
-  assert.equal(camera.generateHKSV3ControllerOptions(), undefined);
+  assert.equal(camera.video.controllerOptions, undefined);
   supported.add('libx265');
   camera.deviceData.streaming_protocols = ['PROTOCOL_NEXUSTALK'];
-  assert.equal(camera.generateHKSV3ControllerOptions().cameraCapabilities.streaming.delegate.talkbackStarted, undefined);
+  camera.video = new HKSV3(camera);
+  assert.equal(camera.video.controllerOptions.cameraCapabilities.streaming.delegate.talkbackStarted, undefined);
   camera.deviceData.has_speaker = true;
-  assert.equal(camera.generateHKSV3ControllerOptions(), undefined);
+  assert.equal(camera.video.controllerOptions, undefined);
   camera.deviceData.has_speaker = false;
   camera.deviceData.streaming_protocols = ['PROTOCOL_NEXUSTALK', 'PROTOCOL_WEBRTC'];
-  let { streaming, recording, videoSensors, snapshot } = camera.generateHKSV3ControllerOptions().cameraCapabilities;
+  for (let [ratio, high, medium, low] of [
+    [16 / 9, [1920, 1080], [1280, 720], [640, 360]],
+    [4 / 3, [1600, 1200], [1440, 1080], [320, 240]],
+    [3 / 4, [1200, 1600], [960, 1280], [480, 640]],
+    [9 / 16, [1080, 1920], [720, 1280], [360, 640]],
+    [1, [1440, 1440], [1080, 1080], [480, 480]],
+  ]) {
+    camera.deviceData.aspect_ratio = ratio;
+    let sensor = new HKSV3(camera).controllerOptions.cameraCapabilities.videoSensors[0];
+    assert.deepEqual(sensor.dimensions, { width: high[0], height: high[1] });
+    assert.deepEqual(
+      sensor.tiers.map((tier) => [tier.width, tier.height, tier.frameRate, tier.bitrate, tier.use]),
+      [
+        [...high, 30, 1700, 'both'],
+        [...medium, 30, 760, 'view'],
+        [...low, 15, 180, 'view'],
+      ],
+    );
+  }
+  camera.deviceData.aspect_ratio = 4 / 3;
+  camera.video = new HKSV3(camera);
+  let { streaming, recording, videoSensors, snapshot } = camera.video.controllerOptions.cameraCapabilities;
   assert.equal(streaming.maxSessions, 3);
   assert.equal(recording.prebuffer, 4000);
-  assert.deepEqual(
-    videoSensors[0].tiers.map((tier) => [tier.width, tier.height, tier.frameRate, tier.use]),
-    [
-      [1152, 864, 30, 'both'],
-      [960, 720, 30, 'view'],
-      [320, 240, 15, 'view'],
-    ],
-  );
   assert.equal(streaming.delegate.talkbackStarted, undefined);
   Object.assign(camera.deviceData, { has_speaker: true, streaming_protocols: ['PROTOCOL_WEBRTC'] });
   let sink = { write: t.mock.fn(), close: t.mock.fn() };
   camera.streamer.startOpusTalkback = t.mock.fn(() => sink);
   let talker = { defer: t.mock.fn() };
-  assert.equal(camera.generateHKSV3ControllerOptions().cameraCapabilities.streaming.delegate.talkbackStarted(talker), sink);
+  assert.equal(camera.video.controllerOptions.cameraCapabilities.streaming.delegate.talkbackStarted(talker), sink);
   assert.equal(talker.defer.mock.calls[0].arguments[0], sink.close);
   let jpeg = Buffer.from('picture');
   camera.streamer.captureFrame = () => undefined;
@@ -417,8 +514,9 @@ test('modern tiers share the existing camera source and release only their own o
   camera.log.debug = t.mock.fn();
   assert.equal(start(stream, new AbortController().signal), undefined);
   await setImmediate();
-  let command = camera.log.debug.mock.calls.find((call) => call.arguments[1] === 'HEVC tier');
-  assert.match(command.arguments[3], /libx265/);
+  let command = camera.log.debug.mock.calls.find((call) => call.arguments[1] === 'video tier 3');
+  assert.match(format(...command.arguments), /^FFmpeg video tier 3 for "Camera": .*libx265/);
+  assert.match(command.arguments[3], /-probesize 32 .*?-g 15 .*?-frag_duration 66666 /);
   assert.doesNotMatch(command.arguments[3], /rtsp:|12345/);
   camera.deviceData.ffmpeg.debug = false;
   camera.log.debug.mock.resetCalls();
@@ -434,9 +532,14 @@ test('modern tiers share the existing camera source and release only their own o
     [3, 'view', 320, 240, 15, 'Camera', 'libx265'],
     [3, 'Camera'],
   ]);
-  camera.message.mock.calls[1].arguments[2].options.onClose(new Error('hidden'));
+  camera.message.mock.calls[1].arguments[2].options.onClose(new Error('rtsp://private-token'), 'FFmpeg exited with code 28');
+  assert.equal(format(...camera.log.debug.mock.calls.at(-1).arguments), 'HomeKit tier 3 for "Camera" failed (FFmpeg exited with code 28)');
   assert.deepEqual(stream.fail.mock.calls[0].arguments, ['Camera tier ended unexpectedly']);
+  camera.deviceData.ffmpeg.debug = true;
+  stream.statistics = t.mock.fn();
   await releases[1]();
+  assert.equal(stream.statistics.mock.callCount(), 0);
+  assert.equal(format(...camera.log.debug.mock.calls.at(-1).arguments), 'Stopped HomeKit tier 3 for "Camera"');
   let cancelled = new AbortController();
   cancelled.abort();
   start(stream, cancelled.signal);
@@ -451,6 +554,24 @@ test('modern tiers share the existing camera source and release only their own o
   assert.equal(outputs[2].stopped, true);
   assert.equal(handles.length, 2);
   assert.equal(stream.fail.mock.callCount(), 1);
+  camera.ffmpeg.start.mock.mockImplementationOnce(() => {
+    throw new Error('rtsp://private-token');
+  });
+  start(stream, new AbortController().signal);
+  await setImmediate();
+  assert.equal(outputs.at(-1).stopped, true);
+  assert.equal(stream.fail.mock.callCount(), 2);
+  assert.doesNotMatch(JSON.stringify(camera.log.debug.mock.calls.map((call) => call.arguments)), /private-token/);
+  releases.at(-1)();
+  let replacement = Promise.withResolvers();
+  camera.message.mock.mockImplementationOnce(() => replacement.promise);
+  start(stream, new AbortController().signal);
+  camera.streamer = {};
+  replacement.resolve({ input: {} });
+  await setImmediate();
+  assert.equal(outputs[4].stopped, true);
+  assert.equal(handles.length, 2);
+  assert.equal(stream.fail.mock.callCount(), 3);
   camera.streamer = undefined;
   start(stream, new AbortController().signal);
   await setImmediate();
@@ -461,7 +582,7 @@ test('stream preparation leaves mapped source addresses and local address select
   let { camera, prepare } = setup(t);
   prepare.sourceAddress = '::ffff:127.0.0.1';
   let callback = t.mock.fn();
-  await camera.prepareStream(prepare, callback);
+  await camera.video.prepareStream(prepare, callback);
   assert.equal(callback.mock.callCount(), 1);
   let [error, response] = callback.mock.calls[0].arguments;
   assert.ifError(error);
@@ -471,18 +592,94 @@ test('stream preparation leaves mapped source addresses and local address select
   assert.ok(response.video.port > 0);
 });
 
+for (let action of ['stop', 'shutdown', 'replacement', 'replacement with late allocation failure']) {
+  test('pending live port allocation cannot reclaim the session after ' + action, async (context) => {
+    let { camera, prepare, start, processes } = setup(context);
+    let pending = Promise.withResolvers();
+    let ports = [31001, pending.promise, 31003, 31004];
+    let released = [];
+    context.mock.method(UDPPorts, 'allocate', () => ports.shift());
+    context.mock.method(UDPPorts, 'release', (port) => {
+      if (port !== undefined) {
+        released.push(port);
+      }
+    });
+    let callback = context.mock.fn();
+    let preparing = camera.video.prepareStream(prepare, callback);
+    await setImmediate();
+    assert.equal(ports.length, 2);
+
+    if (action === 'stop') {
+      await camera.video.handleStreamRequest({ type: 'stop', sessionID: prepare.sessionID });
+    } else if (action === 'shutdown') {
+      await camera.onShutdown();
+      let late = context.mock.fn();
+      await camera.video.prepareStream(prepare, late);
+      assert.match(late.mock.calls[0].arguments[0].message, /shutting down/);
+      assert.equal(ports.length, 2);
+    } else {
+      await camera.video.prepareStream({ ...prepare, video: { ...prepare.video, port: 4567 } }, (error) => assert.ifError(error));
+    }
+    assert.deepEqual(released, [31001]);
+    if (action === 'replacement with late allocation failure') {
+      pending.reject(new Error('Failed port allocation'));
+    } else {
+      pending.resolve(31002);
+    }
+    await preparing;
+    assert.equal(callback.mock.callCount(), 1);
+    assert.ok(callback.mock.calls[0].arguments[0] instanceof Error);
+    assert.equal(callback.mock.calls[0].arguments[1], undefined);
+    assert.deepEqual(released, action === 'replacement with late allocation failure' ? [31001] : [31001, 31002]);
+
+    let started = context.mock.fn();
+    await camera.video.handleStreamRequest(start, started);
+    if (action === 'stop' || action === 'shutdown') {
+      assert.match(started.mock.calls[0].arguments[0].message, /not prepared/);
+      assert.equal(processes.length, 0);
+    } else {
+      assert.ifError(started.mock.calls[0].arguments[0]);
+      assert.ok(processes[0].args.some((arg) => String(arg).startsWith('srtp://127.0.0.1:4567?')));
+      await camera.video.handleStreamRequest({ type: 'stop', sessionID: prepare.sessionID });
+      assert.deepEqual(released.slice(-2), [31003, 31004]);
+    }
+  });
+}
+
+test('STOP during the first live port allocation prevents further preparation', async (context) => {
+  let { camera, prepare, start } = setup(context);
+  let pending = Promise.withResolvers();
+  let allocate = context.mock.method(UDPPorts, 'allocate', () => pending.promise);
+  let release = context.mock.method(UDPPorts, 'release');
+  let callback = context.mock.fn();
+  let preparing = camera.video.prepareStream(prepare, callback);
+  let early = context.mock.fn();
+  await camera.video.handleStreamRequest(start, early);
+  assert.match(early.mock.calls[0].arguments[0].message, /not prepared/);
+  await camera.video.handleStreamRequest({ type: 'stop', sessionID: prepare.sessionID });
+  pending.resolve(31001);
+  await preparing;
+  assert.ok(callback.mock.calls[0].arguments[0] instanceof Error);
+  assert.equal(allocate.mock.callCount(), 1);
+  assert.equal(release.mock.calls.filter((call) => call.arguments[0] === 31001).length, 1);
+  assert.equal(camera.message.mock.callCount(), 0);
+});
+
 test('live START logs the requested mode without session or SRTP details', async (t) => {
   let { camera, prepare, start } = setup(t);
   camera.log.debug = t.mock.fn();
+  let info = [];
+  camera.log.info = (...args) => info.push(format(...args));
   Object.assign(start.video, { width: 320, height: 240, fps: 15 });
-  await camera.handleStreamRequest(start, () => {});
-  await camera.prepareStream(prepare, () => {});
+  await camera.video.prepareStream(prepare, () => {});
   assert.equal(camera.log.debug.mock.callCount(), 0);
-  await camera.handleStreamRequest(start, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
   assert.equal(camera.log.debug.mock.calls.some((call) => call.arguments[0].includes('FFmpeg')), false);
   let requests = camera.log.debug.mock.calls.filter((call) => call.arguments[0].startsWith('HomeKit requested live video') === true);
   assert.equal(requests.length, 1);
   assert.deepEqual(requests[0].arguments, ['HomeKit requested live video %dx%d @ %d fps for "%s"', 320, 240, 15, 'Camera']);
+  await camera.video.handleStreamRequest({ sessionID: start.sessionID, type: 'stop' });
+  assert.deepEqual(info, ['Starting live stream from "Camera"', 'Live stream stopped on "Camera"']);
 });
 
 test('video diagnostics redact viewer addresses, RTSP paths and SRTP key material', async (t) => {
@@ -490,8 +687,9 @@ test('video diagnostics redact viewer addresses, RTSP paths and SRTP key materia
   camera.deviceData.ffmpeg.debug = true;
   camera.log.debug = t.mock.fn();
   prepare.video.srtp_key.fill(0x61);
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
+  await camera.video.prepareStream(prepare, () => {});
+  assert.deepEqual(camera.log.debug.mock.calls[0].arguments, ['Prepared HomeKit live video for "%s"', 'Camera']);
+  await camera.video.handleStreamRequest(start, () => {});
   let command = camera.log.debug.mock.calls.find((call) => call.arguments[1] === 'live streaming');
   assert.match(command.arguments[3], /-srtp_out_params \*\*REDACTED\*\*/);
   assert.doesNotMatch(command.arguments[3], /rtsp:|srtp:|127\.0\.0\.1|12345|YWFhYWFh/);
@@ -500,8 +698,8 @@ test('video diagnostics redact viewer addresses, RTSP paths and SRTP key materia
 test('HKSV logs only the selected mode and camera name and stays quiet on reset', (t) => {
   let { camera } = setup(t);
   camera.log.debug = t.mock.fn();
-  camera.updateRecordingConfiguration({ videoCodec: { resolution: [1280, 720, 30], parameters: { bitRate: 2000 } } });
-  camera.updateRecordingConfiguration(undefined);
+  camera.video.updateRecordingConfiguration({ videoCodec: { resolution: [1280, 720, 30], parameters: { bitRate: 2000 } } });
+  camera.video.updateRecordingConfiguration(undefined);
   assert.equal(camera.log.debug.mock.callCount(), 1);
   assert.deepEqual(camera.log.debug.mock.calls[0].arguments, [
     'HomeKit selected HKSV recording %dx%d @ %d fps for "%s"',
@@ -514,9 +712,9 @@ test('HKSV logs only the selected mode and camera name and stays quiet on reset'
 
 test('camera cleans up live source and HomeKit on failed FFmpeg spawn', async (t) => {
   let { camera, handles, processes, prepare, start } = setup(t);
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
-  processes[0].emit('error', new Error('ENOENT'));
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
+  processes[0].emit('error', Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
   processes[0].emit('close', -2, null);
   await setImmediate();
   assert.equal(
@@ -537,8 +735,8 @@ test('camera cleans up live source and HomeKit on failed FFmpeg spawn', async (t
 
 test('an unrequested successful live process exit also releases camera resources', async (t) => {
   let { camera, handles, processes, prepare, start } = setup(t);
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
   processes[0].emit('exit', 0, null);
   processes[0].emit('close', 0, null);
   await setImmediate();
@@ -555,7 +753,7 @@ for (let ratio of [4 / 3, 16 / 9, 3 / 4, 9 / 16, 1, undefined]) {
     camera.hap = hap;
     camera.deviceData.aspect_ratio = ratio;
     let setupDetail = context.mock.method(camera, 'postSetupDetail');
-    let options = camera.generateControllerOptions();
+    let options = new HKSV(camera).controllerOptions;
     assert.equal(setupDetail.mock.callCount(), 0, 'Controller options must not emit setup details');
     assert.deepEqual(options.streamingOptions.video.codec.profiles, [hap.H264Profile.BASELINE, hap.H264Profile.MAIN, hap.H264Profile.HIGH]);
     assert.deepEqual(options.recording.options.video.parameters.profiles, [hap.H264Profile.BASELINE, hap.H264Profile.MAIN]);
@@ -567,11 +765,11 @@ for (let ratio of [4 / 3, 16 / 9, 3 / 4, 9 / 16, 1, undefined]) {
 
 test('late completion after requested stop cannot tear down a replacement live session', async (t) => {
   let { camera, handles, processes, prepare, start } = setup(t);
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
-  await camera.handleStreamRequest({ sessionID: 'one', type: 'stop' }, () => {});
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
+  await camera.video.handleStreamRequest({ sessionID: 'one', type: 'stop' }, () => {});
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
   processes[0].emit('exit', null, 'SIGKILL');
   processes[0].emit('close', null, 'SIGKILL');
   await setImmediate();
@@ -583,21 +781,21 @@ test('late completion after requested stop cannot tear down a replacement live s
 
 test('recording close during RTP preparation releases a late source without spawning FFmpeg', async (t) => {
   let { camera, handles, processes, video } = setup(t);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: {
       parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 },
       resolution: [1280, 720, 30],
     },
   });
   let ready = Promise.withResolvers();
-  camera.message = t.mock.fn((type, message) => (message === 'start_record' ? ready.promise : Promise.resolve()));
-  let next = camera.handleRecordingStreamRequest('recording').next();
-  await camera.closeRecordingStream('recording', 0);
+  camera.message = t.mock.fn((type, message) => (message === Streamer.MESSAGE_TYPE.START_RECORD ? ready.promise : Promise.resolve()));
+  let next = camera.video.handleRecordingStreamRequest('recording').next();
+  await camera.video.closeRecordingStream('recording', 0);
   assert.equal(processes.length, 0);
   ready.resolve({ video, ports: { audioControl: 21001, talkback: 21002 }, input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/record' } });
   assert.equal((await next).done, true);
   assert.equal(
-    camera.message.mock.calls.some((call) => call.arguments[1] === 'stop_record'),
+    camera.message.mock.calls.some((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_RECORD),
     true,
   );
   await Promise.all(handles.map((handle) => handle.finished));
@@ -609,11 +807,11 @@ test('recording close during RTP preparation releases a late source without spaw
 
 test('replacement created during failure cleanup survives the awaited source shutdown', async (t) => {
   let { camera, handles, processes, prepare, start, video } = setup(t);
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
   let stopped = Promise.withResolvers();
   camera.message = t.mock.fn((type, message) =>
-    message === 'stop_live'
+    message === Streamer.MESSAGE_TYPE.STOP_LIVE
       ? stopped.promise
       : Promise.resolve({
           video,
@@ -623,8 +821,8 @@ test('replacement created during failure cleanup survives the awaited source shu
   );
   processes[0].emit('exit', 1, null);
   processes[0].emit('close', 1, null);
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
   stopped.resolve();
   await setImmediate();
   assert.equal(handles.at(-1).active, true);
@@ -635,8 +833,8 @@ test('replacement created during failure cleanup survives the awaited source shu
 test('camera shutdown waits for its FFmpeg process to close', async (t) => {
   let { camera, handles, processes, prepare, start } = setup(t);
   camera.streamer.stopEverything = async () => {};
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
   processes[0].deferClose = true;
   let settled = false;
   let shutdown = camera.onShutdown().then(() => {
@@ -684,13 +882,13 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
       return encoding;
     });
     camera.deviceData.ffmpeg = { hwaccel: true, transcode: true };
-    start.video = { ...start.video, profile: camera.hap.H264Profile.HIGH, level: 1, max_bit_rate: 2000 };
-    await camera.prepareStream(prepare, () => {});
-    await camera.handleStreamRequest(start, () => {});
-    camera.updateRecordingConfiguration({
+    start.video = { ...start.video, width: 320, height: 240, fps: 15, profile: camera.hap.H264Profile.HIGH, level: 1, max_bit_rate: 180 };
+    await camera.video.prepareStream(prepare, () => {});
+    await camera.video.handleStreamRequest(start, () => {});
+    camera.video.updateRecordingConfiguration({
       videoCodec: { parameters: { profile: 1, level: 1, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 24] },
     });
-    let recording = camera.handleRecordingStreamRequest('recording');
+    let recording = camera.video.handleRecordingStreamRequest('recording');
     let pending = recording.next();
     await setImmediate();
     for (let [index, child] of processes.entries()) {
@@ -699,10 +897,16 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
       // HomeKit's selected rate must not force the source onto a fixed frame clock.
       assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough');
       assert.equal(args.includes('-r:v'), false);
+      if (index === 0) {
+        assert.equal(args[args.indexOf('-b:v') + 1], '180k');
+        assert.equal(args[args.indexOf('-maxrate') + 1], '180k');
+        assert.equal(args[args.indexOf('-bufsize') + 1], '360k');
+        assert.match(args[args.indexOf('-filter:v') + 1], /^select=.*\*15\).*?,scale=/);
+      }
       assert.equal(
-        args[args.indexOf('-filter:v') + 1],
+        args[args.indexOf('-filter:v') + 1].replace(/^select=.*?,scale=/, 'scale='),
         (index === 0
-          ? ''
+          ? 'scale=w=320:h=240:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1,'
           : 'scale=w=1280:h=720:flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
             'pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,') + encoding.filter,
       );
@@ -724,10 +928,11 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
         assert.deepEqual(args.slice(position, position + encoding.outputArguments.length), encoding.outputArguments);
       }
       assert.equal(args.includes('-level:v'), codec !== 'h264_v4l2m2m');
+      assert.equal(args.includes('-threads:v'), codec === 'libx264');
       assert.equal(args.includes('-num_capture_buffers'), codec === 'h264_v4l2m2m' && index === 1);
     }
     assert.equal(processes.length, 2);
-    await camera.closeRecordingStream('recording');
+    await camera.video.closeRecordingStream('recording');
     assert.equal((await pending).done, true);
   });
 }
@@ -745,17 +950,17 @@ for (let [protocol, codec, missing] of [
     context.mock.method(camera.ffmpeg, 'supportsDecoder', () => missing !== 'decoder');
     let original = camera.hap;
     camera.hap = hap;
-    assert.equal(camera.generateControllerOptions().streamingOptions.audio.twoWayAudio, false);
+    assert.equal(new HKSV(camera).controllerOptions.streamingOptions.audio.twoWayAudio, false);
     camera.hap = original;
     camera.hap.AudioStreamingCodecType = { AAC_ELD: 'aac' };
     start.audio = { pt: 110, codec: 'aac', max_bit_rate: 24, packet_time: 20, sample_rate: 16, channel: 1 };
-    await camera.prepareStream(prepare, () => {});
-    await camera.handleStreamRequest(start, () => {});
+    await camera.video.prepareStream(prepare, () => {});
+    await camera.video.handleStreamRequest(start, () => {});
     let options = camera.message.mock.calls[0].arguments[2].options;
     assert.equal(options.includeAudio, true);
     assert.equal(options.talkback, undefined);
     assert.equal(processes.length, 1);
-    await camera.handleStreamRequest({ sessionID: 'one', type: 'stop' });
+    await camera.video.handleStreamRequest({ sessionID: 'one', type: 'stop' });
   });
 }
 
@@ -767,14 +972,14 @@ test('muted live view maps the negotiated audio track without requesting talkbac
   context.mock.method(camera.ffmpeg, 'supportsEncoder', () => true);
   context.mock.method(camera.ffmpeg, 'supportsDecoder', () => true);
   start.audio = { pt: 110, codec: 'aac', max_bit_rate: 24, packet_time: 20, sample_rate: 16, channel: 1 };
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start, () => {});
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
   let options = camera.message.mock.calls[0].arguments[2].options;
   assert.equal(options.includeAudio, true);
   assert.equal(options.talkback, undefined);
   assert.equal(processes.length, 1);
   assert.ok(processes[0].args.includes('0:a:0'));
-  await camera.handleStreamRequest({ sessionID: 'one', type: 'stop' });
+  await camera.video.handleStreamRequest({ sessionID: 'one', type: 'stop' });
 });
 
 for (let codec of ['opus', 'speex']) {
@@ -797,8 +1002,8 @@ for (let codec of ['opus', 'speex']) {
       input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/live' },
     }));
     start.audio = { pt: 110, codec: 'aac', max_bit_rate: 24, packet_time: 20, sample_rate: 16, channel: 1 };
-    await camera.prepareStream(prepare, () => {});
-    await camera.handleStreamRequest(start, () => {});
+    await camera.video.prepareStream(prepare, () => {});
+    await camera.video.handleStreamRequest(start, () => {});
     assert.equal(processes.length, 2);
     assert.equal(processes[1].args.includes(codec === 'opus' ? 'libopus' : 'libspeex'), true);
     let talkbackArgs = processes[1].args;
@@ -818,7 +1023,7 @@ for (let codec of ['opus', 'speex']) {
     talkback.on('data', (data) => received.push(data));
     processes[1].stdout.write(Buffer.from([1, 2, 3]));
     assert.deepEqual(received, [Buffer.from([1, 2, 3])]);
-    await camera.handleStreamRequest({ sessionID: 'one', type: 'stop' });
+    await camera.video.handleStreamRequest({ sessionID: 'one', type: 'stop' });
     assert.equal(handles.at(-1).active, false);
     assert.deepEqual(processes[1].kill.mock.calls[0].arguments, ['SIGKILL']);
   });
@@ -828,8 +1033,8 @@ test('camera RTCP feedback resets its watchdog and expiry follows the normal sto
   let { camera, sockets, prepare, start } = setup(context);
   let timers = [];
   camera.addTimer = (...args) => timers.push(args);
-  await camera.prepareStream(prepare, () => {});
-  await camera.handleStreamRequest(start);
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start);
   assert.equal(timers.at(-1)[0], 'live-rtcp-one');
   assert.equal(timers.at(-1)[1].delay, 30000);
   let socket = sockets.at(-1);
@@ -840,7 +1045,7 @@ test('camera RTCP feedback resets its watchdog and expiry follows the normal sto
   assert.equal(timers.at(-1)[1].reset, true);
   assert.equal(timers.at(-1)[1].delay, 10000);
   socket.emit('error', new Error('Fixture RTCP listener failure'));
-  await camera.handleStreamRequest({ sessionID: 'one', type: 'reconfigure' });
+  await camera.video.handleStreamRequest({ sessionID: 'one', type: 'reconfigure' });
   await camera.onTimer({ timer: 'live-rtcp-one', sessionID: 'one' });
   assert.equal(camera.controller.forceStopStreamingSession.mock.callCount(), 1);
 });
@@ -853,13 +1058,15 @@ function mp4Box(type, payload = Buffer.alloc(0)) {
 }
 test('HKSV yields fragmented MP4 initialisation before media and stops a waiting generator on close', async (context) => {
   let { camera, handles, processes } = setup(context);
-  camera.updateRecordingConfiguration({
+  let info = [];
+  camera.log.info = (...args) => info.push(format(...args));
+  camera.video.updateRecordingConfiguration({
     videoCodec: {
       parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 },
       resolution: [1280, 720, 30],
     },
   });
-  let recording = camera.handleRecordingStreamRequest('clip');
+  let recording = camera.video.handleRecordingStreamRequest('clip');
   let initial = recording.next();
   await setImmediate();
   assert.match(processes[0].args[processes[0].args.indexOf('-filter:v') + 1], /^scale=w=1280:h=720:/);
@@ -872,7 +1079,8 @@ test('HKSV yields fragmented MP4 initialisation before media and stops a waiting
   processes[0].stdout.write(media);
   assert.deepEqual((await next).value, { data: media, isLast: false });
   let pending = recording.next();
-  await camera.closeRecordingStream('clip', camera.hap.HDSProtocolSpecificErrorReason.NORMAL);
+  await camera.video.closeRecordingStream('clip', camera.hap.HDSProtocolSpecificErrorReason.NORMAL);
+  assert.deepEqual(info, ['Started recording from "Camera" without audio', 'Completed recording from "Camera"']);
   assert.equal((await pending).done, true);
   assert.equal(handles[0].active, false);
   processes[0].emit('exit', 0, null);
@@ -883,7 +1091,40 @@ test('HKSV yields fragmented MP4 initialisation before media and stops a waiting
     true,
   );
 });
-for (let unavailable of ['ffmpeg', 'source', 'configuration', 'motion']) {
+test('HKSV declines a request without motion and records the next event on the same stream ID', async (context) => {
+  let { camera, processes } = setup(context);
+  camera.hap = hap;
+  camera.motionService = new hap.Service.MotionSensor();
+  camera.motionService.updateCharacteristic(hap.Characteristic.MotionDetected, false);
+  camera.log.warn = context.mock.fn();
+  camera.video.updateRecordingConfiguration({
+    videoCodec: {
+      parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 },
+      resolution: [1280, 720, 30],
+    },
+  });
+  let cancelled = hap.HDSProtocolSpecificErrorReason.CANCELLED;
+  await assert.rejects(camera.video.handleRecordingStreamRequest(1).next(), (error) =>
+    error instanceof hap.HDSProtocolError && error.reason === cancelled,
+  );
+  await camera.video.closeRecordingStream(1, cancelled);
+  assert.equal(camera.log.warn.mock.callCount(), 0);
+  assert.equal(camera.message.mock.callCount(), 0);
+  assert.equal(processes.length, 0);
+
+  camera.motionService.updateCharacteristic(hap.Characteristic.MotionDetected, true);
+  let recording = camera.video.handleRecordingStreamRequest(1);
+  let initial = recording.next();
+  await setImmediate();
+  let init = Buffer.concat([mp4Box('ftyp', Buffer.from([1])), mp4Box('moov', mp4Box('free', Buffer.from([2])))]);
+  processes[0].stdout.write(init);
+  assert.deepEqual((await initial).value, { data: init, isLast: false });
+  await camera.video.closeRecordingStream(1, cancelled);
+  assert.equal(camera.log.warn.mock.callCount(), 1);
+  assert.equal((await recording.next()).done, true);
+});
+
+for (let unavailable of ['ffmpeg', 'source', 'configuration']) {
   test('HKSV declines recording without ' + unavailable, async (context) => {
     let { camera, processes } = setup(context);
     if (unavailable === 'ffmpeg') {
@@ -892,10 +1133,7 @@ for (let unavailable of ['ffmpeg', 'source', 'configuration', 'motion']) {
     if (unavailable === 'source') {
       camera.streamer = undefined;
     }
-    if (unavailable === 'motion') {
-      camera.motionService = { getCharacteristic: () => ({ value: false }), updateCharacteristic() {} };
-    }
-    assert.equal((await camera.handleRecordingStreamRequest('unavailable').next()).done, true);
+    assert.equal((await camera.video.handleRecordingStreamRequest('unavailable').next()).done, true);
     assert.equal(processes.length, 0);
   });
 }
@@ -903,23 +1141,23 @@ for (let unavailable of ['ffmpeg', 'source', 'configuration', 'motion']) {
 for (let action of ['stop', 'replace']) {
   test('live source completing after ' + action + ' cannot start an obsolete FFmpeg process', async (context) => {
     let { camera, handles, processes, prepare, start, video } = setup(context);
-    await camera.prepareStream(prepare, () => {});
+    await camera.video.prepareStream(prepare, () => {});
     let ready = Promise.withResolvers();
-    camera.message = context.mock.fn((type, message) => (message === 'start_live' ? ready.promise : Promise.resolve()));
+    camera.message = context.mock.fn((type, message) => (message === Streamer.MESSAGE_TYPE.START_LIVE ? ready.promise : Promise.resolve()));
     let callback = context.mock.fn();
-    let starting = camera.handleStreamRequest(start, callback);
+    let starting = camera.video.handleStreamRequest(start, callback);
     if (action === 'stop') {
-      await camera.handleStreamRequest({ sessionID: 'one', type: 'stop' });
+      await camera.video.handleStreamRequest({ sessionID: 'one', type: 'stop' });
     } else {
-      await camera.prepareStream(prepare, () => {});
+      await camera.video.prepareStream(prepare, () => {});
     }
-    let stops = camera.message.mock.calls.filter((call) => call.arguments[1] === 'stop_live').length;
+    let stops = camera.message.mock.calls.filter((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_LIVE).length;
     ready.resolve({ video, ports: { audioControl: 21001, talkback: 21002 }, input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/record' } });
     await starting;
     assert.equal(processes.length, 0);
     assert.equal(callback.mock.callCount(), 1);
     assert.equal(
-      camera.message.mock.calls.filter((call) => call.arguments[1] === 'stop_live').length,
+      camera.message.mock.calls.filter((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_LIVE).length,
       stops,
       'late startup releases its exact output without a second broad stop request',
     );
@@ -929,16 +1167,17 @@ for (let action of ['stop', 'replace']) {
         ports: { audioControl: 21001, talkback: 21002 },
         input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/record' },
       }));
-      await camera.handleStreamRequest(start);
+      await camera.video.handleStreamRequest(start);
       assert.equal(handles.at(-1).active, true);
     }
   });
 }
 for (let unavailable of ['streamer', 'ffmpeg', 'session']) {
-  test('live startup without ' + unavailable + ' acknowledges without acquiring a source', async (context) => {
+  test('live startup without ' + unavailable + ' fails without acquiring a source', async (context) => {
     let { camera, processes, prepare, start } = setup(context);
+    camera.log.debug = context.mock.fn();
     if (unavailable !== 'session') {
-      await camera.prepareStream(prepare, () => {});
+      await camera.video.prepareStream(prepare, () => {});
     }
     if (unavailable === 'streamer') {
       camera.streamer = undefined;
@@ -947,8 +1186,15 @@ for (let unavailable of ['streamer', 'ffmpeg', 'session']) {
       camera.ffmpeg = undefined;
     }
     let callback = context.mock.fn();
-    await camera.handleStreamRequest(start, callback);
+    await camera.video.handleStreamRequest(start, callback);
     assert.equal(callback.mock.callCount(), 1);
+    assert.ok(callback.mock.calls[0].arguments[0] instanceof Error);
+    await camera.video.handleStreamRequest(start, callback);
+    assert.match(callback.mock.calls[1].arguments[0].message, /not prepared/);
+    assert.deepEqual(camera.log.debug.mock.calls.at(-1).arguments, [
+      'HomeKit requested live video without a prepared session for "%s"',
+      'Camera',
+    ]);
     assert.equal(camera.message.mock.callCount(), 0);
     assert.equal(processes.length, 0);
   });
@@ -969,9 +1215,9 @@ for (let completion of ['error', 'exit', 'clean-exit']) {
       input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/live' },
     }));
     start.audio = { pt: 110, codec: 'opus', max_bit_rate: 24, packet_time: 20, sample_rate: 24, channel: 1 };
-    await camera.prepareStream(prepare, () => {});
-    await camera.handleStreamRequest(start);
-    processes[1].stderr.write('Fixture talkback final diagnostic\n');
+    await camera.video.prepareStream(prepare, () => {});
+    await camera.video.handleStreamRequest(start);
+    processes[1].stderr.write('rtsp://127.0.0.1/private-token -srtp_out_params private-key\n');
     if (completion === 'error') {
       processes[1].emit('error', new Error('Fixture talkback failed'));
     } else {
@@ -979,10 +1225,8 @@ for (let completion of ['error', 'exit', 'clean-exit']) {
     }
     processes[1].emit('close', completion === 'clean-exit' ? 0 : 1, null);
     await setImmediate();
-    assert.equal(
-      camera.log.error.mock.calls.some((call) => String(call.arguments.at(-1)).includes('Fixture talkback final diagnostic') === true),
-      true,
-    );
+    assert.equal(camera.log.error.mock.calls.at(-1).arguments.at(-1), 'FFmpeg stopped unexpectedly');
+    assert.doesNotMatch(JSON.stringify(camera.log.error.mock.calls), /private-token|private-key/);
     assert.equal(camera.controller.forceStopStreamingSession.mock.callCount(), 1);
     assert.equal(camera.controller.forceStopStreamingSession.mock.callCount(), 1);
     assert.equal(processes[0].kill.mock.callCount(), 1);
@@ -992,10 +1236,10 @@ for (let completion of ['error', 'exit', 'clean-exit']) {
 }
 test('replaced HKSV generators finish without following another process sharing their session key', async (context) => {
   let { camera, processes, video } = setup(context);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
   });
-  let recording = camera.handleRecordingStreamRequest('reused-clip');
+  let recording = camera.video.handleRecordingStreamRequest('reused-clip');
   let waiting = recording.next();
   await setImmediate();
   let replacement = camera.ffmpeg.start({ id: 'record:reused-clip', args: [] });
@@ -1012,16 +1256,19 @@ test('replaced HKSV generators finish without following another process sharing 
 });
 test('unexpected HKSV completion wakes a waiting generator and releases the recording source', async (context) => {
   let { camera, handles, processes } = setup(context);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
   });
-  let recording = camera.handleRecordingStreamRequest('failed-clip');
+  let recording = camera.video.handleRecordingStreamRequest('failed-clip');
   let waiting = recording.next();
   await setImmediate();
+  processes[0].stderr.write('rtsp://127.0.0.1/private-recording\n');
   processes[0].emit('exit', 1, null);
   processes[0].emit('close', 1, null);
   assert.equal((await waiting).done, true);
-  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === 'stop_record').length, 0);
+  assert.equal(camera.log.error.mock.calls.at(-1).arguments.at(-1), 'FFmpeg stopped unexpectedly');
+  assert.doesNotMatch(JSON.stringify(camera.log.error.mock.calls), /private-recording/);
+  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_RECORD).length, 0);
   await Promise.all(handles.map((handle) => handle.finished));
   assert.equal(
     handles.every((handle) => handle.active === false),
@@ -1031,31 +1278,31 @@ test('unexpected HKSV completion wakes a waiting generator and releases the reco
 
 test('HKSV RTP acquisition failure releases its source without spawning FFmpeg', async (context) => {
   let { camera, processes } = setup(context);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
   });
   let error = new Error('Recording source failed');
   camera.message = context.mock.fn(async (type, message) => {
-    if (message === 'start_record') {
+    if (message === Streamer.MESSAGE_TYPE.START_RECORD) {
       throw error;
     }
   });
-  await assert.rejects(camera.handleRecordingStreamRequest('source-failure').next(), (caught) => caught === error);
+  await assert.rejects(camera.video.handleRecordingStreamRequest('source-failure').next(), (caught) => caught === error);
   assert.equal(processes.length, 0);
-  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === 'stop_record').length, 0);
+  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_RECORD).length, 0);
 });
 
 test('late recording completion cannot stop a replacement created during source teardown', async (context) => {
   let { camera, processes, handles, video } = setup(context);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
   });
-  let first = camera.handleRecordingStreamRequest('reused');
+  let first = camera.video.handleRecordingStreamRequest('reused');
   let firstNext = first.next();
   await setImmediate();
   let stopping = Promise.withResolvers();
   camera.message = context.mock.fn((type, message) =>
-    message === 'stop_record'
+    message === Streamer.MESSAGE_TYPE.STOP_RECORD
       ? stopping.promise
       : Promise.resolve({
           video,
@@ -1066,14 +1313,14 @@ test('late recording completion cannot stop a replacement created during source 
   processes[0].emit('exit', 1, null);
   processes[0].emit('close', 1, null);
   assert.equal((await firstNext).done, true);
-  let replacement = camera.handleRecordingStreamRequest('reused');
+  let replacement = camera.video.handleRecordingStreamRequest('reused');
   let replacementNext = replacement.next();
   await setImmediate();
   stopping.resolve();
   await setImmediate();
   assert.equal(handles[1].active, true);
   assert.equal(processes[1].kill.mock.callCount(), 0);
-  await camera.closeRecordingStream('reused', 0);
+  await camera.video.closeRecordingStream('reused', 0);
   assert.equal((await replacementNext).done, true);
   processes[1].emit('exit', null, 'SIGKILL');
   processes[1].emit('close', null, 'SIGKILL');
@@ -1095,8 +1342,8 @@ for (let sourceCodec of ['opus', 'aac']) {
         ports: { audioControl: 21001, talkback: 21002 },
         input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/owned-session' },
       }));
-      await camera.prepareStream(prepare, () => {});
-      await camera.handleStreamRequest(start, () => {});
+      await camera.video.prepareStream(prepare, () => {});
+      await camera.video.handleStreamRequest(start, () => {});
       let args = processes[0].args;
       assert.equal(args[args.indexOf('-fflags') + 1], sourceCodec === 'aac' ? '+discardcorrupt+genpts' : '+discardcorrupt+genpts+nofillin');
       assert.equal(args.includes('-copyts'), true);
@@ -1113,7 +1360,7 @@ for (let sourceCodec of ['opus', 'aac']) {
       assert.equal(args[args.indexOf('-ar') + 1], '16000');
       assert.equal(args[args.indexOf('-ac') + 1], '1');
       assert.equal(camera.ffmpeg.start.mock.calls[0].arguments[0].input, undefined);
-      await camera.handleStreamRequest({ sessionID: 'one', type: 'stop' });
+      await camera.video.handleStreamRequest({ sessionID: 'one', type: 'stop' });
       assert.equal(
         handles.every((handle) => handle.active === false),
         true,
@@ -1131,10 +1378,10 @@ for (let sourceCodec of ['opus', 'aac']) {
     camera.controller.recordingManagement = {
       recordingManagementService: { getCharacteristic: () => ({ value: 1 }) },
     };
-    camera.updateRecordingConfiguration({
+    camera.video.updateRecordingConfiguration({
       videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
     });
-    let recording = camera.handleRecordingStreamRequest('native-audio');
+    let recording = camera.video.handleRecordingStreamRequest('native-audio');
     let waiting = recording.next();
     await setImmediate();
     let args = processes[0].args;
@@ -1155,66 +1402,72 @@ for (let sourceCodec of ['opus', 'aac']) {
     assert.equal(args.includes('frag_keyframe+empty_moov+default_base_moof'), true);
     assert.equal(args.includes('pipe:0'), false);
     assert.equal(args[args.indexOf('-fflags') + 1], sourceCodec === 'aac' ? '+discardcorrupt+genpts' : '+discardcorrupt+genpts+nofillin');
-    await camera.closeRecordingStream('native-audio');
+    await camera.video.closeRecordingStream('native-audio');
     await waiting;
   });
 }
 
 test('late RTP preparation cannot stop a replacement recording with the same id', async (context) => {
   let { camera, handles } = setup(context);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
   });
   let ready = Promise.withResolvers();
   let starts = 0;
   camera.message = context.mock.fn(async (type, message) => {
-    if (message === 'start_record') {
+    if (message === Streamer.MESSAGE_TYPE.START_RECORD) {
       if (starts++ === 0) {
         return ready.promise;
       }
       return { ports: { audioControl: 21001, talkback: 21002 }, input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/replacement' } };
     }
   });
-  let first = camera.handleRecordingStreamRequest('pending').next();
-  await camera.closeRecordingStream('pending', 0);
-  let second = camera.handleRecordingStreamRequest('pending').next();
+  let first = camera.video.handleRecordingStreamRequest('pending').next();
+  await camera.video.closeRecordingStream('pending', 0);
+  let second = camera.video.handleRecordingStreamRequest('pending').next();
   await setImmediate();
   ready.resolve({ ports: { audioControl: 21001, talkback: 21002 }, input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/old' } });
   assert.equal((await first).done, true);
   assert.equal(handles.length, 1);
   assert.equal(handles[0].active, true);
-  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === 'stop_record').length, 1);
-  await camera.closeRecordingStream('pending', 0);
+  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_RECORD).length, 1);
+  await camera.video.closeRecordingStream('pending', 0);
   assert.equal((await second).done, true);
 });
 
 test('recording process creation failure releases the prepared RTP output', async (context) => {
   let { camera } = setup(context);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
   });
   context.mock.method(camera.ffmpeg, 'start', () => {
     throw new Error('Spawn failed');
   });
-  await assert.rejects(camera.handleRecordingStreamRequest('spawn-failure').next(), /Spawn failed/);
-  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === 'stop_record').length, 0);
+  await assert.rejects(camera.video.handleRecordingStreamRequest('spawn-failure').next(), /Spawn failed/);
+  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_RECORD).length, 0);
 });
 
 for (let action of ['closeRecordingStream', 'onShutdown']) {
   test('pending recording retired by ' + action + ' cannot start FFmpeg after RTP preparation', async (context) => {
     let { camera, processes } = setup(context);
-    camera.updateRecordingConfiguration({
+    camera.video.updateRecordingConfiguration({
       videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
     });
     let ready = Promise.withResolvers();
-    camera.message = context.mock.fn((type, message) => (message === 'start_record' ? ready.promise : Promise.resolve()));
-    let waiting = camera.handleRecordingStreamRequest('pending').next();
-    await camera[action]('pending', 0);
+    camera.message = context.mock.fn((type, message) =>
+      message === Streamer.MESSAGE_TYPE.START_RECORD ? ready.promise : Promise.resolve(),
+    );
+    let waiting = camera.video.handleRecordingStreamRequest('pending').next();
+    if (action === 'onShutdown') {
+      await camera.onShutdown();
+    } else {
+      await camera.video.closeRecordingStream('pending', 0);
+    }
     ready.resolve({ ports: { audioControl: 21001, talkback: 21002 }, input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/retired' } });
     assert.equal((await waiting).done, true);
     assert.equal(processes.length, 0);
     assert.equal(
-      camera.message.mock.calls.some((call) => call.arguments[1] === 'stop_record'),
+      camera.message.mock.calls.some((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_RECORD),
       action === 'closeRecordingStream',
     );
   });
@@ -1222,56 +1475,56 @@ for (let action of ['closeRecordingStream', 'onShutdown']) {
 
 test('failed retired RTP preparation leaves a pending same-id recording replacement owned', async (context) => {
   let { camera, handles } = setup(context);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
   });
   let oldSource = Promise.withResolvers();
   let newSource = Promise.withResolvers();
   let starts = 0;
   camera.message = context.mock.fn((type, message) =>
-    message === 'start_record' ? (starts++ === 0 ? oldSource.promise : newSource.promise) : Promise.resolve(),
+    message === Streamer.MESSAGE_TYPE.START_RECORD ? (starts++ === 0 ? oldSource.promise : newSource.promise) : Promise.resolve(),
   );
-  let first = camera.handleRecordingStreamRequest('reused').next();
-  await camera.closeRecordingStream('reused', 0);
-  let second = camera.handleRecordingStreamRequest('reused').next();
+  let first = camera.video.handleRecordingStreamRequest('reused').next();
+  await camera.video.closeRecordingStream('reused', 0);
+  let second = camera.video.handleRecordingStreamRequest('reused').next();
   let failed = assert.rejects(first, /Retired source failed/);
   oldSource.reject(new Error('Retired source failed'));
   await failed;
-  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === 'stop_record').length, 1);
+  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_RECORD).length, 1);
   newSource.resolve({ ports: { audioControl: 21001, talkback: 21002 }, input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/replacement' } });
   await setImmediate();
   assert.equal(handles.length, 1);
   assert.equal(handles[0].active, true);
-  await camera.closeRecordingStream('reused', 0);
+  await camera.video.closeRecordingStream('reused', 0);
   assert.equal((await second).done, true);
 });
 
 test('old FFmpeg completion cannot retire a same-id recording still preparing RTP', async (context) => {
   let { camera, processes, handles } = setup(context);
-  camera.updateRecordingConfiguration({
+  camera.video.updateRecordingConfiguration({
     videoCodec: { parameters: { profile: 0, level: 0, iFrameInterval: 4000, bitRate: 2000 }, resolution: [1280, 720, 30] },
   });
-  let first = camera.handleRecordingStreamRequest('reused').next();
+  let first = camera.video.handleRecordingStreamRequest('reused').next();
   await setImmediate();
   let ready = Promise.withResolvers();
-  camera.message = context.mock.fn((type, message) => (message === 'start_record' ? ready.promise : Promise.resolve()));
-  let second = camera.handleRecordingStreamRequest('reused').next();
+  camera.message = context.mock.fn((type, message) => (message === Streamer.MESSAGE_TYPE.START_RECORD ? ready.promise : Promise.resolve()));
+  let second = camera.video.handleRecordingStreamRequest('reused').next();
   processes[0].emit('exit', 1, null);
   processes[0].emit('close', 1, null);
   assert.equal((await first).done, true);
-  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === 'stop_record').length, 0);
+  assert.equal(camera.message.mock.calls.filter((call) => call.arguments[1] === Streamer.MESSAGE_TYPE.STOP_RECORD).length, 0);
   ready.resolve({ ports: { audioControl: 21001, talkback: 21002 }, input: { type: 'rtp', url: 'rtsp://127.0.0.1:12345/replacement' } });
   await setImmediate();
   assert.equal(handles.length, 2);
   assert.equal(handles[1].active, true);
-  await camera.closeRecordingStream('reused', 0);
+  await camera.video.closeRecordingStream('reused', 0);
   assert.equal((await second).done, true);
 });
 
 test('Camera and RTPMuxer avoid conflicting UDP port selections', async (context) => {
   let { camera, prepare } = setup(context);
   let prepared = undefined;
-  await camera.prepareStream(prepare, (error, response) => {
+  await camera.video.prepareStream(prepare, (error, response) => {
     prepared = response;
   });
   let createSocket = dgram.createSocket;
@@ -1299,6 +1552,7 @@ test('Camera and RTPMuxer avoid conflicting UDP port selections', async (context
 
 test('failed Camera preparation releases a port already selected before reporting the error', async (context) => {
   let { camera, prepare } = setup(context);
+  camera.log.debug = context.mock.fn();
   let createSocket = dgram.createSocket;
   let count = 0;
   let firstPort = undefined;
@@ -1315,8 +1569,9 @@ test('failed Camera preparation releases a port already selected before reportin
     return socket;
   });
   let callback = context.mock.fn();
-  await camera.prepareStream(prepare, callback);
+  await camera.video.prepareStream(prepare, callback);
   assert.equal(callback.mock.calls[0].arguments[0], failure);
+  assert.deepEqual(camera.log.debug.mock.calls[0].arguments, ['Failed to reserve live video ports for "%s"', 'Camera']);
   context.mock.method(dgram, 'createSocket', () => {
     let socket = createSocket();
     socket.address = () => ({ port: firstPort });
@@ -1402,11 +1657,22 @@ test('muting a Protobuf microphone preserves advertised talkback capability', (c
     results.push({
       enabled,
       hasMicrophone: result.data.has_microphone,
-      twoWayAudio: camera.generateControllerOptions().streamingOptions.audio.twoWayAudio,
+      twoWayAudio: new HKSV(camera).controllerOptions.streamingOptions.audio.twoWayAudio,
     });
   }
   assert.deepEqual(results, [
     { enabled: false, hasMicrophone: true, twoWayAudio: true },
     { enabled: true, hasMicrophone: true, twoWayAudio: true },
   ]);
+});
+
+test('legacy live view always encodes an HEVC source as H264', async (context) => {
+  let { camera, processes, prepare, start } = setup(context);
+  camera.deviceData.ffmpeg.transcode = false;
+  camera.streamer.codecs = { video: 'h265' };
+  start.video = { ...start.video, width: 320, height: 240, fps: 15, max_bit_rate: 180 };
+  await camera.video.prepareStream(prepare, () => {});
+  await camera.video.handleStreamRequest(start, () => {});
+  let args = processes[0].args;
+  assert.equal(args[args.indexOf('-codec:v') + 1], 'libx264');
 });

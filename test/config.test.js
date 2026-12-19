@@ -303,15 +303,15 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
   });
 
   for (let [label, version, missing, valid] of [
-    ['minimum supported binary', '8.0', '', true],
+    ['minimum supported binary without Speex or HEVC', '8.0', '', true],
     ['newer supported binary', '8.1', '', true],
     ['previous minimum binary', '7.1', '', false],
     ['older patch release', '7.1.3', '', false],
     ['old binary', '7.0', '', false],
     ['missing AAC', '8.0', 'libfdk_aac', false],
     ['missing Opus', '8.0', 'libopus', false],
-    ['missing H264', '8.0', 'libx264', false],
-    ['missing Speex', '8.0', 'libspeex', false],
+    ['missing H.264 encoder', '8.0', 'libx264', false],
+    ['missing H.264 decoder despite Speex support', '8.0', 'h264', false],
     ...['rtsp', 'sdp', 'tcp', 'pipe', 'udp', 'rtp', 'srtp'].map((name) => ['missing ' + name, '8.0', name, false]),
   ]) {
     test('configuration enforces FFmpeg minimum support: ' + label, (context) => {
@@ -324,7 +324,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
               .filter((name) => name !== missing)
               .map((name) => ' A..... ' + name)
               .join('\n'),
-            '-decoders': missing === 'libspeex' ? '' : ' A..... libspeex',
+            '-decoders': missing === 'h264' ? ' A..... libspeex' : ' VFS..D h264',
             '-muxers': '',
             '-demuxers': ['rtsp', 'sdp']
               .filter((name) => name !== missing)
@@ -378,7 +378,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
         }
       }
       for (let [name, kind] of [
-        ['libspeex', 'decoder'],
+        ['h264', 'decoder'],
         ['libx264', 'encoder'],
         ['libfdk_aac', 'encoder'],
         ['libopus', 'encoder'],
@@ -443,7 +443,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
         {
           '-version': 'ffmpeg version 8.0 ',
           '-encoders': ' V..... libx264\n A..... libfdk_aac\n A..... libopus\n V..... h264_videotoolbox\n V..... hevc_videotoolbox',
-          '-decoders': ' A..... libspeex',
+          '-decoders': ' VFS..D h264\n A..... libspeex',
           '-demuxers': ' D rtsp\n D sdp',
           '-protocols': 'Input:\n  tcp\n  pipe\n  udp\n  rtp\nOutput:\n  pipe\n  udp\n  rtp\n  srtp',
           '-hide_banner': Buffer.from([0, 0, 0, 1, 0x65, 1]),

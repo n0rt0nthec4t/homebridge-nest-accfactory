@@ -10,7 +10,7 @@
 // device ownership checks prevent retired work from updating a replacement.
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Code version 2026.12.16
+// Code version 2026.12.19
 // Mark Hulskamp
 
 // Define node.js modules
@@ -355,6 +355,11 @@ function readCameraPreferences(page, deviceId) {
 // These device-scoped radio choices were captured on page 50 and named in the APK.
 // Keep the same table for reading selections and building exclusive radio writes.
 const CAMERA_VIDEO_SETTINGS = {
+  media_quality: {
+    premium: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_MEDIA_QUALITY_PREMIUM,
+    optimised: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_MEDIA_QUALITY_OPTIMISED,
+    low: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_MEDIA_QUALITY_LOW,
+  },
   night_vision_mode: {
     auto: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_NIGHT_VISION_AUTO,
     on: GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_NIGHT_VISION_ON,

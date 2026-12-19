@@ -10,7 +10,7 @@
 // events; credential refresh notifies cameras before ingestion resumes. This class
 // owns no resource cache or accessories, and retired replies cannot restore a session.
 //
-// Code version 2026.12.05
+// Code version 2026.12.18
 // Mark Hulskamp
 'use strict';
 

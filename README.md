@@ -33,8 +33,8 @@ Bring your supported Nest devices into Apple Home through Homebridge, with HomeK
 
 ### Requirements
 
-- **Homebridge 2.x** (minimum 2.4, recommended 2.5 or later). [Experimental HKSV3](#homekit-secure-video-hksv) requires 2.6.0-beta.24 or later.
-- **Node.js 22, 24 or 26** supported by your Homebridge version. Node.js 22 requires 22.13.0 or later and is supported until 30 April 2027.
+- **Homebridge 2.x** (minimum 2.4, recommended 2.5 or later). [Experimental HKSV3](#homekit-secure-video-hksv) requires 2.6.0-beta.27 or later.
+- **Node.js 22, 24 or 26** supported by your Homebridge version. Node.js 22 requires **22.20.0 or later**. Support for Node.js 22 ends on 30 April 2027.
 - A **Nest or Google account** with access to your devices.
 - **[FFmpeg 8.0 or later](#ffmpeg)** for cameras and doorbells only.
 
@@ -181,13 +181,16 @@ If you use an original Nest Account that has not been migrated to Google, you wi
 
 1. Go to [home.nest.com](https://home.nest.com) and select **Sign in with Nest**.
 2. After signing in, open [home.nest.com/session](https://home.nest.com/session).
-3. Locate the `access_token` near the beginning of the displayed JSON response, for example:
+3. Find the first `access_token` near the beginning of the JSON response and copy its value. Ignore any later entries with the same name.
 
-   ```json
-   {"2fa_state":"enrolled","access_token":"XXX"}
-   ```
-
-4. Copy the value of `access_token`. This is typically a long string beginning with `b`. Ignore any additional `access_token` entries further down the response.
+> [!TIP]
+> **Example Nest response**
+>
+> In this example, `XXX` stands for the token to copy. Your token is usually a long string beginning with `b`.
+>
+> ```json
+> {"2fa_state":"enrolled","access_token":"XXX"}
+> ```
 
 #### Connecting Your Account
 
@@ -234,23 +237,25 @@ Only cameras and doorbells need FFmpeg for live video, recordings and two-way au
 > **NexusTalk cameras with speakers** need the `libspeex` encoder for two-way audio. Without it, they use standard HKSV with one-way audio.
 
 > [!TIP]
-> If the plugin cannot find FFmpeg, set `ffmpegPath` in the plugin settings. You can use the full path (`/usr/local/bin/ffmpeg`), the containing folder (`/opt/homebrew/bin`) or a command name (`ffmpeg`).
+> **Example FFmpeg configuration**
+>
+> If the plugin cannot find FFmpeg, set `ffmpegPath` to the executable, its folder (such as `/opt/homebrew/bin`) or a command name (such as `ffmpeg`). For manual setup, add `ffmpegPath` to your existing `options` in `config.json`.
+>
+> ```json
+> {
+>     "options": {
+>         "ffmpegPath": "/usr/local/bin/ffmpeg"
+>     }
+> }
+> ```
 
-For manual configuration, add this option to your existing plugin entry:
-
-```json
-{
-    "options": {
-        "ffmpegPath": "/usr/local/bin/ffmpeg"
-    }
-}
-```
-
-To use hardware acceleration, enable `ffmpegHWAccel`. This depends on your computer and FFmpeg installation. The plugin checks whether it can use the hardware and falls back to software encoding where supported.
+Enabling HKSV3 in the settings turns on **Video hardware acceleration** when available. You can turn it off afterwards. The plugin checks the encoder before use and falls back to software encoding where supported.
 
 ## HomeKit Secure Video (HKSV)
 
 Supported Nest cameras, doorbells and floodlights use H.264 by default. Live video and recording require [FFmpeg](#ffmpeg). Apple Home saves event clips to the timeline.
+
+When the camera reports its video quality setting, the plugin uses it to choose live and recording resolutions. Restart Homebridge after changing video quality in the Nest or Google Home app.
 
 **Set up recording**
 
@@ -261,10 +266,10 @@ Supported Nest cameras, doorbells and floodlights use H.264 by default. Live vid
 > [!IMPORTANT]
 > To use HEVC (H.265) for live video and recording, enable **HomeKit Secure Video 3 (experimental)** globally or per camera and restart Homebridge. Recording in this mode can increase CPU use and shorten camera battery life.
 >
-> HKSV3 requires Homebridge 2.6.0-beta.24 or later, a camera microphone and FFmpeg with HEVC encoding. Use version 27 or later on all Apple home hubs and viewing devices.
+> HKSV3 requires Homebridge 2.6.0-beta.27 or later, a camera microphone and FFmpeg with HEVC encoding. Use version 27 or later on all Apple home hubs and viewing devices.
 
 > [!NOTE]
-> Apple Home shows clips for the current recording mode. Switching between standard HKSV and HKSV3 can hide earlier clips. To see them again, switch back to the previous mode and restart Homebridge. Save any important clips before switching.
+> Save important clips before switching between standard HKSV and HKSV3. Earlier clips may disappear from the timeline. If live video won’t start after switching back to standard HKSV, quit Apple Home and reopen it. If new recordings are missing, check your recording settings in Apple Home and restart Homebridge once more.
 
 ## Doorbell Rings and Quiet Time
 
@@ -295,11 +300,11 @@ Availability and support for scenes and automations depend on your device, accou
 
 Most users can manage settings through the Homebridge UI. This section explains the options available there and the additional settings you can enter in `config.json`.
 
+> [!TIP]
+> For manual setup, add the example entry below to the `platforms` list in `config.json`. Keep only the accounts you use and replace the placeholder credentials and device details.
+
 <details>
-
-<summary>Example config.json entry for manual setup</summary>
-
-The example below is **one plugin entry**, placed inside Homebridge's `platforms` list. This example shows Nest and Google (Nest) accounts only; Google Home accounts are omitted. Include only the accounts you use and replace the placeholder sign in details.
+<summary>Example config.json entry for Nest and Google (Nest) accounts</summary>
 
 ```json
 {
@@ -357,7 +362,7 @@ These settings apply to all devices. Most can be customised using device overrid
 | `eveHistory` | Provide device history in the Eve app where supported | `true` |
 | `exclude` | Exclude all devices from Apple Home | `false` |
 | `ffmpegDebug` | Collect camera troubleshooting details; also enable `debug` to see the logs | `false` |
-| `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | `false` |
+| `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | `true` for HKSV3, otherwise `false` |
 | `ffmpegPath` | Location of FFmpeg. Leave unset for automatic detection | Automatic detection |
 | `ffmpegTranscode` | Transcode live video for compatibility. Increases CPU usage | `false` |
 | `logHotWaterEvents` | Log Heat Link hot water requests and boost, heating activity and target changes unless overridden per device | `false` |
@@ -415,7 +420,7 @@ Options for individual devices include:
 | `exclude` | Exclude this device; explicit `false` can include it despite a home/global exclusion | Inherits home/global setting |
 | `fanDuration` | Thermostat fan runtime, rounded to a supported Nest preset | Reported by device |
 | `ffmpegDebug` | Collect camera troubleshooting details; also enable global `debug` to see the logs | Inherits global setting |
-| `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | Inherits global setting |
+| `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | Inherits the global preference if set, otherwise follows the camera’s video mode |
 | `ffmpegTranscode` | Transcode live video for compatibility. Increases CPU usage | Inherits global setting |
 | `heatLinkSerialNumber` | Physical Heat Link serial to use when missing; set on the parent thermostat entry in JSON | Reported by device |
 | `heatLinkSoftwareVersion` | Heat Link firmware version to use when missing; set on the parent thermostat entry in JSON | Reported by device |

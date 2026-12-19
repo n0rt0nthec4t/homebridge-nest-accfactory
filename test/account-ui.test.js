@@ -3181,6 +3181,9 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   await global.emit('change');
   await setImmediate();
   assert.equal(flow.config.options.modernCamera, true);
+  assert.equal(ffmpegFields(flow).hardware.checked, true);
+  assert.equal(Object.hasOwn(flow.config.options, 'ffmpegHWAccel'), false);
+  assert.equal(Object.hasOwn(flow.config.devices[0], 'ffmpegHWAccel'), false);
   assert.equal(Object.hasOwn(flow.config.devices[0], 'modernCamera'), false);
   await openDevice(flow);
   let device = control('devices-list');
@@ -3199,6 +3202,9 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   await openDevice(flow);
   assert.equal(control('options-fields').checked, true);
   assert.equal(control('devices-list').checked, false);
+  assert.equal(ffmpegFields(flow).hardware.checked, true);
+  let rows = flow.get('devices-list').querySelectorAll('.setting-row');
+  assert.equal(rows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input').checked, false);
   assert.equal(transcode('devices-list').hidden, false);
   assert.equal(transcode('devices-list').querySelector('input').checked, false);
   assert.equal(transcode('options-fields').hidden, true);
@@ -3208,6 +3214,7 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   await setImmediate();
   assert.equal(transcode('options-fields').hidden, false);
   assert.equal(transcode('options-fields').querySelector('input').checked, true);
+  assert.equal(ffmpegFields(flow).hardware.checked, false);
   assert.equal(flow.config.devices[0].ffmpegTranscode, false);
 });
 
@@ -3255,10 +3262,11 @@ test('device video options share global labels and help without changing scope o
   assert.equal(flow.config.devices[0].modernCamera, true);
   assert.equal(Object.hasOwn(flow.config.options, 'modernCamera'), false);
   let hardware = deviceRows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input');
-  hardware.checked = true;
+  assert.equal(hardware.checked, true);
+  hardware.checked = false;
   await hardware.emit('change');
   await setImmediate();
-  assert.equal(flow.config.devices[0].ffmpegHWAccel, true);
+  assert.equal(flow.config.devices[0].ffmpegHWAccel, false);
   assert.equal(flow.config.devices[0].custom, 'preserved');
   assert.equal(Object.hasOwn(flow.config.options, 'ffmpegHWAccel'), false, 'device edits remain scoped to the device');
 });
@@ -6344,6 +6352,54 @@ function ffmpegFields(flow) {
     transcode: rows.find((row) => row['data-option'] === 'ffmpegTranscode').querySelector('input'),
   };
 }
+
+for (let scope of ['options-fields', 'devices-list']) {
+  test('enabling HKSV3 turns on hardware acceleration only in ' + scope + ' and respects a later opt-out', async () => {
+    let discover = async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Front', type: 'Camera' }] });
+    let cameraSupport = async () => true;
+    let flow = await deviceSettings(discover, [{ serialNumber: 'CAMERA', ffmpegHWAccel: false }], undefined, {
+      cameraSupport, options: { ffmpegHWAccel: false },
+    });
+    let input = (key) => flow.get(scope).querySelectorAll('.setting-row').find((row) => row['data-option'] === key).querySelector('input');
+    await flow.get('discover-devices').emit();
+    await openDevice(flow);
+    assert.equal(input('ffmpegHWAccel').checked, false);
+    let modern = input('modernCamera');
+    modern.checked = true;
+    await modern.emit('change');
+    await setImmediate();
+    assert.equal(input('ffmpegHWAccel').checked, true);
+    assert.equal(flow.config.options.ffmpegHWAccel, scope === 'options-fields');
+    assert.equal(flow.config.devices[0].ffmpegHWAccel, scope === 'devices-list');
+    let hardware = input('ffmpegHWAccel');
+    hardware.checked = false;
+    await hardware.emit('change');
+    await flow.get('native-save').emit();
+    flow = await deviceSettings(discover, flow.persisted.devices, undefined, { cameraSupport, options: flow.persisted.options });
+    await flow.get('discover-devices').emit();
+    await openDevice(flow);
+    assert.equal(input('modernCamera').checked, true);
+    assert.equal(input('ffmpegHWAccel').checked, false);
+  });
+}
+
+test('HKSV3 leaves hardware off when FFmpeg has no HEVC hardware encoder', async () => {
+  let flow = await deviceSettings(
+    async () => ({ status: 'success', devices: [] }),
+    [],
+    async () => ({ status: 'ready', version: '8.0', hardware: true, hardwareHEVC: false }),
+    { cameraSupport: async () => true, options: { ffmpegHWAccel: false } },
+  );
+  let fields = ffmpegFields(flow);
+  await fields.check.emit();
+  let modern = flow.get('options-fields').querySelectorAll('.setting-row').find((row) => row['data-option'] === 'modernCamera');
+  modern.querySelector('input').checked = true;
+  await modern.querySelector('input').emit('change');
+  await setImmediate();
+  assert.equal(fields.hardware.disabled, true);
+  assert.equal(fields.hardware.checked, false);
+  assert.equal(flow.config.options.ffmpegHWAccel, false);
+});
 
 test('FFmpeg UI follows the effective codec when only HEVC hardware is available', async () => {
   let flow = await deviceSettings(

@@ -14,7 +14,7 @@
 //
 // Note: Based on foundational work from https://github.com/Brandawg93/homebridge-nest-cam
 //
-// Code version 2026.12.18
+// Code version 2026.12.20
 // Mark Hulskamp
 'use strict';
 
@@ -98,9 +98,9 @@ export default class NexusTalk extends StreamTransport {
     Error: undefined,
   };
 
-  #resolveOliveToken; // HomeGraph owns the shared credential and expiry
-  #oliveId; // Only the ID of the credential sent on this socket
-  #rejectedId;
+  #resolveOliveToken = undefined; // HomeGraph owns the shared credential and expiry
+  #oliveId = undefined; // Only the ID of the credential sent on this socket
+  #rejectedId = undefined;
   #legacyDeviceId = undefined; // Quartz ID resolved from the same HomeGraph device as the protobuf ID
 
   #socket = undefined; // TCP socket object

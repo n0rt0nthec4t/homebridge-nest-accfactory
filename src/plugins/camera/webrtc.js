@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.18
+// Code version 2026.12.20
 // Mark Hulskamp
 'use strict';
 
@@ -1184,12 +1184,10 @@ export default class WebRTC extends StreamTransport {
 
   #appendH264NalUnit(frame, nal) {
     let type = nal[0] & 0x1f;
-    let part = nal;
-
-    frame.parts.push(part);
-    frame.bytes += part.length;
-    frame.keyFrame = frame.keyFrame === true || type === H264.NALUS.TYPES.IDR;
-    frame.hasVcl = frame.hasVcl === true || type === H264.NALUS.TYPES.IDR || type === H264.NALUS.TYPES.SLICE_NON_IDR;
+    frame.parts.push(nal);
+    frame.bytes += nal.length;
+    frame.keyFrame = frame.keyFrame === true || H264.isKeyFrame(type) === true;
+    frame.hasVcl = frame.hasVcl === true || frame.keyFrame === true || type === H264.NALUS.TYPES.SLICE_NON_IDR;
 
     // Keep parameter sets on the assembled frame until ordered delivery. Validating
     // a queued recovery IDR must not change the current decoder configuration.
@@ -1379,7 +1377,7 @@ export default class WebRTC extends StreamTransport {
           break;
         }
       } else if (nalType === H264.NALUS.TYPES.FU_A) {
-        let result = H264.acceptFuA(fragments, payload, {
+        let result = H264.acceptFu(fragments, payload, {
           sequenceNumber: item.sequenceNumber,
           rtpTimestamp: group.rtpTimestamp,
           receivedAt: item.receivedAt,
@@ -1392,11 +1390,7 @@ export default class WebRTC extends StreamTransport {
           break;
         }
         if (result.complete === true) {
-          frame.parts.push(result.data);
-          frame.bytes += result.bytes;
-          frame.keyFrame = frame.keyFrame === true || result.nalType === H264.NALUS.TYPES.IDR;
-          frame.hasVcl =
-            frame.hasVcl === true || result.nalType === H264.NALUS.TYPES.IDR || result.nalType === H264.NALUS.TYPES.SLICE_NON_IDR;
+          this.#appendH264NalUnit(frame, result.data);
         }
       } else {
         failure = 'unsupported-nal';

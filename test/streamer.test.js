@@ -9,6 +9,7 @@ import test from 'node:test';
 import { importSource } from './helpers/import-source.js';
 import StreamTransport from '../src/plugins/camera/streamtransport.js';
 import H264 from '../src/plugins/camera/h264.js';
+import H265 from '../src/plugins/camera/h265.js';
 import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
 import MediaTimeline from '../src/plugins/camera/mediatimeline.js';
 
@@ -70,13 +71,13 @@ class Transport extends StreamTransport {
     }
   }
 }
-function setup(context, data = {}, options = {}) {
+function setup(context, data = {}, options = {}, videoCodec = 'h264') {
   hooks.instances = [];
   hooks.prepare = undefined;
   hooks.close = undefined;
   hooks.send = undefined;
   let transport = new Transport({ uuid: data.apiAccess?.resourceId ?? data.nest_google_device_uuid ?? 'DEVICE_CAMERA' });
-  transport.video.codec = 'h264';
+  transport.video.codec = videoCodec;
   Object.assign(transport.audio, { codec: 'opus', sampleRate: 48000, channels: 2 });
   let streamer = new Streamer(
     'streamer-test-' + nextID++,
@@ -264,6 +265,31 @@ test('recording reads retained prebuffer while a later live view starts at the l
   advance(context, 500);
   assert.equal(media(hooks.instances[1]).length, 3);
 });
+test('live startup can use the newest buffered IDR and matching audio while fresh', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context, {}, { bufferDuration: 8000 });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  addVideo(transport, 100000);
+  addVideo(transport, 100100);
+  addVideo(transport, 100140, false);
+  for (let timestamp of [100080, 100120]) {
+    transport.emitMedia({ type: 'audio', codec: 'opus', timestamp, data: Buffer.from([0xf8, 0xff, 0xfe]) });
+  }
+  advance(context, 200);
+  let options = { includeAudio: true, startupBufferMs: 1000 };
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'remote', options });
+  advance(context, 400);
+  assert.equal(media(hooks.instances[0]).length, 4, 'SPS, PPS, the latest IDR and its delta');
+  assert.equal(media(hooks.instances[0], 'audio').length, 1);
+  advance(context, 800);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'late', options });
+  advance(context, 400);
+  assert.deepEqual(media(hooks.instances[1]), []);
+  addVideo(transport, Date.now());
+  advance(context, 400);
+  assert.equal(media(hooks.instances[1]).length, 3);
+});
+
 test('recording keeps preceding IDR and its audio in the pre-roll window', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context, {}, { bufferDuration: 8000 });
@@ -586,6 +612,14 @@ for (let [label, data] of [
   ['disabled', { streaming_enabled: false }],
   ['migration', { migrating: true }],
 ]) {
+  test(label + ' fallback uses HEVC parameter sets for an HEVC source', async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let { streamer } = setup(context, data, {}, 'h265');
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'fallback' });
+    advance(context, 100);
+    assert.deepEqual(media(hooks.instances[0]).slice(0, 3).map(({ data }) => data[12] >> 1), [32, 33, 34]);
+  });
+
   test(label + ' fallback emits H264 RTP with bounded delivery', async (context) => {
     context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
     let { streamer } = setup(context, data);
@@ -840,6 +874,28 @@ test('Streamer retains a bounded byte window under sustained overload without re
   assert.equal(retained.size, 54);
   assert.equal(retained.capacity, 2048);
   assert.equal(retained.droppedItems, 0);
+});
+
+test('reconnecting retains only source settings from the live output', async (context) => {
+  let { streamer, transport } = setup(context);
+  let live = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+    sessionID: 'temporary',
+    options: {
+      quality: 'high',
+      signal: new AbortController().signal,
+      onClose: context.mock.fn(),
+      includeAudio: true,
+      talkback: { port: 12001, payloadType: 110 },
+      startupBufferMs: 1000,
+    },
+  });
+  await streamer.onUpdate({ online: false });
+  await streamer.onUpdate({ online: true });
+  assert.deepEqual(
+    transport.calls.filter(([kind]) => kind === 'open').map((entry) => entry[1]),
+    [{ quality: 'high' }, { quality: 'high' }],
+  );
+  await live.stop();
 });
 
 test('source lifecycle clears stale host overrides and returns explicit close completion', async (context) => {
@@ -1721,6 +1777,7 @@ test('audio gap logs and stop statistics measure the same accepted writes', asyn
   let gaps = logs.filter((entry) => entry[0].includes('output audio write gap'));
   assert.equal(gaps.length, 1, 'gap logging remains throttled');
   assert.equal(gaps[0][4], 250);
+  assert.deepEqual(gaps[0].slice(5, 7), [230, false]);
   assert.equal(logs.find((entry) => entry[0].startsWith('Media stream summary'))[4].firstAudioMs, 310);
   for (let [name, expected] of [
     ['maxAudioWriteGapMs', 600],
@@ -1730,6 +1787,35 @@ test('audio gap logs and stop statistics measure the same accepted writes', asyn
   ]) {
     assert.equal(logs.find((entry) => entry[0].startsWith('Media timing'))?.[3][name], expected, name);
   }
+});
+
+test('a delayed drain can stall audio writes without skipping RTP samples', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let logs = [];
+  let { streamer, transport } = setup(context, {}, {
+    ffmpegDebug: true,
+    log: { debug: (...args) => logs.push(args), info() {}, warn() {}, error() {}, success() {} },
+  });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'drain', options: { includeAudio: true } });
+  let muxer = hooks.instances[0];
+  hooks.send = () => false;
+  for (let timestamp of [100000, 100020, 100040]) {
+    transport.emitMedia({ type: 'audio', timestamp, data: Buffer.from([0xf8, 0xff, 0xfe]) });
+  }
+  advance(context, 750);
+  assert.equal(media(muxer, 'audio').length, 1);
+  hooks.send = () => true;
+  muxer.resume('audio');
+  advance(context, 10);
+  let gap = logs.find((entry) => entry[0].includes('output audio write gap'));
+  assert.deepEqual(gap.slice(5, 7), [0, true]);
+  assert.equal(media(muxer, 'audio').length, 3);
+  advance(context, 31000);
+  transport.emitMedia({ type: 'audio', timestamp: 100060, data: Buffer.from([0xf8, 0xff, 0xfe]) });
+  advance(context, 20);
+  let delays = logs.filter((entry) => entry[0].includes('output audio write gap'));
+  assert.equal(delays.length, 2);
+  assert.deepEqual(delays[1].slice(5, 7), [0, false]);
 });
 
 test('only live audio outputs pass optional talkback routing to their muxer', async (context) => {
@@ -1936,6 +2022,48 @@ test('one receiver failure retires its FFmpeg process without stopping concurren
   assert.equal(hooks.instances[1].closed, false);
   await healthy.stop();
   assert.equal(streamer.isRecording(), true);
+});
+
+test('tier release and receiver failure retire only their own encoder, even with late process exits', async (context) => {
+  let { streamer } = setup(context);
+  let tiers = [];
+  for (let id of [1, 2, 3]) {
+    let controller = new AbortController();
+    let closed = context.mock.fn();
+    let completion = Promise.withResolvers();
+    let handle = {
+      finished: completion.promise,
+      diagnosticLines: ['rtsp://private-token'],
+      stop: context.mock.fn(() => completion.resolve({ expected: true })),
+    };
+    let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+      sessionID: 'tier-' + id,
+      options: { signal: controller.signal, onClose: closed },
+    });
+    output.start({ startTier: () => handle }, { tier: { id } });
+    tiers.push({ controller, closed, completion, handle, output });
+  }
+  let [high, medium, low] = tiers;
+  low.controller.abort();
+  hooks.instances[2].settings.onClose(new Error('Late socket failure'));
+  low.completion.resolve({ expected: false, code: 1 });
+  hooks.instances[1].settings.onClose(Object.assign(new Error('private-token'), { code: 'ERR_RTP_RECEIVER_CLOSED' }));
+  medium.completion.resolve({ expected: false, code: 1 });
+  await setImmediate();
+  assert.equal(low.closed.mock.callCount(), 1);
+  assert.equal(low.closed.mock.calls[0].arguments[0], undefined);
+  assert.equal(medium.closed.mock.callCount(), 1);
+  assert.equal(medium.closed.mock.calls[0].arguments[1], 'FFmpeg receiver disconnected');
+  assert.equal(high.closed.mock.callCount(), 0);
+  assert.equal(high.handle.stop.mock.callCount(), 0);
+  high.completion.resolve({ expected: false, code: 28 });
+  await setImmediate();
+  assert.equal(high.closed.mock.callCount(), 1);
+  assert.equal(high.closed.mock.calls[0].arguments[1], 'FFmpeg exited with code 28');
+  for (let tier of tiers) {
+    await tier.output.stop();
+    assert.equal(tier.handle.stop.mock.callCount(), 1);
+  }
 });
 
 test('abort during endpoint preparation closes only that owner and leaves a replacement running', async (context) => {
@@ -2680,8 +2808,9 @@ for (let type of ['live', 'record']) {
     assert.equal(hooks.instances.length, 1);
     assert.notEqual(hooks.instances[0].closed, true);
     assert.equal(media(hooks.instances[0]).length > 0, true, 'the existing output continues consuming video');
-    transport.emitMedia({ type: 'video', codec: 'hevc', timestamp: 100080, keyFrame: true, nals: [Buffer.from([0x65, 1])] });
-    assert.equal(streamer.captureFrame(), undefined, 'unsupported retained codecs do not reach an H264 decoder');
+    let latest = streamer.captureFrame();
+    transport.emitMedia({ type: 'video', codec: 'h265', timestamp: 100080, keyFrame: true, nals: [Buffer.from([38, 1, 0xaa])] });
+    assert.deepEqual(streamer.captureFrame().data, latest.data, 'a mismatched frame cannot replace valid H264 video');
   });
 }
 
@@ -2720,6 +2849,11 @@ for (let missingMedia of [false, true]) {
     await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'first' });
     let timing = logs.filter((entry) => entry[0].startsWith('Media timing'));
     let source = logs.filter((entry) => entry[0].startsWith('Media source'));
+    let delays = logs.filter((entry) => entry[0].includes('output audio write gap'));
+    assert.equal(delays.length, 2);
+    for (let delay of delays) {
+      assert.deepEqual(delay.slice(5, 7), [missingMedia === true ? 1680 : 0, false]);
+    }
     assert.equal(timing.length, 2);
     assert.equal(source.length, 2);
     for (let entry of timing) {
@@ -2996,5 +3130,27 @@ for (let failure of ['spawn', 'backpressure', 'exit']) {
     assert.equal(manager.startTalkback.mock.callCount(), 2);
     await Promise.resolve();
     sink.close();
+  });
+}
+
+for (let type of [Streamer.MESSAGE_TYPE.START_LIVE, Streamer.MESSAGE_TYPE.START_RECORD]) {
+  test(type + ' joins HEVC at a clean picture with matching headers and skips leading RASL', async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let { streamer, transport } = setup(context, {}, {}, 'h265');
+    await streamer.onMessage(type, { sessionID: 'hevc' });
+    let source = await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url));
+    let headers = H265.getNALUnits(source).filter((unit) => unit.type >= 32 && unit.type <= 34).map((unit) => unit.data);
+    transport.emitMedia({ type: 'video', nals: headers, timestamp: 100000 });
+    let emit = (time, nal) => transport.emitMedia({ type: 'video', nals: [Buffer.from([nal << 1, 1, 0xe0])], timestamp: time });
+    emit(100010, 1);
+    assert.equal(streamer.captureFrame(), undefined);
+    emit(100100, 21);
+    emit(100060, 8);
+    emit(100140, 1);
+    let capture = streamer.captureFrame();
+    assert.equal(capture.format, 'hevc');
+    assert.deepEqual(H265.getNALUnits(capture.data).map((unit) => unit.type), [32, 33, 34, 21, 1]);
+    advance(context, 500);
+    assert.deepEqual(media(hooks.instances[0]).map(({ data }) => data[12] >> 1), [32, 33, 34, 21, 1]);
   });
 }

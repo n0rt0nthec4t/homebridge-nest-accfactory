@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { importSource } from './helpers/import-source.js';
+import HKSV3 from '../src/plugins/camera/hksv3.js';
 import hap from './helpers/homebridge-hap.js';
 import { Worker } from 'node:worker_threads';
 
@@ -40,7 +41,7 @@ import { Worker } from 'node:worker_threads';
   }
   test('settings server exposes account checks and bounded discovery through the account registry', () => {
     assert.deepEqual([...fake.server.routes.keys()], ['/accounts/test', '/accounts/discover', '/ffmpeg/check', '/camera/supportsHKSV3']);
-    assert.equal(fake.server.routes.get('/camera/supportsHKSV3')(), hap.CameraVideoQuality !== undefined);
+    assert.equal(fake.server.routes.get('/camera/supportsHKSV3')(), HKSV3.isSupported(hap));
     assert.doesNotMatch(source, /GoogleProtobufAPI|HomeGraphAPI/);
   });
 
@@ -64,6 +65,7 @@ import { Worker } from 'node:worker_threads';
     await writeFile(join(bridge, 'index.js'), '');
     await writeFile(join(nested, 'index.js'), [
       'module.exports = {',
+      '  HAPLibraryVersion: () => "2.4.0-beta.27",',
       '  CameraVideoQuality: { HIGH: 0 }, CameraSensorIntent: { MAIN: 0 },',
       '  CameraController: class { updateSourceState() {} },',
       '  Service: { CameraBufferManagement: class {}, CameraClientCertificateManagement: class {}, CameraKeyManagement: class {} }',
@@ -908,6 +910,7 @@ import { Worker } from 'node:worker_threads';
       ['ready', 'ready'],
       ['hardware-failure', 'ready'],
       ['missing', 'unsupported'],
+      ['missing-h264', 'unsupported'],
       ['old', 'unsupported'],
       ['unavailable', 'unavailable'],
       ['exception', 'failed'],
@@ -929,12 +932,16 @@ import { Worker } from 'node:worker_threads';
       });
       assert.equal(result.status, expectedStatus);
       if (result.status === 'ready') {
+        assert.equal(result.version, '8.1.3');
         assert.equal(result.hardware, scenario === 'ready');
       } else {
         assert.equal(result.hardware, undefined);
       }
       if (scenario === 'missing') {
         assert.deepEqual(result.missing, ['libfdk_aac encoder']);
+      }
+      if (scenario === 'missing-h264') {
+        assert.deepEqual(result.missing, ['h264 decoder']);
       }
       if (scenario === 'old') {
         assert.equal(result.version, '7.1');

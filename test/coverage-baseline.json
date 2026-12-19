@@ -54,6 +54,11 @@
     "branches": 94,
     "functions": 95
   },
+  "src/plugins/camera/h265.js": {
+    "lines": 94,
+    "branches": 94,
+    "functions": 95
+  },
   "src/index.js": {
     "lines": 95,
     "branches": 95,
@@ -70,6 +75,16 @@
     "functions": 95
   },
   "src/plugins/camera.js": {
+    "lines": 89,
+    "branches": 75,
+    "functions": 88
+  },
+  "src/plugins/camera/hksv.js": {
+    "lines": 89,
+    "branches": 75,
+    "functions": 88
+  },
+  "src/plugins/camera/hksv3.js": {
     "lines": 89,
     "branches": 75,
     "functions": 88
