@@ -283,6 +283,60 @@ test('start, unwrap and callback errors omit raw cause and never leak inspected 
   );
 });
 
+test('adapter-thrown SignInError instances are reconstructed with allowlisted codes and stripped of cause', async () => {
+  let taintedStartError = new SignInError(SignInErrorCode.REQUEST);
+  taintedStartError.cause = new Error('nested ' + FAKE_REFRESH);
+  taintedStartError.extra = FAKE_UNWRAPPED_URL;
+  taintedStartError.message = 'mutated ' + FAKE_REFRESH;
+  let taintedStart = sessionWith(() => {
+    throw taintedStartError;
+  });
+  await assert.rejects(
+    taintedStart.start(),
+    (error) => error !== taintedStartError && verifyRedacted(error, SignInErrorCode.REQUEST),
+  );
+
+  let taintedExchangeError = new SignInError(SignInErrorCode.REQUEST);
+  taintedExchangeError.cause = { secret: FAKE_REFRESH, dsh: 'SECRET' };
+  let taintedExchangePost = recordingPost((url) => {
+    if (url.includes('authadvice') === true) {
+      return fakeAdviceBody();
+    }
+    throw taintedExchangeError;
+  });
+  let taintedExchange = createSignInSession({ post: taintedExchangePost, resolveUrl: async (url) => url, retryDelayMs: 0 });
+  await taintedExchange.start();
+  await assert.rejects(
+    taintedExchange.complete('fake-code'),
+    (error) => error !== taintedExchangeError && verifyRedacted(error, SignInErrorCode.REQUEST),
+  );
+
+  let unknownStartError = new SignInError('UNKNOWN_STAGE_SECRET_' + FAKE_REFRESH);
+  unknownStartError.cause = new Error(FAKE_REFRESH);
+  let unknownStart = sessionWith(() => {
+    throw unknownStartError;
+  });
+  await assert.rejects(
+    unknownStart.start(),
+    (error) => error !== unknownStartError && verifyRedacted(error, SignInErrorCode.REQUEST),
+  );
+
+  let unknownExchangeError = new SignInError('UNKNOWN_EXCHANGE_SECRET_' + FAKE_REFRESH);
+  unknownExchangeError.cause = new Error(FAKE_REFRESH);
+  let unknownExchangePost = recordingPost((url) => {
+    if (url.includes('authadvice') === true) {
+      return fakeAdviceBody();
+    }
+    throw unknownExchangeError;
+  });
+  let unknownExchange = createSignInSession({ post: unknownExchangePost, resolveUrl: async (url) => url, retryDelayMs: 0 });
+  await unknownExchange.start();
+  await assert.rejects(
+    unknownExchange.complete('fake-code'),
+    (error) => error !== unknownExchangeError && verifyRedacted(error, SignInErrorCode.EXCHANGE),
+  );
+});
+
 test('constructor rejects missing adapters and invalid retry bounds', () => {
   assert.throws(() => createSignInSession({ post: 'not-a-function' }), TypeError);
   assert.throws(() => createSignInSession({ resolveUrl: 'not-a-function' }), TypeError);
@@ -493,24 +547,65 @@ test('overlapping exchange settlement keeps session B active and unknown cancel 
   assert.equal(accountB.refreshToken, FAKE_REFRESH);
 });
 
-test('complete supports AbortSignal option', async () => {
+test('aborting complete or start via AbortSignal immediately releases the slot for session B', async () => {
   let controller = new AbortController();
   let seenSignal = undefined;
-  let tokenGate = deferred();
-  let post = async (url, _body, _headers, _fetchImpl, signal) => {
+  let tokenA = deferred();
+  let post = async (url, body, _headers, _fetchImpl, signal) => {
     if (url.includes('authadvice') === true) {
       return fakeAdviceBody();
     }
-    seenSignal = signal;
-    return await tokenGate.promise;
+    if (body.code === 'code-a') {
+      seenSignal = signal;
+      // Intentionally ignore signal to verify slot release and late rejection.
+      return await tokenA.promise;
+    }
+    return { refresh_token: FAKE_REFRESH };
   };
   let session = createSignInSession({ post, resolveUrl: async (url) => url, retryDelayMs: 0 });
-  let started = await session.start();
-  let pending = session.complete('fake-code', started.sessionId, { signal: controller.signal });
+  let first = await session.start();
+  let pendingA = session.complete('code-a', first.sessionId, { signal: controller.signal });
+  await assert.rejects(session.start(), (error) => error.code === SignInErrorCode.ACTIVE);
+
   controller.abort();
   assert.equal(seenSignal.aborted, true);
-  tokenGate.resolve({ refresh_token: FAKE_REFRESH });
-  await assert.rejects(pending, (error) => verifyRedacted(error, SignInErrorCode.CANCELLED));
+
+  let second = await session.start();
+  assert.notEqual(second.sessionId, first.sessionId);
+
+  tokenA.resolve({ refresh_token: 'token-A-SECRET' });
+  await assert.rejects(pendingA, (error) => verifyRedacted(error, SignInErrorCode.CANCELLED));
+
+  let accountB = await session.complete('code-b', second.sessionId);
+  assert.equal(accountB.refreshToken, FAKE_REFRESH);
+
+  let startController = new AbortController();
+  let adviceA = deferred();
+  let adviceCalls = 0;
+  let startSession = createSignInSession({
+    post: async (url) => {
+      if (url.includes('authadvice') === true) {
+        adviceCalls += 1;
+        if (adviceCalls === 1) {
+          // Intentionally ignore signal to verify start slot release and late rejection.
+          return await adviceA.promise;
+        }
+        return fakeAdviceBody();
+      }
+      return { refresh_token: FAKE_REFRESH };
+    },
+    resolveUrl: async (url) => url,
+    retryDelayMs: 0,
+  });
+  let pendingStartA = startSession.start({ signal: startController.signal });
+  startController.abort();
+
+  let replacement = await startSession.start();
+  adviceA.resolve(fakeAdviceBody());
+  await assert.rejects(pendingStartA, (error) => verifyRedacted(error, SignInErrorCode.CANCELLED));
+
+  let replacedAccount = await startSession.complete('code-replacement', replacement.sessionId);
+  assert.equal(replacedAccount.refreshToken, FAKE_REFRESH);
 });
 
 test('start fails closed when requireNetworkDenial is enabled without --allow-net', async () => {

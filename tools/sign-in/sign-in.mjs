@@ -49,6 +49,7 @@ export const SignInErrorCode = Object.freeze({
   CALLBACK: 'SIGNIN_CALLBACK_INVALID',
   EXCHANGE: 'SIGNIN_EXCHANGE_FAILED',
 });
+const SIGNIN_ERROR_CODES = Object.freeze(new Set(Object.values(SignInErrorCode)));
 
 export class SignInError extends Error {
   constructor(code) {
@@ -68,7 +69,8 @@ function toSignInError(error, fallback) {
 
 function mapError(error, fallback) {
   if (error instanceof SignInError) {
-    return error;
+    let code = SIGNIN_ERROR_CODES.has(error.code) === true ? error.code : fallback;
+    return new SignInError(code);
   }
   if (error?.name === 'AbortError') {
     return new SignInError(SignInErrorCode.CANCELLED);
@@ -201,23 +203,34 @@ export function createSignInSession({
      *   The browser presentation URL, its presentation deadline and challenge attempts used.
      */
     async start({ signal = undefined } = {}) {
+      let controller = new AbortController();
+      let combinedSignal = signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
       if (inFlightStart !== undefined || activeExchange !== undefined) {
         throw new SignInError(SignInErrorCode.ACTIVE);
       }
-      if (pending !== undefined) {
-        if (clock() <= pending.expiresAt) {
-          throw new SignInError(SignInErrorCode.ACTIVE);
-        }
-        clearPending();
-      }
-      let controller = new AbortController();
-      let combinedSignal = signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
       let startState = { controller, cancelled: combinedSignal.aborted === true };
-      inFlightStart = startState;
+      let onAbort = () => {
+        startState.cancelled = true;
+        if (inFlightStart === startState) {
+          inFlightStart = undefined;
+        }
+      };
       let advice = undefined;
       let authUrl = undefined;
+      let expiresAt = 0;
       let attempts = 0;
       try {
+        if (pending !== undefined) {
+          if (clock() <= pending.expiresAt) {
+            throw new SignInError(SignInErrorCode.ACTIVE);
+          }
+          clearPending();
+        }
+        if (startState.cancelled === true || combinedSignal.aborted === true) {
+          throw new SignInError(SignInErrorCode.CANCELLED);
+        }
+        inFlightStart = startState;
+        combinedSignal.addEventListener('abort', onAbort, { once: true });
         let runtime = loadRuntime({ post, catalog, challengeTimeoutMs, requireNetworkDenial, runtimeEnv });
         for (let attempt = 1; attempt <= maxCatalogRetries; attempt += 1) {
           if (startState.cancelled === true || combinedSignal.aborted === true) {
@@ -249,9 +262,11 @@ export function createSignInSession({
         if (startState.cancelled === true || combinedSignal.aborted === true) {
           throw new SignInError(SignInErrorCode.CANCELLED);
         }
+        expiresAt = clock() + ttlMs;
       } catch (error) {
         throw toSignInError(error, SignInErrorCode.REQUEST);
       } finally {
+        combinedSignal.removeEventListener('abort', onAbort);
         if (inFlightStart === startState) {
           inFlightStart = undefined;
         }
@@ -260,7 +275,7 @@ export function createSignInSession({
         throw new SignInError(SignInErrorCode.CANCELLED);
       }
       let sessionId = crypto.randomUUID();
-      pending = { sessionId, advice, authUrl, expiresAt: clock() + ttlMs };
+      pending = { sessionId, advice, authUrl, expiresAt };
       return { sessionId, authUrl, expiresAt: pending.expiresAt, attempts };
     },
 
@@ -274,13 +289,27 @@ export function createSignInSession({
      * @returns {Promise<{refreshToken: string, deviceId: string}>} Persistent credentials for account setup.
      */
     async complete(pasted, sessionId = undefined, { signal = undefined } = {}) {
-      let attempt = takePending(sessionId);
-      clearPending();
       let controller = new AbortController();
       let combinedSignal = signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
+      let attempt = undefined;
+      try {
+        attempt = takePending(sessionId);
+      } catch (error) {
+        throw toSignInError(error, SignInErrorCode.EXCHANGE);
+      }
+      clearPending();
       let exchangeState = { sessionId: attempt.sessionId, controller, cancelled: combinedSignal.aborted === true };
-      activeExchange = exchangeState;
-      settlingExchanges.add(exchangeState);
+      let onAbort = () => {
+        exchangeState.cancelled = true;
+        if (activeExchange === exchangeState) {
+          activeExchange = undefined;
+        }
+      };
+      if (exchangeState.cancelled === false) {
+        activeExchange = exchangeState;
+        settlingExchanges.add(exchangeState);
+        combinedSignal.addEventListener('abort', onAbort, { once: true });
+      }
       try {
         if (exchangeState.cancelled === true || combinedSignal.aborted === true) {
           throw new SignInError(SignInErrorCode.CANCELLED);
@@ -296,6 +325,7 @@ export function createSignInSession({
         }
         throw toSignInError(error, SignInErrorCode.EXCHANGE);
       } finally {
+        combinedSignal.removeEventListener('abort', onAbort);
         settlingExchanges.delete(exchangeState);
         if (activeExchange === exchangeState) {
           activeExchange = undefined;
