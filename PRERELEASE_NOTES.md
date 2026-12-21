@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Thermostats using a Google Home account no longer report a permanent fault in Apple Home. Google Home data does not say whether the thermostat is on its base, so that missing value is no longer treated as removed.
+
 ## [1.0.0-beta.26] - 2026-12-21
 
 > [!IMPORTANT]

@@ -89,7 +89,7 @@ function thermostatModel(raw) {
 
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.12.15'; // Code version
+  static VERSION = '2026.12.21'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;
@@ -412,7 +412,7 @@ export default class NestThermostat extends HomeKitDevice {
     // If thermostat isn't online or removed from base, report in HomeKit
     this.thermostatService.updateCharacteristic(
       this.hap.Characteristic.StatusFault,
-      deviceData.online === true && deviceData.removed_from_base === false
+      deviceData.online === true && deviceData.removed_from_base !== true
         ? this.hap.Characteristic.StatusFault.NO_FAULT
         : this.hap.Characteristic.StatusFault.GENERAL_FAULT,
     );
@@ -856,7 +856,7 @@ export default class NestThermostat extends HomeKitDevice {
     if (type === HomeKitDevice?.EVEHOME?.GET) {
       // Extend Eve Thermo GET payload with device state
       message.enableschedule = this.deviceData.schedule_mode === 'heat';
-      message.attached = this.deviceData.online === true && this.deviceData.removed_from_base === false;
+      message.attached = this.deviceData.online === true && this.deviceData.removed_from_base !== true;
       message.vacation = this.deviceData.vacation_mode === true;
       message.programs = [];
 
