@@ -1088,6 +1088,25 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     assert.equal(flow.device.humidifierDehumidifierService, undefined);
   });
 
+  test('thermostat reports no fault when the source does not report base removal', async (context) => {
+    // Google Home data has no base-removal field, so removed_from_base stays undefined.
+    let flow = await setup(context, 'thermostat');
+    let service = flow.device.thermostatService;
+    assert.equal(flow.device.deviceData.removed_from_base, undefined);
+    for (let [data, fault] of [
+      [{ online: false }, C.StatusFault.GENERAL_FAULT],
+      [{ online: true }, C.StatusFault.NO_FAULT],
+      [{ removed_from_base: true }, C.StatusFault.GENERAL_FAULT],
+      [{ removed_from_base: false }, C.StatusFault.NO_FAULT],
+      [{ online: false }, C.StatusFault.GENERAL_FAULT],
+    ]) {
+      await flow.device.update(data);
+      assert.equal(value(service, C.StatusFault), fault);
+    }
+    assert.deepEqual(flow.writes, []);
+    assert.deepEqual(flow.warnings, []);
+  });
+
   test('thermostat equipment changes update mode constraints without recreating the service', async (context) => {
     let flow = await setup(context, 'thermostat', { has_air_filter: true });
     let service = flow.device.thermostatService;
