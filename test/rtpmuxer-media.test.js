@@ -1143,6 +1143,8 @@ for (let scenario of [
         let expectedAudio = events.length - expectedVideo;
         while ((writes.video < expectedVideo || writes.audio < expectedAudio) && performance.now() < deliveryDeadline) {
           await delay(5);
+          // Streamer may yield mid-batch. Its next deadline still uses the mocked source clock.
+          sourceNow += 5;
         }
         assert.deepEqual(writes, { audio: expectedAudio, video: expectedVideo }, 'Streamer lost retained or paced media');
       }

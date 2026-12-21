@@ -45,6 +45,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Fixed choppy motion in HKSV3 and transcoded H.264 live views when small timestamp variations caused the frame limiter to drop valid frames.
 - Fixed blocky software-encoded HKSV3 video and incorrect **Optimised** tier selection on some Protobuf cameras.
 - Fixed standard HKSV recording timeouts with audio off and H.264 live view timing errors with passthrough or hardware encoding.
+- Fixed a false report of missing Opus packets when the HKSV recording test needed another scheduling turn to finish.
 - Camera identity lookup during HKSV3 startup no longer blocks streaming, snapshots, controls or shutdown.
 - WebRTC and NexusTalk retry interrupted streams and failed recording buffer starts while needed. Closing an old stream no longer stops its replacement.
 - WebRTC requests fresh keyframes during stalls and missing audio packets where supported. Late audio after reconnect no longer ends live view.
