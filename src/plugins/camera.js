@@ -106,12 +106,6 @@ export default class NestCamera extends HomeKitDevice {
   #cameraImages = {}; // Snapshot resource images
   #snapshotRead = undefined; // Pending shared snapshot; null blocks acquisition during removal/shutdown
   #lastMotionEvent = { start: 0, end: 0, holdFrom: 0 }; // Retain episode identity across empty polls and cooldown expiry.
-  #deviceOffline = false; // Tracks HomeKitDevice.OFFLINE/ONLINE independently of deviceData.online
-  #motionEligible = undefined; // Tracks eligibility transitions so resuming sets a stale-motion floor
-  #motionResumeFloor = 0; // Epoch ms cutoff applied to polled camera_events after resuming from pause
-  #eventPollEpoch = 0; // Invalidates in-flight camera_events polls across offline, migration or shutdown
-  #motionEpoch = 0; // Invalidates in-flight motion delivery across pause/resume bounces
-  #pendingCameraOff = 0; // Pending HomeKitCameraActive.OFF writes awaiting the device lifecycle queue
 
   constructor(accessory, api, deviceData) {
     super(accessory, api, deviceData);
@@ -236,7 +230,6 @@ export default class NestCamera extends HomeKitDevice {
       this.postSetupDetail('Two-way audio');
     this.postSetupDetail(this.video.name + (this.batteryService ? ' (on battery)' : ''));
 
-    this.#motionEligible = this.#canReportMotion(this.deviceData);
     this.addTimer(TIMERS.CAMERA_EVENTS.name, { interval: TIMERS.CAMERA_EVENTS.interval });
   }
 
@@ -265,7 +258,10 @@ export default class NestCamera extends HomeKitDevice {
     }
     this.video.configureController?.(
       (field) => this.#updateOperatingMode(this.deviceData, field),
-      () => this.#syncMotionEligibility(this.deviceData),
+      () => {
+        this.#endMotion();
+        this.#advanceMotionWatermark();
+      },
     );
 
     // Wait for the first UPDATE to install the account-bound source before HAP requests a tier.
@@ -281,23 +277,13 @@ export default class NestCamera extends HomeKitDevice {
     this.addCharacteristic(service, HomeKitCameraActive, {
       onSet: async (value) => {
         let enabled = value === HomeKitCameraActive.ON;
-        let pendingOff = enabled === false;
-        if (pendingOff === true) {
-          this.#pendingCameraOff += 1;
-          this.#motionEpoch += 1;
+        let current = this.deviceData.streaming_enabled;
+        if ((enabled === true && current === false) || (enabled === false && current === true)) {
+          await this.set({ uuid: this.deviceData.nest_google_device_uuid, streaming_enabled: enabled });
+          this.log?.info?.('Camera on "%s" was turned %s', this.deviceData.description, enabled === true ? 'on' : 'off');
         }
-        try {
-          let current = this.deviceData.streaming_enabled;
-          if ((enabled === true && current === false) || (enabled === false && current === true)) {
-            await this.set({ uuid: this.deviceData.nest_google_device_uuid, streaming_enabled: enabled });
-            this.log?.info?.('Camera on "%s" was turned %s', this.deviceData.description, enabled === true ? 'on' : 'off');
-          }
-        } finally {
-          if (pendingOff === true) {
-            this.#pendingCameraOff -= 1;
-          }
-        }
-        this.#syncMotionEligibility(this.deviceData, enabled);
+        this.#endMotion();
+        this.#advanceMotionWatermark();
       },
     });
 
@@ -400,18 +386,11 @@ export default class NestCamera extends HomeKitDevice {
       }
     }
 
-    if (
-      this.deviceData.online === true &&
-      this.deviceData.migrating !== true &&
-      (deviceData.online !== true || deviceData.migrating === true)
-    ) {
-      this.#eventPollEpoch += 1;
-    }
-
     let available = deviceData.online === true && enabled === true && deviceData.migrating !== true;
+    let previousMotion = this.#eventEligibility(previous).motion;
+    let nextMotion = this.#eventEligibility(deviceData).motion;
     await this.#updateSource(deviceData, available);
     this.#updateOperatingMode(deviceData);
-    let motionEligible = this.#syncMotionEligibility(deviceData);
 
     let muted = deviceData.audio_enabled === false;
     if (this.controller.microphoneService !== undefined) {
@@ -425,8 +404,14 @@ export default class NestCamera extends HomeKitDevice {
       this.controller.setSpeakerMuted(muted);
     }
 
-    if (motionEligible === true) {
+    if (previousMotion !== nextMotion) {
+      this.#endMotion();
+      this.#advanceMotionWatermark();
+    }
+    if (nextMotion === true) {
       this.#updateMotion(deviceData);
+    } else {
+      this.#endMotion();
     }
   }
 
@@ -479,79 +464,50 @@ export default class NestCamera extends HomeKitDevice {
     }
   }
 
-  #isHomeKitCameraActive() {
-    if (this.#pendingCameraOff > 0) {
-      return false;
-    }
-    let active = this.hap?.Characteristic?.HomeKitCameraActive;
-    if (active === undefined) {
-      return true;
-    }
-    let services = [
-      this.controller?.recordingManagement?.operatingModeService,
-      this.hap?.Service?.CameraGlobalOperatingMode !== undefined
-        ? this.accessory?.getService?.(this.hap.Service.CameraGlobalOperatingMode)
-        : undefined,
-    ];
-    for (let service of services) {
-      if (service === undefined || typeof service.getCharacteristic !== 'function') {
-        continue;
-      }
-      if (typeof service.testCharacteristic === 'function' && service.testCharacteristic(active) === false) {
-        continue;
-      }
-      let characteristic = service.getCharacteristic(active);
-      if (characteristic !== undefined && characteristic.value !== active.ON) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  #canReportMotion(deviceData = this.deviceData, homeKitActive = undefined) {
-    let active = typeof homeKitActive === 'boolean' ? homeKitActive : this.#isHomeKitCameraActive();
-    return (
+  #eventEligibility(deviceData = this.deviceData) {
+    let available =
       this.controller !== undefined &&
       this.#snapshotRead !== null &&
-      this.#deviceOffline === false &&
       deviceData?.online === true &&
-      deviceData?.migrating !== true &&
-      deviceData?.streaming_enabled === true &&
-      active === true
-    );
-  }
-
-  #canPollEvents(deviceData = this.deviceData) {
-    if (
-      this.controller === undefined ||
-      this.#snapshotRead === null ||
-      this.#deviceOffline === true ||
-      deviceData?.online !== true ||
-      deviceData?.migrating === true
-    ) {
-      return false;
-    }
-    if (deviceData?.type === DEVICE_TYPE.DOORBELL) {
-      return true;
-    }
-    return deviceData?.streaming_enabled === true && this.#isHomeKitCameraActive() === true;
-  }
-
-  #syncMotionEligibility(deviceData = this.deviceData, homeKitActive = undefined) {
-    let eligible = this.#canReportMotion(deviceData, homeKitActive);
-    if (eligible === false) {
-      if (this.#motionEligible !== false) {
-        this.#motionEligible = false;
-        this.#motionEpoch += 1;
+      deviceData?.migrating !== true;
+    let active = this.hap?.Characteristic?.HomeKitCameraActive;
+    let homeKitActive = true;
+    if (active !== undefined) {
+      let services = [
+        this.controller?.recordingManagement?.operatingModeService,
+        this.hap?.Service?.CameraGlobalOperatingMode !== undefined
+          ? this.accessory?.getService?.(this.hap.Service.CameraGlobalOperatingMode)
+          : undefined,
+      ];
+      for (let service of services) {
+        if (service === undefined || typeof service.getCharacteristic !== 'function') {
+          continue;
+        }
+        if (typeof service.testCharacteristic === 'function' && service.testCharacteristic(active) === false) {
+          continue;
+        }
+        let characteristic = service.getCharacteristic(active);
+        if (characteristic !== undefined && characteristic.value !== active.ON) {
+          homeKitActive = false;
+          break;
+        }
       }
-      this.#endMotion();
-    } else if (this.#motionEligible === false) {
-      this.#motionEligible = true;
-      this.#motionResumeFloor = Math.max(this.#motionResumeFloor, Date.now());
-    } else {
-      this.#motionEligible = true;
     }
-    return eligible;
+    let videoEnabled = deviceData?.streaming_enabled === true && homeKitActive === true;
+    return {
+      poll: available === true && (deviceData?.type === DEVICE_TYPE.DOORBELL || videoEnabled === true),
+      motion: available === true && videoEnabled === true,
+    };
+  }
+
+  #advanceMotionWatermark(at = Date.now()) {
+    let last = this.#lastMotionEvent;
+    let floor = Math.max(last.start, at);
+    this.#lastMotionEvent = {
+      start: floor,
+      end: Math.max(last.end, floor),
+      holdFrom: Math.max(last.holdFrom, floor),
+    };
   }
 
   #updateMotion(deviceData) {
@@ -633,9 +589,6 @@ export default class NestCamera extends HomeKitDevice {
   async onShutdown() {
     // Retire pending reads and tier demands before the first asynchronous close.
     this.#snapshotRead = null;
-    this.#eventPollEpoch += 1;
-    this.#motionEpoch += 1;
-    this.#motionEligible = false;
     this.controller?.updateSourceState?.('away');
     this.removeTimer(TIMERS.MOTION_COOLDOWN.name);
     this.#reportMotion(false);
@@ -658,61 +611,19 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     if (message.timer === TIMERS.CAMERA_EVENTS.name) {
-      let motionEligible = this.#syncMotionEligibility(this.deviceData);
-      if (this.#canPollEvents(this.deviceData) === false) {
+      if (this.#eventEligibility(this.deviceData).poll === false) {
+        this.#endMotion();
         return;
       }
       let uuid = this.deviceData.nest_google_device_uuid;
-      let pollEpoch = this.#eventPollEpoch;
-      let motionEpoch = this.#motionEpoch;
       let response = await this.get({ uuid, camera_events: true });
 
       // Discard late responses after shutdown, route change or polling becoming ineligible.
-      if (
-        this.#snapshotRead === null ||
-        this.deviceData.nest_google_device_uuid !== uuid ||
-        pollEpoch !== this.#eventPollEpoch ||
-        this.#canPollEvents(this.deviceData) === false
-      ) {
-        this.#syncMotionEligibility(this.deviceData);
+      if (this.deviceData.nest_google_device_uuid !== uuid || this.#eventEligibility(this.deviceData).poll === false) {
         return;
       }
 
-      let events = Array.isArray(response?.camera_events) === true ? response.camera_events : [];
-      let allowMotion =
-        motionEligible === true &&
-        motionEpoch === this.#motionEpoch &&
-        this.#syncMotionEligibility(this.deviceData) === true;
-      let resumeFloor = this.#motionResumeFloor;
-
-      if (allowMotion === false || resumeFloor > 0) {
-        events = events.reduce((filtered, event) => {
-          if (Array.isArray(event?.types) === false) {
-            return filtered;
-          }
-          let stripMotion = allowMotion === false;
-          if (stripMotion === false && resumeFloor > 0 && event.types.includes('motion') === true) {
-            let start = Number.isFinite(event.start_time) === true && event.start_time > 0 ? event.start_time : event.end_time;
-            if (Number.isFinite(start) === true && start > 0) {
-              let startMs = start < 1e12 ? start * 1000 : start;
-              if (startMs <= resumeFloor) {
-                stripMotion = true;
-              }
-            }
-          }
-          if (stripMotion === false) {
-            filtered.push(event);
-          } else {
-            let types = event.types.filter((type) => type !== 'motion');
-            if (types.length > 0) {
-              filtered.push({ ...event, types });
-            }
-          }
-          return filtered;
-        }, []);
-      }
-
-      await this.update({ events });
+      await this.update({ events: Array.isArray(response?.camera_events) === true ? response.camera_events : [] });
     } else if (message.timer === TIMERS.MOTION_COOLDOWN.name) {
       // A timer already queued before a reset must not clear the replacement hold.
       if (message.motion === undefined || message.motion === this.#lastMotionEvent) {
@@ -732,8 +643,6 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     if (type === HomeKitDevice.ONLINE) {
-      this.#deviceOffline = false;
-      this.#syncMotionEligibility(this.deviceData);
       this.motionService?.updateCharacteristic(this.hap.Characteristic.StatusActive, true);
       await this.video?.resumeRecordingBuffer?.();
       return;
@@ -744,9 +653,7 @@ export default class NestCamera extends HomeKitDevice {
         this.#snapshotRead = undefined;
       }
 
-      this.#deviceOffline = true;
-      this.#eventPollEpoch += 1;
-      this.#syncMotionEligibility(this.deviceData);
+      this.#endMotion();
       this.motionService?.updateCharacteristic(this.hap.Characteristic.StatusActive, false);
       await this.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_BUFFER, {});
     }

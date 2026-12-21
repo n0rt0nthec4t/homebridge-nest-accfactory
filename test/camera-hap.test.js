@@ -1448,7 +1448,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       await device.message(HomeKitDevice.ONLINE);
       await device.update({ streaming_enabled: true });
       assert.deepEqual(states(), [1, 0]);
-      await device.update({ events: [{ ...event, start_time: event.start_time + 1 }] });
+      await device.update({ events: [{ ...event, start_time: Math.max(event.start_time, Date.now()) + 1 }] });
       assert.deepEqual(states(), [1, 0, 1]);
     });
   }
@@ -1538,7 +1538,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       await device.update({ migrating: false, streaming_protocols: ['PROTOCOL_WEBRTC'] });
       assert.equal(device.controller, controller);
       assert.equal(motion.value, false);
-      await device.update({ events: [{ ...event, start_time: event.start_time + 1 }] });
+      await device.update({ events: [{ ...event, start_time: Math.max(event.start_time, Date.now()) + 1 }] });
       assert.equal(motion.value, true);
     });
   }
@@ -2515,17 +2515,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
       assert.equal(calls, 1);
 
-      // Offline (deviceData and message) and migrating skip polling on all camera types.
+      // Offline and migrating skip polling on all camera types.
       await device.update({ online: false });
       await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
       assert.equal(calls, 1);
       assert.equal(device.hasTimer(TIMERS.CAMERA_EVENTS.name), true);
 
       await device.update({ online: true });
-      await device.message(HomeKitDevice.OFFLINE);
-      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
-      assert.equal(calls, 1);
-      await device.message(HomeKitDevice.ONLINE);
 
       await device.update({ migrating: true });
       await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
@@ -2701,76 +2697,86 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 
   for (let name of ['camera', 'floodlight', 'doorbell']) {
     test(name + ' suppresses motion from late in-flight camera_events responses', async (context) => {
-      let { device, writes } = await setup(context, name);
-      device.set = HomeKitDevice.prototype.set;
-      HomeKitDevice.message(device.uuid, HomeKitDevice.SET, async (values) => writes.push(values));
+      let { device } = await setup(context, name);
+      let uuid = device.deviceData.nest_google_device_uuid;
       let motion = device.motionService.getCharacteristic(C.MotionDetected);
       let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
       let rings = name === 'doorbell' ? context.mock.method(device.controller, 'ringDoorbell') : undefined;
-
-      // (a) Concurrent HomeKitCameraActive.OFF while camera_events read is in flight.
-      let entered = Promise.withResolvers();
-      let pending = Promise.withResolvers();
-      let getMock = context.mock.method(device, 'get', async () => {
-        entered.resolve();
-        return pending.promise;
-      });
-      let polling = device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
-      await entered.promise;
-      let write = active.handleSetRequest(C.HomeKitCameraActive.OFF);
-      await setImmediate();
-      assert.equal(writes.length, 0);
-      let now = Date.now();
-      pending.resolve({
-        camera_events: name === 'doorbell'
-          ? [{ start_time: now + 1000, types: ['doorbell', 'motion'] }, { start_time: now + 2000, types: ['motion'] }]
-          : [{ start_time: now + 1000, types: ['motion'] }],
-      });
-      await Promise.all([polling, write]);
-      assert.deepEqual(writes, [{ uuid: 'DEVICE_CAMERA', streaming_enabled: false }]);
-      assert.equal(motion.value, false);
-      if (name === 'doorbell') {
-        assert.equal(rings.mock.callCount(), 1);
-      }
-
-      // Reset to active before testing offline, migrating, shutdown and OFF->ON bounce.
-      await active.handleSetRequest(C.HomeKitCameraActive.ON);
-      await device.update({ streaming_enabled: true });
-      getMock.mock.restore();
-
-      for (let reason of ['offline-msg', 'online-false', 'migrating', 'bounce', 'shutdown']) {
-        let stepEntered = Promise.withResolvers();
-        let stepPending = Promise.withResolvers();
-        let stepGet = context.mock.method(device, 'get', async () => {
-          stepEntered.resolve();
-          return stepPending.promise;
-        });
-        let stepPoll = classes.camera.prototype.onTimer.call(device, { timer: TIMERS.CAMERA_EVENTS.name });
-        await stepEntered.promise;
-        if (reason === 'offline-msg') {
-          await device.message(HomeKitDevice.OFFLINE);
-        } else if (reason === 'online-false') {
-          await device.update({ online: false });
-        } else if (reason === 'migrating') {
-          await device.update({ migrating: true });
-        } else if (reason === 'bounce') {
-          await device.update({ streaming_enabled: false });
-          await device.update({ streaming_enabled: true });
-        } else {
-          await device.onShutdown();
+      let nextDoorbellTime = Date.now() - 2000;
+      let pulses = [];
+      let reason = '';
+      let onChange = (event) => {
+        if (event.newValue === true) {
+          pulses.push(reason);
         }
-        let stepNow = Date.now();
-        stepPending.resolve({ camera_events: [{ start_time: stepNow + 3000, types: ['motion'] }] });
-        await stepPoll;
-        stepGet.mock.restore();
-        assert.equal(motion.value, false, 'late response must not trigger motion after ' + reason);
-        if (reason === 'offline-msg') {
-          await device.message(HomeKitDevice.ONLINE);
-        } else if (reason === 'online-false') {
-          await device.update({ online: true });
-        } else if (reason === 'migrating') {
-          await device.update({ migrating: false });
+      };
+      motion.on('change', onChange);
+
+      try {
+        for (let step of ['online-false', 'migrating', 'streaming-off', 'active-off', 'route-change', 'bounce', 'shutdown']) {
+          reason = step;
+          let stepEntered = Promise.withResolvers();
+          let stepPending = Promise.withResolvers();
+          let stepGet = context.mock.method(device, 'get', async () => {
+            stepEntered.resolve();
+            return stepPending.promise;
+          });
+          let stepPoll = classes.camera.prototype.onTimer.call(device, { timer: TIMERS.CAMERA_EVENTS.name });
+          await stepEntered.promise;
+          let bounceTime = 0;
+          if (step === 'online-false') {
+            await device.update({ online: false });
+          } else if (step === 'migrating') {
+            await device.update({ migrating: true });
+          } else if (step === 'streaming-off') {
+            await device.update({ streaming_enabled: false });
+          } else if (step === 'active-off') {
+            await active.handleSetRequest(C.HomeKitCameraActive.OFF);
+          } else if (step === 'route-change') {
+            await device.update({ nest_google_device_uuid: uuid + '_REPLACED' });
+          } else if (step === 'bounce') {
+            await device.update({ streaming_enabled: false });
+            bounceTime = Date.now();
+            await device.update({ streaming_enabled: true });
+          } else {
+            await device.onShutdown();
+          }
+          let stepNow = Date.now();
+          let doorbellPaused = name === 'doorbell' && (step === 'streaming-off' || step === 'active-off');
+          let startTime = stepNow + 3000;
+          if (step === 'bounce') {
+            startTime = bounceTime;
+          } else if (doorbellPaused === true) {
+            startTime = nextDoorbellTime;
+            nextDoorbellTime += 1000;
+          }
+          let types = doorbellPaused === true ? ['doorbell', 'motion'] : ['motion'];
+          stepPending.resolve({ camera_events: [{ start_time: startTime, end_time: startTime + 1000, types }] });
+          await stepPoll;
+          stepGet.mock.restore();
+          assert.equal(motion.value, false, 'late response must not trigger motion after ' + step);
+          if (name === 'doorbell' && step === 'streaming-off') {
+            assert.equal(rings.mock.callCount(), 1);
+            await device.message(HomeKitDevice.TIMER, { timer: TIMERS.DOORBELL_COOLDOWN.name });
+          } else if (name === 'doorbell' && step === 'active-off') {
+            assert.equal(rings.mock.callCount(), 2);
+          }
+          if (step === 'online-false') {
+            await device.update({ online: true });
+          } else if (step === 'migrating') {
+            await device.update({ migrating: false });
+          } else if (step === 'streaming-off') {
+            await device.update({ streaming_enabled: true });
+          } else if (step === 'active-off') {
+            await active.handleSetRequest(C.HomeKitCameraActive.ON);
+            await device.update({ streaming_enabled: true });
+          } else if (step === 'route-change') {
+            await device.update({ nest_google_device_uuid: uuid });
+          }
         }
+        assert.deepEqual(pulses, [], 'suppressed late responses must not emit transient MotionDetected true pulses');
+      } finally {
+        motion.removeListener('change', onChange);
       }
     });
   }
