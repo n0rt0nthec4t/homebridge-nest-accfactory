@@ -2491,6 +2491,289 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal(results[0].snapshot, firstImage);
     assert.equal(results[1].snapshot, secondImage);
   });
+
+  for (let name of ['camera', 'floodlight', 'doorbell']) {
+    test(name + ' gates camera_events polling while keeping timer and accessory identity intact', async (context) => {
+      let { device } = await setup(context, name);
+      let accessory = device.accessory;
+      let controller = device.controller;
+      let motionService = device.motionService;
+      let motion = motionService.getCharacteristic(C.MotionDetected);
+      let active = controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
+      let calls = 0;
+      let nextEvents = [];
+      let rings = name === 'doorbell' ? context.mock.method(controller, 'ringDoorbell') : undefined;
+      context.mock.method(device, 'get', async (request) => {
+        if (request?.camera_events === true) {
+          calls += 1;
+          return { camera_events: nextEvents };
+        }
+        return undefined;
+      });
+
+      assert.equal(device.hasTimer(TIMERS.CAMERA_EVENTS.name), true);
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+      assert.equal(calls, 1);
+
+      // Offline (deviceData and message) and migrating skip polling on all camera types.
+      await device.update({ online: false });
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+      assert.equal(calls, 1);
+      assert.equal(device.hasTimer(TIMERS.CAMERA_EVENTS.name), true);
+
+      await device.update({ online: true });
+      await device.message(HomeKitDevice.OFFLINE);
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+      assert.equal(calls, 1);
+      await device.message(HomeKitDevice.ONLINE);
+
+      await device.update({ migrating: true });
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+      assert.equal(calls, 1);
+      await device.update({ migrating: false });
+
+      // Video off pauses camera/floodlight polling; doorbells still poll for rings with motion suppressed.
+      let now = Date.now();
+      await device.update({ streaming_enabled: false });
+      nextEvents = [{ start_time: now, end_time: now + 500, types: name === 'doorbell' ? ['doorbell', 'motion'] : ['motion'] }];
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+      if (name === 'doorbell') {
+        assert.equal(calls, 2);
+        assert.equal(rings.mock.callCount(), 1);
+      } else {
+        assert.equal(calls, 1);
+      }
+      assert.equal(motion.value, false);
+      assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), false);
+
+      await device.update({ streaming_enabled: true });
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.DOORBELL_COOLDOWN.name });
+      await active.handleSetRequest(C.HomeKitCameraActive.OFF);
+      assert.equal(active.value, C.HomeKitCameraActive.OFF);
+      nextEvents = [{ start_time: now + 5000, end_time: now + 5500, types: name === 'doorbell' ? ['doorbell'] : ['motion'] }];
+      let beforeActiveOff = calls;
+      await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+      if (name === 'doorbell') {
+        assert.equal(calls, beforeActiveOff + 1);
+        assert.equal(rings.mock.callCount(), 2);
+      } else {
+        assert.equal(calls, beforeActiveOff);
+      }
+      assert.equal(motion.value, false);
+      assert.equal(device.hasTimer(TIMERS.CAMERA_EVENTS.name), true);
+      assert.equal(device.accessory, accessory);
+      assert.equal(device.controller, controller);
+      assert.equal(device.motionService, motionService);
+    });
+  }
+
+  for (let name of ['camera', 'floodlight', 'doorbell']) {
+    test(name + ' clears active motion on pause and suppresses stale pre-resume events', async (context) => {
+      let { device } = await setup(context, name);
+      let motion = device.motionService.getCharacteristic(C.MotionDetected);
+      let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
+      let nextEvents = [];
+      let rings = name === 'doorbell' ? context.mock.method(device.controller, 'ringDoorbell') : undefined;
+      context.mock.method(device, 'get', async (request) => (request?.camera_events === true ? { camera_events: nextEvents } : undefined));
+
+      // Pause/clear via streaming_enabled, online, migrating and HomeKitCameraActive.
+      let eventCursor = Date.now();
+      for (let mode of ['streaming', 'online', 'migrating', 'active']) {
+        eventCursor = Math.max(eventCursor + 1000, Date.now() + 100);
+        let seedStart = eventCursor;
+        nextEvents = [{ start_time: seedStart, end_time: seedStart + 500, types: ['motion'] }];
+        await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+        assert.equal(motion.value, true);
+        assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), true);
+
+        if (mode === 'streaming') {
+          await device.update({ streaming_enabled: false });
+        } else if (mode === 'online') {
+          await device.update({ online: false });
+        } else if (mode === 'migrating') {
+          await device.update({ migrating: true });
+        } else {
+          await active.handleSetRequest(C.HomeKitCameraActive.OFF);
+        }
+        assert.equal(motion.value, false);
+        assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), false);
+
+        let pausedAt = Date.now();
+        if (name === 'doorbell' && mode === 'streaming') {
+          nextEvents = [{ start_time: pausedAt, end_time: pausedAt + 200, types: ['doorbell', 'motion'] }];
+          await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+          assert.equal(rings.mock.callCount(), 1);
+          assert.equal(motion.value, false);
+        }
+
+        if (mode === 'streaming') {
+          await device.update({ streaming_enabled: true });
+        } else if (mode === 'online') {
+          await device.update({ online: true });
+        } else if (mode === 'migrating') {
+          await device.update({ migrating: false });
+        } else {
+          await active.handleSetRequest(C.HomeKitCameraActive.ON);
+        }
+
+        let resumeAt = Date.now();
+        // Both pre-resume and spanning-resume episodes must not replay motion.
+        nextEvents = [
+          { start_time: resumeAt - 10000, end_time: resumeAt - 9000, types: ['motion'] },
+          { start_time: resumeAt - 5000, end_time: resumeAt + 1000, types: ['motion'] },
+          ...(name === 'doorbell' && mode === 'streaming'
+            ? [{ start_time: pausedAt, end_time: pausedAt + 200, types: ['doorbell', 'motion'] }]
+            : []),
+        ];
+        await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+        assert.equal(motion.value, false);
+        assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), false);
+
+        // Fresh post-resume motion still triggers normally.
+        eventCursor = Math.max(eventCursor, resumeAt) + 2000;
+        nextEvents = [{ start_time: eventCursor, end_time: eventCursor + 500, types: ['motion'] }];
+        await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+        assert.equal(motion.value, true);
+      }
+    });
+  }
+
+  test('CameraGlobalOperatingMode gates polling, clears motion and recovers after failed OFF write', async (context) => {
+    let { device } = await setup(context, 'camera');
+    let globalType = { UUID: 'synthetic-camera-global-operating-mode' };
+    let globalValue = C.HomeKitCameraActive.ON;
+    let globalService = {
+      testCharacteristic: (type) => type === C.HomeKitCameraActive,
+      getCharacteristic: (type) => (type === C.HomeKitCameraActive ? { value: globalValue } : undefined),
+    };
+    device.hap = { ...device.hap, Service: { ...device.hap.Service, CameraGlobalOperatingMode: globalType } };
+    let originalGetService = device.accessory.getService.bind(device.accessory);
+    device.accessory.getService = (type) => (type === globalType ? globalService : originalGetService(type));
+    let motion = device.motionService.getCharacteristic(C.MotionDetected);
+    let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
+    let calls = 0;
+    let now = Date.now();
+    context.mock.method(device, 'get', async (request) => {
+      if (request?.camera_events === true) {
+        calls += 1;
+        return { camera_events: [{ start_time: now, end_time: now + 500, types: ['motion'] }] };
+      }
+      return undefined;
+    });
+
+    await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+    assert.equal(calls, 1);
+    assert.equal(motion.value, true);
+
+    globalValue = C.HomeKitCameraActive.OFF;
+    await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+    assert.equal(calls, 1);
+    assert.equal(motion.value, false);
+    assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), false);
+
+    // Failed OFF write unwinds pendingCameraOff so polling remains eligible.
+    globalValue = C.HomeKitCameraActive.ON;
+    now += 5000;
+    let originalSet = device.set;
+    device.set = async () => {
+      throw new Error('fixture OFF write failed');
+    };
+    await assert.rejects(active.handleSetRequest(C.HomeKitCameraActive.OFF));
+    device.set = originalSet;
+    await device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+    assert.equal(calls, 2);
+    assert.equal(motion.value, true);
+  });
+
+  test('HKSV3 operating-mode-change for homeKitCameraActive clears active motion', {
+    skip: HKSV3.isSupported(hap) === false,
+  }, async (context) => {
+    let { device } = await setup(context, 'camera', { modernCamera: true });
+    let global = device.accessory.getService(hap.Service.CameraGlobalOperatingMode);
+    let motion = device.motionService.getCharacteristic(C.MotionDetected);
+    await device.update({ events: [{ start_time: Date.now(), types: ['motion'] }] });
+    assert.equal(motion.value, true);
+    global.updateCharacteristic(C.HomeKitCameraActive, C.HomeKitCameraActive.OFF);
+    device.controller.emit('operating-mode-change', { field: 'homeKitCameraActive', reason: 'restore', value: false });
+    assert.equal(motion.value, false);
+    assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), false);
+  });
+
+  for (let name of ['camera', 'floodlight', 'doorbell']) {
+    test(name + ' suppresses motion from late in-flight camera_events responses', async (context) => {
+      let { device, writes } = await setup(context, name);
+      device.set = HomeKitDevice.prototype.set;
+      HomeKitDevice.message(device.uuid, HomeKitDevice.SET, async (values) => writes.push(values));
+      let motion = device.motionService.getCharacteristic(C.MotionDetected);
+      let active = device.controller.recordingManagement.operatingModeService.getCharacteristic(C.HomeKitCameraActive);
+      let rings = name === 'doorbell' ? context.mock.method(device.controller, 'ringDoorbell') : undefined;
+
+      // (a) Concurrent HomeKitCameraActive.OFF while camera_events read is in flight.
+      let entered = Promise.withResolvers();
+      let pending = Promise.withResolvers();
+      let getMock = context.mock.method(device, 'get', async () => {
+        entered.resolve();
+        return pending.promise;
+      });
+      let polling = device.message(HomeKitDevice.TIMER, { timer: TIMERS.CAMERA_EVENTS.name });
+      await entered.promise;
+      let write = active.handleSetRequest(C.HomeKitCameraActive.OFF);
+      await setImmediate();
+      assert.equal(writes.length, 0);
+      let now = Date.now();
+      pending.resolve({
+        camera_events: name === 'doorbell'
+          ? [{ start_time: now + 1000, types: ['doorbell', 'motion'] }, { start_time: now + 2000, types: ['motion'] }]
+          : [{ start_time: now + 1000, types: ['motion'] }],
+      });
+      await Promise.all([polling, write]);
+      assert.deepEqual(writes, [{ uuid: 'DEVICE_CAMERA', streaming_enabled: false }]);
+      assert.equal(motion.value, false);
+      if (name === 'doorbell') {
+        assert.equal(rings.mock.callCount(), 1);
+      }
+
+      // Reset to active before testing offline, migrating, shutdown and OFF->ON bounce.
+      await active.handleSetRequest(C.HomeKitCameraActive.ON);
+      await device.update({ streaming_enabled: true });
+      getMock.mock.restore();
+
+      for (let reason of ['offline-msg', 'online-false', 'migrating', 'bounce', 'shutdown']) {
+        let stepEntered = Promise.withResolvers();
+        let stepPending = Promise.withResolvers();
+        let stepGet = context.mock.method(device, 'get', async () => {
+          stepEntered.resolve();
+          return stepPending.promise;
+        });
+        let stepPoll = classes.camera.prototype.onTimer.call(device, { timer: TIMERS.CAMERA_EVENTS.name });
+        await stepEntered.promise;
+        if (reason === 'offline-msg') {
+          await device.message(HomeKitDevice.OFFLINE);
+        } else if (reason === 'online-false') {
+          await device.update({ online: false });
+        } else if (reason === 'migrating') {
+          await device.update({ migrating: true });
+        } else if (reason === 'bounce') {
+          await device.update({ streaming_enabled: false });
+          await device.update({ streaming_enabled: true });
+        } else {
+          await device.onShutdown();
+        }
+        let stepNow = Date.now();
+        stepPending.resolve({ camera_events: [{ start_time: stepNow + 3000, types: ['motion'] }] });
+        await stepPoll;
+        stepGet.mock.restore();
+        assert.equal(motion.value, false, 'late response must not trigger motion after ' + reason);
+        if (reason === 'offline-msg') {
+          await device.message(HomeKitDevice.ONLINE);
+        } else if (reason === 'online-false') {
+          await device.update({ online: true });
+        } else if (reason === 'migrating') {
+          await device.update({ migrating: false });
+        }
+      }
+    });
+  }
 }
 
 // camera homegraph fixtures and contracts.

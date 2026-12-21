@@ -175,7 +175,7 @@ export default class HKSV3 {
     };
   }
 
-  configureController(restoreOperatingMode) {
+  configureController(restoreOperatingMode, onCameraActiveChange = undefined) {
     let camera = this.#camera;
     // HAP restores the optional list saved by the older service. Declare missing
     // HKSV3 types before configuration so HAP can initialise their values itself.
@@ -286,11 +286,17 @@ export default class HKSV3 {
       camera.log?.debug?.('HomeKit refused a snapshot for "%s" (%s)', camera.deviceData.description, cause);
     });
     listen('operating-mode-change', ({ field, reason }) => {
+      if (this.#closed === true) {
+        return;
+      }
+      if (field === 'homeKitCameraActive') {
+        onCameraActiveChange?.();
+        return;
+      }
       // Restore device settings only. HomeKit owns the user's privacy switches.
       if (
         (reason === 'restore' || reason === 'reset') &&
-        (field === 'nightVision' || field === 'operatingModeIndicator') &&
-        this.#closed === false
+        (field === 'nightVision' || field === 'operatingModeIndicator')
       ) {
         restoreOperatingMode(field);
       }
