@@ -3051,7 +3051,15 @@ test('device settings explain cooldown timing and thermostat controls without wr
   await flow.get('discover-devices').emit();
   let rows = (await openDevice(flow, 'Front Door')).querySelectorAll('.setting-row');
   rows.push(...(await openDevice(flow, 'Kitchen')).querySelectorAll('.setting-row'));
-  for (let key of ['eveHistory', 'motionCooldown', 'doorbellCooldown', 'humiditySensor', 'fanDuration', 'logThermostatEvents']) {
+  for (let key of [
+    'eveHistory',
+    'motionCooldown',
+    'doorbellCooldown',
+    'humiditySensor',
+    'temperatureSensor',
+    'fanDuration',
+    'logThermostatEvents',
+  ]) {
     let matching = rows.filter((row) => row['data-option'] === key);
     assert.equal(matching.length > 0, true);
     for (let row of matching) {

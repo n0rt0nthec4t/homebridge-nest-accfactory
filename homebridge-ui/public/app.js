@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.19
+// Code version 2026.12.21
 // Mark Hulskamp
 
 // Define our modules
@@ -1502,6 +1502,7 @@ export async function startSettings(homebridge, document) {
     motionCooldown: 'Motion cooldown',
     doorbellCooldown: 'Doorbell cooldown',
     humiditySensor: 'Humidity sensor',
+    temperatureSensor: 'Temperature sensor',
     fanDuration: 'Fan duration',
     logMotionEvents: 'Motion event logging',
     logThermostatEvents: 'Thermostat change logging',
@@ -1677,7 +1678,7 @@ export async function startSettings(homebridge, document) {
         camera === true
           ? ['motionCooldown', 'maxStreams', 'logMotionEvents', ...modernCameraKeys, 'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']
           : identity?.type === DEVICE_TYPE.THERMOSTAT
-            ? ['humiditySensor', 'fanDuration', 'logThermostatEvents']
+            ? ['humiditySensor', 'temperatureSensor', 'fanDuration', 'logThermostatEvents']
             : identity?.type === DEVICE_TYPE.HEATLINK
               ? ['hotwaterBoostTime', 'hotwaterMinTemp', 'hotwaterMaxTemp', 'logHotWaterEvents']
               : identity?.type === DEVICE_TYPE.PROTECT && identity.model?.endsWith(', wired)') === true
