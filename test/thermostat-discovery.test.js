@@ -16,8 +16,8 @@ let source = (await readFile(location, 'utf8'))
   .replace('\'node:timers\'', JSON.stringify(boundary))
   .replaceAll('\'../dist/', '\'../src/');
 await importSource(location, source);
-let { default: Session } = await import('../src/accountsession.js');
-let { default: Transport } = await import('../src/grpctransport.js');
+let { default: Session } = await import('../src/accounts/accountsession.js');
+let { default: Transport } = await import('../src/api/grpctransport.js');
 
 function traits(id, fields) {
   return Object.entries(fields).map(([traitLabel, values]) => ({

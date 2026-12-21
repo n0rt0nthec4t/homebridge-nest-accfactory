@@ -10,10 +10,10 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
 import HomeKitHistory from '../src/HomeKitHistory/HomeKitHistory.js';
-import HKSV from '../src/plugins/camera/hksv.js';
-import HKSV3 from '../src/plugins/camera/hksv3.js';
-import FFmpeg from '../src/plugins/camera/ffmpeg.js';
-import Streamer from '../src/plugins/camera/streamer.js';
+import HKSV from '../src/camera/hksv.js';
+import HKSV3 from '../src/camera/hksv3.js';
+import FFmpeg from '../src/camera/ffmpeg.js';
+import Streamer from '../src/camera/streamer.js';
 import { DATA_SOURCE, DEVICE_TYPE, TIMERS } from '../src/consts.js';
 import { processConfig } from '../src/config.js';
 import { importSource } from './helpers/import-source.js';
@@ -30,18 +30,18 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     'data:text/javascript,' +
     encodeURIComponent(
       'import StreamTransport from ' +
-        JSON.stringify(new URL('../src/plugins/camera/streamtransport.js', import.meta.url).href) +
+        JSON.stringify(new URL('../src/camera/streamtransport.js', import.meta.url).href) +
         ';' +
         'export let latest; export default class extends StreamTransport {' +
         'constructor(...args) { super(...args); this.talkback.codec = this.constructor.TALKBACK_CODEC;' +
-        'this.resolveOliveToken = args[0].resolveOliveToken; latest = this; }' +
+        'this.allowHEVC = args[0].allowHEVC; this.resolveOliveToken = args[0].resolveOliveToken; latest = this; }' +
         'async doOpen() { this.setState(StreamTransport.STATE.READY); }' +
         'async doClose() { this.setState(StreamTransport.STATE.CLOSED); } }',
     );
   let sourceTransport = await import(transport);
   let location = new URL('../src/plugins/camera.js', import.meta.url);
   let source = (await readFile(location, 'utf8')).replace(
-    /from '(\.\/camera\/(?:webrtc|nexustalk)\.js)'/g,
+    /from '(\.\.\/camera\/(?:webrtc|nexustalk)\.js)'/g,
     (match, specifier) => {
       let codec = specifier.includes('nexustalk') === true ? 'speex' : 'opus';
       let fixture =
@@ -141,6 +141,18 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
+  for (let [modernCamera, decoder, demuxer] of [[false, true, true], [true, false, true], [true, true, false], [true, true, true]]) {
+    test('WebRTC HEVC offer for modernCamera=' + modernCamera + ', decoder=' + decoder + ', demuxer=' + demuxer, async (context) => {
+      let { device } = await setup(context, 'camera', { modernCamera }, (accessory, camera) => {
+        context.mock.method(camera.ffmpeg, 'supportsDecoder', (codec) => codec !== 'hevc' || decoder === true);
+        context.mock.method(camera.ffmpeg, 'supportsDemuxer', (format) => format !== 'hevc' || demuxer === true);
+        return accessory;
+      });
+      assert.equal(device.video instanceof HKSV3, modernCamera === true && HKSV3.isSupported(hap) === true);
+      assert.equal(sourceTransport.latest.allowHEVC, device.video instanceof HKSV3 && decoder === true && demuxer === true);
+    });
+  }
+
   test('HKSV3 tiers match HAP resolution classes and bitrate limits', {
     skip: HKSV3.isSupported(hap) === false,
   }, async (context) => {
@@ -160,10 +172,11 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         reduced.cameraCapabilities.strict = true;
         let sensor = reduced.cameraCapabilities.videoSensors[0];
         assert.deepEqual(sensor.dimensions, options.cameraCapabilities.videoSensors[0].dimensions);
-        assert.ok(sensor.tiers[0].height < sensor.dimensions.height);
+        let highPeak = ratio === 4 / 3 ? (quality === 'optimised' ? 1800 : 190) : 800;
+        assert.equal(sensor.tiers[0].height === sensor.dimensions.height, highPeak === 1800);
+        assert.ok(sensor.tiers[0].height <= sensor.dimensions.height);
         let reducedTiers = new hap.DoorbellController(reduced).streaming.tiers[0].tiers;
-        let peaks = ratio === 4 / 3 && quality === 'low' ? [190, 190, 190] : [800, 190, 190];
-        assert.deepEqual([...reducedTiers.values()].map((tier) => tier.peakBitrate), peaks);
+        assert.deepEqual([...reducedTiers.values()].map((tier) => tier.peakBitrate), [highPeak, 190, 190]);
         assert.deepEqual(sensor.tiers.map((tier) => tier.frameRate), [30, 30, 15]);
         assert.ok(sensor.tiers.every((tier) => tier.width % 2 === 0 && tier.height % 2 === 0));
         assert.ok(sensor.tiers[1].bitrate > sensor.tiers[2].bitrate);
@@ -316,6 +329,26 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
+  test('an outgoing source cannot bring HKSV3 back while HAP is releasing its tiers', {
+    skip: HKSV3.isSupported(hap) === false,
+  }, async (context) => {
+    let { device } = await setup(context, 'camera', { modernCamera: true, has_speaker: false });
+    let transport = sourceTransport.latest;
+    let states = transport.constructor.STATE;
+    transport.setState(states.READY);
+    context.mock.method(device.streamer, 'isStreaming', () => true);
+    let update = device.controller.updateSourceState.bind(device.controller);
+    let notify = context.mock.method(device.controller, 'updateSourceState', (state) => {
+      update(state);
+      if (state === 'away') {
+        transport.setState(states.RECONNECTING);
+      }
+    });
+    await device.update({ streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
+    assert.deepEqual(notify.mock.calls.map((call) => call.arguments[0]), ['away', 'available']);
+    assert.notEqual(sourceTransport.latest, transport);
+  });
+
   test('a remote HKSV3 view acquires an idle source before tier demand and releases it after the last viewer', {
     skip: HKSV3.isSupported(hap) === false,
   }, async (context) => {
@@ -391,6 +424,19 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     device.controller.emit('live-view-ended', remote);
     await setImmediate();
     assert.equal(device.streamer.hasActiveStreams(), false);
+  });
+
+  test('motion stays on the accessory sensor when the controller has no recording delegate', async (context) => {
+    let { device } = await setup(context, 'camera', { ffmpeg: { valid: false } });
+    assert.equal(device.controller.recordingManagement, undefined);
+    let report = context.mock.fn();
+    device.controller.updateMotionDetected = report;
+    let motion = device.motionService.getCharacteristic(C.MotionDetected);
+    await device.update({ events: [{ start_time: Date.now(), types: ['motion'] }] });
+    assert.equal(motion.value, true);
+    await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
+    assert.equal(motion.value, false);
+    assert.equal(report.mock.callCount(), 0);
   });
 
   test('HKSV3 honours Motion Enabled through the controller and clears motion after cooldown', {
@@ -529,6 +575,10 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     device.controller.emit('live-view-started', { where: 'away', sessionIdentifier: 'remote' });
     device.controller.emit('live-view-ended', { where: 'away', sessionIdentifier: 'remote' });
     assert.deepEqual(info, ['Starting live stream from "camera"']);
+    assert.deepEqual(debug.mock.calls.map((call) => format(...call.arguments)), [
+      'HomeKit live view for "camera" (home, RTP, medium tier)',
+      'HomeKit live view for "camera" (away, WebRTC answer accepted)',
+    ]);
     device.controller.emit('live-view-ended', { where: 'home', tierId: 2, sessionIdentifier: 'private' });
     device.controller.emit('live-view-started', { where: 'away', sessionIdentifier: 'remote' });
     device.controller.emit('live-view-ended', { where: 'away', sessionIdentifier: 'remote' });
@@ -542,7 +592,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       'Starting live stream from "camera"',
       'Live stream stopped on "camera"',
       'Started recording from "camera"',
-      'Completed recording from "camera"',
+      'Recording session ended for "camera"',
       'Recording stopped for "camera"',
     ]);
     assert.deepEqual(warnings, ['Recording interrupted for "camera" due to a gap in the video', 'Recording failed for "camera"']);
@@ -704,6 +754,37 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     }
   }
 
+  // Synthetic HAP recording selections at the previous 30 fps maxima for these two aspect ratios.
+  for (let [name, ratio, resolution, selected] of [
+    [
+      'doorbell', 4 / 3, [1600, 1200, 30],
+      'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNwFAAAEBKAPAAADCwECQAYCArAEAwEeAxQBAQACDwEBAQIBAAMBAQQEIAAAAA==',
+    ],
+    [
+      'camera', 16 / 9, [1920, 1080, 30],
+      'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNwFAAAEBKAPAAADCwECgAcCAjgEAwEeAxQBAQACDwEBAQIBAAMBAQQEIAAAAA==',
+    ],
+  ]) {
+    test('inferred quality preserves the cached HKSV selection and live modes for ' + name, async (context) => {
+      let previous = await setup(context, name, { aspect_ratio: ratio });
+      let management = previous.device.controller.recordingManagement;
+      await management.recordingManagementService.getCharacteristic(C.SelectedCameraRecordingConfiguration).handleSetRequest(selected);
+      let saved = management.serialize();
+      let { device } = await setup(context, name, { aspect_ratio: ratio, media_quality: 'optimised', media_quality_inferred: true });
+      assert.deepEqual(
+        device.video.controllerOptions.streamingOptions.video.resolutions,
+        previous.device.video.controllerOptions.streamingOptions.video.resolutions,
+      );
+      let replay = context.mock.method(device.video, 'updateRecordingConfiguration');
+      device.controller.recordingManagement.deserialize(saved);
+      assert.deepEqual(replay.mock.calls.at(-1).arguments[0].videoCodec.resolution, resolution);
+      if (HKSV3.isSupported(hap) === true) {
+        let sensor = new HKSV3(device).controllerOptions.cameraCapabilities.videoSensors[0];
+        assert.equal(sensor.tiers[0].height, ratio === 4 / 3 ? 1200 : 720);
+      }
+    });
+  }
+
   test('Optimised widescreen cameras offer 720p for live and recording with the Watch mode intact', async (context) => {
     let { device } = await setup(context, 'camera', { aspect_ratio: 16 / 9, media_quality: 'optimised' });
     let options = device.video.controllerOptions;
@@ -730,7 +811,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 
   for (let [media_quality, high, medium, rates] of [
     ['premium', [1600, 1200], [1440, 1080], [1700, 760, 180]],
-    ['optimised', [1440, 1080], [640, 480], [760, 180, 120]],
+    ['optimised', [1600, 1200], [640, 480], [1700, 180, 120]],
     ['low', [640, 480], [480, 360], [190, 150, 120]],
   ]) {
     test('4:3 HKSV3 uses HAP sizes at ' + media_quality, { skip: HKSV3.isSupported(hap) === false }, async (context) => {
@@ -1829,6 +1910,35 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     }
   });
 
+  for (let online of [true, false]) {
+    test('camera update and direct tier demand release the device queue, online=' + online, { timeout: 3000 }, async (context) => {
+      let { device } = await setup(context, 'camera', { modernCamera: true, apiAccess: { oauth2: 'fixture', accountUUID: 'account' } });
+      let snapshot = Promise.withResolvers();
+      await HomeKitDevice.message(device.uuid, HomeKitDevice.GET, async (query) => {
+        if (query.camera_snapshot === true) {
+          await snapshot.promise;
+          return {};
+        }
+        if (query.camera_ids === true) {
+          return { camera_ids: { googleDeviceId: 'google-camera', streamingDeviceId: 'DEVICE_CAMERA' } };
+        }
+        return { camera_events: [] };
+      });
+
+      // HKSV3 requests media directly while a device update is queued ahead of the camera ID read.
+      let capture = device.get({ camera_snapshot: true });
+      let update = device.message(HomeKitDevice.UPDATE, { online }, { force: true });
+      let opening = device.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+      await setImmediate();
+      snapshot.resolve();
+      await Promise.all([capture, update, opening]);
+      assert.equal(sourceTransport.latest.ready, online);
+      assert.deepEqual(await device.get({ camera_events: true }), { camera_events: [] });
+      await device.message(HomeKitDevice.SHUTDOWN);
+      assert.equal(sourceTransport.latest.closed, true);
+    });
+  }
+
   test('camera timer dispatch polls through GET and commits motion through the lifecycle queue', { timeout: 2000 }, async (context) => {
     let { device } = await setup(context);
     let polled = Promise.withResolvers();
@@ -2461,6 +2571,24 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal(map(raw).data.media_quality, 'low');
     value.media_quality_settings.mediaQuality = 'MEDIA_QUALITY_LOW_OR_MEDIUM';
     assert.equal(map(raw).data.media_quality, undefined);
+    let changed = new Map([['DEVICE_PROTO', { fields: new Set(['recording_encoder_settings']) }]]);
+    value.recording_encoder_settings = { recordingQuality: 'RECORDING_QUALITY_MEDIUM' };
+    assert.equal(map(raw).data.media_quality, 'optimised');
+    assert.equal(map(raw).data.media_quality_inferred, true);
+    assert.equal(map(raw, changed).data.media_quality, 'optimised');
+    for (let [mediaQuality, expected] of [
+      ['MEDIA_QUALITY_HIGH', 'premium'],
+      ['MEDIA_QUALITY_BANDWIDTH_LOW', 'low'],
+      ['MEDIA_QUALITY_UNSPECIFIED', undefined],
+    ]) {
+      value.media_quality_settings.mediaQuality = mediaQuality;
+      assert.equal(map(raw).data.media_quality, expected);
+    }
+    value.media_quality_settings.mediaQuality = 'MEDIA_QUALITY_LOW_OR_MEDIUM';
+    for (let recordingQuality of ['RECORDING_QUALITY_LOW', 'RECORDING_QUALITY_MEDIUM_HIGH', 'RECORDING_QUALITY_HIGH', undefined]) {
+      value.recording_encoder_settings = { recordingQuality };
+      assert.equal(map(raw, changed).data.media_quality, undefined);
+    }
   });
 
   test('HomeGraph speaker volume maps validated percentages and partial updates', () => {
@@ -2607,6 +2735,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       for (let mode of modes) {
         raw[id].value.cameraVideoSettings = { [key]: mode };
         assert.equal(map(raw).data[key], mode);
+        if (key === 'media_quality') {
+          assert.equal(map(raw).data.media_quality_inferred, false);
+        }
         assert.equal(map(raw, new Map([[id, { fields: new Set(['cameraVideoSettings']) }]])).data[key], mode);
       }
     });

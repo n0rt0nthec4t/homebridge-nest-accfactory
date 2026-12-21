@@ -3,14 +3,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { OggParser } from 'werift/nonstandard';
-import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
+import RTPMuxer from '../src/camera/rtpmuxer.js';
 import { once, EventEmitter } from 'node:events';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import { setTimeout as delay, setImmediate } from 'node:timers/promises';
 import timers from 'node:timers';
 import { importSource } from './helpers/import-source.js';
-import StreamTransport from '../src/plugins/camera/streamtransport.js';
+import StreamTransport from '../src/camera/streamtransport.js';
 
 // rtpmuxer rtp fixtures and contracts.
 {
@@ -391,20 +391,13 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       );
       if (audioDiagnostics === true) {
         assert.deepEqual(muxer.audioTiming, {
-          samples: 4800,
           startOffsetMs: 0,
           endOffsetMs: 210,
-          clockDurationMs: 210,
-          encodedDurationMs: 100,
           units: 5,
           unknownDurations: 0,
-          lastGapMs: 0,
           gaps: 1,
           overlaps: 1,
           maxGapMs: 120,
-          maxOverlapMs: 10,
-          totalGapMs: 120,
-          totalOverlapMs: 10,
         });
         let snapshot = muxer.audioTiming;
         snapshot.gaps = 99;
@@ -422,7 +415,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       let epoch = 1700000000000;
       muxer.setSourceEpoch(epoch);
       if (enabled === true) {
-        assert.deepEqual(muxer.videoTiming, { units: 0, startOffsetMs: undefined, endOffsetMs: undefined, clockDurationMs: 0 });
+        assert.deepEqual(muxer.videoTiming, { units: 0, startOffsetMs: undefined, endOffsetMs: undefined });
         assert.equal(muxer.audioTiming.startOffsetMs, undefined);
         assert.equal(muxer.audioTiming.endOffsetMs, undefined);
       }
@@ -432,7 +425,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       }
       muxer.writeAudio(Buffer.from([0xf8, 0xff, 0xfe]), epoch + 140);
       if (enabled === true) {
-        assert.deepEqual(muxer.videoTiming, { units: 4, startOffsetMs: 100, endOffsetMs: 300, clockDurationMs: 200 });
+        assert.deepEqual(muxer.videoTiming, { units: 4, startOffsetMs: 100, endOffsetMs: 300 });
         assert.equal(muxer.audioTiming.startOffsetMs, 140);
         assert.equal(muxer.audioTiming.endOffsetMs, 160);
         let snapshot = muxer.videoTiming;
@@ -488,7 +481,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       muxer.writeAudio(Buffer.from([0xf8, 0xff, 0xfe]), 150);
       assert.equal(packets.length, 2);
       assert.equal(muxer.audioTiming.unknownDurations, 1);
-      assert.equal(muxer.audioTiming.lastGapMs, undefined);
+      assert.equal(muxer.audioTiming.maxGapMs, 0);
       assert.equal(muxer.audioTiming.gaps, 0);
       await muxer.close();
     });
@@ -505,7 +498,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
     assert.equal(muxer.audioTiming.gaps, 0);
     assert.equal(muxer.audioTiming.overlaps, 0);
     muxer.writeAudio(Buffer.concat([frame, frame]), (3072 * 1000) / 44100 + 200);
-    assert.equal(muxer.audioTiming.lastGapMs, 200);
+    assert.equal(muxer.audioTiming.maxGapMs, 200);
     await muxer.close();
   });
 
@@ -634,7 +627,7 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
 {
   // Exercise actual loopback RTSP negotiation and interleaved RTP/RTCP delivery.
 
-  let { default: Streamer } = await importSource(new URL('../src/plugins/camera/streamer.js', import.meta.url));
+  let { default: Streamer } = await importSource(new URL('../src/camera/streamer.js', import.meta.url));
 
   async function connect(context, output) {
     await output.prepare();
@@ -715,6 +708,30 @@ import StreamTransport from '../src/plugins/camera/streamtransport.js';
       assert.equal(Date.now() < deadline, true, 'loopback delivery did not make progress');
       await delay(5);
     }
+  }
+
+  for (let codec of ['h264', 'h265']) {
+    test('RTSP waits for negotiated ' + codec + ' before publishing SDP', { timeout: 5000 }, async (context) => {
+      let output = new RTPMuxer({ videoCodec: 'pending', videoFrameRate: 25, audio: { codec: 'opus', sampleRate: 48000, channels: 2 } });
+      let client = await connect(context, output);
+      let description = client.request('DESCRIBE');
+      assert.equal((await client.request('DESCRIBE')).status, 455);
+      assert.equal((await client.request('SETUP', output.input.url + '/trackID=0')).status, 455);
+      assert.equal((await client.request('PLAY')).status, 455);
+      assert.equal(output.configureVideo('unknown'), false);
+      assert.equal(output.blocked('video'), true);
+      assert.throws(() => output.writeVideo(Buffer.of(0x65, 1), 0), /codec is not ready/);
+      assert.equal(output.configureVideo(codec), true);
+      let sdp = (await description).body;
+      assert.ok(sdp.includes('a=rtpmap:96 ' + codec.toUpperCase() + '/90000'));
+      assert.match(sdp, /a=framerate:25\r\na=control:trackID=0\r\nm=audio/);
+      assert.match(sdp, /opus\/48000\/2/);
+      assert.equal(output.configureVideo(codec), true);
+      assert.equal(output.configureVideo(codec === 'h265' ? 'h264' : 'h265'), false);
+      assert.equal((await client.request('DESCRIBE')).body, sdp);
+      assert.equal((await play(client, output, true)).status, 200);
+      assert.equal(output.blocked('video'), false);
+    });
   }
 
   test('HEVC SDP advertises in-band H265 without H264 packetisation settings', async (context) => {

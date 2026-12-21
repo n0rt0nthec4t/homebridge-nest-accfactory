@@ -14,7 +14,7 @@
 // enriched here before notifying consumers. Camera Foyer signalling
 // belongs to the WebRTC transport, not this account transport.
 //
-// Code version 2026.12.16
+// Code version 2026.12.21
 // Mark Hulskamp
 
 // Define node.js modules
@@ -26,7 +26,7 @@ import path from 'node:path';
 // Define our modules
 import { fetchWrapper } from '../fetchWrapper.js';
 import { isNumeric, scaleValue, adjustTemperature } from '../utils.js';
-import GrpcTransport from '../grpctransport.js';
+import GrpcTransport from './grpctransport.js';
 import { getProtoTypes } from '../protobuf.js';
 
 // Define constants

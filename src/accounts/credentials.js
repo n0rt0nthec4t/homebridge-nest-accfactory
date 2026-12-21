@@ -6,11 +6,11 @@
 // Errors contain fixed messages/codes only; validation does not establish that
 // Google or Nest accepts the credential. Request owners still reject redirects.
 //
-// Code version 2026.12.14
+// Code version 2026.12.21
 // Mark Hulskamp
 
 // Define constants
-import { ACCOUNT_TYPE } from './consts.js';
+import { ACCOUNT_TYPE } from '../consts.js';
 
 const REQUIRED_FIELDS = new Map([
   [ACCOUNT_TYPE.GOOGLE, ['issueToken', 'cookie']],

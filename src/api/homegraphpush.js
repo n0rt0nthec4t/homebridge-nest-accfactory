@@ -8,7 +8,7 @@
 // Owns receiver credentials, the TLS socket, queued delivery and recovery timers.
 // AccountSession owns OAuth; HomeGraphAPI owns the gRPC transport and device cache.
 //
-// Code version 2026.12.10
+// Code version 2026.12.20
 // Mark Hulskamp
 
 // Define node.js modules
@@ -41,7 +41,7 @@ const SENDER = APP_ID.split(':')[1];
 const CERT = '24BB24C05E47E0AEFA68A58A766179D9B613A600';
 const INSTALL = 'https://firebaseinstallations.googleapis.com/v1/projects/google.com:api-project-' + SENDER + '/installations';
 // One Android client profile across check-in, Firebase, GCM and notification binding.
-// App version/code share the APK manifest constants used by Foyer. The tested
+// App version and build number match the Foyer client profile. The tested
 // Android/SDK profile and Pixel build describe our receiver, not the host.
 const CLIENT = {
   model: 'Pixel 9',

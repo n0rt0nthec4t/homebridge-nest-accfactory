@@ -18,7 +18,7 @@ let transportModule =
 let { runtime: grpcRuntime } = await import(transportModule);
 let googleLocation = new URL('../src/api/protobuf.js', import.meta.url);
 let googleSource = (await readFile(googleLocation, 'utf8')).replace(
-  'from \'../grpctransport.js\'',
+  'from \'./grpctransport.js\'',
   'from ' + JSON.stringify(transportModule),
 );
 let { default: GoogleProtobufAPI } = await importSource(googleLocation, googleSource);
@@ -31,12 +31,12 @@ let pushModule =
 let { runtime: pushRuntime } = await import(pushModule);
 let homegraphLocation = new URL('../src/api/homegraph.js', import.meta.url);
 let homegraphSource = (await readFile(homegraphLocation, 'utf8'))
-  .replace('from \'../grpctransport.js\'', 'from ' + JSON.stringify(transportModule))
+  .replace('from \'./grpctransport.js\'', 'from ' + JSON.stringify(transportModule))
   .replace('from \'./homegraphpush.js\'', 'from ' + JSON.stringify(pushModule));
 let { default: HomeGraphAPI } = await importSource(homegraphLocation, homegraphSource);
 
 let { default: Platform } = await importSource(new URL('../src/system.js', import.meta.url));
-let { default: Accounts } = await importSource(new URL('../src/accounts.js', import.meta.url));
+let { default: Accounts } = await importSource(new URL('../src/accounts/accounts.js', import.meta.url));
 let { default: HeatLink } = await importSource(new URL('../src/plugins/heatlink.js', import.meta.url));
 let { default: Thermostat } = await importSource(new URL('../src/plugins/thermostat.js', import.meta.url));
 HomeKitDevice.PLUGIN_NAME = 'cloud-flow-test';

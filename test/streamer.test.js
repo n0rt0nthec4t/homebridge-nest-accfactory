@@ -7,14 +7,14 @@ import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { importSource } from './helpers/import-source.js';
-import StreamTransport from '../src/plugins/camera/streamtransport.js';
-import H264 from '../src/plugins/camera/h264.js';
-import H265 from '../src/plugins/camera/h265.js';
-import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
-import MediaTimeline from '../src/plugins/camera/mediatimeline.js';
+import StreamTransport from '../src/camera/streamtransport.js';
+import H264 from '../src/camera/h264.js';
+import H265 from '../src/camera/h265.js';
+import RTPMuxer from '../src/camera/rtpmuxer.js';
+import MediaTimeline from '../src/camera/mediatimeline.js';
 
 // Forward timer calls to Node's per-test fake clock while preserving the production source bytes.
-let location = new URL('../src/plugins/camera/streamer.js', import.meta.url);
+let location = new URL('../src/camera/streamer.js', import.meta.url);
 let timers =
   'data:text/javascript,' +
   encodeURIComponent(
@@ -30,7 +30,7 @@ let muxerModule =
   'data:text/javascript,' +
   encodeURIComponent(
     'import RTPMuxer from ' +
-      JSON.stringify(new URL('../src/plugins/camera/rtpmuxer.js', import.meta.url).href) +
+      JSON.stringify(new URL('../src/camera/rtpmuxer.js', import.meta.url).href) +
       ';' +
       'export let hooks = { instances: [], prepare: undefined, close: undefined, send: undefined };' +
       'export default class extends RTPMuxer {' +
@@ -77,7 +77,8 @@ function setup(context, data = {}, options = {}, videoCodec = 'h264') {
   hooks.close = undefined;
   hooks.send = undefined;
   let transport = new Transport({ uuid: data.apiAccess?.resourceId ?? data.nest_google_device_uuid ?? 'DEVICE_CAMERA' });
-  transport.video.codec = videoCodec;
+  transport.video.codecPending = videoCodec === 'pending';
+  transport.video.codec = transport.video.codecPending === true ? 'h264' : videoCodec;
   Object.assign(transport.audio, { codec: 'opus', sampleRate: 48000, channels: 2 });
   let streamer = new Streamer(
     'streamer-test-' + nextID++,
@@ -637,6 +638,79 @@ for (let [label, data] of [
     assert.equal(media(muxer).length, count);
   });
 }
+test('a late HEVC selection binds shared live outputs and supplies matching snapshots and offline frames', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context, {}, {}, 'pending');
+  let opening = Promise.withResolvers();
+  context.after(() => opening.resolve());
+  transport.open = async () => {
+    transport.setState(StreamTransport.STATE.CONNECTING);
+    await opening.promise;
+  };
+  let starts = ['first', 'second'].map((sessionID) =>
+    streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID, options: { waitForReady: 2000 } }),
+  );
+  await setImmediate();
+  advance(context, 2000);
+  await Promise.all(starts);
+  assert.equal(hooks.instances.length, 2);
+  assert.ok(hooks.instances.every((muxer) => muxer.blocked('video') === true));
+  opening.resolve();
+  await setImmediate();
+  transport.video.codec = 'h265';
+  transport.video.codecPending = false;
+  transport.consumer.videoCodec('h265');
+  transport.setState(StreamTransport.STATE.READY);
+  let source = await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url));
+  let headers = H265.getNALUnits(source).filter((unit) => unit.type >= 32 && unit.type <= 34).map((unit) => unit.data);
+  transport.emitMedia({ type: 'video', nals: [...headers, Buffer.of(38, 1, 0xaa)], timestamp: 102000 });
+  assert.equal(streamer.captureFrame().format, 'hevc');
+  advance(context, 500);
+  for (let muxer of hooks.instances) {
+    assert.deepEqual(media(muxer).map(({ data }) => data[12] >> 1), [32, 33, 34, 19]);
+  }
+  await streamer.onUpdate({ online: false });
+  advance(context, 100);
+  for (let muxer of hooks.instances) {
+    assert.deepEqual(media(muxer).slice(4, 7).map(({ data }) => data[12] >> 1), [32, 33, 34]);
+  }
+});
+
+test('codec changes retire incompatible receivers while same-codec reconnects preserve them', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context, {}, {}, 'pending');
+  let closed = context.mock.fn();
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  let start = () => streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'tier', options: { onClose: closed } });
+  let first = await start();
+  for (let codec of ['h265', 'h265', 'h264']) {
+    transport.setState(StreamTransport.STATE.CONNECTING);
+    transport.video.codec = codec;
+    transport.video.codecPending = false;
+    transport.consumer.videoCodec(codec);
+    transport.setState(StreamTransport.STATE.READY);
+    await setImmediate();
+    assert.equal(hooks.instances[0].closed, codec === 'h264');
+  }
+  assert.equal(closed.mock.callCount(), 1);
+  assert.equal(closed.mock.calls[0].arguments[1], 'video codec changed');
+  await start();
+  await first.stop();
+  addVideo(transport);
+  advance(context, 500);
+  assert.deepEqual(media(hooks.instances[1]).map(({ data }) => data[12] & 31), [7, 8, 5]);
+});
+
+test('a pending video receiver can start fallback before any source RTP', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer } = setup(context, {}, {}, 'pending');
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'tier' });
+  assert.equal(hooks.instances[0].blocked('video'), true);
+  await streamer.onUpdate({ streaming_enabled: false });
+  advance(context, 100);
+  assert.deepEqual(media(hooks.instances[0]).slice(0, 2).map(({ data }) => data[12] & 31), [7, 8]);
+});
+
 test('talkback still forwards bytes and sends its end marker after inactivity', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context);
@@ -798,6 +872,14 @@ test('stopping retained buffering does not retire an active RTP viewer', async (
     false,
   );
 });
+test('each output takes a bounded nominal rate from the source at startup', async (context) => {
+  let { streamer, transport } = setup(context);
+  for (let [fps, expected] of [[undefined, 30], [14.9, 15], [60, 30], [0, 30]]) {
+    transport.video.fps = fps;
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'fps-' + fps });
+    assert.equal(hooks.instances.at(-1).settings.videoFrameRate, expected);
+  }
+});
 test('repeated and backwards source times are discarded without moving later presentation time', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context);
@@ -870,10 +952,79 @@ test('Streamer retains a bounded byte window under sustained overload without re
   }
   assert.equal(warnings.length, 0);
   await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'overloaded' });
-  let retained = info.find((entry) => entry[0].startsWith('Media delivery'))[3].sharedRetention;
-  assert.equal(retained.size, 54);
-  assert.equal(retained.capacity, 2048);
-  assert.equal(retained.droppedItems, 0);
+  assert.equal(info.find((entry) => entry[0].startsWith('Media stream summary'))[4].retainedItems, 54);
+});
+
+test('Streamer retries a rejected online transition while keeping the original output', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  let live = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'retained' });
+  await streamer.onUpdate({ online: false });
+  let open = context.mock.method(transport, 'open');
+  open.mock.mockImplementationOnce(async () => false);
+  await streamer.onUpdate({ online: true });
+  assert.equal(transport.closed, true);
+  assert.equal(streamer.isLiveStreaming(), true);
+  context.mock.timers.tick(0);
+  await setImmediate();
+  assert.equal(open.mock.callCount(), 2);
+  assert.equal(transport.ready, true);
+  assert.equal(hooks.instances.length, 1);
+  await live.stop();
+});
+
+test('Streamer preserves a redirect across failed retries and bounds backoff until media is ready', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER, { options: { quality: 'high' } });
+  let attempts = [];
+  transport.open = async (options) => {
+    attempts.push([Date.now(), options]);
+    transport.setState(StreamTransport.STATE.CONNECTING);
+    transport.setState(StreamTransport.STATE.CLOSED);
+    return false;
+  };
+  transport.setState(StreamTransport.STATE.RECONNECTING);
+  transport.consumer.reconnect('new.example');
+  transport.consumer.reconnect('new.example');
+  for (let delay of [0, 1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+    let before = attempts.length;
+    context.mock.timers.tick(delay);
+    await setImmediate();
+    assert.equal(attempts.length, before + 1);
+    assert.deepEqual(attempts.at(-1), [Date.now(), { quality: 'high', host: 'new.example' }]);
+    await streamer.onUpdate({ online: true });
+    assert.equal(attempts.length, before + 1, 'device updates cannot bypass backoff');
+  }
+  await streamer.stopEverything();
+  context.mock.timers.tick(60000);
+  await setImmediate();
+  assert.equal(attempts.length, 8);
+});
+
+test('Streamer discards an old redirect and pending recovery identity after account replacement', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 100000 });
+  let pending = Promise.withResolvers();
+  let calls = 0;
+  let { streamer, transport } = setup(
+    context,
+    { apiAccess: { oauth2: 'first', accountUUID: 'first' } },
+    { resolveCameraIds: async () => (++calls === 2 ? pending.promise : { googleDeviceId: 'current' }) },
+  );
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  transport.setState(StreamTransport.STATE.RECONNECTING);
+  transport.consumer.reconnect('retired.example');
+  context.mock.timers.tick(0);
+  await setImmediate();
+  assert.equal(calls, 2);
+  await streamer.onUpdate({ apiAccess: { oauth2: 'second', accountUUID: 'second' } });
+  pending.resolve({ googleDeviceId: 'obsolete' });
+  await setImmediate();
+  context.mock.timers.tick(60000);
+  await setImmediate();
+  assert.equal(calls, 3);
+  assert.deepEqual(transport.calls.filter(([action]) => action === 'open'), [['open', {}], ['open', {}]]);
+  assert.equal(transport.calls.some(([, options]) => options?.cameraIds?.googleDeviceId === 'obsolete'), false);
 });
 
 test('reconnecting retains only source settings from the live output', async (context) => {
@@ -939,7 +1090,7 @@ for (let exit of ['ready', 'closed', 'reconnecting', 'timeout']) {
 }
 
 for (let diagnostics of [false, true]) {
-  test('output audio gap diagnostics are bounded and require opt-in: ' + diagnostics, async (context) => {
+  test('audio write delays stay quiet during playback, diagnostics enabled: ' + diagnostics, async (context) => {
     context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
     let logs = [];
     let { streamer, transport } = setup(
@@ -964,7 +1115,7 @@ for (let diagnostics of [false, true]) {
       advance(context, 200);
     }
     assert.equal(logs.filter((entry) => entry[0].includes('source audio gap')).length, 0);
-    assert.equal(logs.filter((entry) => entry[0].includes('output audio write gap')).length, diagnostics === true ? 1 : 0);
+    assert.equal(logs.filter((entry) => entry[0].includes('output audio write gap')).length, 0);
   });
 }
 
@@ -1502,7 +1653,7 @@ for (let type of [Streamer.STREAM_TYPE.LIVE, Streamer.STREAM_TYPE.RECORD]) {
 }
 
 for (let diagnostics of [false, true]) {
-  test('shared queue diagnostics cover video-only output; enabled=' + diagnostics, async (context) => {
+  test('video-only diagnostics avoid extra queue reads; enabled=' + diagnostics, async (context) => {
     context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
     let logs = [];
     let { streamer, transport } = setup(
@@ -1524,16 +1675,11 @@ for (let diagnostics of [false, true]) {
     advance(context, 310);
     assert.equal(queued > 0, true);
     // The access-unit reservation queries once regardless of diagnostics.
-    assert.equal(query.mock.callCount(), diagnostics === true ? 2 : 1);
+    assert.equal(query.mock.callCount(), 1);
     await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'queue-diagnostics' });
     assert.equal(logs.some((entry) => entry[0].startsWith('Started %s stream')), diagnostics);
-    assert.equal(logs.some((entry) => entry[0].startsWith('Stopping %s stream')), diagnostics);
-    let maximum = logs.find((entry) => entry[0].startsWith('Media delivery'));
-    assert.equal(maximum?.[3].maxQueuedBytes, diagnostics === true ? queued : undefined);
-    assert.equal(
-      logs.some((entry) => entry[0].includes('"maxAudioQueuedBytes"')),
-      false,
-    );
+    let summary = logs.find((entry) => entry[0].startsWith('Media stream summary'));
+    assert.equal(summary?.[4].videoFrames, diagnostics === true ? 1 : undefined);
   });
 }
 
@@ -1564,21 +1710,16 @@ for (let diagnostics of [false, true]) {
       advance(context, 40);
     }
     advance(context, 500);
-    let summaries = () => logs.filter((entry) => entry[0].startsWith('Media timing'));
+    let summaries = () => logs.filter((entry) => entry[0].startsWith('Media stream summary'));
     assert.equal(summaries().length, 0);
     await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'live-timing' });
     await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_RECORD, { sessionID: 'record-timing' });
     assert.equal(summaries().length, diagnostics === true ? 2 : 0);
+    assert.equal(logs.some(([line]) => /^Media (timing|source|delivery)/.test(line)), false);
     for (let entry of summaries()) {
-      assert.deepEqual(entry[3].video, { units: 1, startOffsetMs: 0, endOffsetMs: 0, clockDurationMs: 0 });
-      assert.equal(entry[3].audio.encodedDurationMs, 80);
-      assert.equal(entry[3].audio.startOffsetMs, 0);
-      assert.equal(entry[3].audio.endOffsetMs, 190);
-      assert.equal(entry[3].audio.clockDurationMs, 190);
-      assert.equal(entry[3].audio.gaps, 1);
-      assert.equal(entry[3].audio.maxGapMs, 120);
-      assert.equal(entry[3].audio.overlaps, 1);
-      assert.equal(entry[3].audio.maxOverlapMs, 10);
+      assert.equal(entry[4].videoFrames, 1);
+      assert.equal(entry[4].audioFrames, 4);
+      assert.equal(entry[4].maxAudioGapMs, 120);
     }
     // Duplicate stops never produce another summary or reset another receiver's counters.
     await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'live-timing' });
@@ -1749,7 +1890,7 @@ for (let mode of ['buffer', 'live']) {
   });
 }
 
-test('audio gap logs and stop statistics measure the same accepted writes', async (context) => {
+test('the stop summary retains audio gap statistics without individual write warnings', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let logs = [];
   let { streamer, transport } = setup(
@@ -1774,19 +1915,11 @@ test('audio gap logs and stop statistics measure the same accepted writes', asyn
   }
   await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'gap-statistics' });
   assert.equal(media(hooks.instances[0], 'audio').length, 5);
-  let gaps = logs.filter((entry) => entry[0].includes('output audio write gap'));
-  assert.equal(gaps.length, 1, 'gap logging remains throttled');
-  assert.equal(gaps[0][4], 250);
-  assert.deepEqual(gaps[0].slice(5, 7), [230, false]);
-  assert.equal(logs.find((entry) => entry[0].startsWith('Media stream summary'))[4].firstAudioMs, 310);
-  for (let [name, expected] of [
-    ['maxAudioWriteGapMs', 600],
-    ['audioWriteGapsOver100Ms', 3],
-    ['audioWriteGapsOver250Ms', 2],
-    ['audioWriteGapsOver500Ms', 1],
-  ]) {
-    assert.equal(logs.find((entry) => entry[0].startsWith('Media timing'))?.[3][name], expected, name);
-  }
+  assert.equal(logs.some((entry) => entry[0].includes('output audio write gap')), false);
+  let summary = logs.find((entry) => entry[0].startsWith('Media stream summary'))[4];
+  assert.equal(summary.maxAudioGapMs, 580);
+  assert.equal(summary.firstAudioMs, 310);
+  assert.equal(summary.maxAudioWriteGapMs, 600);
 });
 
 test('a delayed drain can stall audio writes without skipping RTP samples', async (context) => {
@@ -1807,15 +1940,15 @@ test('a delayed drain can stall audio writes without skipping RTP samples', asyn
   hooks.send = () => true;
   muxer.resume('audio');
   advance(context, 10);
-  let gap = logs.find((entry) => entry[0].includes('output audio write gap'));
-  assert.deepEqual(gap.slice(5, 7), [0, true]);
   assert.equal(media(muxer, 'audio').length, 3);
   advance(context, 31000);
   transport.emitMedia({ type: 'audio', timestamp: 100060, data: Buffer.from([0xf8, 0xff, 0xfe]) });
   advance(context, 20);
-  let delays = logs.filter((entry) => entry[0].includes('output audio write gap'));
-  assert.equal(delays.length, 2);
-  assert.deepEqual(delays[1].slice(5, 7), [0, false]);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'drain' });
+  let summary = logs.find((entry) => entry[0].startsWith('Media stream summary'))[4];
+  assert.equal(summary.maxAudioGapMs, 0);
+  assert.ok(summary.maxAudioWriteGapMs > 30000);
+  assert.equal(summary.backpressureStops, 1);
 });
 
 test('only live audio outputs pass optional talkback routing to their muxer', async (context) => {
@@ -2158,7 +2291,10 @@ test('blocked delivery waits for drain notification instead of repeatedly pollin
   advance(context, 350);
   let count = media(muxer).length;
   let blocked = context.mock.method(muxer, 'blocked');
-  advance(context, 500);
+  for (let i = 1; i <= 10; i++) {
+    addVideo(transport, 100300 + i * 50, false);
+    advance(context, 50);
+  }
   assert.equal(blocked.mock.callCount() < 5, true);
   assert.equal(media(muxer).length, count);
   hooks.send = () => true;
@@ -2479,9 +2615,7 @@ for (let source of ['Protobuf', 'HomeGraph']) {
       'Started buffering',
       'Stopped buffering',
       'Started %s stream',
-      'Stopping %s stream',
-      'Media timing',
-      'Media delivery',
+      'Media stream summary',
     ]) {
       let entry = logs.find((args) => args[0].startsWith(prefix));
       assert.ok(entry, prefix);
@@ -2652,8 +2786,7 @@ for (let failure of ['exception', 'closed']) {
     let pending = Promise.withResolvers();
     context.after(() => pending.resolve());
     let { streamer, transport } = setup(context);
-    // Exercise the real public wrapper: protocol exceptions are contained there
-    // because transports also call open() during their own reconnects.
+    // Exercise the public wrapper that contains errors from protocol setup.
     transport.open = StreamTransport.prototype.open;
     transport.doOpen = async () => {
       transport.setState(StreamTransport.STATE.CONNECTING);
@@ -2847,29 +2980,15 @@ for (let missingMedia of [false, true]) {
     advance(context, 400);
     await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'second' });
     await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_LIVE, { sessionID: 'first' });
-    let timing = logs.filter((entry) => entry[0].startsWith('Media timing'));
-    let source = logs.filter((entry) => entry[0].startsWith('Media source'));
-    let delays = logs.filter((entry) => entry[0].includes('output audio write gap'));
-    assert.equal(delays.length, 2);
-    for (let delay of delays) {
-      assert.deepEqual(delay.slice(5, 7), [missingMedia === true ? 1680 : 0, false]);
+    let summaries = logs.filter((entry) => entry[0].startsWith('Media stream summary'));
+    assert.equal(summaries.length, 2);
+    for (let entry of summaries) {
+      assert.equal(entry[4].maxAudioGapMs, missingMedia === true ? 1680 : 0);
+      assert.ok(entry[4].maxAudioWriteGapMs > 1000);
+      assert.equal(entry[4].skippedVideoFrames, 0);
     }
-    assert.equal(timing.length, 2);
-    assert.equal(source.length, 2);
-    for (let entry of timing) {
-      assert.equal(entry[3].audio.gaps, missingMedia === true ? 1 : 0);
-      assert.equal(entry[3].audio.totalGapMs, missingMedia === true ? 1680 : 0);
-      assert.equal(entry[3].audio.unknownDurations, 0);
-      assert.ok(entry[3].maxAudioWriteGapMs > 1000);
-    }
-    for (let entry of source) {
-      assert.equal(entry[3].audioFrames, 35);
-      assert.equal(entry[3].maxAudioGapMs, 1700);
-    }
-    for (let entry of logs.filter((entry) => entry[0].startsWith('Media delivery'))) {
-      assert.equal(entry[3].maxQueuedBytes, 0);
-      assert.equal(entry[3].drops.bufferTrimmed, 0);
-    }
+    assert.equal(transport.stats.media.audioFrames, 35);
+    assert.equal(transport.stats.media.maxAudioGapMs, 1700);
   });
 }
 
@@ -2947,6 +3066,26 @@ test('stopping one Streamer during shared lookup cannot open a retired acquisiti
   );
   await flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
   assert.equal(flow.transport.calls.filter(([type]) => type === 'open').length, 1);
+});
+
+test('shutdown can finish before a camera ID lookup and a late result cannot replace the next source', async (context) => {
+  let pending = Promise.withResolvers();
+  let calls = 0;
+  let flow = setup(
+    context,
+    { apiAccess: { oauth2: 'fixture-oauth' } },
+    { resolveCameraIds: () => (++calls === 1 ? pending.promise : Promise.resolve({ googleDeviceId: 'current' })) },
+  );
+  let opening = flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  await setImmediate();
+  assert.equal(calls, 1);
+  await flow.streamer.stopEverything();
+  await flow.streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  pending.resolve({ googleDeviceId: 'retired' });
+  await opening;
+  let updates = flow.transport.calls.filter(([action]) => action === 'update');
+  assert.deepEqual(updates, [['update', { cameraIds: { googleDeviceId: 'current' } }]]);
+  assert.equal(flow.transport.calls.filter(([action]) => action === 'open').length, 1);
 });
 
 test('Streamer discards old credential lookup results and retries acquisition with refreshed credentials', async (context) => {
@@ -3152,5 +3291,319 @@ for (let type of [Streamer.MESSAGE_TYPE.START_LIVE, Streamer.MESSAGE_TYPE.START_
     assert.deepEqual(H265.getNALUnits(capture.data).map((unit) => unit.type), [32, 33, 34, 21, 1]);
     advance(context, 500);
     assert.deepEqual(media(hooks.instances[0]).map(({ data }) => data[12] >> 1), [32, 33, 34, 21, 1]);
+  });
+}
+
+test('reconnect includes earlier audio arriving inside the playout window in the shared RTP epoch', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(t);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'epoch', options: { includeAudio: true } });
+  let audio = (timestamp) => transport.emitMedia({ type: 'audio', codec: 'opus', timestamp, data: Buffer.of(0xf8, 0xff, 0xfe) });
+  let muxer = hooks.instances[0];
+  addVideo(transport, 100000);
+  audio(100000);
+  advance(t, 400);
+  transport.setState(StreamTransport.STATE.RECONNECTING);
+  transport.setState(StreamTransport.STATE.READY);
+  addVideo(transport, 100040);
+  advance(t, 10);
+  audio(99980);
+  advance(t, 500);
+  await setImmediate();
+  assert.equal(muxer.closed, false);
+  let ticks = (track) => {
+    let packets = media(muxer, track);
+    return (packets.at(-1).data.readUInt32BE(4) - packets[0].data.readUInt32BE(4)) >>> 0;
+  };
+  assert.equal(ticks('audio'), 960);
+  assert.equal(ticks('video'), 7200);
+});
+
+test('late Opus across reconnect cannot overlap the previous receiver clock or retire live video', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(t);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'live', options: { includeAudio: true } });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true } });
+  let audio = (timestamp) => transport.emitMedia({ type: 'audio', codec: 'opus', timestamp, data: Buffer.of(0xf8, 0xff, 0xfe) });
+  addVideo(transport);
+  audio(100000);
+  advance(t, 400);
+  transport.setState(StreamTransport.STATE.RECONNECTING);
+  transport.setState(StreamTransport.STATE.READY);
+  addVideo(transport, 100040);
+  advance(t, 350);
+  // The new video epoch is committed. The first two packets start before the previous 20 ms packet ends.
+  for (let timestamp of [99980, 100010, 100020, 100040]) {
+    audio(timestamp);
+  }
+  addVideo(transport, 100080, false);
+  advance(t, 400);
+  await setImmediate();
+  for (let [index, muxer] of hooks.instances.entries()) {
+    assert.equal(muxer.closed, false);
+    assert.equal(media(muxer).length, 7);
+    let packets = media(muxer, 'audio');
+    let ticks = packets.map(({ data }) => (data.readUInt32BE(4) - packets[0].data.readUInt32BE(4)) >>> 0);
+    assert.deepEqual(ticks, index === 0 ? [0, 960, 1920] : [0, 1920]);
+  }
+});
+
+test('a rewound source keeps the non-overlapping AAC units of a late batch after video resumes', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { adts } = await import('./helpers/aac-fixtures.js');
+  let { streamer, transport } = setup(t);
+  Object.assign(transport.audio, { codec: 'aac', channels: 1 });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'aac', options: { includeAudio: true } });
+  let audio = (timestamp, ...ids) => transport.emitMedia({
+    type: 'audio', codec: 'aac', timestamp, data: Buffer.concat(ids.map((id) => adts(Buffer.of(id)))),
+  });
+  addVideo(transport);
+  audio(100000, 1);
+  advance(t, 400);
+  transport.setState(StreamTransport.STATE.RECONNECTING);
+  transport.setState(StreamTransport.STATE.READY);
+  addVideo(transport, 1000);
+  advance(t, 400);
+  audio(1000 - 1024 / 48, 2, 3, 4);
+  advance(t, 300);
+  let packets = media(hooks.instances[0], 'audio');
+  assert.deepEqual(packets.map(({ data }) => data[16]), [1, 3, 4]);
+  assert.deepEqual(packets.map(({ data }) => (data.readUInt32BE(4) - packets[0].data.readUInt32BE(4)) >>> 0), [0, 1024, 2048]);
+});
+
+test('live catch-up spreads a delayed batch without blocking current audio or changing recording delivery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  t.mock.method(performance, 'now', () => 0);
+  let { streamer, transport } = setup(t);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'live', options: { includeAudio: true } });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true } });
+  let [live, clip] = hooks.instances;
+  let audio = (timestamp) => transport.emitMedia({ type: 'audio', codec: 'opus', timestamp, data: Buffer.of(0xf8, 0xff, 0xfe) });
+  addVideo(transport);
+  audio(100000);
+  advance(t, 400);
+  for (let index = 1; index <= 150; index++) {
+    audio(100000 + index * 20);
+    advance(t, 20);
+  }
+  let times = [];
+  hooks.send = (muxer, data, metadata) => {
+    if (muxer === live && metadata.kind === 'rtp' && metadata.track === 'video' && (data[1] & 128) !== 0) {
+      times.push(Date.now());
+    }
+    return true;
+  };
+  for (let index = 1; index <= 90; index++) {
+    addVideo(transport, 100000 + index * 1000 / 30, index % 30 === 0);
+  }
+  audio(103020);
+  advance(t, 100);
+  assert.ok(times.length > 0 && times.length <= 10);
+  assert.equal(media(live, 'audio').length, 152);
+  assert.equal(media(clip).length, 93);
+  advance(t, 1000);
+  assert.equal(times.length, 90);
+  assert.ok(times.at(-1) - times[0] >= 700);
+  for (let muxer of [live, clip]) {
+    let packets = media(muxer).filter(({ data }) => (data[1] & 128) !== 0);
+    assert.equal(packets.length, 91);
+    for (let [index, packet] of packets.entries()) {
+      assert.equal((packet.data.readUInt32BE(4) - packets[0].data.readUInt32BE(4)) >>> 0, index * 3000);
+    }
+  }
+});
+
+test('a late shutdown cannot unregister a new Streamer with the same device UUID', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let retired = new Streamer('streamer-test-' + nextID, {}, { transport: new Transport() });
+  let { streamer, transport } = setup(t);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'replacement' });
+  addVideo(transport);
+  advance(t, 400);
+  let muxer = hooks.instances[0];
+  let before = media(muxer).length;
+  await retired.stopEverything();
+  addVideo(transport, 100400);
+  advance(t, 500);
+  assert.ok(media(muxer).length > before);
+});
+
+test('live startup locates a retained keyframe without scanning the following deltas', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  addVideo(transport);
+  for (let index = 1; index <= 30; index++) {
+    addVideo(transport, 100000 + index * 30, false);
+  }
+  let reads = context.mock.method(MediaTimeline.prototype, 'get');
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer', options: { startupBufferMs: 1000 } });
+  assert.equal(reads.mock.calls.filter((call) => call.arguments[0] === 'video').length, 1);
+  advance(context, 400);
+  assert.equal(media(hooks.instances[0]).length, 33);
+});
+
+test('a busy camera does not poll an idle camera before its own delivery deadline', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let idle = setup(context);
+  let busy = setup(context);
+  await idle.streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'idle' });
+  await busy.streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'busy' });
+  let ticks = context.mock.method(hooks.instances[0], 'tick');
+  advance(context, 10);
+  let initial = ticks.mock.callCount();
+  for (let index = 0; index < 15; index++) {
+    addVideo(busy.transport, Date.now(), index === 0);
+    advance(context, 40);
+  }
+  assert.ok(media(hooks.instances[1]).length > 0);
+  assert.equal(ticks.mock.callCount(), initial);
+  addVideo(idle.transport, Date.now());
+  advance(context, 350);
+  assert.equal(media(hooks.instances[0]).length, 3);
+});
+
+test('READY wakes a retained first picture without needing a second packet', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer' });
+  transport.setState(StreamTransport.STATE.RECONNECTING);
+  addVideo(transport);
+  advance(context, 50);
+  assert.equal(media(hooks.instances[0]).length, 0);
+  transport.setState(StreamTransport.STATE.READY);
+  advance(context, 320);
+  assert.equal(media(hooks.instances[0]).length, 3);
+});
+
+test('live startup waits for a fresh keyframe when the retained index has expired', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context, {}, { bufferDuration: 2000 });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  addVideo(transport);
+  addVideo(transport, 103000, false);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer', options: { startupBufferMs: 5000 } });
+  advance(context, 400);
+  assert.equal(media(hooks.instances[0]).length, 0);
+  addVideo(transport, 103040);
+  advance(context, 400);
+  assert.equal(media(hooks.instances[0]).length, 3);
+});
+
+test('tier debug mode passes media straight through without a packet monitor', async (context) => {
+  let { streamer } = setup(context, {}, { ffmpegDebug: true });
+  let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'tier-1' });
+  let done = Promise.withResolvers();
+  let startTier = context.mock.fn(() => ({ finished: done.promise, stop: () => done.resolve({ expected: true }) }));
+  let onData = context.mock.fn();
+  output.start({ startTier }, { tier: { id: 1 }, onData });
+  let settings = startTier.mock.calls[0].arguments[0];
+  assert.equal(settings.onVideoPacket, undefined);
+  assert.equal(settings.onData, onData);
+  await output.stop();
+});
+
+test('initial buffering failure retries while demand remains and cancels on stop', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
+  let { streamer, transport } = setup(t);
+  let attempts = 0;
+  transport.open = async () => {
+    if (++attempts < 3) {
+      return false;
+    }
+    transport.setState(StreamTransport.STATE.READY);
+  };
+  await assert.rejects(streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER), /connection failed/);
+  t.mock.timers.tick(0);
+  await setImmediate();
+  assert.equal(attempts, 2);
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal(transport.ready, true);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_BUFFER);
+  attempts = 0;
+  await assert.rejects(streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER), /connection failed/);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_BUFFER);
+  t.mock.timers.tick(30000);
+  await setImmediate();
+  assert.equal(attempts, 1);
+});
+
+for (let shutdown of [false, true]) {
+  test('throwing close notification cannot strand a source or another output, shutdown=' + shutdown, async (t) => {
+    let { streamer, transport } = setup(t);
+    let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+      sessionID: 'first',
+      options: {
+        onClose() {
+          throw new Error('Controller unavailable');
+        },
+      },
+    });
+    if (shutdown === true) {
+      await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'second' });
+      await streamer.stopEverything();
+    } else {
+      await output.stop();
+    }
+    assert.equal(transport.closed, true);
+    assert.ok(hooks.instances.every((muxer) => muxer.closed === true));
+    assert.equal(streamer.hasActiveStreams(), false);
+  });
+}
+
+for (let duration of [1000, 6100, 9100]) {
+  test('live drain keeps overdue audio with video and rejoins long backlogs at a keyframe, pause=' + duration, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+    let logs = [];
+    let { streamer, transport } = setup(t, {}, {
+      bufferDuration: 8000, ffmpegDebug: true,
+      log: { debug: (...args) => logs.push(args), info() {}, warn() {}, error() {}, success() {} },
+    });
+    for (let sessionID of ['slow', 'fast']) {
+      await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID, options: { includeAudio: true } });
+    }
+    let [slow, fast] = hooks.instances;
+    let blocked = false;
+    hooks.send = (muxer, data, packet) => muxer !== slow || blocked === false || packet.kind !== 'rtp';
+    for (let ms = 0; ms < 1000 + duration; ms += 20) {
+      blocked = ms >= 1000;
+      if (ms % 40 === 0) {
+        addVideo(transport, 100000 + ms, ms % 1000 === 0);
+      }
+      transport.emitMedia({ type: 'audio', timestamp: 100000 + ms, data: Buffer.of(0xf8, 0xff, 0xfe) });
+      advance(t, 20);
+    }
+    let before = media(slow).length;
+    let audioBefore = media(slow, 'audio').length;
+    assert.ok(media(fast).length > before);
+    blocked = false;
+    slow.resume('video');
+    slow.resume('audio');
+    let elapsed = (packets, index, rate) =>
+      ((packets.at(index).data.readUInt32BE(4) - packets[0].data.readUInt32BE(4)) >>> 0) / rate;
+    for (let i = 0; i < 50; i++) {
+      advance(t, 10);
+      assert.ok(elapsed(media(slow, 'audio'), -1, 48) - elapsed(media(slow), -1, 90) <= 60);
+    }
+    let video = media(slow);
+    let audio = media(slow, 'audio');
+    let skips = logs.filter(([message]) => message.startsWith('Live video skip'));
+    if (duration > 2000) {
+      assert.equal(skips.length, 1);
+      assert.equal(skips[0][2], 'slow');
+      let skip = skips[0][3];
+      assert.equal(skip.reason, duration > 8000 ? 'retention' : 'catch-up');
+      assert.ok(skip.skippedFrames > 0);
+      assert.equal(skip.skippedMs, duration > 8000 ? undefined : skip.skippedFrames * 40);
+      assert.equal(media(slow)[before].data[12] & 31, 7);
+      assert.equal(media(slow)[before + 2].data[12] & 31, 5);
+      assert.equal(elapsed(audio, audioBefore, 48), Math.floor((1000 + duration) / 1000) * 1000);
+      assert.ok(elapsed(video, -1, 90) >= duration);
+    } else {
+      assert.equal(skips.length, 0);
+      assert.equal(elapsed(audio, audioBefore, 48), audioBefore * 20);
+      assert.equal(media(slow)[before].data[12] & 31, 1);
+    }
   });
 }

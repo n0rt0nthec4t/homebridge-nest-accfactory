@@ -1,10 +1,11 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.19
+// Code version 2026.12.21
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
 import child_process from 'node:child_process';
 import dgram from 'node:dgram';
+import { channel } from 'node:diagnostics_channel';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -13,17 +14,17 @@ import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { URL } from 'node:url';
 import { format } from 'node:util';
-import HKSV from '../src/plugins/camera/hksv.js';
-import HKSV3 from '../src/plugins/camera/hksv3.js';
-import FFmpeg from '../src/plugins/camera/ffmpeg.js';
+import HKSV from '../src/camera/hksv.js';
+import HKSV3 from '../src/camera/hksv3.js';
+import FFmpeg from '../src/camera/ffmpeg.js';
 import hap from './helpers/homebridge-hap.js';
 import { processConfig } from '../src/config.js';
 import { DATA_SOURCE } from '../src/consts.js';
 import { UDPPorts } from '../src/utils.js';
-import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
+import RTPMuxer from '../src/camera/rtpmuxer.js';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
-import Streamer from '../src/plugins/camera/streamer.js';
-import StreamTransport from '../src/plugins/camera/streamtransport.js';
+import Streamer from '../src/camera/streamer.js';
+import StreamTransport from '../src/camera/streamtransport.js';
 
 // Replace runtime boundaries while exercising the complete camera implementation and real FFmpeg manager.
 let baseModule =
@@ -37,8 +38,8 @@ let baseModule =
   );
 let replacements = {
   '../HomeKitDevice.js': baseModule,
-  './camera/nexustalk.js': 'data:text/javascript,export default class { static TALKBACK_CODEC = "speex"; }',
-  './camera/webrtc.js': 'data:text/javascript,export default class { static TALKBACK_CODEC = "opus"; }',
+  '../camera/nexustalk.js': 'data:text/javascript,export default class { static TALKBACK_CODEC = "speex"; }',
+  '../camera/webrtc.js': 'data:text/javascript,export default class { static TALKBACK_CODEC = "opus"; }',
 };
 let location = new URL('../src/plugins/camera.js', import.meta.url);
 let source = await readFile(location, 'utf8');
@@ -111,11 +112,11 @@ test('HKSV3 detection requires both modern streaming and recording services on t
     throw new Error('Version unavailable');
   };
   assert.equal(Camera.supportsHKSV3(host), false);
-  for (let version of ['unknown', '2.3.1', '2.4.0-beta.9', '2.4.0-beta.24', '2.4.0-beta.26']) {
+  for (let version of ['unknown', '2.3.1', '2.4.0-beta.26', '2.4.0-beta.27', '2.4.0-beta.100', '2.4.0-rc.1']) {
     host.HAPLibraryVersion = () => version;
     assert.equal(Camera.supportsHKSV3(host), false, version);
   }
-  for (let version of ['2.4.0-beta.27', '2.4.0-beta.100', '2.4.0-rc.1', '2.4.0', '2.4.1', '2.10.0']) {
+  for (let version of ['2.4.0', '2.4.0+build.1', '2.4.1', '2.5.0-beta.1', '2.10.0']) {
     host.HAPLibraryVersion = () => version;
     assert.equal(Camera.supportsHKSV3(host), true, version);
   }
@@ -389,6 +390,63 @@ test('the H.264 delegate uses the shared camera snapshot handler', async (t) => 
   assert.deepEqual(handler.mock.calls[0].arguments, [request, callback]);
 });
 
+test('HKSV3 routes brief tier outages to debug and preserves other HAP problem levels until shutdown', (t) => {
+  let { camera } = setup(t);
+  camera.controller = new EventEmitter();
+  camera.accessory = { UUID: 'front-door' };
+  camera.motionService = { optionalCharacteristics: [], addOptionalCharacteristic: t.mock.fn(), updateCharacteristic: t.mock.fn() };
+  camera.log = { debug: t.mock.fn(), warn: t.mock.fn(), error: t.mock.fn() };
+  let dispose = t.mock.fn();
+  camera.hap.onCameraProblem = t.mock.fn(() => ({ [Symbol.dispose]: dispose }));
+  let video = new HKSV3(camera);
+  video.configureController();
+  let [uuid, report] = camera.hap.onCameraProblem.mock.calls[0].arguments;
+  assert.equal(uuid, 'front-door');
+  for (let kind of ['tier-stalled', 'tier-resumed', 'stream-failed', 'upload-failed']) {
+    report({ kind, level: kind === 'upload-failed' ? 'error' : 'warning', sentence: kind });
+  }
+  assert.deepEqual(camera.log.debug.mock.calls.map((call) => call.arguments.at(-1)), ['tier-stalled', 'tier-resumed']);
+  assert.deepEqual(camera.log.warn.mock.calls[0].arguments, ['[%s] %s', camera.deviceData.description, 'stream-failed']);
+  assert.deepEqual(camera.log.error.mock.calls[0].arguments, ['[%s] %s', camera.deviceData.description, 'upload-failed']);
+  let original = camera.controller;
+  camera.controller = new EventEmitter();
+  video.shutdown();
+  video.shutdown();
+  assert.deepEqual(original.eventNames(), []);
+  assert.equal(dispose.mock.callCount(), 1);
+});
+
+test('HKSV3 reports only finalised uploads for its own accessory until shutdown', (t) => {
+  let { camera } = setup(t);
+  camera.controller = new EventEmitter();
+  camera.accessory = { UUID: 'front-door' };
+  camera.motionService = { optionalCharacteristics: [], updateCharacteristic: t.mock.fn() };
+  let messages = [];
+  let debug = [];
+  camera.log = { info: (...args) => messages.push(format(...args)), debug: (...args) => debug.push(format(...args)) };
+  let video = new HKSV3(camera);
+  t.after(() => video.shutdown());
+  video.configureController();
+  let uploads = channel('HAP-NodeJS:Camera:CMAFRecording');
+  let clip = {
+    accessoryUUID: 'front-door', kind: 'clip-finalized', seconds: 32.123, segments: 8, clipID: 'private', sentence: 'private',
+  };
+  camera.controller.emit('recording-ended', { outcome: 'ended', segments: 8 });
+  assert.deepEqual(debug, []);
+  uploads.publish({ ...clip, accessoryUUID: 'back-door' });
+  uploads.publish({ ...clip, accessoryUUID: undefined });
+  uploads.publish({ ...clip, kind: 'clip-finalizing' });
+  uploads.publish({ ...clip, kind: 'clip-failed' });
+  uploads.publish({ ...clip, segments: 'private' });
+  assert.deepEqual(messages, ['Recording session ended for "Camera"']);
+  uploads.publish(clip);
+  assert.deepEqual(debug, ['HKSV3 clip upload completed for "Camera" (32.1 seconds, 8 segments)']);
+  video.shutdown();
+  uploads.publish(clip);
+  assert.equal(messages.length, 1);
+  assert.equal(debug.length, 1);
+});
+
 test('HKSV3 handles overlapping views and releases only its own controller listeners', async (t) => {
   let { camera } = setup(t);
   camera.video = new HKSV3(camera);
@@ -407,6 +465,7 @@ test('HKSV3 handles overlapping views and releases only its own controller liste
     addOptionalCharacteristic: t.mock.fn(),
     updateCharacteristic: t.mock.fn(),
   };
+  camera.controller.motionService = camera.motionService;
   camera.log = { info: t.mock.fn(), debug: t.mock.fn(), warn: t.mock.fn() };
   let messages = [];
   camera.streamer = { hasActiveStreams: () => false, onMessage: async (type) => messages.push(type) };
@@ -414,11 +473,16 @@ test('HKSV3 handles overlapping views and releases only its own controller liste
   camera.video.configureController(restore);
   assert.equal(camera.motionService.addOptionalCharacteristic.mock.callCount(), 1);
   assert.equal(camera.motionService.addOptionalCharacteristic.mock.calls[0].arguments[0], camera.hap.Characteristic.ContributingSensors);
-  let local = { where: 'home', sessionIdentifier: 'local' };
+  let local = { where: 'home', sessionIdentifier: 'local', tierId: 1 };
   let remote = { where: 'away', sessionIdentifier: 'remote' };
   camera.controller.emit('live-view-started', remote);
   camera.controller.emit('live-view-started', local);
   camera.controller.emit('live-view-ended', remote);
+  assert.deepEqual(camera.log.debug.mock.calls.map((call) => format(...call.arguments)), [
+    'HomeKit live view for "Camera" (away, WebRTC answer accepted)',
+    'HomeKit live view for "Camera" (home, RTP, high tier)',
+  ]);
+  camera.log.debug.mock.resetCalls();
   assert.deepEqual(messages, [Streamer.MESSAGE_TYPE.START_BUFFER]);
   camera.controller.emit('live-view-ended', local);
   assert.deepEqual(messages, [Streamer.MESSAGE_TYPE.START_BUFFER, Streamer.MESSAGE_TYPE.STOP_BUFFER]);
@@ -430,7 +494,7 @@ test('HKSV3 handles overlapping views and releases only its own controller liste
   assert.equal(camera.log.warn.mock.callCount(), 2);
   assert.equal(camera.log.info.mock.callCount(), 5);
   camera.controller.emit('snapshot-refused', { cause: 'disabled' });
-  assert.equal(camera.log.debug.mock.callCount(), 5);
+  assert.equal(camera.log.debug.mock.callCount(), 1);
   let mode = { reason: 'restore', field: 'nightVision' };
   camera.controller.emit('operating-mode-change', { ...mode, field: 'homeKitCameraActive' });
   camera.controller.emit('operating-mode-change', mode);
@@ -450,8 +514,8 @@ test('modern tiers share the existing camera source and release only their own o
   assert.equal(camera.video.controllerOptions, undefined);
   Object.assign(camera.hap, {
     Service: { CameraBufferManagement: class {}, CameraClientCertificateManagement: class {}, CameraKeyManagement: class {} },
-    HAPLibraryVersion: () => '2.4.0-beta.27',
-    CameraVideoQuality: { HIGH: 1, MEDIUM: 2, LOW: 3 },
+    HAPLibraryVersion: () => '2.4.0',
+    CameraVideoQuality: { HIGHEST: 1, HIGH: 2, MEDIUM: 3, LOW: 4 },
     CameraSensorIntent: { MAIN: 1 },
     CameraController: { prototype: { updateSourceState() {} } },
     uuid: hap.uuid,
@@ -518,6 +582,10 @@ test('modern tiers share the existing camera source and release only their own o
   assert.match(format(...command.arguments), /^FFmpeg video tier 3 for "Camera": .*libx265/);
   assert.match(command.arguments[3], /-probesize 32 .*?-g 15 .*?-frag_duration 66666 /);
   assert.doesNotMatch(command.arguments[3], /rtsp:|12345/);
+  assert.equal(
+    format(...camera.log.debug.mock.calls.at(-1).arguments),
+    'Started HomeKit low tier for "Camera" (view, libx265)',
+  );
   camera.deviceData.ffmpeg.debug = false;
   camera.log.debug.mock.resetCalls();
   assert.equal(start(stream, new AbortController().signal), undefined);
@@ -528,18 +596,21 @@ test('modern tiers share the existing camera source and release only their own o
   await releases[0]();
   assert.equal(outputs[0].stopped, true);
   assert.equal(outputs[1].stopped, false);
-  assert.deepEqual(camera.log.debug.mock.calls.map((call) => call.arguments.slice(1)), [
-    [3, 'view', 320, 240, 15, 'Camera', 'libx265'],
-    [3, 'Camera'],
+  assert.deepEqual(camera.log.debug.mock.calls.map((call) => format(...call.arguments)), [
+    'Started HomeKit low tier for "Camera" (view, libx265)',
+    'Stopped HomeKit low tier for "Camera"',
   ]);
   camera.message.mock.calls[1].arguments[2].options.onClose(new Error('rtsp://private-token'), 'FFmpeg exited with code 28');
-  assert.equal(format(...camera.log.debug.mock.calls.at(-1).arguments), 'HomeKit tier 3 for "Camera" failed (FFmpeg exited with code 28)');
+  assert.equal(
+    format(...camera.log.debug.mock.calls.at(-1).arguments),
+    'HomeKit low tier for "Camera" failed (FFmpeg exited with code 28)',
+  );
   assert.deepEqual(stream.fail.mock.calls[0].arguments, ['Camera tier ended unexpectedly']);
   camera.deviceData.ffmpeg.debug = true;
   stream.statistics = t.mock.fn();
   await releases[1]();
   assert.equal(stream.statistics.mock.callCount(), 0);
-  assert.equal(format(...camera.log.debug.mock.calls.at(-1).arguments), 'Stopped HomeKit tier 3 for "Camera"');
+  assert.equal(format(...camera.log.debug.mock.calls.at(-1).arguments), 'Stopped HomeKit low tier for "Camera"');
   let cancelled = new AbortController();
   cancelled.abort();
   start(stream, cancelled.signal);
@@ -897,6 +968,7 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
       // HomeKit's selected rate must not force the source onto a fixed frame clock.
       assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough');
       assert.equal(args.includes('-r:v'), false);
+      assert.equal(args[args.indexOf('-enc_time_base:v') + 1], '1:90000');
       if (index === 0) {
         assert.equal(args[args.indexOf('-b:v') + 1], '180k');
         assert.equal(args[args.indexOf('-maxrate') + 1], '180k');
@@ -907,7 +979,7 @@ for (let codec of ['libx264', 'h264_nvenc', 'h264_qsv', 'h264_vaapi', 'h264_v4l2
         args[args.indexOf('-filter:v') + 1].replace(/^select=.*?,scale=/, 'scale='),
         (index === 0
           ? 'scale=w=320:h=240:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1,'
-          : 'scale=w=1280:h=720:flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
+          : 'scale=w=min(iw\\,1280):h=min(ih\\,720):flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
             'pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,') + encoding.filter,
       );
       if (encoding.inputArguments.length > 0) {
@@ -1069,7 +1141,8 @@ test('HKSV yields fragmented MP4 initialisation before media and stops a waiting
   let recording = camera.video.handleRecordingStreamRequest('clip');
   let initial = recording.next();
   await setImmediate();
-  assert.match(processes[0].args[processes[0].args.indexOf('-filter:v') + 1], /^scale=w=1280:h=720:/);
+  let filter = processes[0].args[processes[0].args.indexOf('-filter:v') + 1];
+  assert.ok(filter.startsWith('scale=w=min(iw\\,1280):h=min(ih\\,720):'));
   let init = Buffer.concat([mp4Box('ftyp', Buffer.from([1])), mp4Box('moov', mp4Box('free', Buffer.from([2])))]);
   processes[0].stdout.write(init.subarray(0, 3));
   processes[0].stdout.write(init.subarray(3));
@@ -1345,9 +1418,10 @@ for (let sourceCodec of ['opus', 'aac']) {
       await camera.video.prepareStream(prepare, () => {});
       await camera.video.handleStreamRequest(start, () => {});
       let args = processes[0].args;
-      assert.equal(args[args.indexOf('-fflags') + 1], sourceCodec === 'aac' ? '+discardcorrupt+genpts' : '+discardcorrupt+genpts+nofillin');
+      assert.equal(args[args.indexOf('-fflags') + 1], '+discardcorrupt+genpts');
       assert.equal(args.includes('-copyts'), true);
-      assert.equal(args.includes('-analyzeduration'), sourceCodec === 'opus');
+      assert.equal(args.includes('-probesize'), sourceCodec === 'opus');
+      assert.equal(args[args.indexOf('-analyzeduration') + 1], '200000');
       assert.equal(args[args.indexOf('-rtsp_transport') + 1], 'tcp');
       assert.equal(args[args.indexOf('-i') + 1], 'rtsp://127.0.0.1:12345/owned-session');
       assert.equal(args.includes('0:a:0'), true);
@@ -1391,7 +1465,8 @@ for (let sourceCodec of ['opus', 'aac']) {
     assert.equal(args.includes('0:a:0'), true);
     assert.equal(args.includes('-copyts'), true);
     assert.equal(args.includes('aac_low'), true);
-    assert.equal(args.includes('-analyzeduration'), false);
+    assert.equal(args.includes('-probesize'), sourceCodec === 'opus');
+    assert.equal(args[args.indexOf('-analyzeduration') + 1], '200000');
     assert.equal(args[args.indexOf('-filter:a') + 1], 'aresample=first_pts=0');
     assert.equal(args[args.indexOf('-ar') + 1], '16000');
     assert.equal(args[args.indexOf('-ac') + 1], '1');

@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.20
+// Code version 2026.12.21
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -13,8 +13,8 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { OggPager } from 'werift/nonstandard';
 
-import FFmpeg from '../src/plugins/camera/ffmpeg.js';
-import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
+import FFmpeg from '../src/camera/ffmpeg.js';
+import RTPMuxer from '../src/camera/rtpmuxer.js';
 
 const spawnProcess = child_process.spawn;
 const processes = new WeakMap();
@@ -127,7 +127,7 @@ test('hardware selection requires encoded output and preserves Pi encoder-node d
       let repeated = new FFmpeg(binary);
       assert.equal(repeated.supportsHardwareEncoder('h264'), scenario.codec !== undefined);
       assert.deepEqual(repeated.getVideoEncoderOptions('h264', true), original, 'Returned options cannot mutate another camera manager');
-      assert.equal(probe.mock.callCount(), calls + 6, 'Camera managers must reuse hardware validation');
+      assert.equal(probe.mock.callCount(), calls + 7, 'Camera managers must reuse hardware validation');
     });
   }
 });
@@ -231,6 +231,7 @@ function createMockFFmpeg(t) {
       '-decoders': ' A..... libspeex',
       '-demuxers': ' D rtsp\n D sdp\n D matroska,webm',
       '-protocols': 'Supported file protocols:\nInput:\n  tcp\n  pipe\n  udp\n  rtp\nOutput:\n  pipe\n  udp\n  rtp\n  srtp',
+      '-bsfs': 'Bitstream filters:\nsetts\n',
       '-muxers': ' E mp4\n E matroska,webm',
     }[args[0]],
   }));
@@ -280,9 +281,10 @@ test('live SRTP brackets IPv6 destinations and rejects invalid transcode setting
   ]);
 });
 
-test('shorter input analysis applies only to live H264 passthrough with Opus source audio', (context) => {
+test('RTSP probe limits follow the source across live and recording outputs', (context) => {
   let { ffmpeg } = createMockFFmpeg(context);
   let start = context.mock.method(ffmpeg, 'start', () => ({ finished: Promise.resolve() }));
+  let encoders = context.mock.method(ffmpeg, 'getVideoEncoderOptions');
   let settings = {
     id: 'probe',
     input: { url: 'rtsp://127.0.0.1/fixture' },
@@ -290,23 +292,39 @@ test('shorter input analysis applies only to live H264 passthrough with Opus sou
     video: { width: 1280, height: 720, fps: 30, bitRate: 800, payloadType: 99, mtu: 1378 },
     target: { address: '127.0.0.1', videoPort: 12346, videoSRTP: Buffer.alloc(30) },
   };
-  for (let [sourceAudio, transcode, shortened] of [
-    ['opus', false, true],
-    ['opus', true, false],
-    ['aac', false, false],
-    [undefined, false, false],
-  ]) {
-    ffmpeg.startLive({ ...settings, sourceAudio, transcode });
-    let args = start.mock.calls.at(-1).arguments[0].args;
-    let index = args.indexOf('-analyzeduration');
-    assert.equal(index >= 0, shortened);
-    if (shortened === true) {
-      assert.ok(index < args.indexOf('-i'));
-      assert.equal(args[index + 1], '200000');
+  ffmpeg.startLive({ ...settings, hardware: true, transcode: false });
+  assert.equal(encoders.mock.callCount(), 0);
+  context.mock.method(child_process, 'spawnSync', (binary, args) =>
+    args[0] === '-bsfs' ? { status: 0, stdout: 'Bitstream filters:\nextract_extradata\n' } : capabilityProbe(binary, args),
+  );
+  let minimal = new FFmpeg('fixture-without-setts');
+  let fallback = context.mock.method(minimal, 'start', () => ({ finished: Promise.resolve() }));
+  minimal.startLive(settings);
+  let fallbackArgs = fallback.mock.calls[0].arguments[0].args;
+  assert.equal(fallbackArgs.includes('-bsf:v'), false);
+  assert.equal(fallbackArgs[fallbackArgs.indexOf('-codec:v') + 1], 'copy');
+  for (let sourceAudio of ['opus', 'aac', undefined]) {
+    start.mock.resetCalls();
+    for (let transcode of [false, true]) {
+      ffmpeg.startLive({ ...settings, sourceAudio, transcode });
+    }
+    for (let includeAudio of [false, true]) {
+      ffmpeg.startRecording({ ...settings, sourceAudio, includeAudio });
+      assert.equal(start.mock.calls.at(-1).arguments[0].args.includes('0:a:0'), includeAudio);
+    }
+    for (let call of start.mock.calls) {
+      let { args } = call.arguments[0];
+      let copy = args.includes('copy');
+      assert.equal(args.includes('-bsf:v'), copy);
+      assert.equal(args[args.indexOf('-fflags') + 1].includes('nofillin'), copy === false && sourceAudio !== 'aac');
+      let input = args.slice(0, args.indexOf('-i'));
+      assert.equal(input.includes('-probesize'), sourceAudio !== 'aac');
+      if (sourceAudio !== 'aac') {
+        assert.equal(input[input.indexOf('-probesize') + 1], '32');
+      }
+      assert.equal(input[input.indexOf('-analyzeduration') + 1], '200000');
     }
   }
-  ffmpeg.startRecording({ ...settings, sourceAudio: 'opus' });
-  assert.equal(start.mock.calls.at(-1).arguments[0].args.includes('-analyzeduration'), false);
 });
 
 test('HomeKit AAC-ELD block length applies only to live AAC-ELD encoding', (t) => {
@@ -350,7 +368,7 @@ test('HomeKit AAC-ELD block length applies only to live AAC-ELD encoding', (t) =
   assert.equal(commands[2][commands[2].indexOf('-movflags') + 1], 'frag_keyframe+empty_moov+default_base_moof');
   assert.equal(
     commands[2][commands[2].indexOf('-filter:v') + 1],
-    'scale=w=1280:h=720:flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
+    'scale=w=min(iw\\,1280):h=min(ih\\,720):flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
       'pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p',
   );
   assert.equal(commands[0].includes('-force_key_frames:v'), false);
@@ -1164,7 +1182,7 @@ test('capability probes have a forced timeout and isolate timed-out feature quer
       : { error: Object.assign(new Error('Fixture probe timed out'), { code: 'ETIMEDOUT' }), status: null, stdout: null };
   });
   let ffmpeg = new FFmpeg('fixture-probe-timeout');
-  assert.deepEqual(commands, ['-version', '-encoders', '-decoders', '-muxers', '-demuxers', '-protocols']);
+  assert.deepEqual(commands, ['-version', '-encoders', '-decoders', '-muxers', '-demuxers', '-bsfs', '-protocols']);
   assert.equal(ffmpeg.version, '8.0');
   assert.equal(ffmpeg.supportsEncoder('libx264'), false);
   assert.equal(ffmpeg.supportsDecoder('libspeex'), false);
@@ -1260,6 +1278,7 @@ function capabilityProbe(binary, args) {
       '-decoders': ' V..... h264',
       '-demuxers': ' D rtsp\n D sdp\n D matroska,webm',
       '-protocols': 'Supported file protocols:\nInput:\n  tcp\n  pipe\n  udp\n  rtp\nOutput:\n  pipe\n  udp\n  rtp\n  srtp',
+      '-bsfs': 'Bitstream filters:\nsetts\n',
       '-muxers': ' E mp4',
     }[args[0]],
   };
@@ -1270,7 +1289,7 @@ test('camera managers share successful private capability discovery', (context) 
   let probes = context.mock.method(child_process, 'spawnSync', capabilityProbe);
   let first = new FFmpeg(binary);
   let second = new FFmpeg(binary);
-  assert.equal(probes.mock.callCount(), 6);
+  assert.equal(probes.mock.callCount(), 7);
   for (let manager of [first, second]) {
     assert.equal(manager.version, '8.0');
     assert.equal(manager.supportsEncoder('libx264'), true);
@@ -1281,7 +1300,7 @@ test('camera managers share successful private capability discovery', (context) 
     assert.equal(manager.features, undefined);
   }
   new FFmpeg(binary);
-  assert.equal(probes.mock.callCount(), 6);
+  assert.equal(probes.mock.callCount(), 7);
 });
 
 test('capability discovery separates executables and invalidates replaced files', (context) => {
@@ -1290,16 +1309,16 @@ test('capability discovery separates executables and invalidates replaced files'
   let probes = context.mock.method(child_process, 'spawnSync', capabilityProbe);
   new FFmpeg(first);
   new FFmpeg(second);
-  assert.equal(probes.mock.callCount(), 12);
+  assert.equal(probes.mock.callCount(), 14);
   fs.writeFileSync(first, 'replaced fixture executable');
   new FFmpeg(first);
-  assert.equal(probes.mock.callCount(), 18);
+  assert.equal(probes.mock.callCount(), 21);
   new FFmpeg(first);
   new FFmpeg(second);
-  assert.equal(probes.mock.callCount(), 18);
+  assert.equal(probes.mock.callCount(), 21);
 });
 
-for (let failedCommand of ['-version', '-encoders', '-demuxers', '-protocols']) {
+for (let failedCommand of ['-version', '-encoders', '-demuxers', '-bsfs', '-protocols']) {
   test('failed discovery remains retryable: ' + failedCommand, (context) => {
     let binary = capabilityBinary(context);
     let fail = true;
@@ -1310,7 +1329,7 @@ for (let failedCommand of ['-version', '-encoders', '-demuxers', '-protocols']) 
     fail = false;
     let recovered = new FFmpeg(binary);
     assert.equal(recovered.supportsEncoder('libx264'), true);
-    assert.equal(probes.mock.callCount(), failedCommand === '-version' ? 7 : 12);
+    assert.equal(probes.mock.callCount(), failedCommand === '-version' ? 8 : 14);
     let count = probes.mock.callCount();
     new FFmpeg(binary);
     assert.equal(probes.mock.callCount(), count);
@@ -1331,10 +1350,10 @@ test('capability cache follows PATH changes', (context) => {
   let probes = context.mock.method(child_process, 'spawnSync', capabilityProbe);
   process.env.PATH = path.dirname(first);
   new FFmpeg(path.basename(first));
-  assert.equal(probes.mock.callCount(), 6);
+  assert.equal(probes.mock.callCount(), 7);
   process.env.PATH = path.dirname(second);
   new FFmpeg(path.basename(second));
-  assert.equal(probes.mock.callCount(), 12);
+  assert.equal(probes.mock.callCount(), 14);
 });
 
 test('capability cache skips nonexecutable PATH shadow files', (context) => {
@@ -1362,7 +1381,7 @@ test('capability cache skips nonexecutable PATH shadow files', (context) => {
   new FFmpeg(path.basename(first));
   fs.writeFileSync(shadow, 'changed inaccessible shadow');
   new FFmpeg(path.basename(first));
-  assert.equal(probes.mock.callCount(), 6);
+  assert.equal(probes.mock.callCount(), 7);
 });
 
 test('capability cache stays bounded across distinct executable paths', (context) => {
@@ -1371,11 +1390,11 @@ test('capability cache stays bounded across distinct executable paths', (context
   for (let binary of binaries) {
     new FFmpeg(binary);
   }
-  assert.equal(probes.mock.callCount(), 198);
+  assert.equal(probes.mock.callCount(), 231);
   new FFmpeg(binaries.at(-1));
-  assert.equal(probes.mock.callCount(), 198);
+  assert.equal(probes.mock.callCount(), 231);
   new FFmpeg(binaries[0]);
-  assert.equal(probes.mock.callCount(), 204);
+  assert.equal(probes.mock.callCount(), 238);
 });
 
 function fragmentBox(type, payload = Buffer.alloc(0), extended = false) {
@@ -1815,13 +1834,18 @@ test('software HEVC shares extra workers across tiers and cameras until each enc
     let tiers = [1, 2, 3].map((id) => start(ffmpeg, id));
     for (let [index, workers] of pools.entries()) {
       let expected = workers === 1 ? 'pools=none:frame-threads=1:wpp=0' : 'pools=' + workers + ':frame-threads=1:wpp=1';
-      assert.equal(tiers[index].params, expected + ':open-gop=0:scenecut=0:keyint=30:min-keyint=30');
+      assert.equal(tiers[index].params, expected + ':fps=30:open-gop=0:scenecut=0:keyint=30:min-keyint=30');
     }
     let concurrent = start(other, 1);
     assert.match(concurrent.params, /^pools=none:/);
     await concurrent.close();
     await Promise.all(tiers.map((tier) => tier.close()));
   }
+
+  capacity = 32;
+  let capped = start(ffmpeg, 1);
+  assert.match(capped.params, /^pools=14:/);
+  await capped.close();
 
   capacity = 6;
   spawn.mock.mockImplementationOnce(() => {
@@ -1905,14 +1929,17 @@ for (let [platform, encoder, filter, device] of [
       });
       let { args } = start.mock.calls.at(-1).arguments[0];
       assert.deepEqual(onCommand.mock.calls[0].arguments, ['video tier 3', args]);
-      assert.ok(args.indexOf('-probesize') < args.indexOf('-i'));
-      assert.equal(args[args.indexOf('-probesize') + 1], '32');
+      assert.equal(args.includes('-probesize'), false);
+      assert.equal(args[args.indexOf('-analyzeduration') + 1], '200000');
       assert.equal(args[args.indexOf('-g') + 1], '15');
       assert.equal(args[args.indexOf('-frag_duration') + 1], '66666');
+      assert.equal(args.includes('-stats_mux_pre:v'), false);
       if (sound === true) {
         assert.equal(args[args.indexOf('-ar') + 1], '48000');
       }
       let videoFilter = args[args.indexOf('-filter:v') + 1];
+      assert.ok(videoFilter.includes('scale=w=min(iw\\,320):h=min(ih\\,240)'));
+      assert.doesNotMatch(videoFilter, /pad=/);
       assert.ok(videoFilter.endsWith(',' + filter));
       assert.doesNotMatch(videoFilter, /fps=/);
       assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough');
@@ -1933,7 +1960,9 @@ for (let [platform, encoder, filter, device] of [
       assert.equal(args.includes('-forced-idr'), encoder === 'libx265');
       assert.equal(args.includes('-x265-params'), encoder === 'libx265');
       if (encoder === 'libx265') {
-        assert.match(args[args.indexOf('-x265-params') + 1], /open-gop=0:scenecut=0:keyint=15:min-keyint=15/);
+        assert.equal(args[args.indexOf('-preset') + 1], 'veryfast');
+        assert.equal(args[args.indexOf('-tune') + 1], 'zerolatency');
+        assert.match(args[args.indexOf('-x265-params') + 1], /:fps=15:open-gop=0:scenecut=0:keyint=15:min-keyint=15/);
       }
       assert.equal(args[args.indexOf('-maxrate') + 1], '190k');
       assert.equal(args[args.indexOf('-write_prft') + 1], 'wallclock');

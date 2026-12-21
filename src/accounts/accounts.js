@@ -9,7 +9,7 @@
 // acknowledge System cache commits independently of HomeKit delivery. System owns
 // the combined resource view and accessories.
 //
-// Code version 2026.12.10
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -19,11 +19,11 @@ import crypto from 'node:crypto';
 // Define our modules
 import AccountSession from './accountsession.js';
 import { accountCredentials } from './credentials.js';
-import GoogleProtobufAPI from './api/protobuf.js';
-import HomeGraphAPI from './api/homegraph.js';
+import GoogleProtobufAPI from '../api/protobuf.js';
+import HomeGraphAPI from '../api/homegraph.js';
 
 // Define constants
-import { ACCOUNT_TYPE, DATA_SOURCE } from './consts.js';
+import { ACCOUNT_TYPE, DATA_SOURCE } from '../consts.js';
 
 export default class Accounts {
   #accounts = new Map(); // Stable account objects, keyed by their runtime UUID.

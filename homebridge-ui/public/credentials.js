@@ -1,4 +1,4 @@
-// Generated from src/credentials.js by scripts/build.js. Do not edit directly.
+// Generated from src/accounts/credentials.js by scripts/build.js. Do not edit directly.
 // Account credential validation
 // Part of homebridge-nest-accfactory
 //
@@ -7,7 +7,7 @@
 // Errors contain fixed messages/codes only; validation does not establish that
 // Google or Nest accepts the credential. Request owners still reject redirects.
 //
-// Code version 2026.12.14
+// Code version 2026.12.21
 // Mark Hulskamp
 
 // Define constants

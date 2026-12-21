@@ -93,6 +93,15 @@ import { fileURLToPath } from 'node:url';
   });
 }
 
+test('Foyer JoinStream encodes high and quad-high resolution in field eight', () => {
+  let schema = fileURLToPath(new URL('../src/protobuf/googlehome/foyer.proto', import.meta.url));
+  let request = getProtoType(schema, 'google.internal.home.foyer.v1.JoinStreamRequest');
+  for (let [requestedVideoResolution, value] of [['VIDEO_RESOLUTION_FULL_HIGH', 2], ['VIDEO_RESOLUTION_QUAD_HIGH', 3]]) {
+    let offer = request.fromObject({ requestedVideoResolution });
+    assert.deepEqual([...request.encode(offer).finish()], [0x40, value]);
+  }
+});
+
 // foyer protobuf fixtures and contracts.
 {
   // Verify Foyer metadata and identity against fixed bytes encoded with the independent
@@ -311,7 +320,7 @@ import { fileURLToPath } from 'node:url';
     assert.deepEqual(selected.decode(Buffer.from('2200', 'hex')).toJSON(), { field4Proto: '' });
   });
 
-  test('Foyer preference writes encode the APK page, device, item and selected-state fields', () => {
+  test('Foyer preference writes encode the page, device, item and selected-state fields', () => {
     let type = getProtoType(schema, 'google.internal.home.foyer.v1.SetUserPreferencesRequest');
     let request = {
       structureId: 'home',
@@ -394,7 +403,7 @@ import { fileURLToPath } from 'node:url';
         { deviceId: 't', tempLow: { value: 20 }, tempHigh: { value: 26 }, hvacActor: 'HVAC_ACTOR_IOS' },
         '0a017412050d0000a0411a050d0000d0412007',
       ],
-      ['UpdateThermostatFanModeRequest', { deviceId: 't', runTimeSeconds: { value: 900 } }, '0a01741203088407'],
+      ['UpdateThermostatFanModeRequest', { deviceId: 't', duration: { seconds: '900' } }, '0a01741203088407'],
     ]) {
       let type = getProtoType(schema, 'google.internal.home.foyer.v1.' + name);
       assert.equal(Buffer.from(type.encode(type.fromObject(values)).finish()).toString('hex'), hex);
@@ -426,6 +435,53 @@ import { fileURLToPath } from 'node:url';
     };
     assert.deepEqual(type.decode(Buffer.from(hex, 'hex')).toJSON(), values);
     assert.equal(Buffer.from(type.encode(type.fromObject(values)).finish()).toString('hex'), hex);
+  });
+
+  // Fixed wire examples based on Google Home 4.43.13.2 generated message metadata.
+  test('Foyer view intents preserve single-camera bytes and allow multiple targets', () => {
+    let type = getProtoType(schema, 'google.internal.home.foyer.v1.SendCameraViewIntentRequest');
+    let request = ['a', 'b'].map((googleUuid) => ({ googleDeviceId: { googleUuid }, command: 'VIEW_INTENT_START' }));
+    let bytes = Buffer.from('0a070a030a016110010a070a030a01621001', 'hex');
+    assert.deepEqual(type.decode(bytes).toJSON(), { request });
+    assert.deepEqual(type.encode(type.fromObject({ request: request.slice(0, 1) })).finish(), bytes.subarray(0, 9));
+  });
+
+  test('JoinStream separates playback and modification from resolution, extension and rejection', () => {
+    let request = getProtoType(schema, 'google.internal.home.foyer.v1.JoinStreamRequest');
+    let response = getProtoType(schema, 'google.internal.home.foyer.v1.JoinStreamResponse');
+    for (let [initialPlaybackState, code] of [['INITIAL_PLAYBACK_STATE_PLAYING', 1], ['INITIAL_PLAYBACK_STATE_PAUSED', 2]]) {
+      let offer = request.fromObject({ initialPlaybackState, requestedVideoResolution: 'VIDEO_RESOLUTION_QUAD_HIGH' });
+      assert.deepEqual([...request.encode(offer).finish()], [0x40, 3, 0x48, code]);
+    }
+    assert.deepEqual(response.decode(Buffer.from('28013802400b', 'hex')).toJSON(), {
+      streamExtensionStatus: 'STATUS_STREAM_EXTENDED',
+      streamModificationStatus: 2,
+      joinStreamStatus: 11,
+    });
+  });
+
+  test('fan cancellation retains a present zero duration', () => {
+    let type = getProtoType(schema, 'google.internal.home.foyer.v1.UpdateThermostatFanModeRequest');
+    let cancel = type.fromObject({ deviceId: 't', duration: { seconds: 0 } });
+    assert.equal(Buffer.from(type.encode(cancel).finish()).toString('hex'), '0a01741200');
+  });
+
+  test('Foyer retains session summaries independently of individual tracks and unknown event codes', () => {
+    let type = getProtoType(schema, 'google.internal.home.foyer.v1.CameraSession');
+    let session = type.decode(Buffer.from('0a0173220208642a02086932030a01743a05212223247f', 'hex'));
+    assert.deepEqual(session.toJSON(), {
+      sessionId: 's',
+      startTime: { seconds: '100' },
+      endTime: { seconds: '105' },
+      tracks: [{ trackId: 't' }],
+      eventTypes: [
+        'EVENT_TYPE_RECORDING_SMOKE_ALARM',
+        'EVENT_TYPE_RECORDING_CO_ALARM',
+        'EVENT_TYPE_CAMERA_CONTEXTUAL_INTELLIGENCE',
+        'EVENT_TYPE_SIREN',
+        127,
+      ],
+    });
   });
 
   // Independently assembled timeline/session bytes, with the established track wire layout.
@@ -616,9 +672,15 @@ import { fileURLToPath } from 'node:url';
   });
   test('Foyer discovery and snapshot refresh requests preserve the used enum wire values', () => {
     let graph = getProtoType(schema, 'google.internal.home.foyer.v1.GetHomeGraphRequest');
+    assert.deepEqual(graph.decode(Buffer.from('5203060708', 'hex')).toJSON().deviceTypesToUnhideArray, [
+      'DEVICE_TYPE_ROOT_DEVICE',
+      'DEVICE_TYPE_BRIDGED_NODE_DEVICE',
+      'DEVICE_TYPE_DEVICE_GROUP',
+    ]);
     let values = { requestId: 'r', deviceTypesToUnhideArray: [0, 1, 2, 3, 4, 5] };
     assert.equal(Buffer.from(graph.encode(values).finish()).toString('hex'), '1a01725206000102030405');
     let traits = getProtoType(schema, 'google.internal.home.foyer.v1.GetTraitsRequest');
+    assert.equal(traits.decode(Buffer.from('181f', 'hex')).toJSON().reason, 'REASON_FETCH_CAMERA_BATTERY_STATUS');
     let request = { deviceIds: [{ uuid: 'c' }], reason: 'REASON_FETCH_CAMERA_STREAM_TRAIT' };
     assert.equal(Buffer.from(traits.encode(traits.fromObject(request)).finish()).toString('hex'), '0a030a01631811');
     assert.equal(traits.decode(Buffer.from('1863', 'hex')).reason, 99);
@@ -917,7 +979,7 @@ import { fileURLToPath } from 'node:url';
   }
 }
 
-test('thermostat unit request matches independently encoded APK client-context and selection fields', () => {
+test('thermostat unit request matches independently encoded client-context and selection fields', () => {
   let schema = fileURLToPath(new URL('../src/protobuf/googlehome/foyer.proto', import.meta.url));
   let type = getProtoType(schema, 'google.internal.home.foyer.v1.SetUserPreferencesRequest');
   let request = {
@@ -930,7 +992,7 @@ test('thermostat unit request matches independently encoded APK client-context a
     pageCode: 18,
     deviceId: { uuid: 'thermostat' },
   };
-  // Independent varint/length-delimited fixture, using APK bafc/bahh/bahd field numbers.
+  // Independent varint/length-delimited fixture, using the Foyer field numbers.
   let bytes = Buffer.from(
     '0a04686f6d6512090a031094021202080112090a03109302120208021a210801120b1209342e34312e32382e31' +
       '6a104175737472616c69612f5379646e657920122a0c0a0a746865726d6f73746174',
@@ -998,7 +1060,7 @@ test('thermostat unit request matches independently encoded APK client-context a
 
 {
   let schema = fileURLToPath(new URL('../src/protobuf/root.proto', import.meta.url));
-  test('floodlight connectivity and physical LED states use separate APK enums', () => {
+  test('floodlight connectivity and physical LED states use separate wire enums', () => {
     let type = getProtoType(schema, 'google.trait.product.camera.FloodlightStateTrait');
     for (let [number, state] of [
       [1, 'ALIVE'],

@@ -5,36 +5,159 @@ import { spawn, spawnSync } from 'node:child_process';
 import dgram from 'node:dgram';
 import tls from 'node:tls';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { H265Packetizer } from 'werift';
 import { OggParser } from 'werift/nonstandard';
-import H264 from '../src/plugins/camera/h264.js';
-import H265 from '../src/plugins/camera/h265.js';
-import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
-import FFmpeg from '../src/plugins/camera/ffmpeg.js';
-import StreamTransport from '../src/plugins/camera/streamtransport.js';
+import HKSV from '../src/camera/hksv.js';
+import H264 from '../src/camera/h264.js';
+import H265 from '../src/camera/h265.js';
+import RTPMuxer from '../src/camera/rtpmuxer.js';
+import FFmpeg from '../src/camera/ffmpeg.js';
+import StreamTransport from '../src/camera/streamtransport.js';
 import { UDPPorts } from '../src/utils.js';
 import hap from './helpers/homebridge-hap.js';
 import { importSource } from './helpers/import-source.js';
 import { nexusPacket, nexusSocket } from './helpers/nexustalk-fixtures.js';
 
-let { default: Streamer } = await importSource(new URL('../src/plugins/camera/streamer.js', import.meta.url));
-let { default: NexusTalk } = await importSource(new URL('../src/plugins/camera/nexustalk.js', import.meta.url));
-let { default: WebRTC } = await importSource(new URL('../src/plugins/camera/webrtc.js', import.meta.url));
+let { default: Streamer } = await importSource(new URL('../src/camera/streamer.js', import.meta.url));
+let { default: NexusTalk } = await importSource(new URL('../src/camera/nexustalk.js', import.meta.url));
+let { default: WebRTC } = await importSource(new URL('../src/camera/webrtc.js', import.meta.url));
 
 let { default: Camera } = await importSource(new URL('../src/plugins/camera.js', import.meta.url));
 let { default: HomeKitDevice } = await importSource(new URL('../src/HomeKitDevice/HomeKitDevice.js', import.meta.url));
 
 const binary = process.env.FFMPEG_TEST_BINARY;
-let frames = undefined;
-let markerVideo = new Map();
+const hardwareH264 = process.env.FFMPEG_TEST_H264_HARDWARE === 'true';
+let videoByInput = new Map();
 let aac = undefined;
 let markerAAC = new Map();
 // A complete 20 ms Opus silence packet lets FFmpeg verify native decoding/timing
 // without installing a separate JavaScript codec library to generate test media.
 let opusSilence = Buffer.from([0xf8, 0xff, 0xfe]);
+
+for (let [sourceAudio, includeAudio] of [
+  ['opus', false],
+  ['opus', true],
+  ['aac', false],
+  ['aac', true],
+]) {
+  test(
+    'HKSV delegate delivers MP4 fragments from ' + sourceAudio + ' with recording audio ' + includeAudio,
+    {
+      skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false,
+      timeout: 16000,
+    },
+    async (context) => {
+      let transport = new StreamTransport();
+      Object.assign(transport.audio, { codec: sourceAudio, sampleRate: 48000, channels: 1 });
+      transport.open = async () => transport.setState(StreamTransport.STATE.READY);
+      transport.close = async () => transport.setState(StreamTransport.STATE.CLOSED);
+      let deviceData = {
+        online: true,
+        streaming_enabled: true,
+        audio_enabled: true,
+        has_microphone: true,
+        ffmpeg: { hwaccel: hardwareH264 },
+      };
+      let streamer = new Streamer('record-audio', deviceData, { transport });
+      let ffmpeg = new FFmpeg(binary);
+      if (hardwareH264 === true) {
+        assert.equal(ffmpeg.supportsHardwareEncoder('h264'), true);
+      }
+      let service = new hap.Service.CameraRecordingManagement();
+      service.updateCharacteristic(hap.Characteristic.RecordingAudioActive, includeAudio === true ? 1 : 0);
+      let delegate = new HKSV(
+        {
+          hap,
+          deviceData,
+          streamer,
+          ffmpeg,
+          controller: { recordingManagement: { recordingManagementService: service } },
+          message: (target, type, message) => streamer.onMessage(type, message),
+          logCommand() {},
+        },
+        {},
+      );
+      delegate.updateRecordingConfiguration({
+        videoCodec: {
+          resolution: [1600, 1200, 30],
+          parameters: { profile: hap.H264Profile.BASELINE, level: hap.H264Level.LEVEL4_0, bitRate: 800, iFrameInterval: 4000 },
+        },
+      });
+      let recording = delegate.handleRecordingStreamRequest(1);
+      let timer = undefined;
+      context.after(async () => {
+        clearInterval(timer);
+        await delegate.closeRecordingStream(1, hap.HDSProtocolSpecificErrorReason.NORMAL);
+        await recording.return();
+        await streamer.stopEverything();
+        await ffmpeg.shutdown();
+      });
+      await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+      let frames = videoFrames();
+      // Keep the source microphone active even when HomeKit requests video only.
+      let audio = sourceAudio === 'aac' ? aacFrames() : [opusSilence];
+      let audioInterval = sourceAudio === 'aac' ? 1024 / 48 : 20;
+      let packet = 0;
+      let epoch = Date.now() - 5500;
+      let index = 0;
+      let feed = () => {
+        while (epoch + index * 100 <= Date.now()) {
+          for (let i = 0; i < 3; i++) {
+            let frame = (index * 3 + i) % 60;
+            transport.emitMedia({
+              type: 'video',
+              codec: 'h264',
+              keyFrame: frame % 30 === 0,
+              data: frames[frame],
+              timestamp: epoch + index * 100 + (i * 1000) / 30,
+            });
+          }
+          while (packet * audioInterval < (index + 1) * 100) {
+            transport.emitMedia({
+              type: 'audio',
+              codec: sourceAudio,
+              data: audio[packet % audio.length],
+              timestamp: epoch + packet * audioInterval,
+            });
+            packet++;
+          }
+          index++;
+        }
+      };
+      feed();
+      timer = setInterval(feed, 100);
+      let start = performance.now();
+      let chunks = [];
+      for await (let { data } of recording) {
+        context.diagnostic('fragment ' + chunks.length + ' at ' + Math.round(performance.now() - start) + ' ms, bytes ' + data.length);
+        chunks.push(data);
+        if (chunks.length === 3) {
+          break;
+        }
+      }
+      assert.equal(chunks.length, 3);
+      // The visual sample entry must describe the 160x90 source, even though
+      // the delegate received a 1600x1200 selection. Skip the ftyp brands.
+      let avc = chunks[0].indexOf('avc1', chunks[0].readUInt32BE(0));
+      assert.ok(avc >= 0);
+      assert.deepEqual([chunks[0].readUInt16BE(avc + 28), chunks[0].readUInt16BE(avc + 30)], [160, 90]);
+      assert.equal(chunks[0].includes(Buffer.from('mp4a')), includeAudio);
+      for (let fragment of chunks.slice(1)) {
+        assert.equal(fragment.toString('ascii', 4, 8), 'moof');
+        assert.equal(fragment.toString('ascii', fragment.readUInt32BE(0) + 4, fragment.readUInt32BE(0) + 8), 'mdat');
+      }
+      let decoded = spawnSync(binary, ['-v', 'error', '-xerror', '-i', 'pipe:0', '-f', 'null', '-'], {
+        input: Buffer.concat(chunks),
+        timeout: 5000,
+      });
+      assert.equal(decoded.status, 0, decoded.stderr?.toString());
+    },
+  );
+}
 
 for (let [Transport, sourceAudio] of [
   [WebRTC, 'opus'],
@@ -165,12 +288,12 @@ for (let [Transport, sourceAudio] of [
 }
 
 test(
-  'HKSV recording keeps negotiated dimensions and aspect ratio across source resolution changes',
+  'HKSV recording keeps the initial native canvas across larger and smaller source pictures',
   { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false },
   (context) => {
     let sources = [
-      [160, 90],
       [320, 180],
+      [640, 360],
       [160, 120],
     ].map(([width, height]) => {
       let source = spawnSync(
@@ -210,7 +333,8 @@ test(
       id: 'resolution-change',
       input: { url: 'rtsp://127.0.0.1/fixture' },
       includeAudio: false,
-      video: { profile: 'baseline', level: '3.1', width: 320, height: 180, fps: 15, iFrameInterval: 4000, bitRate: 200 },
+      sourceVideo: { width: 320, height: 180 },
+      video: { profile: 'baseline', level: '3.1', width: 1280, height: 720, fps: 15, iFrameInterval: 4000, bitRate: 200 },
     });
     // Keep the production output arguments; substitute a deterministic elementary-stream input for RTSP.
     let encoded = spawnSync(
@@ -244,11 +368,14 @@ test(
     assert.equal(dimensions.length, 18);
     assert.deepEqual([...new Set(dimensions)], ['320x180']);
     assert.equal(decoded.stdout.length, 18 * 320 * 180);
-    // 16:9 fills the frame; the later 4:3 picture is centred with black sides, retaining its proportions.
+    // The larger picture scales down. The smaller picture stays centred at 160x120.
     let first = decoded.stdout.subarray(0, 320 * 180);
     let last = decoded.stdout.subarray(-320 * 180);
     assert.ok(first[90 * 320 + 4] > 220);
+    assert.ok(decoded.stdout[8 * 320 * 180 + 90 * 320 + 4] > 220);
     assert.ok(last[90 * 320 + 4] < 24);
+    assert.ok(last[90 * 320 + 70] < 24);
+    assert.ok(last[90 * 320 + 90] > 220);
     assert.ok(last[90 * 320 + 160] > 220);
     assert.ok(last[90 * 320 + 315] < 24);
   },
@@ -424,7 +551,7 @@ for (let [
         sockets[0].handshake();
       }
       await buffering;
-      let source = reordered === true ? bFrameVideo(true, 75).units : videoFrames(true, 70);
+      let source = reordered === true ? bFrameVideo(true, 75).units : videoFrames({ markerFrame: 70 });
       // Supply enough trailing video to close the complete fragment containing
       // the marker before normal HomeKit cancellation discards the partial tail.
       let events = [...source, ...source.slice(0, 60)].map((data, index) => ({
@@ -778,7 +905,7 @@ for (let scenario of [
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false, timeout: 120000 },
     async (context) => {
       let audioCodec = scenario.audioCodec ?? 'aac';
-      let source = videoFrames(true, 15);
+      let source = videoFrames({ markerFrame: 15 });
       let markerTimes = [];
       let duration = 0;
       let events = [];
@@ -1249,8 +1376,11 @@ for (let scenario of [
   );
 }
 
-function videoFrames(markers = false, markerFrame = 60) {
-  let cached = markers === true ? markerVideo.get(markerFrame) : frames;
+function videoFrames({ markerFrame, size = '160x90' } = {}) {
+  let input = markerFrame !== undefined
+    ? 'color=c=black:size=' + size + ':rate=30,drawbox=color=white:t=fill:enable=gte(n\\,' + markerFrame + ')'
+    : 'testsrc2=size=' + size + ':rate=30';
+  let cached = videoByInput.get(input);
   if (cached !== undefined) {
     return cached;
   }
@@ -1263,9 +1393,7 @@ function videoFrames(markers = false, markerFrame = 60) {
       '-f',
       'lavfi',
       '-i',
-      markers === true
-        ? 'color=c=black:size=160x90:rate=30,drawbox=color=white:t=fill:enable=gte(n\\,' + markerFrame + ')'
-        : 'testsrc2=size=160x90:rate=30',
+      input,
       '-frames:v',
       '80',
       '-c:v',
@@ -1296,11 +1424,7 @@ function videoFrames(markers = false, markerFrame = 60) {
     units.push(Buffer.concat(parts));
   }
   assert.equal(units.length, 80);
-  if (markers === true) {
-    markerVideo.set(markerFrame, units);
-  } else {
-    frames = units;
-  }
+  videoByInput.set(input, units);
   return units;
 }
 
@@ -1425,7 +1549,7 @@ function aacFrames(markers = false, markerTime = 4) {
   return packets;
 }
 
-for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, address = '127.0.0.1', fps = 30] of [
+for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, address = '127.0.0.1', fps = 30, reordered = false] of [
   ['opus', 0],
   ['opus', 0, false, true, '::1', 15],
   ['opus', 800],
@@ -1435,13 +1559,20 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
   ['opus', 0, false, true],
   ['opus', 0, true, true],
   ['aac', 0],
+  ['aac', 0, false, false, '127.0.0.1', 30, true],
+  ['aac', 0, false, true],
+  ['aac', 3000],
+  ['aac', 3000, false, true],
+  ['opus', 3000, false, true],
 ]) {
   test(
     'HomeKit live AAC-ELD and talkback: ' + sourceAudio + ', video delay=' + videoDelay + ' ms, variable rate=' + variableRate +
+      (reordered === true ? ', reordered H264' : '') +
       (transcode === true ? ', H264 transcoding' : '') + (address === '::1' ? ', IPv6' : ''),
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false, timeout: 15000 },
     async (context) => {
       let timestamps = [];
+      let firstPacket = undefined;
       let videoTimestamps = new Set();
       let talkback = new PassThrough();
       let talkbackBytes = 0;
@@ -1463,6 +1594,7 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
       // without retaining payloads or needing HomeKit's decryption machinery.
       videoSink.on('message', (packet) => {
         if (packet.length >= 12 && packet[0] >> 6 === 2 && (packet[1] & 0x7f) === 99) {
+          firstPacket ??= performance.now();
           videoTimestamps.add(packet.readUInt32BE(4));
         }
       });
@@ -1478,7 +1610,7 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
         }
       });
 
-      let video = videoFrames();
+      let video = reordered === true ? bFrameVideo().units : videoFrames();
       let encodedAAC = sourceAudio === 'aac' ? aacFrames() : undefined;
       let output = new RTPMuxer({
         audio: { codec: sourceAudio, sampleRate: 48000, channels: encodedAAC === undefined ? 2 : 1 },
@@ -1491,8 +1623,16 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
       }
       await output.prepare();
       let manager = new FFmpeg(binary);
+      if (hardwareH264 === true && transcode === true) {
+        assert.equal(manager.supportsHardwareEncoder('h264'), true);
+      }
+      let warnings = '';
       let [handle, returnAudio] = manager.startLive({
+        onStderr(data) {
+          warnings += data.toString();
+        },
         id: 'homekit-audio-test',
+        hardware: hardwareH264,
         input: output.input,
         ports: { ...output.ports, talkback: talkbackPort },
         talkback,
@@ -1530,7 +1670,7 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
       }
       assert.equal(output.blocked('video'), false, 'FFmpeg never completed PLAY');
 
-      let videoTimes = video.map((_, index) => {
+      let videoTimes = reordered === true ? bFrameVideo().times : video.map((_, index) => {
         let timestamp =
           variableRate === true
             ? index < 20
@@ -1539,10 +1679,20 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
                 ? 2000 + (index - 20) * 50
                 : 4000 + (index - 60) * 100
             : index * 75;
-        // Feed 30 fps to the Watch profile so alternate frames must be dropped.
-        return fps === 15 ? index * 1000 / 30 : videoDelay + timestamp;
+        // The Watch profile must keep every other frame even when a due frame is 1 ms early.
+        if (fps === 15) {
+          return index * 1000 / 30 - (index % 4 === 2 ? 1 : 0);
+        }
+        // Resume copy mid-GOP after a pause while Opus continues.
+        if (variableRate === true && transcode === false && index >= 25) {
+          timestamp += 3600;
+        }
+        return videoDelay + timestamp;
       });
-      let events = video.map((data, index) => ({ type: 'video', data, timestamp: videoTimes[index] }));
+      // Schedule B-frames in decode order while sending their original presentation times.
+      let events = video.map((data, index) => ({
+        type: 'video', data, timestamp: videoTimes[index], due: reordered === true ? index * 1000 / 15 : videoTimes[index],
+      }));
       for (let index = 0; index < (encodedAAC?.length ?? 300); index++) {
         events.push({
           type: 'audio',
@@ -1550,10 +1700,10 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
           timestamp: index * (encodedAAC === undefined ? 20 : 1024 / 48),
         });
       }
-      events.sort((left, right) => left.timestamp - right.timestamp);
+      events.sort((left, right) => (left.due ?? left.timestamp) - (right.due ?? right.timestamp));
       let started = performance.now();
       for (let event of events) {
-        let due = started + event.timestamp / 4;
+        let due = started + (event.due ?? event.timestamp) / 4;
         if (due > performance.now()) {
           await delay(Math.max(1, due - performance.now()));
         }
@@ -1569,12 +1719,16 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
       let result = await finished;
       await delay(50);
       assert.equal(result.code, 0, handle.diagnosticLines.join('\n'));
+      assert.equal(warnings.includes('Timestamps are unset in a packet for stream 0'), false);
+      context.diagnostic('First video packet after PLAY at 4x input speed: ' + Math.round(firstPacket - started) + ' ms');
       let expectedTimes = fps === 15 ? videoTimes.filter((_, index) => index % 2 === 0) : videoTimes;
       assert.equal(videoTimestamps.size, expectedTimes.length, 'Live output must honour the negotiated frame rate');
       let videoClock = [...videoTimestamps];
-      // FFmpeg's separate first-frame PTS issue affects both probe settings. Verify later source cadence without rebasing it.
-      for (let index = 2; index < videoClock.length; index++) {
-        assert.equal((videoClock[index] - videoClock[index - 1]) >>> 0, Math.round((expectedTimes[index] - expectedTimes[index - 1]) * 90));
+      // A delayed video track can start without a presentation time. Its
+      // first decode time cannot recover the original offset relative to audio.
+      for (let index = videoDelay === 0 && transcode === false ? 1 : 2; index < videoClock.length; index++) {
+        let expected = Math.round((expectedTimes[index] - expectedTimes[index - 1]) * 90);
+        assert.equal((videoClock[index] - videoClock[index - 1]) >>> 0, expected >>> 0);
       }
       assert.equal(timestamps.length > 100, true, 'Too few live audio packets to verify the clock');
       let intervals = new Set(timestamps.slice(1).map((timestamp, index) => (timestamp - timestamps[index]) >>> 0));
@@ -1635,7 +1789,7 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
       (commonOffset > 0 ? ' with a ' + commonOffset + ' ms shared startup offset' : ''),
     { skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false, timeout: 20000 },
     async (context) => {
-      let video = reordered === true ? bFrameVideo().units : videoFrames(commonOffset > 0);
+      let video = reordered === true ? bFrameVideo().units : videoFrames({ markerFrame: commonOffset > 0 ? 60 : undefined });
       let encodedAAC = audioCodec === 'aac' ? aacFrames(audioGap === 'repeated' || commonOffset > 0) : undefined;
       let output = new RTPMuxer({ audio: { codec: audioCodec, sampleRate: 48000, channels: encodedAAC === undefined ? 2 : 1 } });
       if (encodedAAC !== undefined) {
@@ -2034,16 +2188,18 @@ for (let [rate, codec, audioCodec, audioOffset = 40, lateTrack, reordered = fals
   );
 }
 
-for (let [sourceAudio, tier] of [
-  ['opus', { id: 1, width: 1600, height: 1200, bitrate: 1700, frameRate: 30 }],
-  ['opus', { id: 1, width: 1200, height: 1600, bitrate: 1700, frameRate: 30 }],
-  ['opus', { id: 1, width: 1440, height: 1440, bitrate: 1700, frameRate: 30 }],
-  ['opus', { id: 3, width: 480, height: 480, bitrate: 180, frameRate: 15 }],
-  ['opus', { id: 3, width: 320, height: 240, bitrate: 180, frameRate: 15 }],
-  ['aac', { id: 3, width: 320, height: 240, bitrate: 180, frameRate: 15 }],
+for (let [sourceAudio, tier, inputSize, expectedSize, sourceVideo = 'h264'] of [
+  ['opus', { id: 1, width: 1600, height: 1200, bitrate: 1700, frameRate: 30 }, '1152x864', '1152x864'],
+  ['opus', { id: 1, width: 1200, height: 1600, bitrate: 1700, frameRate: 30 }, '480x640', '480x640'],
+  ['opus', { id: 1, width: 1440, height: 1440, bitrate: 1700, frameRate: 30 }, '720x720', '720x720'],
+  ['opus', { id: 3, width: 480, height: 480, bitrate: 180, frameRate: 15 }, '720x720', '480x480'],
+  ['opus', { id: 3, width: 320, height: 240, bitrate: 180, frameRate: 15 }, '640x480', '320x240'],
+  ['aac', { id: 3, width: 320, height: 240, bitrate: 180, frameRate: 15 }, '160x90', '160x90'],
+  ['opus', { id: 3, width: 320, height: 240, bitrate: 180, frameRate: 15 }, '1920x1080', '320x180', 'h265'],
 ]) {
   test(
-    'modern HEVC tier ' + tier.id + ' at ' + tier.width + 'x' + tier.height + ' carries decodable video and Opus from ' + sourceAudio,
+    'modern HEVC tier ' + tier.id + ' at ' + tier.width + 'x' + tier.height + ' carries decodable video and Opus from ' +
+      sourceAudio + ' and ' + sourceVideo,
     {
       skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false,
       timeout: 15000,
@@ -2061,14 +2217,20 @@ for (let [sourceAudio, tier] of [
       }
       let transport = new StreamTransport();
       Object.assign(transport.audio, { codec: sourceAudio, sampleRate: 48000, channels: 1 });
+      transport.video.codec = 'h264';
+      transport.video.codecPending = sourceVideo === 'h265';
       transport.open = async () => transport.setState(StreamTransport.STATE.READY);
       transport.close = async () => transport.setState(StreamTransport.STATE.CLOSED);
-      let streamer = new Streamer('modern-media', { online: true, streaming_enabled: true, audio_enabled: true }, { transport });
+      let debug = inputSize === '1152x864';
+      let device = { online: true, streaming_enabled: true, audio_enabled: true };
+      let streamer = new Streamer('modern-media', device, { transport, ffmpegDebug: debug });
       context.after(async () => {
         await streamer.stopEverything();
         await manager.shutdown();
       });
-      let frames = videoFrames();
+      let frames = sourceVideo === 'h265'
+        ? [await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url))]
+        : videoFrames({ size: inputSize });
       let audio = sourceAudio === 'aac' ? aacFrames() : undefined;
       let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'tier', options: { includeAudio: true } });
       let chunks = [];
@@ -2083,20 +2245,30 @@ for (let [sourceAudio, tier] of [
         sourceAudio,
         onData: (chunk) => chunks.push(chunk),
       });
+      if (transport.video.codecPending === true) {
+        // Allow FFmpeg to ask for SDP before the first primary RTP packet selects HEVC.
+        await delay(250);
+        transport.video.codec = sourceVideo;
+        transport.video.codecPending = false;
+        transport.consumer.videoCodec(sourceVideo);
+      }
       let now = Date.now();
       let sample = 0;
       let step = audio === undefined ? 20 : 1024 / 48;
       // Change cadence without dropping any H.264 reference frames. Low tiers must also cap 30 fps input.
       let elapsed = 0;
-      for (let i = 0; elapsed < 4000 && handle.active === true; i++) {
+      for (let i = 0; elapsed < 5000 && handle.active === true; i++) {
         await delay(Math.max(0, now + elapsed - Date.now()));
-        let data = frames[i % 60];
-        transport.emitMedia({ type: 'video', codec: 'h264', data, keyFrame: i % 30 === 0, timestamp: now + elapsed });
+        let data = sourceVideo === 'h265' ? frames[0] : frames[i % 60];
+        let keyFrame = sourceVideo === 'h265' || i % 30 === 0;
+        // Alternate 1 ms early frames at 30 fps, including after the slower sections.
+        let early = i < 30 ? i % 2 : i >= 55 ? (i - 55) % 2 : 0;
+        transport.emitMedia({ type: 'video', codec: sourceVideo, data, keyFrame, timestamp: now + elapsed - early });
         while (sample * step <= elapsed) {
           transport.emitMedia({ type: 'audio', codec: sourceAudio, data: audio?.[sample] ?? opusSilence, timestamp: now + sample * step });
           sample++;
         }
-        elapsed += 1000 / (i < 15 ? 15 : i < 45 ? 30 : 10);
+        elapsed += 1000 / (i < 30 ? 30 : i < 45 ? 15 : i < 55 ? 10 : 30);
       }
       assert.equal(handle.active, true, handle.diagnosticLines.join(' '));
       let bytes = Buffer.concat(chunks);
@@ -2110,14 +2282,16 @@ for (let [sourceAudio, tier] of [
         { input: bytes, timeout: 5000 },
       );
       assert.equal(decoded.status, 0, decoded.stderr.toString());
-      assert.ok(decoded.stdout.toString().includes('#dimensions 0: ' + tier.width + 'x' + tier.height));
+      assert.ok(decoded.stdout.toString().includes('#dimensions 0: ' + expectedSize));
       assert.match(decoded.stdout.toString(), /^0,\s+/m);
       assert.match(decoded.stdout.toString(), /^1,\s+/m);
       let pictures = [...decoded.stderr.toString().matchAll(/pts_time:([\d.]+).*iskey:(\d)/g)];
       let times = pictures.map((match) => Number(match[1]) - Number(pictures[0][1]));
       let keys = times.filter((time, index) => pictures[index][2] === '1');
-      for (let [second, fps] of [15, tier.frameRate, 10].entries()) {
-        assert.equal(times.filter((time) => time >= second - 0.001 && time < second + 0.999).length, fps, JSON.stringify(times));
+      for (let [second, fps] of [tier.frameRate, 15, 10, tier.frameRate].entries()) {
+        let timestamps = times.filter((time) => time >= second - 0.001 && time < second + 0.999);
+        assert.equal(timestamps.length, fps, JSON.stringify(times));
+        assert.ok(timestamps.every((time, index) => Math.abs(time - second - index / fps) < 0.01), JSON.stringify(times));
         assert.ok(keys.some((time) => Math.abs(time - second) < 0.01), JSON.stringify(keys));
       }
       await output.stop();
@@ -2163,6 +2337,7 @@ test(
       serialNumber: 'TEST123',
       description: 'Synthetic',
       model: 'Nest Hello',
+      media_quality: 'optimised',
       type: Camera.TYPE,
       online: true,
       streaming_enabled: true,
@@ -2236,7 +2411,7 @@ test(
     );
     assert.equal(await medium.answer(), 'started');
     let beforeRelease = undefined;
-    let frames = videoFrames();
+    let frames = videoFrames({ size: '1152x864' });
     let now = Date.now();
     let sample = 0;
     for (let i = 0; i < 150; i++) {
@@ -2269,6 +2444,9 @@ test(
     }
     let keyframe = camera.controller.latestKeyframe();
     assert.ok(keyframe?.movie.length > 0);
+    let high = start.mock.calls.find((call) => call.arguments[0].tier.id === 1).arguments[0].tier;
+    assert.deepEqual([high.width, high.height, high.bitrate, high.peakBitrate], [1600, 1200, 1700, 1800]);
+    assert.deepEqual([keyframe.width, keyframe.height], [1152, 864]);
     let convert = t.mock.method(camera.ffmpeg, 'convertToJpeg');
     let snapshot = camera.video.controllerOptions.cameraCapabilities.snapshot;
     let picture = await snapshot({ keyframe, width: 320, height: 240 });
@@ -2340,6 +2518,58 @@ for (let duration of [20, 40]) {
     });
     assert.equal(decoded.status, 0, decoded.stderr.toString());
     assert.ok(decoded.stdout.length >= 16000 && decoded.stdout.some((byte) => byte !== 0));
+  });
+}
+
+for (let videoCodec of ['h264', 'h265']) {
+  test('modern audio-first RTSP supplies nominal FPS and preserves variable ' + videoCodec + ' copy timing', {
+    skip: binary === undefined ? 'Set FFMPEG_TEST_BINARY for real media checks' : false,
+    timeout: 10000,
+  }, async (context) => {
+    let ready = Promise.withResolvers();
+    let output = new RTPMuxer({
+      videoCodec, videoFrameRate: 30, audio: { codec: 'opus', sampleRate: 48000, channels: 1 }, onReady: ready.resolve,
+    });
+    context.after(() => output.close());
+    await output.prepare();
+    let frames = videoCodec === 'h264' ? videoFrames() : [await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url))];
+    let child = spawn(binary, [
+      '-hide_banner', '-nostats', '-probesize', '32', '-analyzeduration', '200000', '-copyts',
+      '-fflags', '+discardcorrupt+genpts+nofillin', '-rtsp_transport', 'tcp', '-i', output.input.url,
+      '-map', '0:v', '-c:v', 'copy', '-frames:v', '6', '-f', 'framecrc', 'pipe:1',
+      '-map', '0:v', '-vf', 'showinfo', '-fps_mode', 'passthrough', '-frames:v', '6', '-f', 'null', '-',
+    ]);
+    context.after(() => child.kill());
+    let closed = once(child, 'close');
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    await Promise.race([ready.promise, closed]);
+    assert.equal(output.blocked('video'), false);
+    // Opus alone exhausts the small probing budget before FFmpeg sees an SPS.
+    for (let time = 0; time < 300; time += 20) {
+      output.writeAudio(opusSilence, time);
+    }
+    let times = [300, 333, 400, 500, 533, 600];
+    for (let index = 0; index < 30; index++) {
+      if (child.exitCode !== null || output.blocked('video') === true) {
+        break;
+      }
+      output.writeVideo(frames[index % frames.length], times[index] ?? 600 + (index - 5) * 33);
+      await delay(10);
+    }
+    await output.close();
+    assert.equal((await closed)[0], 0);
+    assert.equal(stderr.match(/frame_rate: (\d+\/\d+)/)?.[1], '30/1');
+    assert.match(stdout, /#tb 0: 1\/90000/);
+    let pts = stdout.split('\n').filter((line) => line.startsWith('0,')).map((line) => Number(line.split(',')[2]));
+    // Exclude the initial packet, whose PTS may be absent during RTSP startup.
+    assert.deepEqual(pts.slice(1).map((time) => time - pts[1]), times.slice(1).map((time) => (time - times[1]) * 90));
   });
 }
 

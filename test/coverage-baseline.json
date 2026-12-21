@@ -1,8 +1,8 @@
 {
-  "src/credentials.js": { "lines": 100, "branches": 95, "functions": 100 },
+  "src/accounts/credentials.js": { "lines": 100, "branches": 95, "functions": 100 },
   "src/api/homegraphpush.js": { "lines": 95, "branches": 90, "functions": 95 },
   "src/api/homegraph.js": { "lines": 95, "branches": 90, "functions": 100 },
-  "src/accountsession.js": { "lines": 94, "branches": 93, "functions": 95 },
+  "src/accounts/accountsession.js": { "lines": 94, "branches": 93, "functions": 95 },
   "src/api/protobuf.js": { "lines": 90, "branches": 80, "functions": 85 },
   "src/HomeKitDevice/HomeKitDevice.js": {
     "lines": 94,
@@ -19,7 +19,7 @@
     "branches": 95,
     "functions": 95
   },
-  "src/accounts.js": {
+  "src/accounts/accounts.js": {
     "lines": 94,
     "branches": 93,
     "functions": 95
@@ -39,22 +39,22 @@
     "branches": 91,
     "functions": 95
   },
-  "src/plugins/camera/ffmpeg.js": {
+  "src/camera/ffmpeg.js": {
     "lines": 95,
     "branches": 92,
     "functions": 95
   },
-  "src/grpctransport.js": {
+  "src/api/grpctransport.js": {
     "lines": 89,
     "branches": 80,
     "functions": 91
   },
-  "src/plugins/camera/h264.js": {
+  "src/camera/h264.js": {
     "lines": 94,
     "branches": 94,
     "functions": 95
   },
-  "src/plugins/camera/h265.js": {
+  "src/camera/h265.js": {
     "lines": 94,
     "branches": 94,
     "functions": 95
@@ -64,12 +64,12 @@
     "branches": 95,
     "functions": 95
   },
-  "src/plugins/camera/mediatimeline.js": {
+  "src/camera/mediatimeline.js": {
     "lines": 95,
     "branches": 95,
     "functions": 95
   },
-  "src/plugins/camera/nexustalk.js": {
+  "src/camera/nexustalk.js": {
     "lines": 87,
     "branches": 77,
     "functions": 95
@@ -79,12 +79,12 @@
     "branches": 75,
     "functions": 88
   },
-  "src/plugins/camera/hksv.js": {
+  "src/camera/hksv.js": {
     "lines": 89,
     "branches": 75,
     "functions": 88
   },
-  "src/plugins/camera/hksv3.js": {
+  "src/camera/hksv3.js": {
     "lines": 89,
     "branches": 75,
     "functions": 88
@@ -149,17 +149,17 @@
     "branches": 86,
     "functions": 95
   },
-  "src/plugins/camera/rtpmuxer.js": {
+  "src/camera/rtpmuxer.js": {
     "lines": 90,
     "branches": 85,
     "functions": 90
   },
-  "src/plugins/camera/streamer.js": {
+  "src/camera/streamer.js": {
     "lines": 87,
     "branches": 74,
     "functions": 84
   },
-  "src/plugins/camera/streamtransport.js": {
+  "src/camera/streamtransport.js": {
     "lines": 92,
     "branches": 84,
     "functions": 86
@@ -184,7 +184,7 @@
     "branches": 94,
     "functions": 95
   },
-  "src/plugins/camera/webrtc.js": {
+  "src/camera/webrtc.js": {
     "lines": 84,
     "branches": 74,
     "functions": 91

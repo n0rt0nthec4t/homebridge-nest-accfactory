@@ -1,6 +1,7 @@
 // Exercise native Foyer ingestion and commands through a fabricated, account-scoped boundary.
 import assert from 'node:assert/strict';
-import GrpcTransport from '../src/grpctransport.js';
+import GrpcTransport from '../src/api/grpctransport.js';
+import { createSupportDump } from '../src/supportdump.js';
 import { getResourceKey } from '../src/utils.js';
 import { format } from 'node:util';
 import { EventEmitter } from 'node:events';
@@ -38,7 +39,7 @@ let { runtime, default: MockTransport } = await import(boundary);
 MockTransport.STATUS = GrpcTransport.STATUS;
 let location = new URL('../src/api/homegraph.js', import.meta.url);
 let source = (await readFile(location, 'utf8'))
-  .replace('from \'../grpctransport.js\'', 'from ' + JSON.stringify(boundary))
+  .replace('from \'./grpctransport.js\'', 'from ' + JSON.stringify(boundary))
   .replace('from \'./homegraphpush.js\'', 'from ' + JSON.stringify(pushBoundary))
   .replace('from \'node:timers\'', 'from ' + JSON.stringify(timers));
 let { default: HomeGraphAPI } = await importSource(location, source);
@@ -590,18 +591,18 @@ for (let [id, values, method, expected] of [
     'UpdateHotWaterBoost',
     { deviceId: 'thermostat', duration: { seconds: 0 } },
   ],
-  ['thermostat', { fan_state: true }, 'UpdateThermostatFanMode', { deviceId: 'thermostat', runTimeSeconds: { value: 900 } }],
+  ['thermostat', { fan_state: true }, 'UpdateThermostatFanMode', { deviceId: 'thermostat', duration: { seconds: 900 } }],
   [
     'thermostat',
     { fan_state: true, fan_duration: 1800, fan_timer_speed: 1 },
     'UpdateThermostatFanMode',
-    { deviceId: 'thermostat', runTimeSeconds: { value: 1800 } },
+    { deviceId: 'thermostat', duration: { seconds: 1800 } },
   ],
   [
     'thermostat',
     { fan_state: false, fan_timer_speed: 0 },
     'UpdateThermostatFanMode',
-    { deviceId: 'thermostat', runTimeSeconds: { value: 0 } },
+    { deviceId: 'thermostat', duration: { seconds: 0 } },
   ],
 ]) {
   test('known SET maps ' + id + ': ' + JSON.stringify(values), async (context) => {
@@ -1784,6 +1785,153 @@ async function typedThermostat(context, options = {}) {
   };
   await flow.client.connect();
   return flow;
+}
+
+test('page 247 includes scoped temperature selections in support dumps without separate logging', async (context) => {
+  let logs = [];
+  let flow = await typedThermostat(context, { log: { debug: (...args) => logs.push(format(...args)) } });
+  let transport = flow.transports[0];
+  assert.equal(transport.command.mock.calls.some(({ arguments: args }) => args[3]?.pageCode?.includes(247)), false);
+  let original = transport.command;
+  let requests = [];
+  let item = {
+    itemRef: { id: 2355, associatedId: { value: 'thermostat' } },
+    name: 'SECRET',
+    subitems: [
+      { itemRef: { id: 2356 }, selected: { state: 2 } },
+      { itemRef: { id: 2357 }, appLink: 'googlehome://SECRET', selected: { text: 'SECRET' } },
+      {
+        itemRef: { id: 2358 },
+        selected: { number: 0 },
+        subitems: [
+          { itemRef: { id: 2359 }, selected: { number: 0 }, name: '50 °C' },
+          { itemRef: { id: 2359 }, selected: { number: 2 }, subtitle: '52,5°C' },
+          { itemRef: { id: 2359 }, selected: { number: 7 }, name: 'SECRET 60°C' },
+          { itemRef: { id: 2359, associatedId: { value: 'other' } }, selected: { number: 8 }, subtitle: '65°C' },
+        ],
+      },
+      { itemRef: { id: 2359 }, selected: { number: 0 }, name: '60°C' },
+      { itemRef: { id: 2358, associatedId: { value: 'other' } }, selected: { number: 999 } },
+      { itemRef: { id: 999 }, selected: { number: 999 } },
+      { itemRef: { id: 999, associatedId: { value: 'other' } }, subitems: [{ itemRef: { id: 2358 }, selected: { number: 998 } }] },
+    ],
+  };
+  flow.status.hotWater = { hotWaterState: 3 };
+  transport.command = (...args) => {
+    if (args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 247) {
+      requests.push(args.slice(1, 4));
+      return { status: 0, data: [{ item: [item] }] };
+    }
+    return original(...args);
+  };
+  flow.pushes[0].options.onRefresh(() => true);
+  context.mock.timers.tick(250);
+  await flow.client.refresh();
+  await flow.client.refresh();
+  assert.deepEqual(requests, [
+    ['UsersService', 'GetUserPreferences', {
+      structureId: 'home', pageCode: [247], uuid: { value: 'thermostat' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT,
+    }],
+  ]);
+  let preferences = flow.client.resources.get('thermostat').value.hotWaterPreferences;
+  assert.deepEqual(preferences, {
+    selection: 0,
+    markers: [{ number: 0, temperatureLabel: '50 °C' }, { number: 2, temperatureLabel: '52,5°C' }, { number: 7 }],
+  });
+  let changes = flow.batches.flatMap((batch) => batch.changes).filter((change) => change.fields.has('hotWaterPreferences'));
+  assert.equal(changes.length, 1);
+  assert.deepEqual(changes[0].value.hotWaterPreferences, preferences);
+  assert.equal(logs.some((line) => line.includes('hot-water') || line.includes('50 °C')), false);
+  let lines = [];
+  let dump = createSupportDump({ info: (...args) => lines.push(format(...args)) });
+  let id = getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'thermostat');
+  dump({ [id]: { connection: 'account', source: DATA_SOURCE.HOMEGRAPH, value: changes[0].value } }, 'account');
+  assert.match(lines.join(' '), /hotWaterPreferences.*50 °C.*52,5°C/);
+  assert.equal(lines.join(' ').includes('SECRET'), false);
+  await flow.pushes[0].options.onData({ thermostatStatus: { deviceId: 'thermostat', mode: 1 } }, () => true);
+  assert.equal(flow.client.resources.get('thermostat').value.hotWaterPreferences, undefined);
+  assert.equal(JSON.stringify([logs, flow.batches, flow.client.resources.get('thermostat').value]).includes('SECRET'), false);
+});
+
+for (let layout of ['page roots', 'nested section']) {
+  test('hot-water markers retain their order without inferring a target in ' + layout, async (context) => {
+    let flow = await typedThermostat(context);
+    flow.status.hotWater = { hotWaterState: 2 };
+    let transport = flow.transports[0];
+    let original = transport.command;
+    let item = [
+      { itemRef: { id: 2358 }, selected: { number: 1 } },
+      { itemRef: { id: 2359 }, name: '122°F' },
+      { itemRef: { id: 2359 }, selected: { text: '131°F' } },
+      { subitems: [{ itemRef: { id: 2359 }, name: '140°F' }] },
+    ];
+    if (layout === 'nested section') {
+      item = [{ subitems: item }];
+    }
+    transport.command = (...args) =>
+      args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 247 ? { status: 0, data: [{ item }] } : original(...args);
+    flow.pushes[0].options.onRefresh(() => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    assert.deepEqual(flow.client.resources.get('thermostat').value.hotWaterPreferences, {
+      selection: 1,
+      markers: [{ temperatureLabel: '122°F' }, { temperatureLabel: '131°F' }],
+    });
+  });
+}
+
+for (let hotWater of [{}, { hotWaterState: 0 }, { hotWaterState: 90 }]) {
+  test('page 247 only requires the hot-water block ' + JSON.stringify(hotWater), async (context) => {
+    let flow = await typedThermostat(context);
+    flow.status.hotWater = hotWater;
+    flow.pushes[0].options.onRefresh(() => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    let reads = flow.transports[0].command.mock.calls.filter((call) => call.arguments[3]?.pageCode?.[0] === 247);
+    assert.equal(reads.length, 1);
+  });
+}
+
+for (let scenario of ['denied', 'foreign', 'retired', 'oversized']) {
+  test('optional hot-water diagnostics leave thermostat state intact when ' + scenario, async (context) => {
+    let logs = [];
+    let flow = await typedThermostat(context, {
+      log: { debug: (...args) => logs.push(format(...args)) },
+    });
+    flow.status.hotWater = { hotWaterState: 5 };
+    let transport = flow.transports[0];
+    let original = transport.command;
+    let reads = 0;
+    transport.command = (...args) => {
+      if (args[2] !== 'GetUserPreferences' || args[3].pageCode[0] !== 247) {
+        return original(...args);
+      }
+      reads++;
+      if (scenario === 'denied') {
+        return { status: 7, message: 'SECRET' };
+      }
+      if (scenario === 'retired') {
+        flow.session.account.cameraAuth.oauth2 = 'replacement';
+      }
+      let owner = scenario === 'foreign' ? 'other' : 'thermostat';
+      let subitems = Array.from({ length: 129 }, () => ({ itemRef: { id: 2359 }, selected: { number: 77 } }));
+      return { status: 0, data: [{ item: { itemRef: { id: 2355, associatedId: { value: owner } }, subitems } }] };
+    };
+    flow.pushes[0].options.onRefresh(() => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    assert.equal(reads, 1);
+    assert.equal(logs.some((line) => line.includes('page 247') || line.includes('SECRET')), false);
+    let preferences = flow.client.resources.get('thermostat').value.hotWaterPreferences;
+    if (scenario === 'oversized') {
+      assert.equal(preferences.markers.length, 128);
+      assert.equal(preferences.truncated, true);
+    } else {
+      assert.equal(preferences, undefined);
+    }
+    let status = flow.client.resources.get('thermostat').value.thermostatStatus;
+    assert.deepEqual(status.hotWater, scenario === 'retired' ? undefined : flow.status.hotWater);
+  });
 }
 
 test('explicit thermostat modes each send one dedicated command without a status read', async (context) => {
@@ -3669,6 +3817,19 @@ async function cameraEventSetup(context) {
   return flow;
 }
 
+test('camera history keeps new track labels without turning session summaries into doorbell presses', async (context) => {
+  let flow = await cameraEventSetup(context);
+  let period = flow.period([flow.track('alarm', { eventTypes: ['EVENT_TYPE_SIREN', 'EVENT_TYPE_RECORDING_CO_ALARM', 127] })]);
+  period.recorded.session.eventTypes = ['EVENT_TYPE_DOORBELL'];
+  period.recorded.session.startTime = flow.time(-7000);
+  period.recorded.session.endTime = flow.time(0);
+  flow.timelines.bell.periods = [period];
+  let events = await flow.client.get('bell', 'camera_events');
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].types, ['siren', 'recording-co-alarm']);
+  assert.equal(events[0].start_time, flow.now - 6000);
+});
+
 test('camera event GET uses one camera-scoped timeline RPC and returns the protobuf event contract', async (context) => {
   let flow = await cameraEventSetup(context);
   let [camera, bell] = await Promise.all([flow.client.get('camera', 'camera_events'), flow.client.get('bell', 'camera_events')]);
@@ -5131,7 +5292,7 @@ for (let retired of ['disconnect', 'token', 'receiver']) {
   });
 }
 
-// Device-scoped temperature-unit requests reconstructed from the verified APK options.
+// Device-scoped temperature-unit requests using the verified Foyer options.
 for (let [unit, selected, cleared] of [
   ['C', 275, 276],
   ['f', 276, 275],

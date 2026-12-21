@@ -90,7 +90,7 @@ import { createMappingContext } from '../src/translator.js';
   });
 
   test('shutdown during device module loading prevents account creation and session startup', async (context) => {
-    let { default: Accounts } = await importSource(new URL('../src/accounts.js', import.meta.url));
+    let { default: Accounts } = await importSource(new URL('../src/accounts/accounts.js', import.meta.url));
     let start = context.mock.fn();
     let create = context.mock.method(Accounts, 'fromConfig', () => ({ size: 1, entries: () => [['fixture']], start }));
     let callbacks = new Map();

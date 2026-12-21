@@ -111,6 +111,9 @@ message GetHomeGraphRequest {
     DEVICE_TYPE_ANTIGUA = 3;
     DEVICE_TYPE_NEST_TAG = 4;
     DEVICE_TYPE_NEST_HEATLINK = 5;
+    DEVICE_TYPE_ROOT_DEVICE = 6;
+    DEVICE_TYPE_BRIDGED_NODE_DEVICE = 7;
+    DEVICE_TYPE_DEVICE_GROUP = 8;
   }
 
   string requestId = 3;
@@ -144,7 +147,7 @@ service StructuresService {
 }
 
 // User preferences: technical-information reads and device subscriptions.
-// APK baob uses numeric parameter keys whose enum names are unresolved.
+// Preference parameter keys retain their numeric codes.
 message UserPreferenceParameter {
   int32 key = 1;
   oneof value {
@@ -165,7 +168,7 @@ message GetUserPreferencesRequest {
 // Preference pages provide identity details and settings links through a recursive item tree.
 message GetUserPreferencesResponse {
   message PrefsItemSelected {
-    // APK baog: selection variants share a oneof; an absent number is not zero.
+    // Selection variants share a oneof. An absent number differs from zero.
     oneof value {
       int32 state = 1;
       int32 number = 2;
@@ -197,7 +200,7 @@ message AppSubscriptionUpdateRequest {
   }
 
   message SubscriptionEntities {
-    // Foreground app subscriptions include the current home (APK bafe field 1).
+    // Foreground app subscriptions include the current home.
     string structureId = 1;
     google.protobuf.Duration smartPollingInterval = 3;
     repeated AppSubscriptionUpdateRequest.DeviceWithTraits deviceWithTraitsArray = 4;
@@ -212,7 +215,7 @@ message AppSubscriptionUpdateResponse {
 }
 
 message SetUserPreferencesRequest {
-  // APK zvo injects this body context independently of Foyer headers.
+  // The request body carries client context independently of Foyer headers.
   message ClientContext {
     message Android { string appVersion = 2; }
     int32 platform = 1;
@@ -247,7 +250,46 @@ service UsersService {
 message GetTraitsRequest {
   enum RefreshReason {
     REASON_UNSPECIFIED = 0;
+    REASON_APP_COLD_LAUNCH = 1;
+    REASON_APP_ENTERED_FOREGROUND = 2;
+    REASON_USER_INITIATED_REFRESH = 3;
+    REASON_ON_HOME_GRAPH_REFRESH = 4;
+    REASON_NEW_DEVICE_CONFIGURED = 5;
+    REASON_DEVICE_CONTROL_LIBRARY_TRIGGERED = 6;
+    REASON_FAVORITES_SCREEN_ENTERED_FOREGROUND = 7;
+    REASON_FAVORITES_WIDGET_RENDERED = 8;
+    REASON_TEMPERATURE_SETPOINT_CACHE_REFRESH = 9;
+    REASON_EXPLICIT_DEVICE_TRAIT_REFRESH = 10;
+    REASON_POLLING_FOR_STATE_CHANGE = 11;
+    REASON_REFRESH_DUE_TO_STALENESS = 12;
+    REASON_TRAIT_UPDATE_FAILED = 13;
+    REASON_CAMERA_OTA_STATUS = 14;
+    REASON_OOBE_BATTERY_STATUS = 15;
+    REASON_FETCH_CAMERA_STATE = 16;
     REASON_FETCH_CAMERA_STREAM_TRAIT = 17;
+    REASON_SEARCHABLE_HOME_SETTINGS_CHANGED = 18;
+    REASON_LOCK_STATE_REFRESH = 19;
+    REASON_CHECK_CAMERA_MIGRATION_ELIGIBILITY = 20;
+    REASON_MEDIA_DEVICE_IDENTIFIED = 21;
+    REASON_SHED_DEVICE_IDENTIFIED = 22;
+    REASON_WIFI_DEVICE_REFRESH = 23;
+    REASON_THERMOSTAT_STATE_REFRESH = 24;
+    REASON_FETCH_DEVICE_COLORS = 25;
+    REASON_FETCH_CAMERA_STREAM_TRAIT_DURING_OOBE = 26;
+    REASON_FETCH_CAMERA_STREAM_TRAIT_OOBE_REFRESH = 27;
+    REASON_FETCH_CAMERA_TRAIT_FOR_AI_CAPTIONING_FSI = 28;
+    REASON_CLOUD_DEVICE_SETTINGS = 29;
+    REASON_FETCH_DEVICE_TRAIT_ON_DEVICE_SETUP_COMPLETE = 30;
+    REASON_FETCH_CAMERA_BATTERY_STATUS = 31;
+    REASON_RETRY_ON_ERROR_SCREEN = 32;
+    REASON_RETRY_WHEN_CAMERAS_OFFLINE = 33;
+    REASON_CAMERA_ON_OFF_STATUS_NOT_RECEIVED = 34;
+    REASON_FETCH_CAMERA_ON_OFF_STATUS = 35;
+    REASON_FETCH_CAMERA_LOW_VOLTAGE_STATUS = 36;
+    REASON_FETCH_DEVICE_ON_DEVICE_SETUP_COMPLETE = 37;
+    REASON_TRIGGER_CAMERA_EVENT_DEEPLINK = 38;
+    REASON_FETCH_TRAIT_FOR_CAMERA_ZONE_SETTINGS = 39;
+    REASON_FETCH_TRAIT_FOR_CAMERA_STORIES = 40;
   }
 
   message DeviceReference {
@@ -363,7 +405,7 @@ message UpdateTargetTemperatureRangeResponse {}
 
 message UpdateThermostatFanModeRequest {
   string deviceId = 1;
-  google.protobuf.UInt32Value runTimeSeconds = 2;
+  google.protobuf.Duration duration = 2;
 }
 
 message UpdateThermostatFanModeResponse {}
@@ -507,14 +549,66 @@ message SendCameraViewIntentRequest {
   }
 
   message ViewIntentRequest {
-    google.protobuf.StringValue googleDeviceId = 1;
+    Device.Id googleDeviceId = 1;
     SendCameraViewIntentRequest.ViewIntentCommand command = 2;
   }
 
-  SendCameraViewIntentRequest.ViewIntentRequest request = 1;
+  repeated SendCameraViewIntentRequest.ViewIntentRequest request = 1;
 }
 
 message SendCameraViewIntentResponse {}
+
+// Read-only subset of lms_notifications. Skip camera/session IDs and free-form errors.
+message LiveViewNotification {
+  enum StreamState {
+    STREAM_UNSPECIFIED = 0;
+    STREAM_CONNECTING = 1;
+    STREAM_WAITING_FOR_KEYFRAME = 2;
+    STREAM_FLOWING = 3;
+    STREAM_PAUSED = 4;
+    STREAM_FAILED = 5;
+  }
+
+  enum IngressState {
+    INGRESS_UNSPECIFIED = 0;
+    INGRESS_OFFLINE = 1;
+    INGRESS_STANDBY = 2;
+    INGRESS_CONNECTING = 3;
+    INGRESS_WAITING_FOR_KEYFRAME = 4;
+    INGRESS_FLOWING = 5;
+    INGRESS_STALLED = 6;
+    INGRESS_FAILED = 7;
+  }
+
+  message KeyframeStatus {
+    optional bool ingressPending = 1;
+    optional bool egressPending = 3;
+  }
+
+  message VideoStats {
+    optional int64 packetsSent = 1;
+    optional int64 bytesSent = 2;
+    optional int64 packetsReceived = 3;
+    optional int64 bytesReceived = 4;
+    optional int64 packetsLost = 5;
+  }
+
+  message UplinkStats {
+    optional int64 monotonicTimestampMs = 1;
+    VideoStats video = 2;
+  }
+
+  message ViewportStatus {
+    optional StreamState streamState = 4;
+    optional IngressState ingressState = 5;
+    KeyframeStatus keyframe = 6;
+    optional int32 failureReason = 7;
+    UplinkStats uplink = 9;
+  }
+
+  int64 sequence = 3;
+  repeated ViewportStatus viewports = 4;
+}
 
 message JoinStreamRequest {
   enum JoinStreamRequest_StreamContext {
@@ -539,6 +633,13 @@ message JoinStreamRequest {
     VIDEO_RESOLUTION_UNSPECIFIED = 0;
     VIDEO_RESOLUTION_STANDARD = 1;
     VIDEO_RESOLUTION_FULL_HIGH = 2;
+    VIDEO_RESOLUTION_QUAD_HIGH = 3;
+  }
+
+  enum InitialPlaybackState {
+    INITIAL_PLAYBACK_STATE_UNSPECIFIED = 0;
+    INITIAL_PLAYBACK_STATE_PLAYING = 1;
+    INITIAL_PLAYBACK_STATE_PAUSED = 2;
   }
 
   string sdp = 1;
@@ -549,6 +650,7 @@ message JoinStreamRequest {
   JoinStreamRequest.JoinStreamRequest_StreamContext streamContext = 6;
   JoinStreamRequest.JoinStreamRequest_EndStreamReason endStreamReason = 7;
   JoinStreamRequest.JoinStreamRequest_VideoResolution requestedVideoResolution = 8;
+  InitialPlaybackState initialPlaybackState = 9;
 }
 
 message JoinStreamResponse {
@@ -569,6 +671,9 @@ message JoinStreamResponse {
   string streamId = 3;
   JoinStreamResponse.StreamTerminationStatus streamTerminationStatus = 4;
   JoinStreamResponse.StreamExtensionStatus streamExtensionStatus = 5;
+  // Modification and extension results are independent.
+  // Keep numeric enum codes until the individual values are established.
+  int32 streamModificationStatus = 7;
   // Zero/absent reports no action rejection; retain unknown non-zero reason codes.
   int32 joinStreamStatus = 8;
 }
@@ -624,6 +729,10 @@ enum CameraEventType {
   EVENT_TYPE_DOOR_OPEN = 30;
   EVENT_TYPE_DOOR_CLOSE = 31;
   EVENT_TYPE_DOOR_AJAR = 32;
+  EVENT_TYPE_RECORDING_SMOKE_ALARM = 33;
+  EVENT_TYPE_RECORDING_CO_ALARM = 34;
+  EVENT_TYPE_CAMERA_CONTEXTUAL_INTELLIGENCE = 35;
+  EVENT_TYPE_SIREN = 36;
 }
 
 message CameraActivityZone {
@@ -641,7 +750,11 @@ message CameraEventTrack {
 // Sessions can expand after publication; tracks supply detection timestamps.
 message CameraSession {
   string sessionId = 1;
+  google.protobuf.Timestamp startTime = 4;
+  google.protobuf.Timestamp endTime = 5;
   repeated CameraEventTrack tracks = 6;
+  // Session summaries can cover multiple tracks and are not individual detections.
+  repeated CameraEventType eventTypes = 7;
 }
 
 // BoolValue preserves an explicit disabled camera setting.

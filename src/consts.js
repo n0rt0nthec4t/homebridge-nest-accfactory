@@ -207,7 +207,7 @@ export const MAX_ELEVATION = 8848;
 
 // Shared Foyer service routing for camera ID lookup and WebRTC signalling.
 // Foyer preference and trait visibility depends on the client release context.
-// Version name/code are paired from the Google Home APK manifest.
+// Keep the Google Home release version and build number paired.
 export const GOOGLE_HOME_APP_VERSION = '4.41.28.1';
 export const GOOGLE_HOME_APP_VERSION_CODE = '30596140';
 export const GOOGLE_HOME_CLIENT_ENVIRONMENT = {
@@ -224,6 +224,7 @@ export const GOOGLE_HOME_FOYER_ENDPOINTS = {
 export const GOOGLE_HOME_PREFERENCE_PAGE = {
   DEVICE_INFORMATION: 25,
   THERMOSTAT_SETTINGS: 18,
+  THERMOSTAT_HOT_WATER_SETTINGS: 247,
   TEMPERATURE_SENSOR_SETTINGS: 172,
   LOCK_DEVICE_INFORMATION: 11,
   PROTECT_SETTINGS: 198,
@@ -239,6 +240,8 @@ export const GOOGLE_HOME_PREFERENCE_ITEM = {
   TECHNICAL_INFORMATION_ALTERNATE: 1360,
   FLOODLIGHT_SETTINGS: 1118,
   THERMOSTAT_HUMIDITY_SETTINGS: 441,
+  THERMOSTAT_HOT_WATER_TEMP_SEEK_BAR: 2358,
+  THERMOSTAT_HOT_WATER_TEMP_SEEK_BAR_MARKER: 2359,
   PROTECT_NIGHTLY_PROMISE: 2101,
   CAMERA_AUDIO_OUTPUT_VOLUME: 915,
   CAMERA_MEDIA_QUALITY_PREMIUM: 800,

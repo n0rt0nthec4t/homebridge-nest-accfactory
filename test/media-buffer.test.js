@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import RingBuffer from '../src/ringbuffer.js';
-import MediaTimeline from '../src/plugins/camera/mediatimeline.js';
+import MediaTimeline from '../src/camera/mediatimeline.js';
 
 // ringbuffer fixtures and contracts.
 {

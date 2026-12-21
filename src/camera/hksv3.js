@@ -9,18 +9,22 @@
 // while another continues streaming. Local and remote sessions can overlap
 // during a single live view.
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
 // Define node.js modules
 import { randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 
 // Define our modules
 import Streamer from './streamer.js';
 
 // Define constants
-import { CAMERA_PREBUFFER_LENGTH } from '../../consts.js';
+import { CAMERA_PREBUFFER_LENGTH } from '../consts.js';
+
+// Tier IDs are one-based in the order advertised by controllerOptions.
+const TIER_LABELS = ['high tier', 'medium tier', 'low tier'];
 
 // HKSV3 object
 export default class HKSV3 {
@@ -32,7 +36,7 @@ export default class HKSV3 {
   #setup = undefined;
   #closed = false;
   #viewSource = undefined;
-  #listeners = new Map();
+  #unsubscribe = [];
 
   constructor(camera, setup = camera.videoSetup()) {
     this.#camera = camera;
@@ -41,22 +45,16 @@ export default class HKSV3 {
 
   // Check the supplied HAP implementation without creating a controller or touching the accessory.
   static isSupported(hap) {
-    // Earlier betas expose the same APIs but cannot clear Apple's cached video sensor on rollback.
-    let version = undefined;
+    let release = null;
     try {
-      version = hap?.HAPLibraryVersion?.();
+      release = /^(\d+\.\d+\.\d+)(-[\w.-]+)?(?:\+[\w.-]+)?$/.exec(hap?.HAPLibraryVersion?.());
     } catch {
-      return false;
-    }
-    let release = /^(\d+\.\d+\.\d+)(?:-(beta|rc)\.(\d+))?(?:\+[\w.-]+)?$/.exec(version);
-    if (release === null || release[1].localeCompare('2.4.0', 'en', { numeric: true }) < 0) {
-      return false;
-    }
-    if (release[1] === '2.4.0' && release[2] === 'beta' && Number(release[3]) < 27) {
       return false;
     }
 
     return (
+      release !== null &&
+      (release[1].localeCompare('2.4.0', 'en', { numeric: true }) > 0 || (release[1] === '2.4.0' && release[2] === undefined)) &&
       hap?.CameraVideoQuality?.HIGH !== undefined &&
       hap.CameraSensorIntent?.MAIN !== undefined &&
       typeof hap.CameraController?.prototype?.updateSourceState === 'function' &&
@@ -64,11 +62,6 @@ export default class HKSV3 {
       typeof hap.Service.CameraClientCertificateManagement === 'function' &&
       typeof hap.Service.CameraKeyManagement === 'function'
     );
-  }
-
-  // HAP attributes motion to the sensor and honours Motion Enabled.
-  reportMotion(detected) {
-    this.#camera.controller.updateMotionDetected(detected);
   }
 
   // Check the same speaker requirements at setup and after transport changes.
@@ -97,18 +90,23 @@ export default class HKSV3 {
       return;
     }
 
-    let { ratio, hap: heights, limit, quality } = this.#setup.modes;
+    let { ratio, hap: heights, tierLimit, quality } = this.#setup.modes;
     // Round up to the smallest HAP size covering the selected quality. Reserve
     // a smaller size for previews even when the source is already very small.
     let sensorHeight = heights[0];
-    let index = Math.min(heights.findLastIndex((height) => height >= (limit ?? sensorHeight)), heights.length - 2);
+    let index = Math.min(heights.findLastIndex((height) => height >= (tierLimit ?? sensorHeight)), heights.length - 2);
     let sizes = [heights[index], heights[index + 1], heights.at(-1)];
     let { HIGH, MEDIUM, LOW } = hap.CameraVideoQuality;
     let qualities = [HIGH, MEDIUM, LOW];
     // HAP caps the 1080p, 720p and smaller classes at 1800, 800 and 190 kbps.
     // When medium and low share a size, their frame rate and bitrate still differ.
     let bitrates = [1700, 760, 180];
-    if (index === 1) {
+    if (ratio === 4 / 3 && quality === 'optimised') {
+      // HAP limits 1440x1080 to 800 kbps. Use the 1600x1200 class for
+      // the shared high tier while keeping the smaller preview sizes.
+      sizes[0] = sensorHeight;
+      bitrates = [1700, 180, 120];
+    } else if (index === 1) {
       bitrates = [quality === 'low' ? 400 : 760, 180, 120];
     } else if (index > 1) {
       bitrates = [190, 150, 120];
@@ -134,20 +132,19 @@ export default class HKSV3 {
     };
     let delegate = {
       tierDemandStarted: (stream, signal) => {
-        // HAP defers release until this callback returns. Let it cancel a pending
-        // source open immediately, without stopping another tier on that source.
-        let demand = new AbortController();
-        let lifetime = AbortSignal.any([signal, demand.signal]);
-        stream.defer(() => demand.abort());
-        if (lifetime.aborted === false) {
-          this.#startTier(stream, lifetime, hardware, encoder.codec).catch(() => {
-            if (lifetime.aborted === false) {
-              // Release a prepared output even if the encoder threw before HAP released its hold.
-              demand.abort();
-              stream.fail('Camera tier failed to start');
-            }
-          });
+        // Settle immediately so the last viewer can release even a pending
+        // open. HAP releases the scope on withdrawal and on normal tier end.
+        if (signal.aborted === true) {
+          return;
         }
+        let demand = new AbortController();
+        stream.defer(() => demand.abort());
+        this.#startTier(stream, demand.signal, hardware, encoder.codec).catch(() => {
+          if (demand.signal.aborted === false) {
+            demand.abort();
+            stream.fail('Camera tier failed to start');
+          }
+        });
       },
     };
     if (camera.deviceData.has_speaker === true) {
@@ -188,9 +185,28 @@ export default class HKSV3 {
       }
     }
 
+    // Subscribing replaces HAP's console output for every problem on this accessory.
+    if (
+      typeof camera.hap.onCameraProblem === 'function' &&
+      typeof camera.log?.warn === 'function' &&
+      typeof camera.log?.error === 'function'
+    ) {
+      let problems = camera.hap.onCameraProblem(camera.accessory.UUID, ({ kind, level, sentence }) => {
+        if (kind === 'tier-stalled' || kind === 'tier-resumed') {
+          camera.log.debug?.('[%s] %s', camera.deviceData.description, sentence);
+        } else if (level === 'error') {
+          camera.log.error('[%s] %s', camera.deviceData.description, sentence);
+        } else {
+          camera.log.warn('[%s] %s', camera.deviceData.description, sentence);
+        }
+      });
+      this.#unsubscribe.push(() => problems[Symbol.dispose]());
+    }
+
+    let controller = camera.controller;
     let listen = (event, handler) => {
-      this.#listeners.set(event, handler);
-      camera.controller.on(event, handler);
+      controller.on(event, handler);
+      this.#unsubscribe.push(() => controller.off(event, handler));
     };
 
     // HomeKit can open local and remote sessions together for the same live view.
@@ -208,6 +224,12 @@ export default class HKSV3 {
           });
         }
       }
+      if (view.where === 'away') {
+        camera.log?.debug?.('HomeKit live view for "%s" (away, WebRTC answer accepted)', camera.deviceData.description);
+      } else if (view.where === 'home') {
+        let label = TIER_LABELS[view.tierId - 1] ?? 'tier ' + view.tierId;
+        camera.log?.debug?.('HomeKit live view for "%s" (home, RTP, %s)', camera.deviceData.description, label);
+      }
       views.add(view.sessionIdentifier);
     });
     listen('live-view-ended', (view) => {
@@ -221,13 +243,33 @@ export default class HKSV3 {
       }
     });
 
-    // A single tier can supply several clips. HAP reports each clip's lifetime
-    // separately from the encoder starting and stopping.
+    // A recording can end before its clips finish uploading. HAP shares this
+    // channel across cameras, so only report finalised clips for this accessory.
+    let uuid = camera.accessory?.UUID;
+    if (typeof uuid === 'string' && uuid !== '') {
+      let uploads = channel('HAP-NodeJS:Camera:CMAFRecording');
+      let uploaded = (event) => {
+        if (event?.kind !== 'clip-finalized' || event.accessoryUUID !== uuid ||
+          Number.isFinite(event.seconds) === false || Number.isInteger(event.segments) === false) {
+          return;
+        }
+        try {
+          camera.log?.debug?.(
+            'HKSV3 clip upload completed for "%s" (%s seconds, %s segments)',
+            camera.deviceData.description, event.seconds.toFixed(1), event.segments,
+          );
+        } catch {
+          // A subscriber exception would terminate the bridge.
+        }
+      };
+      uploads.subscribe(uploaded);
+      this.#unsubscribe.push(() => uploads.unsubscribe(uploaded));
+    }
+
     listen('recording-started', () => {
       camera.log?.info?.('Started recording from "%s"', camera.deviceData.description);
     });
-    listen('recording-ended', ({ outcome, segments }) => {
-      camera.log?.debug?.('HKSV3 recording for "%s" (outcome=%s, segments=%s)', camera.deviceData.description, outcome, segments);
+    listen('recording-ended', ({ outcome }) => {
       if (outcome === 'failed' || outcome === 'gap') {
         camera.log?.warn?.(
           outcome === 'gap' ? 'Recording interrupted for "%s" due to a gap in the video' : 'Recording failed for "%s"',
@@ -235,7 +277,7 @@ export default class HKSV3 {
         );
       } else {
         camera.log?.info?.(
-          outcome === 'ended' ? 'Completed recording from "%s"' : 'Recording stopped for "%s"',
+          outcome === 'ended' ? 'Recording session ended for "%s"' : 'Recording stopped for "%s"',
           camera.deviceData.description,
         );
       }
@@ -258,6 +300,7 @@ export default class HKSV3 {
   async #startTier(stream, signal, hardware, codec) {
     let camera = this.#camera;
     let tier = stream.tier;
+    let label = TIER_LABELS[tier.id - 1] ?? 'tier ' + tier.id;
     let source = camera.streamer;
     if (source === undefined || this.#closed === true) {
       throw new Error('Camera source unavailable');
@@ -279,10 +322,10 @@ export default class HKSV3 {
           // Reporting a failure asks HAP to request the tier again. A release
           // during startup is expected when HomeKit settles on another tier.
           if (error !== undefined && signal.aborted === false) {
-            camera.log?.debug?.('HomeKit tier %d for "%s" failed (%s)', tier.id, camera.deviceData.description, cause ?? 'output closed');
+            camera.log?.debug?.('HomeKit %s for "%s" failed (%s)', label, camera.deviceData.description, cause ?? 'output closed');
             stream.fail('Camera tier ended unexpectedly');
           } else if (started === true) {
-            camera.log?.debug?.('Stopped HomeKit tier %d for "%s"', tier.id, camera.deviceData.description);
+            camera.log?.debug?.('Stopped HomeKit %s for "%s"', label, camera.deviceData.description);
           }
         },
       },
@@ -307,24 +350,14 @@ export default class HKSV3 {
       onData: (chunk) => stream.write(chunk),
     });
     started = true;
-    camera.log?.debug?.(
-      'Started HomeKit tier %d (%s) at %dx%d up to %d fps for "%s" using %s',
-      tier.id,
-      stream.reason,
-      tier.width,
-      tier.height,
-      tier.frameRate,
-      camera.deviceData.description,
-      codec,
-    );
+    camera.log?.debug?.('Started HomeKit %s for "%s" (%s, %s)', label, camera.deviceData.description, stream.reason, codec);
   }
 
   shutdown() {
     this.#closed = true;
     this.#viewSource = undefined;
-    for (let [event, handler] of this.#listeners) {
-      this.#camera.controller.off(event, handler);
+    while (this.#unsubscribe.length > 0) {
+      this.#unsubscribe.pop()();
     }
-    this.#listeners.clear();
   }
 }

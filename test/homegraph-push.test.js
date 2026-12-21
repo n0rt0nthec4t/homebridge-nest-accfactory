@@ -1086,10 +1086,10 @@ import { DATA_SOURCE } from '../src/consts.js';
   let boundary =
     'data:text/javascript,' +
     encodeURIComponent('export default class { constructor(options) { this.options = options; } disconnect() {} }');
-  let location = new URL('../src/accounts.js', import.meta.url);
+  let location = new URL('../src/accounts/accounts.js', import.meta.url);
   let source = (await readFile(location, 'utf8'))
-    .replace('from \'./api/homegraph.js\'', 'from ' + JSON.stringify(boundary))
-    .replace('from \'./api/protobuf.js\'', 'from ' + JSON.stringify(boundary));
+    .replace('from \'../api/homegraph.js\'', 'from ' + JSON.stringify(boundary))
+    .replace('from \'../api/protobuf.js\'', 'from ' + JSON.stringify(boundary));
   let { default: Accounts } = await importSource(location, source);
   let { default: GoogleHomePush } = await importSource(new URL('../src/api/homegraphpush.js', import.meta.url));
 

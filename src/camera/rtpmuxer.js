@@ -28,7 +28,7 @@
 // type. After prepare, ports exposes the internal audioControl and talkback ports
 // for FFmpeg arguments. FFmpeg retains SRTP and codec handling.
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -46,7 +46,7 @@ import timers from 'node:timers';
 // Define our modules
 import H264 from './h264.js';
 import H265 from './h265.js';
-import { UDPPorts } from '../../utils.js';
+import { UDPPorts } from '../utils.js';
 
 // Define constants
 const OPUS_TICKS_PER_MS = 48; // Opus RTP always uses a 48 kHz clock.
@@ -96,6 +96,7 @@ export default class RTPMuxer {
 
   constructor({
     videoCodec = 'h264',
+    videoFrameRate,
     audio,
     includeAudio = true,
     audioDiagnostics = false,
@@ -115,7 +116,7 @@ export default class RTPMuxer {
       throw new RangeError('Invalid RTP packet size');
     }
 
-    if (videoCodec !== 'h264' && videoCodec !== 'h265') {
+    if (videoCodec !== 'h264' && videoCodec !== 'h265' && videoCodec !== 'pending') {
       throw new TypeError('Unsupported RTP video codec');
     }
 
@@ -136,24 +137,12 @@ export default class RTPMuxer {
     this.#audioControl = audioControl === true || talkback !== undefined;
     this.#talkback = talkback === undefined ? undefined : { ...talkback };
     if (audioDiagnostics === true) {
-      this.#videoTiming = { minTimestamp: Infinity, maxTimestamp: -Infinity, units: 0 };
-      this.#audioTiming = {
-        firstTimestamp: undefined,
-        samples: 0,
-        clockDurationMs: 0,
-        units: 0,
-        unknownDurations: 0,
-        lastGapMs: undefined,
-        gaps: 0,
-        overlaps: 0,
-        maxGapMs: 0,
-        maxOverlapMs: 0,
-        totalGapMs: 0,
-        totalOverlapMs: 0,
-      };
+      this.#videoTiming = { minTimestamp: Infinity, units: 0 };
+      this.#audioTiming = { units: 0, gaps: 0, overlaps: 0, maxGapMs: 0, unknownDurations: 0 };
     }
     this.#output = {
-      codec: videoCodec === 'h265' ? H265 : H264,
+      codec: videoCodec === 'pending' ? undefined : videoCodec === 'h265' ? H265 : H264,
+      videoFrameRate: Number.isInteger(videoFrameRate) === true && videoFrameRate > 0 ? videoFrameRate : undefined,
       audio: format,
       writePacket,
       payloadBytes: maxPacketBytes - 12,
@@ -403,7 +392,7 @@ export default class RTPMuxer {
       461: 'Unsupported Transport',
     };
     // Content-Length counts UTF-8 bytes, while CSeq lets FFmpeg match this reply
-    // to its request even when the AAC description was deferred.
+    // to its request even when the media description was deferred.
     let response = [
       'RTSP/1.0 ' + code + ' ' + status[code],
       'CSeq: ' + cseq,
@@ -459,8 +448,8 @@ export default class RTPMuxer {
     if (method === 'OPTIONS') {
       this.#reply(200, cseq, ['Public: OPTIONS, DESCRIBE, SETUP, PLAY, GET_PARAMETER, TEARDOWN']);
     } else if (method === 'DESCRIBE') {
-      if (this.#audioPending === true) {
-        // NexusTalk's first ADTS frame supplies the actual profile/rate/channels.
+      if (this.#output.codec === undefined || this.#audioPending === true) {
+        // SDP must wait for the selected video codec and any pending ADTS configuration.
         // Retain only one request while Streamer continues receiving source media.
         if (this.#descriptionCSeq !== undefined) {
           this.#reply(455, cseq);
@@ -471,7 +460,7 @@ export default class RTPMuxer {
       }
       this.#reply(200, cseq, ['Content-Type: application/sdp', 'Content-Base: ' + this.#url + '/'], this.#sdp());
     } else if (method === 'SETUP') {
-      if (this.#audioPending === true) {
+      if (this.#output.codec === undefined || this.#audioPending === true) {
         this.#reply(455, cseq);
         return;
       }
@@ -504,7 +493,7 @@ export default class RTPMuxer {
       this.#channels.set(name, pair);
       this.#reply(200, cseq, ['Session: ' + this.#session, 'Transport: RTP/AVP/TCP;unicast;interleaved=' + pair.join('-')]);
     } else if (method === 'PLAY') {
-      if (this.#audioPending === true || this.#channels.size !== this.#output.tracks.size) {
+      if (this.#output.codec === undefined || this.#audioPending === true || this.#channels.size !== this.#output.tracks.size) {
         this.#reply(455, cseq);
         return;
       }
@@ -542,6 +531,7 @@ export default class RTPMuxer {
       'a=control:*',
       'm=video 0 RTP/AVP 96',
       ...(this.#output.codec === H265 ? ['a=rtpmap:96 H265/90000'] : ['a=rtpmap:96 H264/90000', 'a=fmtp:96 packetization-mode=1']),
+      ...(this.#output.videoFrameRate === undefined ? [] : ['a=framerate:' + this.#output.videoFrameRate]),
       'a=control:trackID=0',
     ];
     let audio = this.#output.audio;
@@ -570,6 +560,33 @@ export default class RTPMuxer {
     this.close().catch((closeError) => {
       this.#failure ??= closeError;
     });
+  }
+
+  // Bind a pending receiver once. An established RTSP session cannot change
+  // its SDP on reconnect, so the caller must replace an incompatible receiver.
+  configureVideo(codec) {
+    let Codec = codec === 'h265' ? H265 : codec === 'h264' ? H264 : undefined;
+    if (Codec === undefined || this.#output.closed === true) {
+      return false;
+    }
+    if (this.#output.codec === undefined) {
+      this.#output.codec = Codec;
+      try {
+        this.#completeDescription();
+      } catch (error) {
+        this.#fail(error);
+        return false;
+      }
+    }
+    return this.#output.codec === Codec;
+  }
+
+  #completeDescription() {
+    if (this.#descriptionCSeq !== undefined && this.#output.codec !== undefined && this.#audioPending === false) {
+      let cseq = this.#descriptionCSeq;
+      this.#descriptionCSeq = undefined;
+      this.#reply(200, cseq, ['Content-Type: application/sdp', 'Content-Base: ' + this.#url + '/'], this.#sdp());
+    }
   }
 
   get needsAudioConfig() {
@@ -605,12 +622,7 @@ export default class RTPMuxer {
         frames: [{ data: AAC_SILENCE[header.channels], samples: 1024 }],
       };
       this.#audioPending = false;
-      // Complete the waiting DESCRIBE only after both SDP and the audio clock agree.
-      if (this.#descriptionCSeq !== undefined) {
-        let cseq = this.#descriptionCSeq;
-        this.#descriptionCSeq = undefined;
-        this.#reply(200, cseq, ['Content-Type: application/sdp', 'Content-Base: ' + this.#url + '/'], this.#sdp());
-      }
+      this.#completeDescription();
     } catch (error) {
       // A malformed or unsupported source format belongs to this output only.
       this.#fail(error);
@@ -743,18 +755,13 @@ export default class RTPMuxer {
     return this.#failure;
   }
 
-  // Detached snapshot for throttled gap logs and stop-time diagnostics.
+  // Detached snapshot for stop-time diagnostics.
   get audioTiming() {
     if (this.#audioTiming === undefined) {
       return undefined;
     }
-    let timing = { ...this.#audioTiming };
-    delete timing.firstTimestamp;
-    timing.startOffsetMs =
-      this.#audioTiming.firstTimestamp === undefined ? undefined : this.#audioTiming.firstTimestamp - this.#output.epochMs;
-    timing.endOffsetMs = timing.startOffsetMs === undefined ? undefined : timing.startOffsetMs + timing.clockDurationMs;
-    timing.encodedDurationMs = timing.samples === 0 ? 0 : (timing.samples * 1000) / this.#output.audio.sampleRate;
-    return timing;
+    let end = this.#output.tracks.get('audio')?.endTimestamp;
+    return { ...this.#audioTiming, endOffsetMs: end === undefined ? undefined : end - this.#output.epochMs };
   }
 
   get videoTiming() {
@@ -762,13 +769,12 @@ export default class RTPMuxer {
       return undefined;
     }
     let timing = this.#videoTiming;
-    // Video has no encoded sample duration here. Report the PTS range without
-    // inventing a final frame duration from a variable-rate or reordered source.
+    // The reconnect boundary is one millisecond beyond the highest PTS.
+    let end = this.#output.tracks.get('video').endTimestamp;
     return {
       units: timing.units,
       startOffsetMs: timing.units === 0 ? undefined : timing.minTimestamp - this.#output.epochMs,
-      endOffsetMs: timing.units === 0 ? undefined : timing.maxTimestamp - this.#output.epochMs,
-      clockDurationMs: timing.units === 0 ? 0 : timing.maxTimestamp - timing.minTimestamp,
+      endOffsetMs: end === undefined ? undefined : end - 1 - this.#output.epochMs,
     };
   }
 
@@ -776,10 +782,18 @@ export default class RTPMuxer {
     return this.#output.audio !== undefined;
   }
 
+  get waitingForDrain() {
+    // Interleaved RTP shares one TCP socket. Packet sinks can drain each track separately.
+    return this.#output.writePacket === undefined
+      ? this.#socket?.writableNeedDrain === true
+      : this.#blocked.has('video') === true && (this.hasAudio === false || this.#blocked.has('audio') === true);
+  }
+
   blocked(type) {
     // Readiness and drain are separate gates. Neither FFmpeg spawning nor the
     // listener binding permits delivery before configuration and PLAY finish.
     return (
+      this.#output.codec === undefined ||
       this.#audioPending === true ||
       this.#output.closed === true ||
       this.#blocked.has(type) === true ||
@@ -817,11 +831,19 @@ export default class RTPMuxer {
     }
 
     this.#output.epochMs ??= timestamp + this.#sourceOffset;
+
+    // A late first audio batch can precede the video that established this
+    // epoch. Return the previous audio boundary in the new source clock.
+    let audioEnd = this.#output.tracks.get('audio')?.endTimestamp;
+    return audioEnd === undefined ? undefined : audioEnd - this.#sourceOffset;
   }
 
   #start(timestamp) {
     if (this.#output.closed === true) {
       throw new Error('Output is closed');
+    }
+    if (this.#output.codec === undefined) {
+      throw new Error('Video codec is not ready');
     }
     if (this.#audioPending === true) {
       throw new Error('AAC configuration is not ready');
@@ -926,10 +948,6 @@ export default class RTPMuxer {
         encodedBytes += frame.data.length + (batch.codec === 'opus' ? 16 : 20);
       }
       this.#reserve(payloadBytes, encodedBytes);
-      if (this.#audioTiming !== undefined) {
-        // Reset once per batch so later AAC frames retain a gap before the first.
-        this.#audioTiming.lastGapMs = this.#nextAudioTimestamp === undefined ? undefined : 0;
-      }
       let samples = 0;
       for (let frame of batch.frames) {
         this.#writeAudio(this.#output, {
@@ -1132,7 +1150,6 @@ export default class RTPMuxer {
     track.endTimestamp = Math.max(track.endTimestamp ?? -Infinity, timestamp + 1);
     if (this.#videoTiming !== undefined) {
       this.#videoTiming.minTimestamp = Math.min(this.#videoTiming.minTimestamp, timestamp);
-      this.#videoTiming.maxTimestamp = Math.max(this.#videoTiming.maxTimestamp, timestamp);
       this.#videoTiming.units++;
     }
     for (let index = 0; index < nalUnits.length; index += 1) {
@@ -1183,23 +1200,17 @@ export default class RTPMuxer {
     track.endTimestamp = timestamp + (samples === undefined ? 1 : (samples * 1000) / track.rate);
     if (this.#audioTiming !== undefined) {
       let timing = this.#audioTiming;
-      timing.firstTimestamp ??= timestamp;
-      timing.samples += samples ?? 0;
-      timing.clockDurationMs = track.endTimestamp - timing.firstTimestamp;
+      timing.startOffsetMs ??= timestamp - output.epochMs;
       timing.units++;
       if (this.#nextAudioTimestamp !== undefined) {
         // Compare the actual wire clock, preserving signed differences through
         // rollover. Ignore sub-millisecond quantisation rather than reporting noise.
         let difference = ((((rtpTimestamp - this.#nextAudioTimestamp + 0x80000000) >>> 0) - 0x80000000) * 1000) / track.rate;
         if (difference >= 1) {
-          timing.lastGapMs = difference;
           timing.gaps++;
-          timing.totalGapMs += difference;
           timing.maxGapMs = Math.max(timing.maxGapMs, difference);
         } else if (difference <= -1) {
           timing.overlaps++;
-          timing.totalOverlapMs -= difference;
-          timing.maxOverlapMs = Math.max(timing.maxOverlapMs, -difference);
         }
       }
       if (samples === undefined) {

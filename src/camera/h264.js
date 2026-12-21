@@ -12,7 +12,7 @@
 // timing and transport lifecycle. Each instance holds one source's decoder
 // configuration. Static RTP helpers use the caller's fragment state.
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -54,12 +54,19 @@ export default class H264 {
     return type > 0 && type < H264.NALUS.TYPES.STAP_A ? type : undefined;
   }
 
+  static PARAMETER_SETS = {
+    [H264.NALUS.TYPES.SPS]: 'sps',
+    [H264.NALUS.TYPES.PPS]: 'pps',
+  };
+
   #config = undefined;
+  #candidate = undefined; // At most one parsed recovery chain, separate from active state.
 
   // Keep the transport's keyframe decision. Some sources deliver SPS/PPS
   // separately and others already include them in the access unit.
-  prepareFrame(media) {
+  prepareFrame(media, preview = false) {
     let previous = this.#config;
+    let config = previous;
     let sps = media.codecConfig?.sps ?? previous?.sps;
     let pps = media.codecConfig?.pps ?? previous?.pps;
     media.hasSPS = false;
@@ -88,12 +95,29 @@ export default class H264 {
       // Repeated headers may be new views of the same bytes.
       if ((sps !== previous?.sps && previous?.sps?.equals(sps) !== true) ||
         (pps !== previous?.pps && previous?.pps?.equals(pps) !== true)) {
-        let info = sps === undefined ? undefined : H264.getSPSInfo(sps);
-        this.#config = Object.freeze({ sps, pps, width: info?.width, height: info?.height });
+        let candidate = this.#candidate;
+        if (candidate !== undefined && candidate.sps === sps && candidate.pps === pps) {
+          config = candidate;
+        } else {
+          let info = sps === undefined ? undefined : H264.getSPSInfo(sps);
+          config = Object.freeze({ sps, pps, width: info?.width, height: info?.height });
+        }
       }
     }
-    media.config = this.#config;
+    if (preview === true) {
+      this.#candidate = config;
+    } else {
+      this.#config = config;
+      if (config === this.#candidate) {
+        this.#candidate = undefined;
+      }
+    }
+    media.config = config;
     return true;
+  }
+
+  static isVcl(type) {
+    return type === H264.NALUS.TYPES.SLICE_NON_IDR || H264.isKeyFrame(type);
   }
 
   static isKeyFrame(type) {
@@ -383,19 +407,29 @@ export default class H264 {
       info.hasFragmentEnd = (payload[1] & 0x40) !== 0;
       info.hasKeyFrame = H264.isKeyFrame(payload[1] & 31);
     } else if (type === H264.NALUS.TYPES.STAP_A) {
-      // Inspect the first byte of each complete NAL without creating a view.
+      // Keep the parsed views for ordered assembly. Reject the entire STAP-A
+      // if a later length or NAL header is invalid.
+      info.units = [];
       let offset = 1;
       while (offset + 2 <= payload.length) {
         let length = payload.readUInt16BE(offset);
         offset += 2;
         if (length === 0 || offset + length > payload.length) {
-          break;
+          info.failure = 'stap-a-invalid';
+          return info;
         }
-        if (H264.isKeyFrame(payload[offset] & 31) === true) {
-          info.hasKeyFrame = true;
-          break;
+        let data = payload.subarray(offset, offset + length);
+        let unitType = H264.getNALType(data);
+        if (unitType === undefined) {
+          info.failure = 'stap-a-invalid';
+          return info;
         }
+        info.units.push({ type: unitType, data });
+        info.hasKeyFrame = info.hasKeyFrame === true || H264.isKeyFrame(unitType);
         offset += length;
+      }
+      if (offset !== payload.length || info.units.length === 0) {
+        info.failure = 'stap-a-invalid';
       }
     } else {
       info.hasKeyFrame = H264.isKeyFrame(type);
@@ -404,17 +438,9 @@ export default class H264 {
   }
 
   static isTimestampGroupComplete(group, hasSequenceGap = false) {
-    // H264 RTP timestamp groups are complete once marker is seen. FU-A groups
-    // also require start/end fragments and continuous RTP sequence order.
-    if (typeof group !== 'object' || group === null) {
-      return false;
-    }
-
-    if (group.hasFragmentedNal === true) {
-      return group.markerSeen === true && group.hasFragmentStart === true && group.hasFragmentEnd === true && hasSequenceGap !== true;
-    }
-
-    return group.markerSeen === true;
+    // A missing packet can also carry an entire slice in a multi-NAL picture.
+    return group?.markerSeen === true && hasSequenceGap === false &&
+      (group.hasFragmentedNal !== true || (group.hasFragmentStart === true && group.hasFragmentEnd === true));
   }
 
   // Write directly into the outgoing RTP packet without copying the NAL.

@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import http2 from 'node:http2';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import GrpcTransport from '../src/grpctransport.js';
+import GrpcTransport from '../src/api/grpctransport.js';
 
 const prefix = 'nestlabs.gateway.v1.';
 

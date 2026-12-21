@@ -10,7 +10,7 @@
 // device ownership checks prevent retired work from updating a replacement.
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
 //
-// Code version 2026.12.19
+// Code version 2026.12.21
 // Mark Hulskamp
 
 // Define node.js modules
@@ -22,7 +22,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 // Define our modules
 import { fetchWrapper } from '../fetchWrapper.js';
-import GrpcTransport from '../grpctransport.js';
+import GrpcTransport from './grpctransport.js';
 import { getProtoType } from '../protobuf.js';
 import { adjustTemperature, getResourceKey } from '../utils.js';
 import GoogleHomePush from './homegraphpush.js';
@@ -240,7 +240,59 @@ function indexPreferencePage(response, deviceId) {
     page.sections.push(section);
   }
 
+  // The work stack visits separate roots in reverse. Keep the original order
+  // for sliders whose markers are delivered as top-level siblings.
+  page.roots = roots;
   return page;
+}
+
+// Keep the reported selection and markers without assuming a temperature scale.
+function readHotWaterPreferences(page, deviceId) {
+  if (page.rootMatches !== true) {
+    return;
+  }
+  let owned = ({ item, owner }) =>
+    (owner === undefined || owner === deviceId) &&
+    (item.itemRef.associatedId === undefined || item.itemRef.associatedId?.value === deviceId);
+  let sliders = (page.items.get(GOOGLE_HOME_PREFERENCE_ITEM.THERMOSTAT_HOT_WATER_TEMP_SEEK_BAR) ?? []).filter(owned);
+  if (sliders.length > 1) {
+    return;
+  }
+  let slider = sliders[0];
+  let markerId = GOOGLE_HOME_PREFERENCE_ITEM.THERMOSTAT_HOT_WATER_TEMP_SEEK_BAR_MARKER;
+  let markerItems = (page.items.get(markerId) ?? []).filter(owned).map(({ item }) => item);
+  if (slider !== undefined) {
+    // A different section can contain a separate scale. Prefer direct children,
+    // otherwise accept only siblings of this slider in their original order.
+    let group = slider.children;
+    if (group.some((child) => child?.itemRef?.id === markerId) === false) {
+      group = page.roots.includes(slider.item) === true
+        ? page.roots
+        : page.sections.find((section) => section.includes(slider) === true).map(({ item }) => item);
+    }
+    let allowed = new Set(markerItems);
+    markerItems = group.filter((item) => allowed.has(item) === true);
+  }
+
+  if (slider === undefined && markerItems.length === 0) {
+    return;
+  }
+  let selection = slider?.item.selected?.number;
+  let markers = markerItems.slice(0, 128).map(({ selected, name, subtitle }) => {
+    // Keep only complete temperature labels, never arbitrary preference text.
+    let label = [selected?.text, name, subtitle].find((text) =>
+      typeof text === 'string' && text.length <= 24 && /^\d{1,3}([.,]\d{1,2})? *°? *[CF]$/i.test(text) === true,
+    );
+    return {
+      ...(Number.isInteger(selected?.number) === true ? { number: selected.number } : {}),
+      ...(label !== undefined ? { temperatureLabel: label } : {}),
+    };
+  });
+  return {
+    ...(Number.isInteger(selection) === true ? { selection } : {}),
+    markers,
+    ...(markerItems.length > markers.length ? { truncated: true } : {}),
+  };
 }
 
 function readProtectPreferences(page, deviceId) {
@@ -352,7 +404,7 @@ function readCameraPreferences(page, deviceId) {
   return {};
 }
 
-// These device-scoped radio choices were captured on page 50 and named in the APK.
+// These device-scoped radio choices were captured on page 50.
 // Keep the same table for reading selections and building exclusive radio writes.
 const CAMERA_VIDEO_SETTINGS = {
   media_quality: {
@@ -916,6 +968,9 @@ export default class HomeGraphAPI {
               resource.value.thermostatStatus = value.thermostatStatus;
               mergeThermostatTraitsIntoStatus(resource.value, receivedTraits.get(resource.id), { readingsOnly: true });
             }
+            if (value.hotWaterPreferences !== undefined && resource.metadata.type === DEVICE_TYPE.THERMOSTAT) {
+              resource.value.hotWaterPreferences = value.hotWaterPreferences;
+            }
             if (value.humiditySettings !== undefined && resource.metadata.type === DEVICE_TYPE.THERMOSTAT) {
               resource.value.humiditySettings = value.humiditySettings;
             }
@@ -971,6 +1026,9 @@ export default class HomeGraphAPI {
               if (this.#isDeviceCurrent(id, resource) === true) {
                 // Keep trait pushes accepted after the full snapshot as well.
                 resource.value.thermostatStatus = this.resources.get(id).value.thermostatStatus;
+                if (resource.value.thermostatStatus.hotWater === undefined) {
+                  delete resource.value.hotWaterPreferences;
+                }
               }
             }
             for (let [id, settings] of preferenceUpdates) {
@@ -1359,7 +1417,11 @@ export default class HomeGraphAPI {
                 throw new Error('Invalid thermostat push');
               }
               let resources = new Map(this.resources);
-              resources.set(id, { ...resource, value: { ...resource.value, thermostatStatus: snapshot } });
+              let value = { ...resource.value, thermostatStatus: snapshot };
+              if (snapshot.hotWater === undefined) {
+                delete value.hotWaterPreferences;
+              }
+              resources.set(id, { ...resource, value });
               return { homes: this.homes, resources, graph: connection.graph, id, thermostatStatus: snapshot };
             }
 
@@ -2104,7 +2166,7 @@ export default class HomeGraphAPI {
         }
         service = 'EnergyService';
         method = 'UpdateThermostatFanMode';
-        request = { deviceId: resourceId, runTimeSeconds: { value: value === true ? duration : 0 } };
+        request = { deviceId: resourceId, duration: { seconds: value === true ? duration : 0 } };
         break;
       }
       case 'fan_duration':
@@ -3019,6 +3081,30 @@ export default class HomeGraphAPI {
         resource.value.thermostatStatus = status;
       } catch {
         this.#options.log?.debug?.('HomeGraph thermostat status unavailable; existing state retained');
+        return;
+      }
+
+      // Collect only the temperature selections for the normal HomeGraph
+      // snapshot and support dump. Ordinary polling reuses the accepted values.
+      if (resource.value.thermostatStatus.hotWater === undefined) {
+        delete resource.value.hotWaterPreferences;
+        return;
+      }
+      if (typeof resource.structureId !== 'string' || resource.structureId === '') {
+        return;
+      }
+      try {
+        let pageCode = GOOGLE_HOME_PREFERENCE_PAGE.THERMOSTAT_HOT_WATER_SETTINGS;
+        let page = await this.#readPreferencePage(connection, resource, pageCode, isCurrent);
+        if (page === undefined || isCurrent() !== true) {
+          return false;
+        }
+        let preferences = readHotWaterPreferences(page, resource.id);
+        if (preferences !== undefined) {
+          resource.value.hotWaterPreferences = preferences;
+        }
+      } catch {
+        // A failed optional read keeps the last accepted scale for this thermostat.
       }
     };
 

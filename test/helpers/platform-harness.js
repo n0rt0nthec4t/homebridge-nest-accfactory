@@ -21,10 +21,10 @@ let apiLocation = new URL('../../src/api/protobuf.js', import.meta.url);
 let apiSource = (await readFile(apiLocation, 'utf8'))
   .replace('from \'../fetchWrapper.js\'', 'from ' + JSON.stringify(boundary))
   .replace('from \'node:timers\'', 'from ' + JSON.stringify(boundary))
-  .replace('from \'../grpctransport.js\'', 'from ' + JSON.stringify(boundary));
+  .replace('from \'./grpctransport.js\'', 'from ' + JSON.stringify(boundary));
 let { default: GoogleProtobufAPI } = await importSource(apiLocation, apiSource);
 let { default: Platform } = await importSource(location, source);
-let { default: Accounts } = await importSource(new URL('../../src/accounts.js', import.meta.url));
+let { default: Accounts } = await importSource(new URL('../../src/accounts/accounts.js', import.meta.url));
 HomeKitDevice.PLUGIN_NAME = 'platform-harness';
 HomeKitDevice.PLATFORM_NAME = 'Fixture';
 let complete = () => ({ status: 0, data: [{ traitOperations: [{ progress: 'COMPLETE', status: { code: 0 } }] }] });

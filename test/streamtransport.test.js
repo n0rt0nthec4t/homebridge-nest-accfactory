@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Buffer } from 'node:buffer';
-import H264 from '../src/plugins/camera/h264.js';
+import H264 from '../src/camera/h264.js';
 import { sequenceParameterSet } from './helpers/h264-fixtures.js';
 
-import StreamTransport from '../src/plugins/camera/streamtransport.js';
+import StreamTransport from '../src/camera/streamtransport.js';
 
 test('StreamTransport keeps sequential RTP groups sorted without rescanning', () => {
   let transport = new StreamTransport();
@@ -577,4 +577,39 @@ test('decoder configuration stays with the originating transport and resets on r
   assert.equal(frames[1].config, undefined);
   assert.equal(frames[2].config, frames[0].config);
   assert.equal(frames[3].config, undefined);
+});
+
+test('full video jitter evicts the oldest timestamp across rollover and rejects its late tail', (t) => {
+  let transport = new StreamTransport();
+  let overflow = t.mock.fn();
+  let jitter = transport.createJitterBuffer({ groupByTimestamp: true, maxPackets: 2, onOverflow: overflow });
+  let push = (rtpTimestamp, sequenceNumber) => transport.pushJitterPacket(jitter, { rtpTimestamp, sequenceNumber });
+  assert.equal(push(10, 2), true);
+  assert.equal(push(0xfffffff0, 1), true);
+  assert.equal(push(10, 2), false);
+  assert.equal(push(0xffffffe0, 0), false);
+  assert.equal(overflow.mock.callCount(), 0);
+  assert.equal(push(20, 3), true);
+  assert.equal(overflow.mock.calls[0].arguments[0].rtpTimestamp, 0xfffffff0);
+  assert.equal(push(0xfffffff0, 4), false);
+  assert.equal(overflow.mock.callCount(), 1);
+  assert.deepEqual(transport.releaseJitterGroups(jitter).map((group) => group.rtpTimestamp), [10, 20]);
+});
+
+test('audio jitter retains the newest sequences when a late packet meets a full queue across rollover', () => {
+  let transport = new StreamTransport();
+  let jitter = transport.createJitterBuffer({ maxPackets: 3 });
+  for (let sequenceNumber of [65535, 1, 0, 65534]) {
+    transport.pushJitterPacket(jitter, { sequenceNumber });
+  }
+  assert.deepEqual(transport.releaseJitterPackets(jitter, true).map((entry) => entry.sequenceNumber), [65535, 0, 1]);
+});
+
+test('audio jitter releases a packet received at clock zero when its delay expires', (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 0 });
+  let transport = new StreamTransport();
+  let jitter = transport.createJitterBuffer({ delayMs: 50 });
+  transport.pushJitterPacket(jitter, { sequenceNumber: 1 });
+  context.mock.timers.tick(50);
+  assert.equal(transport.releaseJitterPackets(jitter).length, 1);
 });

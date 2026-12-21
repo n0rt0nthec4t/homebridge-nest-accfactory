@@ -8,6 +8,47 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.26] - 2026-12-21
+
+> [!IMPORTANT]
+> **Experimental HKSV3 requires Homebridge 2.6.0+ with HAP-NodeJS 2.4.0+.** If you’re running a Homebridge 2.6.0 beta, upgrade to the stable release before restarting. Standard HKSV still supports Homebridge 2.4.0.
+
+> [!WARNING]
+> **Known HKSV3 issues**
+>
+> - **Clip sharing** — HKSV3 clips may play in Apple Home but fail to export. Use standard HKSV if you need to share clips.
+> - **Missed recordings** — After a restart or interruption, motion can trigger an alert without a clip while HKSV3 rebuilds its four-second buffer.
+> - **Clip gaps** — If live audio and video fall more than two seconds behind, skipping ahead to catch up can leave a gap in an HKSV3 clip.
+
+> [!NOTE]
+> **Native HEVC** — H.264 fallback is verified. H.265 input from a Nest camera remains unverified.
+
+### Added
+
+- HKSV3 prefers H.265 (HEVC) over WebRTC when FFmpeg can decode it, falls back to H.264 and still re-encodes each tier. Standard HKSV requests only H.264.
+- Homebridge debug logs show the HKSV3 live view route, when each encoder tier starts and stops, and completed clip uploads.
+
+### Changed
+
+- Account and camera streaming modules now ship in `dist/accounts/` and `dist/camera/`. The gRPC transport moved to `dist/api/`. No configuration changes are needed.
+- Recordings and HKSV3 live views no longer upscale video. Clips may be smaller than HomeKit’s selected resolution.
+- On 4:3 cameras, the **Optimised** HKSV3 high tier supports up to 1600×1200 at a target of 1,700 kbps. Software encoding may use more CPU.
+- WebRTC requests immediate playback at `QUAD_HIGH` quality. The camera and Google determine the actual resolution.
+- Where supported, only debug logs show brief HKSV3 stalls and recoveries. Failures and recording interruptions remain visible.
+- With `ffmpegDebug` enabled, skipped video frames are logged as they happen and each output gets one summary when it stops.
+- HomeGraph retains camera session summaries and recognises more alarm and event labels. Thermostat support dumps include available hot-water preferences.
+- Updated Foyer messages for fan timers and camera viewing requests.
+
+### Fixed
+
+- Fixed an Intel Quick Sync (QSV) startup failure when FFmpeg misidentified the frame rate. Internal RTSP streams now advertise up to 30 fps while preserving variable frame timing.
+- Fixed choppy motion in HKSV3 and transcoded H.264 live views when small timestamp variations caused the frame limiter to drop valid frames.
+- Fixed blocky software-encoded HKSV3 video and incorrect **Optimised** tier selection on some Protobuf cameras.
+- Fixed standard HKSV recording timeouts with audio off and H.264 live view timing errors with passthrough or hardware encoding.
+- Camera identity lookup during HKSV3 startup no longer blocks streaming, snapshots, controls or shutdown.
+- WebRTC and NexusTalk retry interrupted streams and failed recording buffer starts while needed. Closing an old stream no longer stops its replacement.
+- WebRTC requests fresh keyframes during stalls and missing audio packets where supported. Late audio after reconnect no longer ends live view.
+
 ## [1.0.0-beta.25] - 2026-12-20
 
 > [!IMPORTANT]
@@ -1884,7 +1925,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.25...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.26...HEAD
+[1.0.0-beta.26]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.25...v1.0.0-beta.26
 [1.0.0-beta.25]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.24...v1.0.0-beta.25
 [1.0.0-beta.24]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.23...v1.0.0-beta.24
 [1.0.0-beta.23]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.22...v1.0.0-beta.23

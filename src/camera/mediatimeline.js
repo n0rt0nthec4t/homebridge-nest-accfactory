@@ -14,12 +14,12 @@
 // - A stalled reader cannot pin this buffer or block current source media
 // - Default capacity is per ring; maximum items and bytes are shared across both
 //
-// Code version 2026.12.17
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
 // Define our modules
-import RingBuffer from '../../ringbuffer.js';
+import RingBuffer from '../ringbuffer.js';
 
 // Define constants
 const DEFAULT_CAPACITY = 1024;

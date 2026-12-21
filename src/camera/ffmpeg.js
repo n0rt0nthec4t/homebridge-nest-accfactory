@@ -16,7 +16,7 @@
 // after exit; requested stop may discard an incomplete tail. HKSV owns the recording
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -33,7 +33,7 @@ import timers from 'node:timers';
 import EventEmitter from 'node:events';
 
 // Define constants
-import { FFMPEG_VERSION } from '../../consts.js';
+import { FFMPEG_VERSION } from '../consts.js';
 
 const MAX_DIAGNOSTIC_CHARACTERS = 16384;
 const MAX_DIAGNOSTIC_LINES = 20;
@@ -44,8 +44,6 @@ const BINARY_PROBE_TIMEOUT_MS = 2000;
 const HARDWARE_PROBE_TIMEOUT_MS = 2000;
 const HARDWARE_PROBE_BUDGET_MS = 4000;
 const HARDWARE_PROBE_CACHE_CAPACITY = 32;
-// The local RTSP feed starts at a decodable H.264 frame with source timestamps.
-const TIER_INPUT_ARGUMENTS = ['-probesize', '32', '-analyzeduration', '200000'];
 const SOFTWARE_H264 = {
   codec: 'libx264',
   inputArguments: [],
@@ -55,9 +53,9 @@ const SOFTWARE_H264 = {
 };
 const SOFTWARE_HEVC = {
   codec: 'libx265',
-  inputArguments: TIER_INPUT_ARGUMENTS,
+  inputArguments: [],
   filter: 'format=yuv420p',
-  outputArguments: ['-preset', 'ultrafast', '-tune', 'zerolatency', '-forced-idr', '1'],
+  outputArguments: ['-preset', 'veryfast', '-tune', 'zerolatency', '-forced-idr', '1'],
 };
 const CAPABILITY_CACHE_CAPACITY = 32;
 const FRAME_CONVERSION_TIMEOUT_MS = 2000;
@@ -233,8 +231,8 @@ export default class FFmpeg extends EventEmitter {
       let spare = Math.max(0, capacity - 3);
       let high = Math.round(spare * 2 / 3);
       let extra = tier.id === 1 ? high : tier.id === 2 ? spare - high : 0;
-      // Ultrafast x265 wavefront workers process rows of 32-pixel coding units.
-      target = Math.min(1 + extra, Math.ceil(tier.height / 32));
+      // The veryfast x265 preset uses 64-pixel coding units for wavefront rows.
+      target = Math.min(1 + extra, Math.ceil(tier.height / 64));
     }
     return Math.max(1, Math.min(target, capacity - FFmpeg.#softwareWorkers));
   }
@@ -261,10 +259,11 @@ export default class FFmpeg extends EventEmitter {
     if (encoding.codec === SOFTWARE_HEVC.codec) {
       let threading = workers > 1 ? 'pools=' + workers + ':frame-threads=1:wpp=1' : 'pools=none:frame-threads=1:wpp=0';
 
-      // Keep one frame in flight and close each GOP at the forced keyframe.
+      // x265 can assume 60 fps for a 30 fps RTSP feed. Give it the tier
+      // rate for bit allocation while passthrough keeps variable frame timestamps.
       encoding.outputArguments.push(
         '-x265-params',
-        threading + ':open-gop=0:scenecut=0:keyint=' + frameRate + ':min-keyint=' + frameRate,
+        threading + ':fps=' + frameRate + ':open-gop=0:scenecut=0:keyint=' + frameRate + ':min-keyint=' + frameRate,
       );
     }
     let args = [
@@ -272,7 +271,8 @@ export default class FFmpeg extends EventEmitter {
       '-map',
       '0:v:0',
       '-filter:v',
-      this.#liveFilter(tier, frameRate, encoding.filter),
+      // The tier can open before the first frame reveals the camera dimensions.
+      this.#liveFilter(this.#scaleFilter(tier, { upscale: false, pad: false }), frameRate, encoding.filter),
       '-codec:v',
       encoding.codec,
       ...encoding.outputArguments,
@@ -354,26 +354,22 @@ export default class FFmpeg extends EventEmitter {
     ) {
       throw new RangeError('Invalid live video parameters');
     }
-    let encoding = this.getVideoEncoderOptions('h264', hardware);
+    let encoding = transcode === true ? this.getVideoEncoderOptions('h264', hardware) : undefined;
     let workers = transcode === true ? FFmpeg.#videoWorkers(encoding.codec) : 0;
     let args = [
-      // Opus SDP and RTP describe the source audio; limit analysis when forwarding H264 live.
-      ...this.#mediaInput(
-        input,
-        sourceAudio,
-        transcode === true ? encoding : { inputArguments: sourceAudio === 'opus' ? ['-analyzeduration', '200000'] : [] },
-      ),
+      ...this.#mediaInput(input, sourceAudio, encoding),
       '-map',
       '0:v:0',
       ...(transcode === true
         ? [
             ...this.#h264Arguments(video, encoding, workers),
             '-filter:v',
-            this.#liveFilter(video, video.fps, encoding.filter),
+            this.#liveFilter(this.#scaleFilter(video), video.fps, encoding.filter),
             '-fps_mode',
             'passthrough',
-            // Keep libx264 from rounding RTP timestamps to the nominal source frame rate.
-            ...(encoding.codec === SOFTWARE_H264.codec ? ['-enc_time_base:v', '1:90000'] : []),
+            // Preserve RTP timestamps when the source cadence differs from its nominal frame rate.
+            '-enc_time_base:v',
+            '1:90000',
             '-g:v',
             '15',
             '-b:v',
@@ -383,7 +379,15 @@ export default class FFmpeg extends EventEmitter {
             '-bufsize',
             video.bitRate * 2 + 'k',
           ]
-        : ['-codec:v', 'copy', '-fps_mode', 'passthrough']),
+        : [
+            '-codec:v',
+            'copy',
+            // The RTSP parser can omit the first picture's PTS. Anchor only
+            // that picture to the playback epoch. B-frame decode time can be negative.
+            ...(this.#features.setts === true ? ['-bsf:v', 'setts=pts=\'if(eq(N,0)*eq(PTS,NOPTS),0,PTS)\''] : []),
+            '-fps_mode',
+            'passthrough',
+          ]),
       '-video_track_timescale',
       '90000',
       '-payload_type',
@@ -619,9 +623,19 @@ export default class FFmpeg extends EventEmitter {
     });
   }
 
-  startRecording({ id, input, video, includeAudio = true, sourceAudio, hardware = false, onStderr, onCommand }) {
+  startRecording({ id, input, video, sourceVideo, includeAudio = true, sourceAudio, hardware = false, onStderr, onCommand }) {
     let encoding = this.getVideoEncoderOptions('h264', hardware);
     let workers = FFmpeg.#videoWorkers(encoding.codec);
+    // Fix one canvas for the entire fragmented MP4. Use the source size when
+    // it fits the selected bounds, retaining the selected size for unknown input.
+    let { width, height } = video;
+    if (
+      Number.isSafeInteger(sourceVideo?.width) === true && sourceVideo.width >= 2 && sourceVideo.width <= width &&
+      Number.isSafeInteger(sourceVideo.height) === true && sourceVideo.height >= 2 && sourceVideo.height <= height
+    ) {
+      width = sourceVideo.width - sourceVideo.width % 2;
+      height = sourceVideo.height - sourceVideo.height % 2;
+    }
     let args = [
       ...this.#mediaInput(input, sourceAudio, encoding),
       '-map',
@@ -630,7 +644,7 @@ export default class FFmpeg extends EventEmitter {
       // The Pi's V4L2 encoder needs extra capture buffers for sustained HKSV output.
       ...(encoding.codec === 'h264_v4l2m2m' ? ['-num_capture_buffers', '32'] : []),
       '-filter:v',
-      this.#scaleFilter(video, 'bilinear') + ',' + encoding.filter,
+      this.#scaleFilter({ width, height }, { flags: 'bilinear', upscale: false }) + ',' + encoding.filter,
       // Preserve source cadence and timestamp precision. A frame-count GOP alone
       // cannot bound fragment duration when the camera's frame rate changes.
       '-fps_mode',
@@ -822,7 +836,7 @@ export default class FFmpeg extends EventEmitter {
         '-an',
         '-sn',
         '-dn',
-        ...(resize === true ? ['-filter:v', this.#scaleFilter({ width, height }, 'bilinear') + ',format=yuvj444p'] : []),
+        ...(resize === true ? ['-filter:v', this.#scaleFilter({ width, height }, { flags: 'bilinear' }) + ',format=yuvj444p'] : []),
         '-c:v',
         'mjpeg',
         '-threads',
@@ -959,10 +973,7 @@ export default class FFmpeg extends EventEmitter {
     id ??= Symbol('ffmpeg');
     let label = typeof id === 'symbol' ? id.description : String(id);
 
-    let child = child_process.spawn(this.#binary, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: process.env,
-    });
+    let child = child_process.spawn(this.#binary, args, { stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
 
     // Keep lifecycle outcome fields together; expose only snapshots when completion is reported.
     let lifecycle = { state: FFmpeg.SESSION_STATE.STARTING, expected: false, error: undefined };
@@ -1208,16 +1219,20 @@ export default class FFmpeg extends EventEmitter {
   }
 
   #mediaInput(input, audioCodec, encoding) {
-    // Keep the common RTP clock. AAC needs duration recovery for parser startup;
-    // other encoded audio avoids video-rate inference while the input is probed.
-    // Callers select analysis limits; these shared options preserve the source clock.
+    // With nofillin, a duration limit alone can leave video-only recordings
+    // probing until HomeKit times out. AAC sources need duration recovery and
+    // a larger probe to preserve timestamps when H.264 B-frames are reordered.
     return [
       '-hide_banner',
       '-nostats',
-      ...encoding.inputArguments,
+      ...(encoding?.inputArguments ?? []),
+      ...(audioCodec === 'aac' ? [] : ['-probesize', '32']),
+      '-analyzeduration',
+      '200000',
       '-copyts',
       '-fflags',
-      audioCodec === 'aac' ? '+discardcorrupt+genpts' : '+discardcorrupt+genpts+nofillin',
+      // Stream copy needs the demuxer to infer decode times from variable-rate RTP.
+      encoding !== undefined && audioCodec !== 'aac' ? '+discardcorrupt+genpts+nofillin' : '+discardcorrupt+genpts',
       '-avoid_negative_ts',
       'make_zero',
       '-max_delay',
@@ -1231,20 +1246,26 @@ export default class FFmpeg extends EventEmitter {
     ];
   }
 
-  #liveFilter(video, frameRate, format) {
-    // Keep the first source frame in each time slot without duplicating slower input.
-    let slot = (time) => 'floor((' + time + '-start_t+1/90000)*' + frameRate + ')';
-    let cadence = 'select=isnan(prev_selected_t)+gt(' + slot('t') + '\\,' + slot('prev_selected_t') + ')';
-    return cadence + ',' + this.#scaleFilter(video) + ',' + format;
+  #liveFilter(scale, frameRate, format) {
+    // Register 0 holds the next deadline in frame intervals. Accept up to a quarter
+    // frame early without advancing the clock faster, and rebase after slower input.
+    let position = '(t-start_t)*' + frameRate;
+    let cadence = 'select=\'if(lt(' + position + ',ld(0)-0.25),0,st(0,max(ld(0),' + position + ')+1);1)\'';
+    return cadence + ',' + scale + ',' + format;
   }
 
-  // Fit the complete picture to the negotiated canvas. Each output owns its cadence and pixel format.
-  #scaleFilter({ width, height }, flags) {
+  // Standard HKSV keeps a fixed canvas if the source shrinks mid-clip.
+  // HKSV3 uses the tier dimensions as limits and needs no padding.
+  #scaleFilter({ width, height }, { flags, upscale = true, pad = true } = {}) {
+    let size = upscale === true
+      ? 'w=' + width + ':h=' + height
+      : 'w=min(iw\\,' + width + '):h=min(ih\\,' + height + ')';
     return (
-      'scale=w=' + width + ':h=' + height +
+      'scale=' + size +
       (flags === undefined ? '' : ':flags=' + flags) +
-      ':force_original_aspect_ratio=decrease:force_divisible_by=2,pad=' +
-      width + ':' + height + ':(ow-iw)/2:(oh-ih)/2,setsar=1'
+      ':force_original_aspect_ratio=decrease:force_divisible_by=2' +
+      (pad === true ? ',pad=' + width + ':' + height + ':(ow-iw)/2:(oh-ih)/2' : '') +
+      ',setsar=1'
     );
   }
 
@@ -1422,11 +1443,12 @@ export default class FFmpeg extends EventEmitter {
       return features;
     };
 
-    // Retain only capabilities used by minimum checks and encoder selection.
+    // Cache optional bitstream filter support alongside the codec and protocol lists.
     this.#features.encoders = parseFeatures('-encoders', /^\s*[A-Z.]+\s+([^\s]+)/);
     this.#features.decoders = parseFeatures('-decoders', /^\s*[A-Z.]+\s+([^\s]+)/);
     this.#features.muxers = parseFeatures('-muxers', /^\s*[E][A-Z.]*\s+([^\s]+)/);
     this.#features.demuxers = parseFeatures('-demuxers', /^\s*D[A-Z.]*\s+([^\s]+)/);
+    this.#features.setts = parseFeatures('-bsfs', /^\s*(setts)\s*$/).length > 0;
     this.#features.protocols = parseFeatures('-protocols', /^\s+([a-z0-9_]+)\s*$/);
 
     // Capabilities stay private and are not mutated after discovery. Synchronous
@@ -1539,7 +1561,7 @@ export default class FFmpeg extends EventEmitter {
         candidates.push({
           codec,
           filter,
-          inputArguments: hevc === true ? [...TIER_INPUT_ARGUMENTS, ...inputArguments] : inputArguments,
+          inputArguments,
           outputArguments: preset === undefined ? outputArguments : ['-preset', preset, '-bf', '0', ...outputArguments],
           preset,
         });

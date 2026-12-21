@@ -33,7 +33,7 @@ Bring your supported Nest devices into Apple Home through Homebridge, with HomeK
 
 ### Requirements
 
-- **Homebridge 2.x** (minimum 2.4, recommended 2.5 or later). [Experimental HKSV3](#homekit-secure-video-hksv) requires 2.6.0-beta.27 or later.
+- **Homebridge 2.x** (minimum 2.4, recommended 2.6 or later). [Experimental HKSV3](#homekit-secure-video-hksv) requires 2.6.0 or later.
 - **Node.js 22, 24 or 26** supported by your Homebridge version. Node.js 22 requires **22.20.0 or later**. Support for Node.js 22 ends on 30 April 2027.
 - A **Nest or Google account** with access to your devices.
 - **[FFmpeg 8.0 or later](#ffmpeg)** for cameras and doorbells only.
@@ -266,10 +266,14 @@ When the camera reports its video quality setting, the plugin uses it to choose 
 > [!IMPORTANT]
 > To use HEVC (H.265) for live video and recording, enable **HomeKit Secure Video 3 (experimental)** globally or per camera and restart Homebridge. Recording in this mode can increase CPU use and shorten camera battery life.
 >
-> HKSV3 requires Homebridge 2.6.0-beta.27 or later, a camera microphone and FFmpeg with HEVC encoding. Use version 27 or later on all Apple home hubs and viewing devices.
+> HKSV3 requires Homebridge 2.6.0 or later, a camera microphone and FFmpeg with HEVC encoding. Use version 27 or later on all Apple home hubs and viewing devices.
 
 > [!NOTE]
-> Save important clips before switching between standard HKSV and HKSV3. Earlier clips may disappear from the timeline. If live video won’t start after switching back to standard HKSV, quit Apple Home and reopen it. If new recordings are missing, check your recording settings in Apple Home and restart Homebridge once more.
+> Save important clips before switching modes. Earlier clips may disappear from the timeline. If live video won’t start after switching to standard HKSV, quit Apple Home and reopen it.
+>
+> Starting in standard HKSV clears the camera’s HKSV3 upload credentials. When you return to HKSV3, your home hub must supply them again. If new clips are missing, check that **Stream & Record** is enabled in Apple Home and restart Homebridge once more.
+
+For HKSV3, **Recording session ended** means the camera finished recording. **HKSV3 clip upload completed** confirms the upload finished. Apple Home may still need time to show the clip.
 
 ## Doorbell Rings and Quiet Time
 
@@ -494,7 +498,7 @@ For camera timing problems:
 1. Turn on global `debug` in the plugin settings.
 2. Turn on `ffmpegDebug` globally or for the affected camera.
 3. Reproduce the problem, then close the live view or recording.
-4. Include the `Media stream summary`, `Media timing`, `Media delivery` and `Media source` lines from the log. `Media source` counters cover the shared source session up to that point, including all viewers; its gap maxima measure time between complete frames emitted by the transport, before output scheduling.
+4. Include any `Live video skip` or `WebRTC video gap` messages around the problem and the `Media stream summary` when the output stops. An HKSV3 tier used for recording can stay active after you close live view.
 
 Enable `supportDump` separately if requested for a Nest/Google account or device data problem. Turn these troubleshooting options off when finished. Support dumps hide sensitive API data, but other logs can still contain device names and identifiers. Check all logs before sharing them.
 

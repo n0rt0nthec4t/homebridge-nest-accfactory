@@ -119,13 +119,13 @@ Support provenance statements with specific evidence and identify uncertainty wh
 | Area | Path |
 | --- | --- |
 | Plugin entry point and configuration | `src/index.js`, `src/config.js`, `config.schema.json` |
-| Account registration, authentication and credentials | `src/accounts.js`, `src/accountsession.js`, `src/credentials.js` |
-| API clients, push receiver and gRPC transport | `src/api/protobuf.js`, `src/api/homegraph.js`, `src/api/homegraphpush.js`, `src/grpctransport.js` |
+| Account registration, authentication and credentials | `src/accounts/accounts.js`, `src/accounts/accountsession.js`, `src/accounts/credentials.js` |
+| API clients, push receiver and gRPC transport | `src/api/protobuf.js`, `src/api/homegraph.js`, `src/api/homegraphpush.js`, `src/api/grpctransport.js` |
 | Resource routing, device discovery and accessory reconciliation | `src/system.js`, `src/devices.js`, `src/plugins/` |
 | Shared accessory lifecycle | `src/HomeKitDevice/HomeKitDevice.js` |
-| Shared streaming and transport interface | `src/plugins/camera/streamer.js`, `src/plugins/camera/streamtransport.js` |
-| Camera transports | `src/plugins/camera/webrtc.js`, `src/plugins/camera/nexustalk.js` |
-| FFmpeg probing and capabilities | `src/plugins/camera/ffmpeg.js` |
+| Shared streaming and transport interface | `src/camera/streamer.js`, `src/camera/streamtransport.js` |
+| Camera transports | `src/camera/webrtc.js`, `src/camera/nexustalk.js` |
+| FFmpeg probing and capabilities | `src/camera/ffmpeg.js` |
 | Settings UI, account workflow and request handlers | `homebridge-ui/public/app.js`, `homebridge-ui/public/accounts.js`, `homebridge-ui/server.js` |
 | Support dumps | `src/supportdump.js` |
 
@@ -204,7 +204,7 @@ Do not assume behaviour verified for live streaming is automatically correct for
 
 Camera live streaming, HKSV recording, and talkback depend on FFmpeg.
 
-- Use `FFMPEG_VERSION` in `src/consts.js` as the minimum-version requirement, enforced through `FFmpeg.hasMinimumSupport` in `src/plugins/camera/ffmpeg.js`.
+- Use `FFMPEG_VERSION` in `src/consts.js` as the minimum-version requirement, enforced through `FFmpeg.hasMinimumSupport` in `src/camera/ffmpeg.js`.
 - Keep required codec checks enforced.
 - Preserve software encoding fallback where supported.
 - Select hardware acceleration only when the relevant encoder is actually usable.

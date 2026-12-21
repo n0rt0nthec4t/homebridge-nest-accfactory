@@ -1,4 +1,4 @@
-// Copy the distributable, including API classes and nested camera modules, preserving resource paths
+// Copy the distributable, including account, API and camera modules, preserving resource paths
 // and flattening the shared HomeKit modules.
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
@@ -18,7 +18,9 @@ for (let [source, target, extensions, recursive] of [
   ['src', 'dist', ['.js'], false],
   ['src/res', 'dist/res', ['.h264', '.h265', '.jpg'], false],
   ['src/protobuf', 'dist/protobuf', ['.proto'], true],
+  ['src/accounts', 'dist/accounts', ['.js'], false],
   ['src/api', 'dist/api', ['.js'], true],
+  ['src/camera', 'dist/camera', ['.js'], false],
   ['src/plugins', 'dist/plugins', ['.js', '.mjs'], true],
 ]) {
   for (let name of readdirSync(join(root, source), { recursive })) {
@@ -78,8 +80,8 @@ writeFileSync(
 // import changes: the browser receives the generated constants, never Node modules.
 writeFileSync(
   join(root, 'homebridge-ui/public/credentials.js'),
-  '// Generated from src/credentials.js by scripts/build.js. Do not edit directly.\n' +
-    readFileSync(join(root, 'src/credentials.js'), 'utf8').replace('from \'./consts.js\'', 'from \'./constants.js\''),
+  '// Generated from src/accounts/credentials.js by scripts/build.js. Do not edit directly.\n' +
+    readFileSync(join(root, 'src/accounts/credentials.js'), 'utf8').replace('from \'../consts.js\'', 'from \'./constants.js\''),
 );
 
 // Reuse the runtime parser for duration controls without importing Node modules

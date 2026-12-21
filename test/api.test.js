@@ -45,7 +45,7 @@ let source = (await readFile(location, 'utf8')).replace(
   (match, specifier) =>
     'from ' +
     JSON.stringify(
-      ['node:timers', '../fetchWrapper.js', '../protobuf.js', '../grpctransport.js'].includes(specifier) === true ? boundary : specifier,
+      ['node:timers', '../fetchWrapper.js', '../protobuf.js', './grpctransport.js'].includes(specifier) === true ? boundary : specifier,
     ),
 );
 let { default: GoogleProtobufAPI } = await importSource(location, source);

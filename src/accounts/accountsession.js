@@ -10,7 +10,7 @@
 // events; credential refresh notifies cameras before ingestion resumes. This class
 // owns no resource cache or accessories, and retired replies cannot restore a session.
 //
-// Code version 2026.12.18
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -20,8 +20,8 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { setTimeout, clearTimeout } from 'node:timers';
 import { URL } from 'node:url';
-import { fetchWrapper } from './fetchWrapper.js';
-import { ACCOUNT_TYPE, NEST_USER_AGENT } from './consts.js';
+import { fetchWrapper } from '../fetchWrapper.js';
+import { ACCOUNT_TYPE, NEST_USER_AGENT } from '../consts.js';
 import { accountCredentials } from './credentials.js';
 
 // Define constants

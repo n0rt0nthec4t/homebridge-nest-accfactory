@@ -9,7 +9,7 @@ import test from 'node:test';
 import { URL } from 'node:url';
 import { processConfig, resolveDeviceOptions } from '../src/config.js';
 import { ACCOUNT_TYPE } from '../src/consts.js';
-import { accountCredentials as runtimeCredentials } from '../src/credentials.js';
+import { accountCredentials as runtimeCredentials } from '../src/accounts/credentials.js';
 import { accountCredentials as browserCredentials } from '../homebridge-ui/public/credentials.js';
 import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/public/constants.js';
 

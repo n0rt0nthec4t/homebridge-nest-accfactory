@@ -3,7 +3,7 @@
 //
 // StreamTransport implementation for legacy Nest NexusTalk over TLS. Owns socket
 // authentication, protobuf framing, playback sessions, bounded control queues,
-// redirect/reconnect recovery and runtime credential/host changes.
+// redirect handling and runtime credential/host changes.
 //
 // Emits complete timestamp-grouped H264 NALs and native AAC frames; talkback uses
 // Speex. Ordered TLS delivery does not require RTP jitter buffering. Source media
@@ -14,7 +14,7 @@
 //
 // Note: Based on foundational work from https://github.com/Brandawg93/homebridge-nest-cam
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -26,14 +26,13 @@ import tls from 'tls';
 import crypto from 'crypto';
 
 // Define our modules
-import Streamer from './streamer.js';
 import StreamTransport from './streamtransport.js';
-import RingBuffer from '../../ringbuffer.js';
+import RingBuffer from '../ringbuffer.js';
 import H264 from './h264.js';
-import { getProtoType } from '../../protobuf.js';
+import { getProtoType } from '../protobuf.js';
 
 // Define constants
-import { NEST_USER_AGENT, __dirname } from '../../consts.js';
+import { NEST_USER_AGENT, __dirname } from '../consts.js';
 
 const PING_INTERVAL = 15000; // Ping interval to Nexus server while stream active
 const STALLED_TIMEOUT = 10000; // Time with no playback packets before stream is considered stalled
@@ -115,7 +114,6 @@ export default class NexusTalk extends StreamTransport {
   #pingTimer = undefined; // Timer object for ping interval
   #stalledTimer = undefined; // Interval object for no received data checks
   #lastPacketAt = undefined; // Last playback packet receipt time in ms
-  #reconnectPending = false; // Reconnect requested once socket closes
   #reconnectHost = undefined; // Host to reconnect to
   #sessionStartTime = undefined; // Shared session time anchor in ms for all playback channels
   #channels = {
@@ -215,14 +213,16 @@ export default class NexusTalk extends StreamTransport {
     this.#authorised = false;
     this.#resetPacketState(true);
 
-    this.#host = connectHost; // Update internal host name since we're about to connect
+    this.#reconnectHost = undefined;
+    this.#host = connectHost;
     this.setState(StreamTransport.STATE.CONNECTING, { host: connectHost });
 
     // Wrap tls.connect() in a Promise so we can await the TLS handshake.
+    let socket = undefined;
     try {
       await new Promise((resolve, reject) => {
-        let socket = tls.connect({ host: connectHost, port: 1443 }, () => {
-          if (this.#socket !== socket) {
+        socket = tls.connect({ host: connectHost, port: 1443 }, () => {
+          if (this.#socket !== socket || socket.destroyed === true) {
             resolve();
             return;
           }
@@ -267,133 +267,80 @@ export default class NexusTalk extends StreamTransport {
         });
 
         socket.on('data', (data) => {
-          if (this.#socket !== socket) {
-            return;
+          if (this.#socket === socket && socket.destroyed === false) {
+            this.#handleNexusData(data);
           }
-
-          this.#handleNexusData(data);
         });
 
         socket.on('close', () => {
-          let reconnectHost = undefined;
-
-          // Requested close may happen before TLS emits its handshake callback.
-          // Settle open() so callers are not left waiting on a socket that has ended.
+          // A requested stop can close the socket before TLS finishes its handshake.
           resolve();
-
-          if (this.#socket !== socket) {
-            return;
-          }
-
-          clearInterval(this.#pingTimer);
-          this.#stopStalledMonitor();
-          this.#pingTimer = undefined;
-          this.#authorised = false;
-          this.#socket = undefined; // Clear socket object
-          this.#sessionId = undefined; // Not an active session anymore
-
-          if (this.#reconnectPending !== true) {
-            this.#resetChannelDetails();
-          }
-
-          if (this.hasConsumers() === true && this.#reconnectPending !== true && this.closing !== true) {
-            this.#requestReconnect(connectHost, 'service-close', { host: connectHost });
-          }
-
-          if (this.#reconnectPending === true) {
-            reconnectHost = this.#reconnectHost;
-
-            this.#reconnectPending = false;
-            this.#reconnectHost = undefined;
-            this.#host = undefined;
-
-            if (this.hasConsumers() === true && typeof reconnectHost === 'string' && reconnectHost !== '') {
-              this.open({ host: reconnectHost });
-              return;
-            }
-          }
-
-          this.#host = undefined;
-
-          this.setState(StreamTransport.STATE.CLOSED, {
-            reason: 'socket-close',
-            host: connectHost,
-          });
+          this.#retireSocket(socket, connectHost, 'socket-close');
         });
       });
     } catch (error) {
       this?.log?.error?.('Failed to connect to "%s": %s', connectHost, String(error));
-
-      if (this.#socket?.destroyed === true) {
-        this.#socket = undefined;
-      }
-
-      if (this.hasConsumers() === true) {
-        this.#requestReconnect(connectHost, 'connect-failed');
-        this.open({ host: this.#reconnectHost });
-        return;
-      }
-
-      this.setState(StreamTransport.STATE.CLOSED, {
-        reason: 'connect-failed',
-        host: connectHost,
-      });
+      this.#retireSocket(socket, connectHost, 'connect-failed');
     }
   }
 
-  async doClose(stopStreamFirst = true) {
-    let reconnecting = this.#reconnectPending === true;
-    let hadSocket = this.#socket !== undefined;
-    let closeHost = this.#host;
+  #retireSocket(socket, host, reason) {
+    // Error and close can arrive together. Retire the owner once before notifying Streamer.
+    if (this.#socket !== socket) {
+      return;
+    }
+    this.#socket = undefined;
+    clearInterval(this.#pingTimer);
+    this.#stopStalledMonitor();
+    this.#pingTimer = undefined;
+    this.#authorised = false;
+    this.#sessionId = undefined;
+    if (reason === 'connect-failed' && socket?.destroyed === false) {
+      socket.destroy();
+    }
 
-    // Close an authenticated socket stream gracefully.
-    // Clear any running timers before closing socket to prevent race conditions.
+    let target = this.#reconnectHost ?? host;
+    this.#reconnectHost = undefined;
+    this.#host = undefined;
+    this.#resetChannelDetails();
+    this.#resetPacketState(true);
+    if (this.hasConsumers() === true && this.closing !== true && typeof this.consumer.reconnect === 'function') {
+      this.setState(StreamTransport.STATE.RECONNECTING, { reason: reason === 'socket-close' ? 'service-close' : reason, host });
+      this.consumer.reconnect(target);
+      return;
+    }
+    this.setState(StreamTransport.STATE.CLOSED, { reason, host });
+  }
+
+  async doClose(stopStreamFirst = true, reconnectHost = undefined) {
+    this.#reconnectHost = reconnectHost;
+    let socket = this.#socket;
     clearInterval(this.#pingTimer);
     this.#stopStalledMonitor();
     this.#pingTimer = undefined;
 
-    if (reconnecting !== true) {
-      this.setState(StreamTransport.STATE.CLOSING, { host: closeHost });
-
-      // Flush the final pending video frame before resetting channel state.
-      // This path is skipped during reconnect, otherwise the final frame from
-      // the old session can repopulate Streamer timing state just before the
-      // new session starts.
+    // A redirect waits for socket close before handing the route to Streamer.
+    // A requested stop retires the socket immediately, even if close arrives later.
+    if (this.#reconnectHost === undefined) {
+      this.setState(StreamTransport.STATE.CLOSING, { host: this.#host });
       this.#flushPendingVideo(this.#channels.video);
     }
-
-    if (this.#socket !== undefined) {
+    if (socket !== undefined) {
       if (stopStreamFirst === true) {
         this.#stopNexusData();
       }
-
       try {
-        this.#socket.destroy();
-      } catch {
-        // Empty
+        socket.destroy();
+      } catch (error) {
+        this.log?.debug?.('NexusTalk socket teardown failed for uuid "%s": %s', this.uuid, error.message);
       }
     }
-
-    if (reconnecting !== true) {
-      // Do not emit CLOSED here when a socket exists.
-      // The terminal closed state is owned by the socket 'close' handler.
-      // For reconnect/redirect paths we keep the state as RECONNECTING
-      // until the next connect attempt begins.
-      this.#clearMessageQueue(0);
-
-      if (hadSocket !== true) {
-        this.setState(StreamTransport.STATE.CLOSED, {
-          reason: 'closed',
-          host: closeHost,
-        });
+    if (reconnectHost === undefined) {
+      this.#messages.clear(0);
+      if (this.closing === true && (socket === undefined || socket.destroyed === true)) {
+        this.#retireSocket(socket, this.#host, 'closed');
       }
     }
-
-    // Always reset channel/session state.
-    this.#resetChannelDetails();
-
-    this.#sessionId = undefined; // Not an active session anymore
-    this.#resetPacketState(true);
   }
 
   async doUpdate(options = {}) {
@@ -468,10 +415,15 @@ export default class NexusTalk extends StreamTransport {
       this.nexustalk_host = newHost;
 
       // Force reconnect when consumers are active, avoiding duplicate reconnect requests.
-      if (hadHost === true && this.hasConsumers() === true && this.#reconnectPending !== true) {
-        this.#requestReconnect(newHost, 'host-update');
-
-        await this.close();
+      if (hadHost === true && this.hasConsumers() === true && this.#reconnectHost === undefined) {
+        if (this.#socket === undefined) {
+          // Refresh a pending redirect without waiting for a close event that cannot arrive.
+          if (this.reconnecting === true) {
+            this.consumer.reconnect?.(newHost);
+          }
+        } else {
+          await this.#requestReconnect(newHost, 'host-update');
+        }
       }
     }
   }
@@ -599,54 +551,6 @@ export default class NexusTalk extends StreamTransport {
     return true;
   }
 
-  #queueMessage(type, data) {
-    // Queue outbound control messages until socket/auth state is ready.
-    // Oldest messages are dropped once the hard cap is reached so memory stays bounded.
-    if (Buffer.isBuffer(data) !== true) {
-      return;
-    }
-
-    if (this.#messages instanceof RingBuffer !== true) {
-      this.#messages = new RingBuffer(0, PENDING_MESSAGE_QUEUE_CAPACITY);
-    }
-
-    if (this.#messages.size >= MAX_PENDING_MESSAGES) {
-      this.#messages.shift(1);
-      this?.log?.warn?.('Dropped oldest pending NexusTalk message for uuid "%s" as queue is full', this.uuid);
-    }
-
-    this.#messages.push({ type: type, data: data });
-  }
-
-  #flushQueuedMessages() {
-    let queuedMessage = undefined;
-
-    // Drain queued outbound messages using the raw send path.
-    // Do not call #sendMessage() from here or messages could be re-queued.
-    if (this.#messages instanceof RingBuffer !== true) {
-      return;
-    }
-
-    while (this.#messages.size > 0) {
-      if (this.#canWrite(true) !== true) {
-        break;
-      }
-
-      queuedMessage = this.#messages.getByOffset(0);
-
-      if (typeof queuedMessage !== 'object' || queuedMessage === null) {
-        this.#messages.shift(1);
-        continue;
-      }
-
-      if (this.#sendNow(queuedMessage.type, queuedMessage.data) !== true) {
-        break;
-      }
-
-      this.#messages.shift(1);
-    }
-  }
-
   #sendMessage(type, data) {
     if (Buffer.isBuffer(data) !== true) {
       return;
@@ -662,7 +566,11 @@ export default class NexusTalk extends StreamTransport {
 
     // Normal messages require an authorised writable socket
     if (this.#canWrite(true) !== true) {
-      this.#queueMessage(type, data);
+      if (this.#messages.size >= MAX_PENDING_MESSAGES) {
+        this.#messages.shift(1);
+        this?.log?.warn?.('Dropped oldest pending NexusTalk message for uuid "%s" as queue is full', this.uuid);
+      }
+      this.#messages.push({ type, data });
       return;
     }
 
@@ -683,8 +591,7 @@ export default class NexusTalk extends StreamTransport {
         return;
       }
       if (oauth !== this.apiAccess.oauth2) {
-        this.#requestReconnect(this.#host, 'credentials-updated');
-        return this.close(false);
+        return this.#requestReconnect(this.#host, 'credentials-updated');
       }
       if (typeof credential?.token !== 'string' || credential.token === '') {
         return this.close(false);
@@ -763,7 +670,6 @@ export default class NexusTalk extends StreamTransport {
     }
 
     this.#requestReconnect(redirectToHost, 'redirect', { fromHost: this.#host, toHost: redirectToHost });
-    this.close();
   }
 
   #handlePlaybackBegin(payload) {
@@ -1030,7 +936,7 @@ export default class NexusTalk extends StreamTransport {
       }
 
       this.emitMedia({
-        type: Streamer.MEDIA_TYPE.AUDIO,
+        type: StreamTransport.MEDIA_TYPE.AUDIO,
         codec: this.audio.codec,
         timestamp: timestamp,
         keyFrame: false,
@@ -1096,8 +1002,6 @@ export default class NexusTalk extends StreamTransport {
     this?.log?.debug?.('Playback ended on "%s" with error "%s". Attempting reconnection', this.#host, decodedMessage.reason);
 
     this.#requestReconnect(this.#host, 'playback-end');
-
-    this.close();
   }
 
   #handleNexusError(payload) {
@@ -1115,7 +1019,6 @@ export default class NexusTalk extends StreamTransport {
         this?.log?.debug?.('Authorisation failed on "%s" for uuid "%s". Reconnecting NexusTalk session.', this.#host, this.uuid);
         this.#rejectedId = this.#oliveId;
         this.#requestReconnect(this.#host, 'reauthorise');
-        this.close();
       } else {
         // NexusStreamer Error, packet.message contains the message
         this?.log?.debug?.('NexusTalk error from "%s": %s', this.#host, decodedMessage.message);
@@ -1232,9 +1135,15 @@ export default class NexusTalk extends StreamTransport {
         }
 
         case MEDIA_TYPE.OK: {
-          // Process any pending messages we have stored.
-          this.#authorised = true; // OK message, means we're connected and authorised to Nexus
-          this.#flushQueuedMessages();
+          this.#authorised = true;
+          // Drain directly so a failed write cannot requeue the same packet.
+          while (this.#messages.size > 0 && this.#canWrite(true) === true) {
+            let { type, data } = this.#messages.getByOffset(0);
+            if (this.#sendNow(type, data) !== true) {
+              break;
+            }
+            this.#messages.shift(1);
+          }
 
           // Periodically send PING message to keep stream alive
           clearInterval(this.#pingTimer);
@@ -1297,31 +1206,15 @@ export default class NexusTalk extends StreamTransport {
     }
   }
 
-  #requestReconnect(host, reason, context = undefined) {
-    // Request a reconnect once the current socket is closed.
-    // This does NOT perform the reconnect immediately.
-    // The actual reconnect is handled centrally in the socket 'close' handler.
-    let details = typeof context === 'object' && context !== null ? context : {};
-    let hasRoute = typeof details.fromHost === 'string' || typeof details.toHost === 'string';
-
-    if (typeof host === 'string' && host !== '') {
-      this.#reconnectHost = host;
-    }
-
-    if ((this.#reconnectHost ?? '') === '') {
-      this.#reconnectHost = this.#host ?? this.nexustalk_host;
-    }
-
-    if (this.#reconnectPending === true) {
-      return;
-    }
-
-    this.#reconnectPending = true;
+  #requestReconnect(host, reason, details = {}) {
+    // A redirect belongs to the retiring socket. Streamer receives the route after close.
+    let target = typeof host === 'string' && host !== '' ? host : (this.#host ?? this.nexustalk_host);
     this.setState(StreamTransport.STATE.RECONNECTING, {
       ...details,
-      reason: reason,
-      host: hasRoute === true ? details.host : (details.host ?? this.#reconnectHost),
+      reason,
+      host: details.fromHost === undefined ? target : undefined,
     });
+    return this.close(true, target);
   }
 
   #canWrite(requiresAuthorisation = false) {
@@ -1330,15 +1223,6 @@ export default class NexusTalk extends StreamTransport {
       this.#socket?.writable === true &&
       (requiresAuthorisation !== true || this.#authorised === true)
     );
-  }
-
-  #clearMessageQueue(resetStartIndex = 0) {
-    if (this.#messages instanceof RingBuffer === true) {
-      this.#messages.clear(resetStartIndex);
-      return;
-    }
-
-    this.#messages = new RingBuffer(resetStartIndex, PENDING_MESSAGE_QUEUE_CAPACITY);
   }
 
   #resetPacketState(reuseBuffer = true) {
@@ -1374,7 +1258,6 @@ export default class NexusTalk extends StreamTransport {
           Math.round(STALLED_TIMEOUT / 1000),
         );
         this.#requestReconnect(this.#host, 'stalled');
-        this.close();
       },
       Math.max(1000, Math.round(STALLED_TIMEOUT / 2)),
     );
@@ -1458,7 +1341,7 @@ export default class NexusTalk extends StreamTransport {
 
     try {
       this.emitMedia({
-        type: Streamer.MEDIA_TYPE.VIDEO,
+        type: StreamTransport.MEDIA_TYPE.VIDEO,
         codec: this.video.codec,
         timestamp: pendingTimestamp,
         keyFrame: video.pendingKeyFrame,

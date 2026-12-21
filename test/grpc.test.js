@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { importSource } from './helpers/import-source.js';
 import { getProtoRoot } from '../src/protobuf.js';
 
-let location = new URL('../src/grpctransport.js', import.meta.url);
+let location = new URL('../src/api/grpctransport.js', import.meta.url);
 let timers =
   'data:text/javascript,' +
   encodeURIComponent(
@@ -400,7 +400,7 @@ for (let [method, values] of [
     'UpdateTargetTemperatureRange',
     { deviceId: 'thermostat', tempLow: { value: 19 }, tempHigh: { value: 25 }, hvacActor: 'HVAC_ACTOR_IOS' },
   ],
-  ['UpdateThermostatFanMode', { deviceId: 'thermostat', runTimeSeconds: { value: 900 } }],
+  ['UpdateThermostatFanMode', { deviceId: 'thermostat', duration: { seconds: '900' } }],
 ]) {
   test('Foyer ' + method + ' resolves its schema and sends a native gRPC request', async (context) => {
     let flow = setup(context, undefined, { protoPath: fileURLToPath(new URL('../src/protobuf/googlehome/foyer.proto', import.meta.url)) });

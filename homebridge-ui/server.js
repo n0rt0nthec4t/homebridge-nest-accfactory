@@ -8,7 +8,7 @@
 // The UI owns configuration saving. Only routine IPC route notices are suppressed;
 // other console output is preserved.
 //
-// Code version 2026.12.18
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -23,12 +23,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
 // Define our modules
-import AccountSession from '../dist/accountsession.js';
-import Accounts from '../dist/accounts.js';
+import AccountSession from '../dist/accounts/accountsession.js';
+import Accounts from '../dist/accounts/accounts.js';
 import { loadDeviceModules, discoverDevices } from '../dist/devices.js';
 import { getResourceKey } from '../dist/utils.js';
 import NestCamera from '../dist/plugins/camera.js';
-import FFmpeg from '../dist/plugins/camera/ffmpeg.js';
+import FFmpeg from '../dist/camera/ffmpeg.js';
 
 // The helper logs route names unconditionally; suppress only our routine IPC notice.
 const uiConsole = globalThis.console;

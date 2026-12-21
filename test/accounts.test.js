@@ -35,24 +35,10 @@ let timerModule =
       'export function setTimeout(...args) { return timers.setTimeout(...args); } ' +
       'export function clearTimeout(...args) { return timers.clearTimeout(...args); }',
   );
-let location = new URL('../src/accounts.js', import.meta.url);
-let source = await readFile(location, 'utf8');
-source = source.replace(/from '([^']+)'/g, (match, specifier) => {
-  let target =
-    specifier === './fetchWrapper.js'
-      ? networkModule
-      : specifier === './grpctransport.js'
-        ? grpcModule
-        : specifier === 'node:timers'
-          ? timerModule
-          : specifier.startsWith('.') === true
-            ? new URL(specifier, location).href
-            : specifier;
-  return 'from ' + JSON.stringify(target);
-});
-let sessionLocation = new URL('../src/accountsession.js', import.meta.url);
+let location = new URL('../src/accounts/accounts.js', import.meta.url);
+let sessionLocation = new URL('../src/accounts/accountsession.js', import.meta.url);
 let sessionSource = (await readFile(sessionLocation, 'utf8'))
-  .replace('from \'./fetchWrapper.js\'', 'from ' + JSON.stringify(networkModule))
+  .replace('from \'../fetchWrapper.js\'', 'from ' + JSON.stringify(networkModule))
   .replace('from \'node:timers\'', 'from ' + JSON.stringify(timerModule));
 let { default: AccountSession } = await importSource(sessionLocation, sessionSource);
 // Authentication and protocol classes share the same isolated HTTP/timer boundary.
@@ -61,10 +47,10 @@ let apiLocation = new URL('../src/api/protobuf.js', import.meta.url);
 let apiSource = (await readFile(apiLocation, 'utf8'))
   .replace('from \'../fetchWrapper.js\'', 'from ' + JSON.stringify(networkModule))
   .replace('from \'node:timers\'', 'from ' + JSON.stringify(timerModule))
-  .replace('from \'../grpctransport.js\'', 'from ' + JSON.stringify(grpcModule));
+  .replace('from \'./grpctransport.js\'', 'from ' + JSON.stringify(grpcModule));
 await importSource(apiLocation, apiSource);
 
-let { default: Accounts } = await importSource(location, source);
+let { default: Accounts } = await importSource(location);
 let account = { name: 'Test', type: 'nest', access_token: 'access-token' };
 let session = { access_token: 'session-token', userid: 'user' };
 let response = (value) => ({ json: async () => value });

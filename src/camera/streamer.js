@@ -1,7 +1,7 @@
 // Streamer
 // Part of homebridge-nest-accfactory
 //
-// Owns shared media retention and per-output scheduling for live viewing and HKSV.
+// Owns source acquisition, reconnection, shared media retention and per-output scheduling for live viewing and HKSV.
 // Source transports supply complete frames; each output owns its muxer, FFmpeg
 // handles, track cursors and decoder state. FFmpeg owns command construction and
 // bounded recording-fragment reads.
@@ -16,7 +16,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -34,20 +34,18 @@ import StreamTransport from './streamtransport.js';
 import RTPMuxer from './rtpmuxer.js';
 
 // Define constants
-import { TIMERS, RESOURCE_FRAMES, RESOURCE_PATH, LOG_LEVELS, __dirname } from '../../consts.js';
+import { TIMERS, RESOURCE_FRAMES, RESOURCE_PATH, LOG_LEVELS, __dirname } from '../consts.js';
 
+const MAX_RECONNECT_DELAY = 30000; // Retain demand during an outage without hammering the camera service.
 const MAX_TALKBACK_PACKETS = 16;
 const MAX_BUFFERED_ITEMS_PER_OUTPUT_PER_TICK = 20; // Prevent one output starving others
-const STREAM_FRAME_INTERVAL = 1000 / 30; // 30fps approx
+const MAX_STREAM_FPS = 30;
+const STREAM_FRAME_INTERVAL = 1000 / MAX_STREAM_FPS;
 const CAMERA_FRAME_CACHE = new Map(); // Read-only parsed fallback NALs shared across streamers.
+const LIVE_BACKLOG_MS = 2000; // Rejoin a newer keyframe before a prolonged live backlog consumes retention.
+const LIVE_CATCHUP_RATE = 4; // Compress overdue frame intervals without changing RTP presentation times
 const OUTPUT_PLAYOUT_DELAY_MS = 300; // Fixed A/V headroom for bursty source delivery
 
-// Initial capacity is per track; the retained-item limit is shared across both.
-const STREAMER_INITIAL_BUFFER_CAPACITY = 1024;
-const STREAMER_MAX_BUFFER_CAPACITY = 8192;
-const STREAMER_AUDIO_GAP_LOG_MS = 120; // Wall-clock interval between writes, independent of RTP continuity
-const STREAMER_AUDIO_GAP_LOG_INTERVAL_MS = 30000; // Throttle targeted audio gap diagnostics
-const STREAMER_AV_CORRELATION_WINDOW_MS = 750; // Correlate audio gaps with nearby accepted keyframes
 const CAPTURE_MAX_AGE_MS = 2000;
 const CAPTURE_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -59,13 +57,7 @@ export default class Streamer {
     BUFFER: 'buffer',
   };
 
-  static MEDIA_TYPE = {
-    VIDEO: 'video',
-    AUDIO: 'audio',
-    TALK: 'talk',
-    METADATA: 'meta',
-  };
-
+  static MEDIA_TYPE = StreamTransport.MEDIA_TYPE;
   static CODEC_TYPE = StreamTransport.CODEC_TYPE;
 
   static MESSAGE = 'Streamer.onMessage'; // Message type for HomeKitDevice to listen for
@@ -98,7 +90,7 @@ export default class Streamer {
   #speaker = undefined; // Only the active talker owns playback and the transport end marker.
   #resolveCameraIds = undefined; // Account-scoped GET callback, never persisted in device data.
   #apiAccess = undefined;
-  #connectGeneration = 0; // A stop invalidates pending ID resolution without cancelling another camera's request.
+  #source = new AbortController(); // Invalidate pending lookups and release an interrupted open before queued teardown.
   #transport = undefined; // Active protocol transport
   #HomeKitDeviceUUID = undefined; // HomeKitDevice uuid for this streamer
   #bufferDuration = 0; // Duration of media to keep in the shared buffer based on media timestamps
@@ -113,10 +105,11 @@ export default class Streamer {
   #lastMediaTime = {}; // Monotonic per-track retention/playout watermark, separate from video PTS
   #lastVideoTimestamp = undefined; // Previous access unit PTS in decode order
   #lastVideoReceivedAt = undefined; // Monotonic arrival time of the latest retained video
-  #lastKeyframeAt = undefined; // Last received keyframe arrival at Streamer
+  #lastKeyframe = undefined; // Logical index and arrival time only, never pin an evicted payload.
   #fallbackAudio = undefined; // Shared normalised silence, keyed by source buffer and codec
-  #lastKeyframeBytes = undefined; // Size of last accepted keyframe
-  #connectOptions = {}; // Store options from connect to use on reconnects
+  #nextDelivery = Infinity; // Absolute deadline within the shared timer.
+  #quality = undefined; // Redirects belong to one recovery sequence.
+  #recovery = undefined; // One retry sequence per source, retired by readiness or a requested stop.
   #lifecycleQueue = Promise.resolve(); // Serializes source connect/close operations to avoid lifecycle races
 
   // Codecs currently being used by the active transport.
@@ -145,41 +138,40 @@ export default class Streamer {
     this.audioEnabled = deviceData?.audio_enabled === true;
     this.nest_google_device_uuid = deviceData?.nest_google_device_uuid;
 
-    let codec = options.transport?.video?.codec ?? Streamer.CODEC_TYPE.H264;
-    let Codec = StreamTransport.VIDEO_CODECS.get(codec);
-    let loadFrameResource = (filename, label) => {
+    // Read each bundled file at most once across cameras. A dual-codec peer
+    // can choose on the first RTP callback, where filesystem work would stall media.
+    let frames = new Map();
+    let initialCodec = options.transport?.video?.codec ?? Streamer.CODEC_TYPE.H264;
+    for (let codec of options.transport?.video?.codecPending === true ? StreamTransport.VIDEO_CODECS.keys() : [initialCodec]) {
+      let Codec = StreamTransport.VIDEO_CODECS.get(codec);
+      let resources = { codec };
+      frames.set(codec, resources);
       if (Codec === undefined) {
-        return;
+        continue;
       }
-      let file = path.resolve(__dirname, RESOURCE_PATH, filename.replace('.h264', '.' + codec));
-      let buffer = CAMERA_FRAME_CACHE.get(file);
-
-      if (buffer === undefined && fs.existsSync(file) === true) {
-        buffer = fs.readFileSync(file);
-
-        // Parse bundled access units once, retaining all SPS/PPS and picture NALs.
-        // Removing only the first start code would hide their later boundaries.
-        buffer = Codec.getNALUnits(buffer).map((nal) => nal.data);
-        CAMERA_FRAME_CACHE.set(file, buffer);
+      for (let [key, filename, label] of [
+        ['offline', RESOURCE_FRAMES.CAMERA_OFFLINE, 'offline'],
+        ['off', RESOURCE_FRAMES.CAMERA_OFF, 'video off'],
+        ['transfer', RESOURCE_FRAMES.CAMERA_TRANSFER, 'transferring'],
+      ]) {
+        let file = path.resolve(__dirname, RESOURCE_PATH, path.parse(filename).name + '.' + codec);
+        resources[key] = CAMERA_FRAME_CACHE.get(file);
+        if (resources[key] !== undefined) {
+          continue;
+        }
+        if (fs.existsSync(file) === false) {
+          this.log?.warn?.('Failed to load %s video resource for "%s"', label, deviceData.description);
+          continue;
+        }
+        try {
+          resources[key] = Codec.getNALUnits(fs.readFileSync(file)).map((nal) => nal.data);
+          CAMERA_FRAME_CACHE.set(file, resources[key]);
+        } catch {
+          this.log?.warn?.('Failed to read %s video resource for "%s"', label, deviceData.description);
+        }
       }
-      // Leave missing files uncached so each streamer retains its warning and can retry.
-      if (buffer === undefined) {
-        this.log?.warn?.('Failed to load %s video resource for "%s"', label, deviceData.description);
-      }
-
-      return buffer;
-    };
-
-    // Load bundled fallback frames used when:
-    // - camera is offline
-    // - video is disabled
-    // - Nest device is migrating between APIs
-    this.#cameraFrames = {
-      offline: loadFrameResource(RESOURCE_FRAMES.CAMERA_OFFLINE, 'offline'),
-      off: loadFrameResource(RESOURCE_FRAMES.CAMERA_OFF, 'video off'),
-      transfer: loadFrameResource(RESOURCE_FRAMES.CAMERA_TRANSFER, 'transferring'),
-    };
-
+    }
+    this.#cameraFrames = frames.get(initialCodec);
     this.#lastFallbackFrameTime = Date.now();
     this.ffmpegDebug = options?.ffmpegDebug === true;
 
@@ -199,38 +191,63 @@ export default class Streamer {
       // Wire transport callbacks into Streamer.
       // Media and lifecycle events flow through this interface.
       this.#transport.consumer = {
-        // Incoming media from transport.
-        media: (media) => {
-          this.#retainMedia(media);
+        // A peer can select its codec after several receivers have opened.
+        videoCodec: (codec) => {
+          // A queued close can still be waiting for signalling to finish.
+          if (this.#sourceAvailable === false) {
+            return;
+          }
+          this.#cameraFrames = frames.get(codec);
+          this.#configureVideo(codec);
         },
 
+        // Incoming media from transport.
+        media: (media) => this.#retainMedia(media),
+
         // Transport state changes (connecting, ready, reconnecting, etc).
-        state: (state, reason) => {
-          this.onMessage(state, { reason: reason });
+        state: (state) => {
+          if (
+            state === StreamTransport.STATE.CONNECTING ||
+            state === StreamTransport.STATE.RECONNECTING ||
+            state === StreamTransport.STATE.CLOSED
+          ) {
+            this.#resetSourceState();
+          }
+          if (state === StreamTransport.STATE.READY) {
+            this.#cancelRecovery();
+            this.#wake();
+          }
           if (
             state === StreamTransport.STATE.RECONNECTING &&
-            this.online === true && this.videoEnabled === true && this.migrating === false &&
+            this.#sourceAvailable === true &&
             this.isStreaming() === true
           ) {
             options.onReconnecting?.(this);
           }
         },
 
+        // The transport has finished retiring its failed session.
+        reconnect: (host) => this.#scheduleReconnect(host),
+
         // Whether there are active outputs consuming media.
-        active: () => {
-          return this.hasActiveStreams();
-        },
+        active: () => this.hasActiveStreams(),
       };
     }
   }
 
-  async onUpdate(deviceData) {
-    let reconnect = false;
-    let wasOnline = this.online === true;
-    let becameOnline = false;
-    let becameAvailable = false;
-    let transportOptions = undefined;
+  #configureVideo(codec) {
+    for (let output of this.#outputs.values()) {
+      if (output.muxer?.configureVideo(codec) === false) {
+        // Stop the exact owner before a frame of the new codec can reach its
+        // receiver. HAP can request a fresh tier with a new MP4 initialisation.
+        this.#stopOutput(output.sessionID, output.type, output, new Error('Video codec changed'), 'video codec changed').catch((error) =>
+          this.log?.error?.('Media cleanup failed: %s', String(error)),
+        );
+      }
+    }
+  }
 
+  async onUpdate(deviceData) {
     if (typeof deviceData !== 'object' || deviceData === null) {
       return;
     }
@@ -268,20 +285,18 @@ export default class Streamer {
       this.#stopTalkback();
     }
 
-    // Detect when a camera becomes available again after being offline.
-    // We only want to reconnect if we transitioned from unavailable -> available,
-    // not on every normal update tick.
-    becameOnline = wasOnline !== true && this.online === true;
-    becameAvailable = becameOnline === true && this.videoEnabled === true;
+    // A camera can go offline while receivers are still waiting for SDP.
+    if (this.#outputs.size > 0 && this.#sourceAvailable === false) {
+      this.#configureVideo(this.#cameraFrames.codec);
+      this.#wake();
+    }
 
-    // Transport-owned connection/auth/source options. Native IDs supplied by the
-    // routing boundary are independent of the accessory's combined-cache key.
-    // Transport subclasses decide which fields matter.
-    transportOptions = {
-      uuid: deviceData?.apiAccess?.resourceId ?? deviceData?.nest_google_device_uuid,
-      host: deviceData?.nexustalk_host,
-      apiAccess: deviceData.apiAccess ?? this.#apiAccess,
-      fieldTest: deviceData?.apiAccess?.fieldTest === true,
+    let access = deviceData.apiAccess ?? this.#apiAccess;
+    let transportOptions = {
+      uuid: access?.resourceId ?? deviceData.nest_google_device_uuid,
+      host: deviceData.nexustalk_host,
+      apiAccess: access,
+      fieldTest: access?.fieldTest === true,
     };
 
     // Close under the old account/endpoint before installing replacement credentials.
@@ -291,7 +306,6 @@ export default class Streamer {
       this.#apiAccess?.fieldTest !== transportOptions.apiAccess?.fieldTest
     ) {
       await this.#doClose();
-      reconnect = true;
     }
     this.#apiAccess = transportOptions.apiAccess;
 
@@ -299,37 +313,20 @@ export default class Streamer {
       this.nest_google_device_uuid = deviceData.nest_google_device_uuid;
     }
 
-    // Allow transport to refresh runtime configuration such as:
-    // - access tokens
-    // - Google/Nest auth mode
-    // - NexusTalk host
-    // - field test settings
-    if (typeof this.#transport?.update === 'function') {
-      await this.#transport.update(transportOptions);
-    }
-
-    // No active buffering/live/record consumers.
-    // Nothing upstream needs reconnecting yet.
-    if (this.hasActiveStreams() !== true) {
+    await this.#transport?.update?.(transportOptions);
+    if (this.hasActiveStreams() === false) {
       return;
     }
 
-    // Camera unavailable or video disabled.
-    // Close transport but keep outputs alive so fallback frames continue.
-    if (this.online === false || this.videoEnabled === false) {
+    // Keep outputs for fallback video while offline. Recovery must also work when
+    // the first offer after an online update arrives before the camera is ready.
+    if (this.#wantsSource() === false) {
       await this.#doClose();
-      return;
-    }
-
-    // Reconnect transport when:
-    // - source identity changed
-    // - camera has come back online
-    // - transport was previously closed while outputs remained active
-    //
-    // This covers offline -> online recovery while buffering/live view
-    // continues to exist.
-    if (reconnect === true || becameAvailable === true || this.#transport?.closed === true) {
-      await this.#doConnect({ forceReconnect: true });
+    } else if (this.#transport?.closed === true && this.#recovery?.timer === undefined) {
+      // An asynchronous authentication failure can close a retry before READY.
+      // A fresh device update may resume it without bypassing scheduled backoff.
+      this.#recovery ??= { delay: 0 };
+      await this.#doConnect({}, this.#recovery);
     }
   }
 
@@ -343,11 +340,10 @@ export default class Streamer {
 
     if (type === Streamer.MESSAGE_TYPE.START_BUFFER) {
       // Buffering owns source demand without creating a receiver output.
-      this.#timeline ??= new MediaTimeline(0, STREAMER_INITIAL_BUFFER_CAPACITY, STREAMER_MAX_BUFFER_CAPACITY);
+      this.#timeline ??= new MediaTimeline();
       this.#bufferEnabled = true;
       this.log?.debug?.('Started buffering from device uuid "%s"', this.#transport?.uuid);
-      this.#syncSchedulerState();
-      await this.#doConnect(options ?? {});
+      await this.#doConnect(options ?? {}, this.#recovery);
       return;
     }
 
@@ -362,54 +358,20 @@ export default class Streamer {
       // Live and preparing outputs retain source ownership after buffering stops.
       if (this.#outputs.size === 0) {
         this.#resetRetainedState();
-        this.#syncSchedulerState();
         await this.#doClose();
-        return;
       }
-
-      this.#syncSchedulerState();
       return;
     }
 
-    if (type === Streamer.MESSAGE_TYPE.START_LIVE) {
-      // Start a live streaming output for HomeKit.
-      // Each live or recording output owns one independent RTP endpoint.
-      return await this.#createOutput(sessionID, Streamer.STREAM_TYPE.LIVE, options);
-    }
-
-    if (type === Streamer.MESSAGE_TYPE.STOP_LIVE) {
-      // Stop a live streaming output.
-      // Cleans up streams and may close source if no other outputs remain.
-      await this.#stopOutput(sessionID, Streamer.STREAM_TYPE.LIVE);
-      return;
-    }
-
-    if (type === Streamer.MESSAGE_TYPE.START_RECORD) {
-      // Start a recording output (HKSV).
-      // Uses retained buffer and selects a start position based on requested time.
-      // Decoder safety (keyframe alignment) is handled during playout.
-      return await this.#createOutput(sessionID, Streamer.STREAM_TYPE.RECORD, options);
-    }
-
-    if (type === Streamer.MESSAGE_TYPE.STOP_RECORD) {
-      // Stop a recording output.
-      // If no sessionID is provided, stops the first active recording stream.
-      await this.#stopOutput(sessionID, Streamer.STREAM_TYPE.RECORD);
-      return;
-    }
-
-    if (Object.values(StreamTransport.STATE).includes(type) === true) {
-      // Reset transient media/output source tracking when a new transport lifecycle
-      // starts, restarts, or fully closes.
-      if (
-        type === StreamTransport.STATE.CONNECTING ||
-        type === StreamTransport.STATE.RECONNECTING ||
-        type === StreamTransport.STATE.CLOSED
-      ) {
-        this.#resetSourceState();
-      }
-
-      return;
+    switch (type) {
+      case Streamer.MESSAGE_TYPE.START_LIVE:
+        return this.#createOutput(sessionID, Streamer.STREAM_TYPE.LIVE, options);
+      case Streamer.MESSAGE_TYPE.START_RECORD:
+        return this.#createOutput(sessionID, Streamer.STREAM_TYPE.RECORD, options);
+      case Streamer.MESSAGE_TYPE.STOP_LIVE:
+        return this.#stopOutput(sessionID, Streamer.STREAM_TYPE.LIVE);
+      case Streamer.MESSAGE_TYPE.STOP_RECORD:
+        return this.#stopOutput(sessionID, Streamer.STREAM_TYPE.RECORD);
     }
   }
 
@@ -438,27 +400,14 @@ export default class Streamer {
     // Detach every owner before any close can yield or finish pending setup.
     let outputs = [...this.#outputs.values()];
     this.#outputs.clear();
-    let closingOutputs = outputs.map((output) => {
-      output.state = 'closing';
-      output.signal?.removeEventListener('abort', output.abort);
-      output.closing = this.#cleanupOutput(output);
-      output.callback?.();
-      return output.closing;
-    });
+    let closingOutputs = outputs.map((output) => this.#retireOutput(output));
 
     this.#resetRetainedState();
-
-    // Full teardown owns scheduler cleanup directly. Normal start/stop paths
-    // still use #syncSchedulerState() as outputs/buffering change incrementally.
     Streamer.#removeStreamer(this);
 
     // Queue transport teardown before awaiting muxer closure, so replacement
     // source acquisition cannot overtake shutdown of the previous owner.
-    let closingSource = this.#queueLifecycle(async () => {
-      this.#resetSourceState();
-      await this.#transport?.close?.();
-      await this.#transport?.shutdown?.();
-    });
+    let closingSource = this.#doClose(true);
     await Promise.all([...closingOutputs, closingSource]);
   }
 
@@ -471,14 +420,7 @@ export default class Streamer {
 
     let { type: mediaType, codec, keyFrame, data } = media;
 
-    this.#timeline ??= new MediaTimeline(0, STREAMER_INITIAL_BUFFER_CAPACITY, STREAMER_MAX_BUFFER_CAPACITY);
-
     if (mediaType === Streamer.MEDIA_TYPE.VIDEO) {
-      if (keyFrame === true) {
-        this.#lastKeyframeAt = Date.now();
-        this.#lastKeyframeBytes = media.bytes;
-      }
-
       // Video arrives in decode order, so B-frame PTS can go backwards. Compare
       // duplicates with the previous PTS, but keyframes with the highest source time.
       if (media.timestamp === this.#lastVideoTimestamp || (keyFrame === true && media.timestamp <= this.#lastMediaTime.video)) {
@@ -541,6 +483,9 @@ export default class Streamer {
 
     if (retained !== undefined && mediaType === Streamer.MEDIA_TYPE.VIDEO) {
       this.#lastVideoReceivedAt = performance.now();
+      if (keyFrame === true) {
+        this.#lastKeyframe = { index: retained, receivedAt: Date.now() };
+      }
     }
     if (retained !== undefined && mediaType === Streamer.MEDIA_TYPE.AUDIO) {
       // Detect missing packets by arrival, independently of any A/V timestamp offset.
@@ -559,8 +504,13 @@ export default class Streamer {
         }
       }
     }
-    if (this.isStreaming() === true) {
-      Streamer.#wake();
+    // Drain wakes the receiver directly. Do not poll a blocked
+    // camera for each incoming packet while retention continues to advance.
+    for (let output of this.#outputs.values()) {
+      if (output.state === 'active' && output.muxer.waitingForDrain === false) {
+        this.#wake();
+        break;
+      }
     }
   }
 
@@ -600,7 +550,7 @@ export default class Streamer {
       state: 'preparing',
       promise: undefined,
       muxer: undefined,
-      processes: new Set(),
+      processes: [],
       closing: undefined,
       callback: options?.onClose,
       signal: options?.signal,
@@ -645,7 +595,7 @@ export default class Streamer {
     let startTime = Date.now();
 
     // Ensure retained timeline exists and start/connect source if needed.
-    this.#timeline ??= new MediaTimeline(0, STREAMER_INITIAL_BUFFER_CAPACITY, STREAMER_MAX_BUFFER_CAPACITY);
+    this.#timeline ??= new MediaTimeline();
     let connecting = this.#doConnect(options);
     if (type === Streamer.STREAM_TYPE.LIVE && waitForReady > 0) {
       // HomeKit waits for local output setup, not the entire cloud negotiation.
@@ -675,12 +625,19 @@ export default class Streamer {
     }
 
     // RTPMuxer owns delivery and wire clocks; this record owns its preparation.
+    let videoCodec = this.#cameraFrames.codec;
+    if (this.#sourceAvailable === true) {
+      videoCodec = this.#transport?.video.codecPending === true ? 'pending' : this.codecs.video;
+    }
+    // FFmpeg may finish probing on audio alone. Give it a nominal rate without changing the video timestamps.
+    let fps = this.#sourceAvailable === true ? this.#transport?.video.fps : undefined;
     muxer = new RTPMuxer({
       includeAudio,
-      videoCodec: this.codecs.video,
+      videoCodec,
+      videoFrameRate: Number.isFinite(fps) === true && fps >= 1 ? Math.min(MAX_STREAM_FPS, Math.round(fps)) : MAX_STREAM_FPS,
       audio: this.#transport?.audio,
       audioDiagnostics: this.ffmpegDebug === true,
-      onReady: () => Streamer.#wake(),
+      onReady: () => this.#wake(),
       onClose: (error) => {
         let cause = error?.code === 'ERR_RTP_RECEIVER_CLOSED' ? 'FFmpeg receiver disconnected' : 'RTP receiver failed';
         this.#stopOutput(sessionID, type, output, error, cause).catch((failure) =>
@@ -721,21 +678,13 @@ export default class Streamer {
       this.#bufferEnabled === true &&
       this.#waitingForKeyframe === false &&
       this.#transport?.ready === true &&
-      Date.now() - this.#lastKeyframeAt <= options.startupBufferMs
+      Date.now() - this.#lastKeyframe?.receivedAt <= options.startupBufferMs
     ) {
-      // Early buffering may have received the first keyframe before the receiver was ready.
-      // Keep the following deltas in decode order and skip audio preceding that keyframe.
-      let earliest = this.#lastMediaTime.video - options.startupBufferMs;
-      for (let index = videoCursor - 1; index >= timeline.start('video'); index--) {
-        let item = timeline.get('video', index);
-        if (item.time < earliest) {
-          break;
-        }
-        if (item.keyFrame === true) {
-          videoCursor = index;
-          audioCursor = timeline.seek('audio', item.presentationTime);
-          break;
-        }
+      // The timeline rejects expired indexes even if the keyframe arrived recently.
+      let item = timeline.get('video', this.#lastKeyframe.index);
+      if (item !== undefined && item.time >= this.#lastMediaTime.video - options.startupBufferMs) {
+        videoCursor = item.index;
+        audioCursor = timeline.seek('audio', item.presentationTime);
       }
     }
     if (type === Streamer.STREAM_TYPE.RECORD && Number.isFinite(recordTime) === true) {
@@ -759,9 +708,7 @@ export default class Streamer {
       talkback: talkback,
       speaker: undefined,
 
-      // Whether audio should be written for this output.
-      includeAudio: includeAudio,
-      audioGap: includeAudio === true ? { start: undefined, samples: 0, silenceEnd: undefined } : undefined,
+      audioGap: includeAudio === true ? { start: undefined, samples: 0, sentUntil: undefined } : undefined,
 
       // Each consumer follows bounded track indexes. Eviction never waits for a slow receiver.
       videoCursor: videoCursor,
@@ -771,37 +718,19 @@ export default class Streamer {
 
       // Codec / decoder state tracking.
       config: undefined, // Decoder configuration last delivered to this receiver
-      seenKeyFrame: false, // first keyframe seen
-      recordingStartTime: undefined, // Source PTS of the recording's selected decoder-safe start
-
-      // Time mapping for paced playback:
-      // wallclockTime = wallclockBaseTime + (item.time - sourceBaseTime)
-      sourceBaseTime: undefined,
-      wallclockBaseTime: undefined,
+      joinTime: undefined, // First delivered keyframe PTS gates recording audio and HEVC leading pictures.
+      nextVideoAt: undefined, // Earliest send time while draining overdue live pictures.
+      playoutOffset: undefined, // Wall-clock deadline minus source delivery time.
 
       // Debug instrumentation is not allocated for normal streaming.
       stats:
         this.ffmpegDebug === true
           ? {
               startedAt: startTime,
-              firstWriteAt: undefined,
-              firstVideoWriteAt: undefined,
-              firstAudioWriteAt: undefined,
-              writes: { total: 0, video: 0, audio: 0 },
-              drops: { videoBeforeKeyframe: 0, audioBeforeKeyframe: 0, bufferTrimmed: 0 },
-              diagnostics: {
-                lastVideoWriteAt: undefined,
-                lastAudioWriteAt: undefined,
-                maxVideoWriteGapMs: 0,
-                maxAudioWriteGapMs: 0,
-                audioWriteGapsOver100Ms: 0,
-                audioWriteGapsOver250Ms: 0,
-                audioWriteGapsOver500Ms: 0,
-                videoBackpressureStops: 0,
-                backpressure: false,
-                maxQueuedBytes: 0,
-                lastAudioDiagnosticLogTime: undefined,
-              },
+              video: { maxGapMs: 0 },
+              audio: { maxGapMs: 0 },
+              backpressureStops: 0,
+              skippedFrames: 0,
             }
           : undefined,
     });
@@ -820,7 +749,8 @@ export default class Streamer {
     }
 
     // Only fully prepared records participate in delivery scheduling.
-    this.#syncSchedulerState();
+    Streamer.#streamers.set(this.#HomeKitDeviceUUID, this);
+    this.#wake();
 
     // Optionally wait for source readiness before returning stream handles.
     if (waitForReady > 0) {
@@ -843,23 +773,24 @@ export default class Streamer {
     return Object.freeze({
       start: (manager, requirements) => {
         // Start through the output so process completion retires this exact owner.
-        if (this.#outputs.get(sessionID) !== output || output.processes.size > 0) {
+        if (this.#outputs.get(sessionID) !== output || output.processes.length > 0) {
           throw new Error('Media output is closed or already started');
         }
 
         let settings = { ...requirements, id: sessionID, input: muxer.input, ports: muxer.ports, talkback };
-        let handles = undefined;
         if (type === Streamer.STREAM_TYPE.RECORD) {
-          handles = [manager.startRecording(settings)];
+          // Pre-roll may start before a change in the camera's current resolution.
+          let source = timeline.get('video', output.videoCursor)?.config ?? this.#transport?.video;
+          settings.sourceVideo = { width: source?.width, height: source?.height };
+          output.processes = [manager.startRecording(settings)];
+          output.fragments = () => manager.fragments(output.processes[0], output.signal);
         } else if (requirements.tier !== undefined) {
-          handles = [manager.startTier(settings)];
+          output.processes = [manager.startTier(settings)];
         } else {
-          handles = manager.startLive(settings);
+          output.processes = manager.startLive(settings);
         }
-        output.fragments = type === Streamer.STREAM_TYPE.RECORD ? () => manager.fragments(handles[0], output.signal) : undefined;
 
-        for (let [index, handle] of handles.entries()) {
-          output.processes.add(handle);
+        for (let [index, handle] of output.processes.entries()) {
           handle.finished
             .then((result) => {
               if (result.expected !== true && this.#outputs.get(sessionID) === output) {
@@ -923,31 +854,22 @@ export default class Streamer {
     }
     let wasActive = output.state === 'active';
     this.#outputs.delete(output.sessionID);
-    output.state = 'closing';
     let closingSource = undefined;
     if (wasActive === false && this.#outputs.size === 0 && this.#bufferEnabled !== true) {
       // Queue this before awaiting socket closure so a replacement's source open
       // cannot be overtaken by the old owner's delayed cleanup.
       closingSource = this.#doClose();
     }
-    this.#syncSchedulerState();
-    output.signal?.removeEventListener('abort', output.abort);
-    // Repeated stops await the entire teardown, including source retirement and
-    // final diagnostics. Assign ownership before callbacks can re-enter stop.
-    output.closing = Promise.resolve().then(async () => {
-      let closingOutput = this.#cleanupOutput(output);
-      // The cause is safe to log even when the original error contains FFmpeg arguments or private URLs.
-      output.callback?.(error, cause);
-      if (this.ffmpegDebug === true) {
-        this?.log?.debug?.('Stopping %s stream from device uuid "%s" and session id "%s"', type, this.#transport?.uuid, output.sessionID);
-      }
-      let results = await Promise.all([closingOutput, closingSource]);
+    if (this.isStreaming() === false) {
+      Streamer.#removeStreamer(this);
+    }
+    output.closing = this.#retireOutput(output, error, cause).then(async (results) => {
+      await closingSource;
       if (wasActive === true && output.stats !== undefined) {
-        this.#outputStats(output, Date.now(), results[0].slice(1), error);
+        this.#outputStats(output, Date.now(), results.slice(1), error);
       }
       if (this.#outputs.size === 0 && this.#bufferEnabled !== true) {
-        // Preserve retained statistics until final diagnostics finish, and retain
-        // the source if a replacement took ownership during asynchronous closure.
+        // A replacement may have taken ownership during asynchronous closure.
         this.#resetRetainedState();
         if (closingSource === undefined) {
           await this.#doClose();
@@ -958,7 +880,7 @@ export default class Streamer {
   }
 
   get #talkbackEnabled() {
-    return this.audioEnabled === true && this.videoEnabled === true && this.online === true && this.migrating !== true;
+    return this.audioEnabled === true && this.#sourceAvailable === true;
   }
 
   startOpusTalkback(manager) {
@@ -1097,9 +1019,9 @@ export default class Streamer {
     return this.#bufferEnabled === true;
   }
 
-  isStreaming() {
+  isStreaming(type = undefined) {
     for (let output of this.#outputs.values()) {
-      if (output.state === 'active') {
+      if (output.state === 'active' && (type === undefined || output.type === type)) {
         return true;
       }
     }
@@ -1107,23 +1029,11 @@ export default class Streamer {
   }
 
   isRecording() {
-    for (let output of this.#outputs.values()) {
-      if (output.state === 'active' && output.type === Streamer.STREAM_TYPE.RECORD) {
-        return true;
-      }
-    }
-
-    return false;
+    return this.isStreaming(Streamer.STREAM_TYPE.RECORD);
   }
 
   isLiveStreaming() {
-    for (let output of this.#outputs.values()) {
-      if (output.state === 'active' && output.type === Streamer.STREAM_TYPE.LIVE) {
-        return true;
-      }
-    }
-
-    return false;
+    return this.isStreaming(Streamer.STREAM_TYPE.LIVE);
   }
 
   hasActiveStreams() {
@@ -1151,11 +1061,8 @@ export default class Streamer {
     // decoded image if the camera stalls, becomes unavailable or reconnects.
     let isCurrent = () =>
       this.#generation === generation &&
-      this.hasActiveStreams() === true &&
+      this.#wantsSource() === true &&
       this.#transport?.ready === true &&
-      this.online === true &&
-      this.videoEnabled === true &&
-      this.migrating !== true &&
       this.#waitingForKeyframe === false &&
       Number.isFinite(receivedAt) === true &&
       performance.now() - receivedAt <= CAPTURE_MAX_AGE_MS;
@@ -1166,30 +1073,9 @@ export default class Streamer {
     }
 
     let prefix = Codec.NALUS.START_CODE;
-    let start = end - 1;
-    let bytes = 0;
-
-    // Delta frames need the preceding keyframe and its decoder configuration.
-    // Search backwards only within bounded retention, counting Annex-B framing
-    // before allocating the copy. An evicted keyframe makes this range unusable.
-    while (start >= timeline.start('video')) {
-      let item = timeline.get('video', start);
-
-      bytes += item.bytes + item.nals.length * prefix.length;
-
-      if (bytes > CAPTURE_MAX_BYTES) {
-        return;
-      }
-
-      if (item.keyFrame === true) {
-        break;
-      }
-
-      start--;
-    }
-
+    let start = this.#lastKeyframe?.index;
     let first = timeline.get('video', start);
-
+    let bytes = 0;
     if (first?.keyFrame !== true || Buffer.isBuffer(first.config?.sps) !== true || Buffer.isBuffer(first.config?.pps) !== true) {
       return;
     }
@@ -1224,8 +1110,11 @@ export default class Streamer {
       }
 
       if (item.rasl === true && item.presentationTime < first.presentationTime) {
-        bytes -= item.bytes + item.nals.length * prefix.length;
         continue;
+      }
+      bytes += item.bytes + item.nals.length * prefix.length;
+      if (bytes > CAPTURE_MAX_BYTES) {
+        return;
       }
       timestamp = Math.max(timestamp, item.presentationTime);
 
@@ -1239,15 +1128,8 @@ export default class Streamer {
   }
 
   #queueLifecycle(task) {
-    // Chain lifecycle operations sequentially so connect/close/reconnect
-    // actions cannot overlap or race each other.
-    let run = this.#lifecycleQueue.then(async () => {
-      return await task();
-    });
-
-    // Keep the internal queue alive even if a lifecycle task fails.
-    // This prevents a rejected promise from permanently breaking the queue
-    // and suppresses unhandled rejection warnings for internal sequencing.
+    // Keep sequencing after failure while returning the original rejection to the caller.
+    let run = this.#lifecycleQueue.then(task);
     this.#lifecycleQueue = run.catch((error) => {
       this?.log?.debug?.(
         'Streamer lifecycle queue task failed for device uuid "%s": %s',
@@ -1256,111 +1138,156 @@ export default class Streamer {
       );
     });
 
-    // Return the original task promise so callers still receive failures.
     return run;
   }
 
-  async #doConnect(options = undefined) {
-    return await this.#queueLifecycle(async () => {
-      let forceReconnect = options?.forceReconnect === true;
-
-      if (this.online !== true || this.videoEnabled !== true) {
-        return;
-      }
-
-      // Only source settings survive a reconnect. Signals, callbacks and
-      // talkback ports belong to the output that requested the connection.
-      if (typeof options?.quality === 'string') {
-        this.#connectOptions.quality = options.quality;
-      }
-      if (typeof options?.host === 'string' && options.host !== '') {
-        this.#connectOptions.host = options.host;
-      } else {
-        delete this.#connectOptions.host;
-      }
-
-      if (forceReconnect !== true && this.#transport?.closed !== true && this.#transport?.reconnecting !== true) {
-        return;
-      }
-
-      // Resolve IDs only when acquiring a cloud source, before protocol signalling.
-      // The callback uses the selected account; Streamer does not own its shared request.
-      if (typeof this.#resolveCameraIds === 'function' && typeof this.#apiAccess?.oauth2 === 'string') {
-        let generation = this.#connectGeneration;
-        let source = this.nest_google_device_uuid;
-        let access = this.#apiAccess;
-        let cameraIds = await this.#resolveCameraIds(source);
-        // A stop, account/source change or credential refresh retires this acquisition
-        // even if another camera still needs the shared request to finish.
-        if (
-          generation !== this.#connectGeneration ||
-          source !== this.nest_google_device_uuid ||
-          access.oauth2 !== this.#apiAccess?.oauth2 ||
-          access.accountUUID !== this.#apiAccess?.accountUUID ||
-          access.fieldTest !== this.#apiAccess?.fieldTest ||
-          this.hasActiveStreams() !== true ||
-          this.online !== true ||
-          this.videoEnabled !== true
-        ) {
-          return;
-        }
-        if (cameraIds === undefined) {
-          throw new Error('Camera identity unavailable');
-        }
-        await this.#transport.update({ cameraIds });
-      }
-
-      if (typeof this.#transport?.open === 'function') {
-        let opened = await this.#transport.open({ ...this.#connectOptions });
-        // Transports contain their own exceptions and can reject an offer by
-        // closing normally. Neither result is a successful source acquisition.
-        if (
-          this.hasActiveStreams() === true &&
-          this.online === true &&
-          this.videoEnabled === true &&
-          (opened === false || this.#transport.closed === true)
-        ) {
-          throw new Error('Camera source connection failed');
-        }
-      }
-    });
+  get #sourceAvailable() {
+    return this.online === true && this.videoEnabled === true && this.migrating === false;
   }
 
-  async #doClose() {
-    // Retire pending ID resolution immediately, before queued transport teardown runs.
-    this.#connectGeneration++;
-    return await this.#queueLifecycle(async () => {
-      this.#resetSourceState();
-
-      if (typeof this.#transport?.close === 'function') {
-        await this.#transport.close();
-      }
-    });
+  #wantsSource() {
+    return this.#sourceAvailable === true && this.hasActiveStreams() === true;
   }
 
-  #cleanupOutput(output) {
-    if (typeof output !== 'object' || output === null) {
+  #cancelRecovery() {
+    clearTimeout(this.#recovery?.timer);
+    this.#recovery = undefined;
+  }
+
+  #scheduleReconnect(host = undefined) {
+    if (this.#wantsSource() === false) {
       return;
     }
 
+    // A redirect can supersede a pending retry. Never carry output callbacks or signals into a replacement.
+    let recovery = (this.#recovery ??= { delay: 0 });
+    if (host !== undefined) {
+      recovery.host = host;
+    }
+    if (recovery.timer !== undefined) {
+      return;
+    }
+
+    let delay = recovery.delay;
+    recovery.delay = Math.min(MAX_RECONNECT_DELAY, delay === 0 ? 1000 : delay * 2);
+    recovery.timer = setTimeout(() => {
+      recovery.timer = undefined;
+      this.#doConnect({}, recovery);
+    }, delay);
+  }
+
+  async #doConnect(options = {}, recovery = undefined) {
+    let { signal } = this.#source;
+    let source = this.nest_google_device_uuid;
+    let access = this.#apiAccess;
+    let resolveIds = typeof this.#resolveCameraIds === 'function' && typeof access?.oauth2 === 'string';
+    let needsConnection = () =>
+      signal.aborted === false &&
+      recovery === this.#recovery &&
+      this.#wantsSource() === true &&
+      (this.#transport?.closed === true || (recovery !== undefined && this.#transport?.reconnecting === true));
+
+    try {
+      // Device GETs must run outside the queue. An earlier device update can
+      // itself need this queue before the lookup can complete.
+      let cameraIds = undefined;
+      if (resolveIds === true) {
+        await this.#lifecycleQueue;
+        if (needsConnection() === false) {
+          return;
+        }
+        cameraIds = await this.#resolveCameraIds(source);
+      }
+
+      await this.#queueLifecycle(async () => {
+        if (needsConnection() === false) {
+          return;
+        }
+        if (resolveIds === true) {
+          // A lookup started during account replacement can still hold the old credentials.
+          if (
+            source !== this.nest_google_device_uuid ||
+            access.oauth2 !== this.#apiAccess?.oauth2 ||
+            access.accountUUID !== this.#apiAccess?.accountUUID ||
+            access.fieldTest !== this.#apiAccess?.fieldTest
+          ) {
+            if (recovery !== undefined) {
+              this.#scheduleReconnect();
+            }
+            return;
+          }
+          if (cameraIds === undefined) {
+            throw new Error('Camera identity unavailable');
+          }
+          await this.#transport.update({ cameraIds });
+          if (needsConnection() === false) {
+            return;
+          }
+        }
+
+        if (typeof options.quality === 'string') {
+          this.#quality = options.quality;
+        }
+        let connection = this.#quality === undefined ? {} : { quality: this.#quality };
+        let host = recovery?.host ?? options.host;
+        if (typeof host === 'string' && host !== '') {
+          connection.host = host;
+        }
+        let opened = await this.#transport.open(connection, signal);
+        if (signal.aborted === false && this.#wantsSource() === true && (opened === false || this.#transport.closed === true)) {
+          throw new Error('Camera source connection failed');
+        }
+      });
+    } catch (error) {
+      if (signal.aborted === true || recovery !== this.#recovery) {
+        return;
+      }
+      // Surface initial failures to callers while retained demand keeps retrying.
+      if (recovery !== undefined || this.#bufferEnabled === true) {
+        this.#scheduleReconnect();
+      }
+      if (recovery === undefined) {
+        throw error;
+      }
+    }
+  }
+
+  async #doClose(shutdown = false) {
+    // Retire pending ID resolution immediately, before queued transport teardown runs.
+    this.#source.abort();
+    this.#source = new AbortController();
+    this.#cancelRecovery();
+    return await this.#queueLifecycle(async () => {
+      this.#resetSourceState();
+
+      await this.#transport?.close?.();
+      if (shutdown === true) {
+        await this.#transport?.shutdown?.();
+      }
+    });
+  }
+
+  #retireOutput(output, error, cause) {
+    output.state = 'closing';
+    output.signal?.removeEventListener('abort', output.abort);
     output.speaker?.close();
-    output?.talkback?.removeAllListeners?.();
-    output?.talkback?.end?.();
+    output.talkback?.removeAllListeners();
+    output.talkback?.end();
     for (let process of output.processes) {
       process.stop('SIGKILL');
     }
-    return Promise.all([output.muxer?.close(), ...[...output.processes].map((process) => process.finished)]);
+    // Notify only after detaching the owner. A controller exception must
+    // never prevent the remaining receivers or source from closing.
+    Promise.resolve()
+      .then(() => output.callback?.(error, cause))
+      .catch(() => this.log?.error?.('Camera output close notification failed for session "%s"', output.sessionID));
+    output.closing = Promise.all([output.muxer?.close(), ...output.processes.map((process) => process.finished)]);
+    return output.closing;
   }
 
   #resetRetainedState() {
     this.#bufferEnabled = false;
     this.#timeline = undefined;
-
-    this.#waitingForKeyframe = false;
-    this.#lastMediaTime = {};
-    this.#lastVideoTimestamp = undefined;
-    this.#lastVideoReceivedAt = undefined;
-    this.#generation++;
   }
 
   #resetSourceState() {
@@ -1374,8 +1301,7 @@ export default class Streamer {
 
     // Reset fallback data and output-gap context for the new source session.
     this.#fallbackAudio = undefined;
-    this.#lastKeyframeAt = undefined;
-    this.#lastKeyframeBytes = undefined;
+    this.#lastKeyframe = undefined;
 
     // A transport reconnect means a new encoded media session.
     // Existing HomeKit outputs may still be open, but their decoder state must
@@ -1384,14 +1310,14 @@ export default class Streamer {
       if (output.state !== 'active') {
         continue;
       }
-      output.seenKeyFrame = false;
+      output.joinTime = undefined;
       if (output.audioGap !== undefined) {
         output.audioGap.start = undefined;
         output.audioGap.samples = 0;
-        output.audioGap.silenceEnd = undefined;
+        output.audioGap.sentUntil = undefined;
       }
-      output.sourceBaseTime = undefined;
-      output.wallclockBaseTime = undefined;
+      output.nextVideoAt = undefined;
+      output.playoutOffset = undefined;
       output.prebufferEnd = {};
 
       // Move active outputs to the current live edge.
@@ -1401,82 +1327,19 @@ export default class Streamer {
     }
   }
 
-  #statsWrite(output, type, dateNow, writable) {
-    if (output.stats === undefined) {
+  #statsWrite(output, type, now, writable) {
+    let stats = output.stats;
+    if (stats === undefined) {
       return;
     }
 
-    // Active outputs initialise this complete record once during setup.
-    let outputStats = output.stats;
-    let outputWrites = outputStats.writes;
-    let diagnostics = outputStats.diagnostics;
-    let gapMs = 0;
-    let keyframeAgeMs = undefined;
-
-    outputStats.firstWriteAt ??= dateNow;
-
-    // Both media tracks share one TCP queue. Sample after each accepted media
-    // write so video-only outputs are covered without duplicating audio checks.
-    diagnostics.maxQueuedBytes = Math.max(diagnostics.maxQueuedBytes, output.muxer.queuedBytes());
-    outputWrites.total++;
-
-    if (type === Streamer.MEDIA_TYPE.VIDEO) {
-      if (writable === false) {
-        diagnostics.videoBackpressureStops++;
-        diagnostics.backpressure = true;
-      }
-      outputStats.firstVideoWriteAt ??= dateNow;
-      outputWrites.video++;
-      if (typeof diagnostics.lastVideoWriteAt === 'number') {
-        gapMs = dateNow - diagnostics.lastVideoWriteAt;
-        diagnostics.maxVideoWriteGapMs = Math.max(diagnostics.maxVideoWriteGapMs, gapMs);
-      }
-      diagnostics.lastVideoWriteAt = dateNow;
-    }
-
-    if (type === Streamer.MEDIA_TYPE.AUDIO) {
-      outputStats.firstAudioWriteAt ??= dateNow;
-      outputWrites.audio++;
-      if (typeof diagnostics.lastAudioWriteAt === 'number') {
-        // The summary and throttled log measure the same audio-write interval.
-        gapMs = dateNow - diagnostics.lastAudioWriteAt;
-        diagnostics.maxAudioWriteGapMs = Math.max(diagnostics.maxAudioWriteGapMs, gapMs);
-        if (gapMs > 100) {
-          diagnostics.audioWriteGapsOver100Ms++;
-        }
-        if (gapMs > 250) {
-          diagnostics.audioWriteGapsOver250Ms++;
-        }
-        if (gapMs > 500) {
-          diagnostics.audioWriteGapsOver500Ms++;
-        }
-
-        if (
-          gapMs >= STREAMER_AUDIO_GAP_LOG_MS &&
-          (typeof diagnostics.lastAudioDiagnosticLogTime !== 'number' ||
-            dateNow - diagnostics.lastAudioDiagnosticLogTime >= STREAMER_AUDIO_GAP_LOG_INTERVAL_MS)
-        ) {
-          keyframeAgeMs = typeof this.#lastKeyframeAt === 'number' ? dateNow - this.#lastKeyframeAt : undefined;
-          diagnostics.lastAudioDiagnosticLogTime = dateNow;
-
-          let audioGapMs = output.muxer.audioTiming?.lastGapMs;
-          this?.log?.debug?.(
-            'Streamer output audio write gap for device uuid "%s": session="%s" type="%s" gapMs=%s ' +
-              'audioGapMs=%s backpressure=%s keyframeAgeMs=%s keyframeBytes=%s',
-            this.#transport?.uuid,
-            output?.sessionID ?? '-',
-            output?.type ?? '-',
-            Math.round(gapMs),
-            Number.isFinite(audioGapMs) === true ? Math.round(audioGapMs) : '-',
-            diagnostics.backpressure,
-            Number.isFinite(keyframeAgeMs) === true && keyframeAgeMs <= STREAMER_AV_CORRELATION_WINDOW_MS ? Math.round(keyframeAgeMs) : '-',
-            Number.isFinite(this.#lastKeyframeBytes) === true ? this.#lastKeyframeBytes : '-',
-          );
-        }
-      }
-      // Pressure on this accepted write can only delay the next interval.
-      diagnostics.backpressure = writable === false;
-      diagnostics.lastAudioWriteAt = dateNow;
+    let track = stats[type];
+    let gapMs = now - (track.lastWriteAt ?? now);
+    track.firstMs ??= now - stats.startedAt;
+    track.lastWriteAt = now;
+    track.maxGapMs = Math.max(track.maxGapMs, gapMs);
+    if (writable === false) {
+      stats.backpressureStops++;
     }
   }
 
@@ -1491,17 +1354,11 @@ export default class Streamer {
     return this.#fallbackAudio.batch;
   }
 
-  #writeFallback(output, fallbackFrame, dateNow = undefined) {
-    if (Array.isArray(fallbackFrame) !== true || typeof output !== 'object' || output === null) {
-      return;
-    }
+  #writeFallback(output, fallbackFrame, dateNow) {
     let muxer = output.muxer;
-    let blank = output.includeAudio === true ? this.#blankAudio() : undefined;
+    let blank = output.audioGap !== undefined ? this.#blankAudio() : undefined;
     if (muxer.needsAudioConfig === true && blank !== undefined) {
       muxer.configureAudio(blank);
-    }
-    if (typeof dateNow !== 'number') {
-      dateNow = Date.now();
     }
 
     if (muxer.blocked('video') !== true) {
@@ -1512,7 +1369,6 @@ export default class Streamer {
       let writable = muxer.writeAudio(muxer.silentAudio ?? blank, dateNow);
       this.#statsWrite(output, Streamer.MEDIA_TYPE.AUDIO, dateNow, writable);
     }
-    muxer.tick(dateNow);
   }
 
   #processBufferedOutput(output, now) {
@@ -1528,47 +1384,68 @@ export default class Streamer {
       }
     }
     let sampleRate = muxer.silentAudio?.sampleRate ?? this.#transport.audio.sampleRate;
-    let audioEnabled = output.includeAudio === true && muxer.hasAudio === true;
+    let audioEnabled = output.audioGap !== undefined && muxer.hasAudio === true;
     let paused =
       audioEnabled === true &&
       (this.audioEnabled !== true || now - this.#lastMediaTime.audioReceivedAt > StreamTransport.AUDIO_INTERRUPTION_MS);
     let budget = performance.now() + 2;
     let processed = 0;
 
-    // Expired readers rejoin bounded retention instead of pinning older media.
+    // Recording reads the earliest remaining prebuffer. A live receiver that
+    // missed both tracks can instead rejoin the latest decodable picture.
     let videoStart = timeline.start('video');
     let audioStart = timeline.start('audio');
+    let video = timeline.get('video', output.videoCursor);
+    let expired = output.videoCursor < videoStart;
+    let overdue = output.playoutOffset === undefined ? -Infinity : now - output.playoutOffset - LIVE_BACKLOG_MS;
+    let backlog =
+      video?.time < overdue &&
+      (audioEnabled === false || this.audioEnabled === false ||
+        (timeline.get('audio', output.audioCursor)?.time ?? this.#lastMediaTime.audio ?? -Infinity) < overdue);
+    if (recording === false && (expired === true || backlog === true) && muxer.blocked('video') === false) {
+      let keyframe = timeline.get('video', this.#lastKeyframe?.index);
+      if (keyframe !== undefined && keyframe.index > output.videoCursor) {
+        videoStart = keyframe.index;
+        if (audioEnabled === true) {
+          audioStart = timeline.seek('audio', keyframe.presentationTime);
+          audioGap.sentUntil = Math.max(audioGap.sentUntil ?? -Infinity, keyframe.presentationTime);
+        }
+      }
+    }
     if (audioGap !== undefined && (output.videoCursor < videoStart || output.audioCursor < audioStart)) {
-      // Abandon expired gaps but retain the end of samples already sent on this RTP clock.
       audioGap.start = undefined;
     }
     if (output.videoCursor < videoStart) {
-      output.videoCursor = videoStart;
-      output.seenKeyFrame = false;
+      let next = timeline.get('video', videoStart);
       if (stats !== undefined) {
-        stats.drops.bufferTrimmed++;
+        let skippedFrames = videoStart - output.videoCursor;
+        stats.skippedFrames += skippedFrames;
+        if (recording === false) {
+          this.log?.debug?.('Live video skip for uuid "%s": session="%s" %j', this.#transport.uuid, output.sessionID, {
+            reason: expired === true ? 'retention' : 'catch-up',
+            skippedFrames,
+            skippedMs: video === undefined || next === undefined ? undefined : Math.round(next.time - video.time),
+          });
+        }
       }
+      output.videoCursor = videoStart;
+      video = next;
+      output.joinTime = undefined;
+      output.nextVideoAt = undefined;
     }
-
     output.audioCursor = Math.max(output.audioCursor, audioStart);
-    let video = timeline.get('video', output.videoCursor);
     let audio = audioEnabled === true ? timeline.get('audio', output.audioCursor) : undefined;
     let anchor = Math.min(video?.time ?? Infinity, audio?.time ?? Infinity);
     if (Number.isFinite(anchor) !== true) {
       return 1000;
     }
 
-    if (output.generation !== this.#generation) {
-      muxer.setSourceEpoch(anchor, this.#generation);
-      output.generation = this.#generation;
-    }
-
-    if (output.sourceBaseTime === undefined) {
-      output.sourceBaseTime = Math.max(
+    if (output.playoutOffset === undefined) {
+      let edge = Math.max(
         this.#lastMediaTime.video ?? anchor,
         audioEnabled === true ? (this.#lastMediaTime.audio ?? anchor) : anchor,
       );
-      output.wallclockBaseTime = now + OUTPUT_PLAYOUT_DELAY_MS;
+      output.playoutOffset = now + OUTPUT_PLAYOUT_DELAY_MS - edge;
     }
 
     // Each turn has its own monotonic budget. Commit accepted frames directly;
@@ -1576,9 +1453,20 @@ export default class Streamer {
     while (video !== undefined || audio !== undefined) {
       // Prebuffer frames share a send-now deadline. Merge by delivery time,
       // preserving video decode order and excluding audio before its starting keyframe.
+      // Pace a shared backlog in timestamp order. If audio was already
+      // playing through a video-only pause, keep it on its existing deadline.
       let item = audio === undefined || (video !== undefined && video.time <= audio.time) ? video : audio;
+      if (item === video && output.nextVideoAt > now) {
+        if (audio === undefined || (audioGap.start ?? -Infinity) <= video.time + OUTPUT_PLAYOUT_DELAY_MS) {
+          return Math.max(1, output.nextVideoAt - now);
+        }
+        if (audio.time + output.playoutOffset > now) {
+          return Math.max(1, Math.min(output.nextVideoAt, audio.time + output.playoutOffset) - now);
+        }
+        item = audio;
+      }
       let { type, time, presentationTime } = item;
-      let due = item.index < (output.prebufferEnd[type] ?? 0) ? now : output.wallclockBaseTime + time - output.sourceBaseTime;
+      let due = item.index < (output.prebufferEnd[type] ?? 0) ? now : time + output.playoutOffset;
       if (due > now || processed >= MAX_BUFFERED_ITEMS_PER_OUTPUT_PER_TICK || performance.now() >= budget) {
         return Math.max(1, Math.min(1000, due - now));
       }
@@ -1586,7 +1474,7 @@ export default class Streamer {
 
       // Silence consumes the same write budget as real media. Leave the source
       // cursors alone so other receivers can still play delayed packets.
-      let fill = audio === undefined ? paused : audioGap?.silenceEnd !== undefined;
+      let fill = audio === undefined ? paused : audioGap?.sentUntil !== undefined;
       if (fill === true && audioGap.start !== undefined) {
         // Count samples from a fixed anchor. Adding fractional AAC durations
         // repeatedly to epoch milliseconds would eventually lose RTP ticks.
@@ -1598,7 +1486,7 @@ export default class Streamer {
         } else if (samples > 0 && Math.round(((time - next) * sampleRate) / 1000) >= samples && muxer.blocked('audio') !== true) {
           let writable = muxer.writeAudio(blank, next);
           audioGap.samples += samples;
-          audioGap.silenceEnd = audioGap.start + (audioGap.samples * 1000) / sampleRate;
+          audioGap.sentUntil = audioGap.start + (audioGap.samples * 1000) / sampleRate;
           this.#statsWrite(output, 'audio', now, writable);
           continue;
         }
@@ -1608,16 +1496,23 @@ export default class Streamer {
         return 1000; // PLAY/drain wakes this receiver.
       }
 
+      // Defer the shared clock until the first deliverable item. The other
+      // track can arrive with an earlier timestamp during headroom or backpressure.
+      if (output.generation !== this.#generation && (item === video ? item.keyFrame === true : recording === false)) {
+        let audioEnd = muxer.setSourceEpoch(time, this.#generation);
+        if (audioGap !== undefined) {
+          audioGap.sentUntil = audioEnd;
+        }
+        output.generation = this.#generation;
+      }
+
       // Consume the selected item once, including frames skipped before the keyframe.
       let writable = true;
       if (item === video) {
         output.videoCursor++;
         video = timeline.get('video', output.videoCursor);
-        let starting = output.seenKeyFrame !== true;
+        let starting = output.joinTime === undefined;
         if (starting === true && item.keyFrame !== true) {
-          if (stats !== undefined) {
-            stats.drops.videoBeforeKeyframe++;
-          }
           continue;
         }
 
@@ -1636,34 +1531,42 @@ export default class Streamer {
           };
         }
         writable = muxer.writeVideo(item.nals, presentationTime, bootstrap);
-        if (starting === true && recording === true) {
-          output.recordingStartTime = presentationTime;
+        // Let a new decoder bootstrap immediately. Pace subsequent overdue
+        // pictures, capping the wait so a source pause is not replayed.
+        if (recording === false && starting === false && video !== undefined && video.time + output.playoutOffset <= now) {
+          output.nextVideoAt = now + Math.min(STREAM_FRAME_INTERVAL, (video.time - time) / LIVE_CATCHUP_RATE);
         }
         if (paused === true && audio === undefined && audioGap.start === undefined) {
-          audioGap.start = Math.max(time, audioGap.silenceEnd ?? time);
+          audioGap.start = Math.max(time, audioGap.sentUntil ?? time);
           audioGap.samples = 0;
         }
-        output.seenKeyFrame = true;
         output.config = item.config;
       } else {
         output.audioCursor++;
         audio = timeline.get('audio', output.audioCursor);
-        if (recording === true && (output.seenKeyFrame !== true || presentationTime < output.recordingStartTime)) {
-          if (stats !== undefined) {
-            stats.drops.audioBeforeKeyframe++;
-          }
+        if (recording === true && (output.joinTime === undefined || presentationTime < output.joinTime)) {
           continue;
         }
-        if (audioGap.silenceEnd !== undefined && Math.round(((presentationTime - audioGap.silenceEnd) * sampleRate) / 1000) < 0) {
-          continue;
+        // The previous source or generated silence may already cover the
+        // start of this batch. Keep whole AAC units without changing shared data.
+        let batch = item.data;
+        let samples = batch.frames[0].samples;
+        if (audioGap.sentUntil !== undefined) {
+          let overlap = Math.round(((audioGap.sentUntil - presentationTime) * sampleRate) / 1000);
+          if (overlap > 0) {
+            let skip = samples === undefined ? batch.frames.length : Math.ceil(overlap / samples);
+            if (skip >= batch.frames.length) {
+              continue;
+            }
+            batch = { ...batch, frames: batch.frames.slice(skip) };
+            presentationTime += (skip * samples * 1000) / sampleRate;
+          }
         }
 
-        writable = muxer.writeAudio(item.data, presentationTime);
-        // Opus has one variable-duration frame, ADTS batches have equal-sized blocks.
-        let samples = item.data.frames[0].samples;
+        writable = muxer.writeAudio(batch, presentationTime);
         audioGap.start = samples === undefined ? undefined : presentationTime;
-        audioGap.samples = (samples ?? 0) * item.data.frames.length;
-        audioGap.silenceEnd = undefined;
+        audioGap.samples = (samples ?? 0) * batch.frames.length;
+        audioGap.sentUntil = undefined;
       }
       this.#statsWrite(output, type, now, writable);
     }
@@ -1673,33 +1576,41 @@ export default class Streamer {
 
   #processOutput(now) {
     let next = 1000;
-    let outputs = [...this.#outputs.values()].filter((output) => output.state === 'active');
+    let outputs = [];
+    for (let output of this.#outputs.values()) {
+      if (output.state === 'active') {
+        outputs.push(output);
+      }
+    }
     if (outputs.length === 0) {
       return Infinity;
     }
     let first = this.#rotation++ % outputs.length;
-    let fallbackSent = false;
+    let frame = this.online === false
+      ? this.#cameraFrames.offline
+      : this.videoEnabled === false
+        ? this.#cameraFrames.off
+        : this.migrating === true
+          ? this.#cameraFrames.transfer
+          : undefined;
+    let fallbackDue = this.#lastFallbackFrameTime + STREAM_FRAME_INTERVAL;
+    if (frame !== undefined) {
+      if (now >= fallbackDue) {
+        this.#lastFallbackFrameTime = now;
+      }
+      next = Math.ceil(this.#lastFallbackFrameTime + STREAM_FRAME_INTERVAL - now);
+    }
     for (let index = 0; index < outputs.length; index++) {
       let output = outputs[(first + index) % outputs.length];
       try {
         if (output.muxer.closed === true) {
           throw output.muxer.error ?? new Error('Media receiver closed');
         }
-        let frame =
-          this.online === false
-            ? this.#cameraFrames.offline
-            : this.videoEnabled === false
-              ? this.#cameraFrames.off
-              : this.migrating === true
-                ? this.#cameraFrames.transfer
-                : undefined;
         if (frame !== undefined) {
-          if (now - this.#lastFallbackFrameTime >= STREAM_FRAME_INTERVAL) {
+          if (now >= fallbackDue) {
             this.#writeFallback(output, frame, now);
-            fallbackSent = true;
           }
-          next = Math.min(next, STREAM_FRAME_INTERVAL);
-        } else if (this.#transport.ready === true) {
+        } else if (this.#transport.ready === true && output.muxer.waitingForDrain === false) {
           next = Math.min(next, this.#processBufferedOutput(output, now));
         }
         output.muxer.tick(now);
@@ -1710,15 +1621,13 @@ export default class Streamer {
         );
       }
     }
-    if (fallbackSent === true) {
-      this.#lastFallbackFrameTime = now;
-    }
     return next;
   }
 
   #outputStats(output, dateNow, results, error) {
     let stats = output.stats;
-    let diagnostics = stats.diagnostics;
+    let { video, audio } = stats;
+    let timing = output.muxer.audioTiming;
 
     // These counters belong to this output, including concurrent viewers and
     // recordings. Process outcomes are final because cleanup awaited pipe closure.
@@ -1731,46 +1640,30 @@ export default class Streamer {
         source: this.#transport?.constructor.name,
         audioCodec: this.#transport?.audio?.codec,
         durationMs: dateNow - stats.startedAt,
-        firstVideoMs: stats.firstVideoWriteAt === undefined ? undefined : stats.firstVideoWriteAt - stats.startedAt,
-        firstAudioMs: stats.firstAudioWriteAt === undefined ? undefined : stats.firstAudioWriteAt - stats.startedAt,
+        firstVideoMs: video.firstMs,
+        firstAudioMs: audio.firstMs,
+        videoFrames: output.muxer.videoTiming.units,
+        audioFrames: timing.units,
+        maxVideoWriteGapMs: video.maxGapMs,
+        maxAudioWriteGapMs: audio.maxGapMs,
+        maxAudioGapMs: timing.maxGapMs,
+        skippedVideoFrames: stats.skippedFrames,
+        backpressureStops: stats.backpressureStops,
+        retainedItems: this.#timeline?.size,
         outcome: error?.name ?? 'stopped',
         ffmpeg: results.map((result) => ({ state: result.state, code: result.code, signal: result.signal, expected: result.expected })),
       },
     );
-    // Source-clock gaps and encoded sample duration are distinct from delivery
-    // pauses. Comparing both helps locate A/V drift without a full support dump.
-    this.log?.debug?.('Media timing for device uuid "%s": session="%s" %j', this.#transport?.uuid, output.sessionID, {
-      video: output.muxer.videoTiming,
-      audio: output.muxer.audioTiming,
-      maxVideoWriteGapMs: diagnostics.maxVideoWriteGapMs,
-      maxAudioWriteGapMs: diagnostics.maxAudioWriteGapMs,
-      audioWriteGapsOver100Ms: diagnostics.audioWriteGapsOver100Ms,
-      audioWriteGapsOver250Ms: diagnostics.audioWriteGapsOver250Ms,
-      audioWriteGapsOver500Ms: diagnostics.audioWriteGapsOver500Ms,
-    });
-    this.log?.debug?.('Media delivery for device uuid "%s": session="%s" %j', this.#transport?.uuid, output.sessionID, {
-      sharedRetention: this.#timeline?.stats,
-      writes: stats.writes,
-      drops: stats.drops,
-      videoBackpressureStops: diagnostics.videoBackpressureStops,
-      maxQueuedBytes: diagnostics.maxQueuedBytes,
-    });
-    // These are shared source-session totals, not this viewer's counters. They
-    // locate pauses before fan-out without collecting packet payloads or history.
-    let source = this.#transport?.stats?.media;
-    this.log?.debug?.('Media source for device uuid "%s": session="%s" %j', this.#transport?.uuid, output.sessionID, {
-      videoFrames: source?.videoFrames,
-      audioFrames: source?.audioFrames,
-      maxVideoGapMs: source?.maxVideoGapMs,
-      maxAudioGapMs: source?.maxAudioGapMs,
-      largeAudioGaps: source?.largeAudioGaps,
-      videoDrops: source?.videoDrops,
-      keyframeRequests: source?.keyframeRequests,
-    });
   }
 
-  static #wake(delay = 0) {
-    let due = Date.now() + delay;
+  #wake() {
+    if (Streamer.#streamers.get(this.#HomeKitDeviceUUID) === this) {
+      this.#nextDelivery = Date.now();
+      Streamer.#schedule(this.#nextDelivery);
+    }
+  }
+
+  static #schedule(due) {
     if (this.#streamers.size === 0 || due >= this.#due) {
       return;
     }
@@ -1783,33 +1676,29 @@ export default class Streamer {
         let next = Infinity;
         for (let streamer of this.#streamers.values()) {
           let now = Date.now();
-          next = Math.min(next, now + streamer.#processOutput(now));
+          if (streamer.#nextDelivery <= now) {
+            // A synchronous receiver callback can request another turn during delivery.
+            streamer.#nextDelivery = Infinity;
+            let deadline = now + streamer.#processOutput(now);
+            streamer.#nextDelivery = Math.min(streamer.#nextDelivery, deadline);
+          }
+          next = Math.min(next, streamer.#nextDelivery);
         }
-        if (Number.isFinite(next) === true) {
-          // Later cameras consume time too. Preserve the earliest absolute
-          // deadline rather than starting its original delay after the whole pass.
-          this.#wake(Math.max(0, next - Date.now()));
-        }
+        this.#schedule(next);
       },
-      Math.max(0, delay),
+      Math.max(0, due - Date.now()),
     );
   }
 
   static #removeStreamer(streamer) {
+    if (this.#streamers.get(streamer.#HomeKitDeviceUUID) !== streamer) {
+      return;
+    }
     this.#streamers.delete(streamer.#HomeKitDeviceUUID);
     if (this.#streamers.size === 0) {
       clearTimeout(this.#timer);
       this.#timer = undefined;
       this.#due = Infinity;
-    }
-  }
-
-  #syncSchedulerState() {
-    if (this.isStreaming() === true) {
-      Streamer.#streamers.set(this.#HomeKitDeviceUUID, this);
-      Streamer.#wake();
-    } else {
-      Streamer.#removeStreamer(this);
     }
   }
 }

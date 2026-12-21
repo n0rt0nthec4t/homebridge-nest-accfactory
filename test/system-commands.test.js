@@ -6,7 +6,7 @@ import test from 'node:test';
 import { DATA_SOURCE } from '../src/consts.js';
 import { importSource } from './helpers/import-source.js';
 import { platformHarness } from './helpers/platform-harness.js';
-import GrpcTransport from '../src/grpctransport.js';
+import GrpcTransport from '../src/api/grpctransport.js';
 import { Buffer } from 'node:buffer';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -89,7 +89,7 @@ import { fetchWrapper } from '../src/fetchWrapper/fetchWrapper.js';
     });
   }
   for (let percentage of [0, 10, 50, 70, 100]) {
-    test('protobuf floodlight brightness masks its APK field and preserves trigger settings: ' + percentage, async (context) => {
+    test('protobuf floodlight brightness masks its brightness field and preserves trigger settings: ' + percentage, async (context) => {
       let original = {
         brightnessLevel: 'BRIGHTNESS_LEVEL_5',
         recordingTrigger: 'RECORDING_TRIGGER_ON',

@@ -51,7 +51,7 @@ childProcess.spawnSync = (command, args, options) => {
 // Exercise Windows path resolution on every host without changing path handling
 // for the loader or the server's other dependencies. Hardware probes stay fabricated.
 if (workerData.pathStyle === 'win32') {
-  let ffmpegLocation = new URL('../../src/plugins/camera/ffmpeg.js', import.meta.url);
+  let ffmpegLocation = new URL('../../src/camera/ffmpeg.js', import.meta.url);
   let pathModule = 'data:text/javascript,' + encodeURIComponent('import path from "node:path"; export default path.win32;');
   let ffmpegSource = fs.readFileSync(ffmpegLocation, 'utf8').replace('from \'node:path\'', 'from ' + JSON.stringify(pathModule));
   await importSource(ffmpegLocation, ffmpegSource);

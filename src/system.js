@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.18
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -20,7 +20,7 @@ import os from 'node:os';
 
 // Define our modules
 import HomeKitDevice from './HomeKitDevice.js';
-import Accounts from './accounts.js';
+import Accounts from './accounts/accounts.js';
 import { loadDeviceModules, getDeviceHKCategory } from './devices.js';
 import { processConfig } from './config.js';
 import { getResourceKey } from './utils.js';

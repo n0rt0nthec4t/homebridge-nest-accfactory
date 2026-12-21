@@ -13,7 +13,7 @@
 // timing and transport lifecycle. Each instance holds one source's decoder
 // configuration. Static RTP helpers use the caller's fragment state.
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -50,13 +50,21 @@ export default class H265 {
     },
   };
 
+  static PARAMETER_SETS = {
+    [H265.NALUS.TYPES.VPS]: 'vps',
+    [H265.NALUS.TYPES.SPS]: 'sps',
+    [H265.NALUS.TYPES.PPS]: 'pps',
+  };
+
   #config = undefined;
+  #candidate = undefined; // At most one parsed recovery chain, separate from active state.
   #waitingForIRAP = true;
 
   // HEVC parameter sets may arrive separately. Retain one matching chain and
   // wait for a random access picture whenever the decoder configuration changes.
-  prepareFrame(media) {
+  prepareFrame(media, preview = false) {
     let previous = this.#config;
+    let config = previous;
     let vps = media.codecConfig?.vps ?? previous?.vps;
     let sps = media.codecConfig?.sps ?? previous?.sps;
     let pps = media.codecConfig?.pps ?? previous?.pps;
@@ -101,19 +109,35 @@ export default class H265 {
       }
       if (previous === undefined || previous.vps?.equals(vps) !== true ||
         previous.sps?.equals(sps) !== true || previous.pps?.equals(pps) !== true) {
-        let video = H265.getParameterSetInfo(vps);
-        let sequence = H265.getSPSInfo(sps);
-        let parameter = H265.getParameterSetInfo(pps);
-        let matched = sequence !== undefined && video?.vpsId === sequence.vpsId &&
-          parameter?.spsId === sequence.spsId && H265.getNALType(vps) === types.VPS;
-        this.#config = Object.freeze({
-          vps, sps, pps, width: sequence?.width, height: sequence?.height, ppsId: matched === true ? parameter.ppsId : undefined,
-        });
-        this.#waitingForIRAP = true;
+        let candidate = this.#candidate;
+        if (candidate !== undefined && candidate.vps === vps && candidate.sps === sps && candidate.pps === pps) {
+          config = candidate;
+        } else {
+          let video = H265.getParameterSetInfo(vps);
+          let sequence = H265.getSPSInfo(sps);
+          let parameter = H265.getParameterSetInfo(pps);
+          let matched = sequence !== undefined && video?.vpsId === sequence.vpsId &&
+            parameter?.spsId === sequence.spsId && H265.getNALType(vps) === types.VPS;
+          config = Object.freeze({
+            vps, sps, pps, width: sequence?.width, height: sequence?.height, ppsId: matched === true ? parameter.ppsId : undefined,
+          });
+        }
       }
     }
 
     media.keyFrame = H265.isKeyFrame(picture);
+    if (preview === true) {
+      this.#candidate = config;
+      media.config = config;
+      return media.keyFrame === true && config?.ppsId === ppsId;
+    }
+    if (config !== previous) {
+      this.#config = config;
+      this.#waitingForIRAP = true;
+    }
+    if (config === this.#candidate) {
+      this.#candidate = undefined;
+    }
     if (picture === undefined || this.#config?.ppsId !== ppsId || (this.#waitingForIRAP === true && media.keyFrame === false)) {
       return false;
     }
@@ -139,6 +163,10 @@ export default class H265 {
   static getNALType(data) {
     let type = H265.#type(data);
     return type < H265.NALUS.TYPES.AP ? type : undefined;
+  }
+
+  static isVcl(type) {
+    return type < H265.NALUS.TYPES.VPS;
   }
 
   static isKeyFrame(type) {
@@ -338,7 +366,11 @@ export default class H265 {
     let type = H265.#type(payload);
     let info = { hasKeyFrame: false, hasFragmentedNal: false, hasFragmentStart: false, hasFragmentEnd: false };
     if (type === H265.NALUS.TYPES.AP) {
-      info.hasKeyFrame = H265.getAggregationUnits(payload).some((unit) => H265.isKeyFrame(unit.type));
+      info.units = H265.getAggregationUnits(payload);
+      if (info.units.length === 0) {
+        info.failure = 'ap-invalid';
+      }
+      info.hasKeyFrame = info.units.some((unit) => H265.isKeyFrame(unit.type));
     } else if (type === H265.NALUS.TYPES.FU) {
       if (H265.#validFu(payload) === true) {
         info.hasFragmentedNal = true;

@@ -9,13 +9,12 @@ import test from 'node:test';
 import { sequenceParameterSet } from './helpers/h264-fixtures.js';
 import { setImmediate } from 'node:timers/promises';
 import { getProtoRoot, getProtoType } from '../src/protobuf.js';
-import RTPMuxer from '../src/plugins/camera/rtpmuxer.js';
-import GrpcTransport from '../src/grpctransport.js';
+import RTPMuxer from '../src/camera/rtpmuxer.js';
+import GrpcTransport from '../src/api/grpctransport.js';
 import { adts } from './helpers/aac-fixtures.js';
 import { nexusPacket as packet, nexusSocket } from './helpers/nexustalk-fixtures.js';
 
-// Streamer is used only for media type constants here; avoid its Homebridge imports.
-let location = new URL('../src/plugins/camera/nexustalk.js', import.meta.url);
+let location = new URL('../src/camera/nexustalk.js', import.meta.url);
 let source = await readFile(location, 'utf8');
 // Schema loading can fail independently of TLS; keep real protobuf encoding for available types.
 let schemaModule =
@@ -34,30 +33,21 @@ let timerModule =
       'export function setInterval(...args) { return timers.setInterval(...args); } ' +
       'export function clearInterval(...args) { return timers.clearInterval(...args); }',
   );
-source = source.replace(/from '([^']+)'/g, (match, specifier) => {
-  let target =
-    specifier === './streamer.js'
-      ? 'data:text/javascript,export default { MEDIA_TYPE: { AUDIO: "audio", VIDEO: "video" } };'
-      : specifier === '../../protobuf.js'
-        ? schemaModule
-        : specifier === 'node:timers'
-          ? timerModule
-          : specifier.startsWith('.') === true
-            ? new URL(specifier, location).href
-            : specifier;
-  return 'from ' + JSON.stringify(target);
-});
+source = source
+  .replace('from \'../protobuf.js\'', 'from ' + JSON.stringify(schemaModule))
+  .replace('from \'node:timers\'', 'from ' + JSON.stringify(timerModule));
 let { default: NexusTalk } = await importSource(location, source);
 let root = getProtoRoot(fileURLToPath(new URL('../src/protobuf/nest/nexustalk.proto', import.meta.url)));
 
-function setup(t, options = {}) {
-  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 100000 });
+function setup(t, options = {}, onConnect) {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 100000 });
   let sockets = [];
   let media = [];
   let active = true;
   t.mock.method(tls, 'connect', (settings, handshake) => {
     let socket = nexusSocket(settings, handshake);
     sockets.push(socket);
+    onConnect?.(socket);
     return socket;
   });
   let transport = new NexusTalk({
@@ -66,6 +56,8 @@ function setup(t, options = {}) {
     apiAccess: { token: 'test-token' },
     consumer: {
       active: () => active,
+      // The consumer exercises the route supplied after the old socket closes.
+      reconnect: (host) => transport.open({ host }),
       media: (item) =>
         media.push(
           item.nals === undefined ? item : { ...item, data: Buffer.concat(item.nals.flatMap((nal) => [Buffer.from([0, 0, 0, 1]), nal])) },
@@ -664,6 +656,21 @@ test('NexusTalk a failed destroyed TLS socket reconnects once and ignores termin
   assert.equal(replacement.destroyed, false);
   assert.deepEqual(old.writes, []);
 });
+test('NexusTalk hands a simultaneous TLS error and socket close to the source owner once', async (context) => {
+  let reconnect = context.mock.fn();
+  let flow = setup(context, { consumer: { active: () => true, reconnect } });
+  let opening = flow.transport.open();
+  let socket = flow.sockets[0];
+  socket.emit('error', new Error('Fixture handshake failure'));
+  socket.emit('close');
+  await opening;
+  assert.deepEqual(reconnect.mock.calls.map((call) => call.arguments), [['camera.example']]);
+  assert.equal(flow.sockets.length, 1);
+  await flow.transport.update({ host: 'replacement.example' });
+  assert.deepEqual(reconnect.mock.calls.at(-1).arguments, ['replacement.example']);
+  assert.equal(flow.sockets.length, 1);
+});
+
 test('NexusTalk peer end followed by close reconnects a retained consumer exactly once', async (context) => {
   let flow = setup(context);
   let socket = await open(flow);
@@ -1349,7 +1356,7 @@ for (let change of [{ host: 'replacement.example' }, { apiAccess: { oauth2: 'ren
 }
 
 test('Streamer shutdown closes TLS without waiting for Olive or sending a late Hello', async (context) => {
-  let { default: Streamer } = await import('../src/plugins/camera/streamer.js');
+  let { default: Streamer } = await import('../src/camera/streamer.js');
   let gate = Promise.withResolvers();
   let apiAccess = { oauth2: 'fixture', accountUUID: 'account' };
   let flow = setup(context, { apiAccess, resolveOliveToken: () => gate.promise });
@@ -1381,6 +1388,88 @@ test('a failed Olive lookup closes without sending an empty Hello or retrying in
   assert.equal(socket.destroyed, true);
   socket.emit('close');
   assert.equal(socket.writes.length, 0);
+  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.sockets.length, 1);
+});
+
+test('Streamer shutdown cancels an unfinished TLS handshake before the socket closes', async (t) => {
+  let { default: Streamer } = await import('../src/camera/streamer.js');
+  let flow = setup(t);
+  let streamer = new Streamer('test', { online: true, streaming_enabled: true }, { transport: flow.transport });
+  let opening = streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  await setImmediate();
+  let socket = flow.sockets[0];
+  let stopping = streamer.stopEverything();
+  await setImmediate();
+  assert.equal(socket.destroyed, true);
+  socket.handshake();
+  socket.emit('close');
+  await Promise.all([opening, stopping]);
+  assert.equal(socket.writes.length, 0);
+  assert.equal(flow.transport.closed, true);
+});
+
+test('Streamer can reopen NexusTalk after an Olive failure during recovery', async (t) => {
+  let { default: Streamer } = await import('../src/camera/streamer.js');
+  let apiAccess = { oauth2: 'fixture', accountUUID: 'account' };
+  let auth = Promise.withResolvers();
+  let retry = Promise.withResolvers();
+  let flow = setup(t, {
+    apiAccess,
+    resolveOliveToken: async () => {
+      if (flow.sockets.length === 2) {
+        return auth.promise;
+      }
+      return { token: 'fixture', id: 'id' };
+    },
+  }, (socket) => {
+    if (flow.sockets.length === 2) {
+      retry.resolve(socket);
+    }
+  });
+  let streamer = new Streamer('test', { online: true, streaming_enabled: true, apiAccess }, { transport: flow.transport });
+  t.after(() => streamer.stopEverything());
+  let opening = streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  await setImmediate();
+  let [first] = flow.sockets;
+  first.handshake();
+  await opening;
+  first.emit('close');
+  let second = await retry.promise;
+  second.handshake();
+  await setImmediate();
+  auth.reject(new Error('fixture'));
+  await setImmediate();
+  assert.equal(second.destroyed, true);
+  second.emit('close');
+  let update = streamer.onUpdate({ online: true });
+  await setImmediate();
+  assert.equal(flow.sockets.length, 3);
+  flow.sockets[2].handshake();
+  await update;
+  assert.equal(flow.sockets[2].writes.length, 2);
+});
+
+test('NexusTalk releases a silent TLS handshake and ignores a late connection', async (t) => {
+  let flow = setup(t);
+  let opening = flow.transport.open();
+  let socket = flow.sockets[0];
+  t.mock.timers.tick(30000);
+  assert.equal(await opening, false);
+  assert.equal(socket.destroyed, true);
+  assert.equal(flow.transport.closed, true);
+  socket.handshake();
+  socket.emit('close');
+  assert.equal(socket.writes.length, 0);
+  assert.equal(flow.sockets.length, 1);
+});
+
+test('a requested stop supersedes a pending NexusTalk redirect', async (t) => {
+  let flow = setup(t);
+  let socket = await open(flow);
+  socket.emit('data', packet(207, 'Redirect', { newHost: 'redirect.example' }));
+  await flow.transport.close();
+  socket.emit('close');
   assert.equal(flow.transport.closed, true);
   assert.equal(flow.sockets.length, 1);
 });

@@ -4,8 +4,8 @@ import { Buffer } from 'node:buffer';
 import test from 'node:test';
 import { H265Packetizer } from 'werift';
 
-import StreamTransport from '../src/plugins/camera/streamtransport.js';
-import H265 from '../src/plugins/camera/h265.js';
+import StreamTransport from '../src/camera/streamtransport.js';
+import H265 from '../src/camera/h265.js';
 
 // Parameter sets from FFmpeg testsrc2 encoded with libx265 at 1152x864 and 15 fps.
 const VPS = Buffer.from('40010c01ffff016000000300900000030000030078959809', 'hex');
@@ -150,6 +150,27 @@ test('HEVC timestamp groups require a marker and continuous fragments', () => {
   assert.equal(H265.isTimestampGroupComplete(group), false);
   group.hasFragmentEnd = true;
   assert.equal(H265.isTimestampGroupComplete(group), true);
+});
+
+test('HEVC recovery previews preserve the active chain and the random access gate', () => {
+  let parser = new H265();
+  let delta = Buffer.of(2, 1, 0xc0);
+  let initial = { nals: [VPS, SPS, PPS, IDR] };
+  assert.equal(parser.prepareFrame(initial, true), true);
+  assert.equal(parser.prepareFrame({ nals: [VPS, SPS, PPS, delta] }), false);
+  assert.equal(parser.prepareFrame(initial), true);
+
+  let invalid = Buffer.of(68, 1, 0xa0);
+  assert.equal(parser.prepareFrame({ nals: [invalid, IDR] }, true), false);
+  let earlier = { nals: [delta] };
+  assert.equal(parser.prepareFrame(earlier), true);
+  assert.equal(earlier.config, initial.config);
+
+  // A change on ordered delivery invalidates the preview's inherited PPS.
+  assert.equal(parser.prepareFrame({ nals: [IDR] }, true), true);
+  assert.equal(parser.prepareFrame({ nals: [invalid] }), false);
+  assert.equal(parser.prepareFrame({ nals: [IDR] }), false);
+  assert.equal(parser.prepareFrame({ nals: [PPS, IDR] }), true);
 });
 
 test('HEVC transport validates configuration, learns dimensions and recovers only at a fresh random access picture', () => {

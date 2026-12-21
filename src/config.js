@@ -10,7 +10,7 @@
 // resolveDeviceOptions() reads matching device/home overrides and their common
 // history/exclusion policy after identity is known; it performs no probes or mutations.
 //
-// Code version 2026.12.18
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -18,7 +18,7 @@
 import chalk from 'chalk';
 
 // Define our modules
-import FFmpeg from './plugins/camera/ffmpeg.js';
+import FFmpeg from './camera/ffmpeg.js';
 import { processSoftwareVersion } from './utils.js';
 
 // Define constants

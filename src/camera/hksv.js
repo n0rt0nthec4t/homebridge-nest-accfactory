@@ -9,7 +9,7 @@
 // media and supplies each recording with fragmented MP4 output from FFmpeg.
 // The recording delegate delivers complete fragments to HAP-NodeJS.
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -20,10 +20,10 @@ import dgram from 'node:dgram';
 // Define our modules
 import FFmpeg from './ffmpeg.js';
 import Streamer from './streamer.js';
-import { UDPPorts } from '../../utils.js';
+import { UDPPorts } from '../utils.js';
 
 // Define constants
-import { CAMERA_PREBUFFER_LENGTH } from '../../consts.js';
+import { CAMERA_PREBUFFER_LENGTH } from '../consts.js';
 
 // Legacy HKSV offers a smaller set of recording modes than live viewing.
 const RECORDING_HEIGHTS = new Map([
@@ -51,16 +51,6 @@ export default class HKSV {
   constructor(camera, setup = camera.videoSetup()) {
     this.#camera = camera;
     this.#setup = setup;
-  }
-
-  reportMotion(detected) {
-    let camera = this.#camera;
-    // Older HAP versions and controllers without a recording delegate use our sensor directly.
-    if (typeof camera.controller?.updateMotionDetected === 'function' && camera.controller.recordingManagement !== undefined) {
-      camera.controller.updateMotionDetected(detected);
-    } else {
-      camera.motionService?.updateCharacteristic(camera.hap.Characteristic.MotionDetected, detected);
-    }
   }
 
   get controllerOptions() {
@@ -479,7 +469,7 @@ export default class HKSV {
         return;
       }
 
-      // The hub selects recording dimensions and keyframe spacing independently
+      // The hub selects recording bounds and keyframe spacing independently
       // of any live view sharing this camera source.
       let config = this.#recordingConfig.videoCodec;
       recording.output.start(camera.ffmpeg, {

@@ -9,7 +9,7 @@
 // when no UUID is supplied. Different logical connections must remain isolated;
 // keepalive and release manage the lifetime of each shared HTTP/2 session.
 //
-// Code version 2026.12.15
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -21,7 +21,7 @@ import { setInterval, clearInterval, setTimeout, clearTimeout } from 'node:timer
 import crypto from 'node:crypto';
 
 // Define our modules
-import { getProtoRoot } from './protobuf.js';
+import { getProtoRoot } from '../protobuf.js';
 
 // GrpcTransport class definition
 export default class GrpcTransport {

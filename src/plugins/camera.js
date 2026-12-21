@@ -1,8 +1,8 @@
 // Nest Cameras and Doorbells - HomeKit integration
 // Part of homebridge-nest-accfactory
 //
-// Owns accessory identity, controller registration, motion, snapshots and
-// device controls. HKSV and HKSV3 supply the selected controller's video
+// Owns accessory identity, account-scoped camera ID lookup, controller registration,
+// motion, snapshots and device controls. HKSV and HKSV3 supply the controller's video
 // delegates. Both use the same account-bound Streamer and FFmpeg manager.
 //
 // Snapshots use a fresh tier keyframe or retained video, then the selected account
@@ -21,12 +21,12 @@ import { isDeepStrictEqual } from 'node:util';
 // Define our modules
 import { resolveDeviceOptions } from '../config.js';
 import HomeKitDevice from '../HomeKitDevice.js';
-import Streamer from './camera/streamer.js';
-import NexusTalk from './camera/nexustalk.js';
-import WebRTC from './camera/webrtc.js';
-import FFmpeg from './camera/ffmpeg.js';
-import HKSV from './camera/hksv.js';
-import HKSV3 from './camera/hksv3.js';
+import Streamer from '../camera/streamer.js';
+import NexusTalk from '../camera/nexustalk.js';
+import WebRTC from '../camera/webrtc.js';
+import FFmpeg from '../camera/ffmpeg.js';
+import HKSV from '../camera/hksv.js';
+import HKSV3 from '../camera/hksv3.js';
 import { getResourceKey, processSoftwareVersion, parseDurationToSeconds, scaleValue, buildDeviceDescription } from '../utils.js';
 import { buildMappedObject, createMappingContext, normaliseSourceContext } from '../translator.js';
 import { buildDeviceIdentity } from '../devices.js';
@@ -94,7 +94,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.20'; // Code version
+  static VERSION = '2026.12.21'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -247,7 +247,7 @@ export default class NestCamera extends HomeKitDevice {
         }
       } else {
         this.log?.warn?.(
-          'Using legacy video for "%s". HKSV3 requires HAP-NodeJS 2.4.0-beta.27 or later, a microphone, HEVC and compatible audio',
+          'Using legacy video for "%s". HKSV3 requires HAP-NodeJS 2.4.0 or later, a microphone, HEVC and compatible audio',
           this.deviceData.description,
         );
       }
@@ -421,11 +421,13 @@ export default class NestCamera extends HomeKitDevice {
       this.log?.warn?.('Available streaming protocols have changed for "%s"', deviceData.description);
     }
 
-    // Release the old route before starting a replacement, even when both changes arrive together.
-    if (this.streamer !== undefined && (migrating === true || protocolsChanged === true)) {
-      this.controller.updateSourceState?.('away');
-      await this.streamer.stopEverything();
+    // Detach before HAP releases its tiers. A reconnect from the retiring
+    // source would otherwise bring an away controller back into service.
+    let retiring = migrating === true || protocolsChanged === true ? this.streamer : undefined;
+    if (retiring !== undefined) {
       this.streamer = undefined;
+      this.controller.updateSourceState?.('away');
+      await retiring.stopEverything();
     }
     if (this.streamer === undefined && migrating === false) {
       this.streamer = this.#createStreamer(deviceData, wasMigrating === true ? ' after migration' : '');
@@ -433,7 +435,11 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     await this.streamer?.onUpdate?.(deviceData);
-    this.controller.updateSourceState?.(this.streamer !== undefined && available === true ? 'available' : 'away');
+    if (this.streamer !== undefined && available === true) {
+      this.controller.updateSourceState?.('available');
+    } else if (retiring === undefined) {
+      this.controller.updateSourceState?.('away');
+    }
 
     // Leave HomeKit privacy untouched so it can still request local status images.
     if (deviceData.streaming_enabled === false || deviceData.online === false || migrating === true) {
@@ -487,7 +493,7 @@ export default class NestCamera extends HomeKitDevice {
 
       this.#lastMotionEvent = { start, end, holdFrom };
       if (cooling === false) {
-        this.video?.reportMotion(true);
+        this.#reportMotion(true);
         if (this.motionService?.getCharacteristic(this.hap.Characteristic.MotionDetected).value !== true) {
           continue;
         }
@@ -501,13 +507,26 @@ export default class NestCamera extends HomeKitDevice {
     }
   }
 
+  #reportMotion(detected) {
+    // Let HAP honour Motion Enabled when it owns this sensor. Older HAP and
+    // cameras without a recording delegate still expose motion directly.
+    if (this.motionService === undefined) {
+      return;
+    }
+    if (this.controller?.motionService === this.motionService && typeof this.controller.updateMotionDetected === 'function') {
+      this.controller.updateMotionDetected(detected);
+    } else {
+      this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, detected);
+    }
+  }
+
   #endMotion() {
     let timer = TIMERS.MOTION_COOLDOWN.name;
     if (this.hasTimer(timer) === false && this.motionService?.getCharacteristic(this.hap.Characteristic.MotionDetected).value !== true) {
       return;
     }
     this.removeTimer(timer);
-    this.video?.reportMotion(false);
+    this.#reportMotion(false);
     this.history(this.motionService, { status: 0 });
   }
 
@@ -516,7 +535,7 @@ export default class NestCamera extends HomeKitDevice {
     this.#snapshotRead = null;
     this.controller?.updateSourceState?.('away');
     this.removeTimer(TIMERS.MOTION_COOLDOWN.name);
-    this.video?.reportMotion(false);
+    this.#reportMotion(false);
 
     // Detach all outputs together before releasing the delegate's session state.
     let stopping = this.streamer?.stopEverything?.();
@@ -764,7 +783,7 @@ export default class NestCamera extends HomeKitDevice {
     );
   }
 
-  // Both controller candidates use the same capabilities, including on H.264 fallback.
+  // Prepare both mode lists before HAP selects the controller, including H.264 fallback.
   videoSetup() {
     let { aspect_ratio: ratio, media_quality: quality } = this.deviceData;
     if (VIDEO_MODES.has(ratio) === false) {
@@ -774,13 +793,16 @@ export default class NestCamera extends HomeKitDevice {
       quality = undefined;
     }
     let modes = VIDEO_MODES.get(ratio);
-    let limit = modes[quality];
+    // Inferred quality can rank HEVC tiers. Changing the standard HKSV mode
+    // list invalidates HAP's saved recording selection for existing cameras.
+    let limit = this.deviceData.media_quality_inferred === true ? undefined : modes[quality];
     return {
       transport: this.#selectTransport(this.deviceData)?.module,
       modes: {
         ratio,
         hap: modes.hap,
         quality,
+        tierLimit: modes[quality],
         limit,
         heights: modes.heights.filter((height) => limit === undefined || height <= limit),
       },
@@ -819,6 +841,10 @@ export default class NestCamera extends HomeKitDevice {
       uuid: deviceData.apiAccess?.resourceId ?? deviceData.nest_google_device_uuid,
       apiAccess: deviceData?.apiAccess,
       fieldTest: deviceData?.apiAccess?.fieldTest === true,
+      // Standard HomeKit live view can copy H264. Offer HEVC only where both
+      // tier encoding and retained-frame snapshots can consume it.
+      allowHEVC: TransportClass === WebRTC && this.video instanceof HKSV3 &&
+        this.ffmpeg?.supportsDecoder('hevc') === true && this.ffmpeg.supportsDemuxer('hevc') === true,
       host: TransportClass === NexusTalk ? deviceData.nexustalk_host : undefined,
       resolveOliveToken:
         TransportClass === NexusTalk
@@ -1014,10 +1040,16 @@ const CAMERA_FIELD_MAP = {
 
   media_quality: {
     google: {
-      fields: ['media_quality_settings'],
+      fields: ['media_quality_settings', 'recording_encoder_settings'],
       translate: ({ raw }) => {
-        // LOW_OR_MEDIUM does not distinguish the two smaller settings.
         let quality = raw.value.media_quality_settings?.mediaQuality;
+        // Google Home shows Optimised for this pairing. LOW_OR_MEDIUM alone is ambiguous.
+        if (
+          quality === 'MEDIA_QUALITY_LOW_OR_MEDIUM' &&
+          raw.value.recording_encoder_settings?.recordingQuality === 'RECORDING_QUALITY_MEDIUM'
+        ) {
+          return 'optimised';
+        }
         return quality === 'MEDIA_QUALITY_HIGH' ? 'premium' : quality === 'MEDIA_QUALITY_BANDWIDTH_LOW' ? 'low' : undefined;
       },
     },
@@ -1465,6 +1497,12 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         (typeof deviceType === 'string' && deviceType !== '' && result.data.type !== deviceType)
       ) {
         continue;
+      }
+      // Only the Protobuf encoder pairing infers Optimised. An explicit
+      // Google Home preference takes precedence when both sources exist.
+      if (result.data.media_quality !== undefined) {
+        let preference = camera.context.sources.googlehome?.raw.value.cameraVideoSettings?.media_quality;
+        result.data.media_quality_inferred = result.data.media_quality === 'optimised' && preference !== 'optimised';
       }
       let tempDevice = { manufacturer: 'Nest', ...result.data };
       if (result.hasRequired === true) {

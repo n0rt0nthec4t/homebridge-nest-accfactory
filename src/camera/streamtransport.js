@@ -2,8 +2,10 @@
 // Part of homebridge-nest-accfactory
 //
 // Complete-frame and lifecycle boundary for camera source transports. Subclasses
-// own signalling, authentication, packet assembly and reconnects; Streamer owns
-// retention, output scheduling and FFmpeg wiring.
+// own signalling, authentication, packet assembly and fault detection. Streamer owns
+// source demand, retry scheduling, retention, output scheduling and FFmpeg wiring.
+// After retiring a failed session, transports call consumer.reconnect(host)
+// with an optional replacement endpoint. Requested stops never schedule retries.
 //
 // Subclasses implement doOpen(), doClose(), doUpdate() and optional doSendAudio().
 // They publish complete encoded media through emitMedia() and transitions through
@@ -14,19 +16,21 @@
 // and preserves fractional source timestamps. Shared jitter/recovery utilities are
 // bounded and handle RTP rollover; parameter-set reuse avoids repeated SPS parsing.
 //
-// Code version 2026.12.20
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
 // Define node.js modules
+import timers from 'node:timers';
 import { Buffer } from 'node:buffer';
 
 // Define our modules
 import H264 from './h264.js';
 import H265 from './h265.js';
-import RingBuffer from '../../ringbuffer.js';
+import RingBuffer from '../ringbuffer.js';
 
 // Define constants
+const OPEN_TIMEOUT = 30000; // Bound TLS setup and WebRTC signalling.
 const VIDEO_FPS_STARTUP_SAMPLES = 20; // Valid frame intervals before publishing an inferred startup FPS
 const VIDEO_FPS_LOG_CHANGE_THRESHOLD = 5; // Minimum rounded FPS change before logging updated stream media
 const RTP_SEQUENCE_WRAP = 0x10000; // Default 16-bit RTP sequence wrap value
@@ -58,6 +62,13 @@ export default class StreamTransport {
     RECOVERING: 'recovering',
   };
 
+  static MEDIA_TYPE = {
+    VIDEO: 'video',
+    AUDIO: 'audio',
+    TALK: 'talk',
+    METADATA: 'meta',
+  };
+
   static CODEC_TYPE = {
     H264: 'h264',
     H265: 'h265',
@@ -76,6 +87,7 @@ export default class StreamTransport {
 
   video = {
     codec: undefined,
+    codecPending: false, // A negotiating source calls consumer.videoCodec before delivering its first frame.
     profile: undefined,
     clockRate: undefined,
     width: undefined,
@@ -115,6 +127,7 @@ export default class StreamTransport {
     media: undefined,
   };
 
+  #opening = undefined; // The pending acquisition owns its deadline and failure cleanup.
   #state = StreamTransport.STATE.CLOSED; // Current transport lifecycle state
   #mediaStates = {}; // Per-media recovery/acceptance state
   #reportedVideoMetadata = {
@@ -143,6 +156,17 @@ export default class StreamTransport {
 
     // Optional UUID for logging purposes (e.g. source device UUID).
     this.uuid = typeof options?.uuid === 'string' ? options.uuid : undefined;
+  }
+
+  // Recovery previews and ordered delivery share one parser per source generation.
+  get videoParser() {
+    let Codec = StreamTransport.VIDEO_CODECS.get(this.video.codec ?? StreamTransport.CODEC_TYPE.H264);
+    if (Codec !== undefined) {
+      this.#videoParser ??= new Codec();
+      if (this.#videoParser.constructor === Codec) {
+        return this.#videoParser;
+      }
+    }
   }
 
   get state() {
@@ -189,26 +213,40 @@ export default class StreamTransport {
     };
   }
 
-  async open(options = undefined) {
-    // Public transport lifecycle API.
-    // Streamer calls this wrapper; subclasses implement doOpen().
-    // Do not override this method in protocol transports.
+  async open(options = undefined, signal = undefined) {
+    if (signal?.aborted === true) {
+      return false;
+    }
+    if (this.#opening !== undefined) {
+      return this.#opening.promise.catch(() => false);
+    }
+
+    let opening = (this.#opening = Promise.withResolvers());
+    let cancel = () => opening.resolve(false);
+    let deadline = timers.setTimeout(() => opening.reject(new Error('Camera source open timed out')), OPEN_TIMEOUT);
+    signal?.addEventListener('abort', cancel, { once: true });
     try {
-      return await this.doOpen(options);
+      this.doOpen(options).then(opening.resolve, opening.reject);
+      return await opening.promise;
     } catch (error) {
       this?.log?.debug?.('Stream transport open failed for uuid "%s": %s', this.uuid, error?.message || String(error));
-      // Keep transport-owned reconnect calls rejection-safe while allowing the
-      // source owner to distinguish a failed acquisition from an accepted open.
+      if (this.#opening === opening && this.connecting === true) {
+        await this.close();
+      }
       return false;
+    } finally {
+      timers.clearTimeout(deadline);
+      signal?.removeEventListener('abort', cancel);
+      if (this.#opening === opening) {
+        this.#opening = undefined;
+      }
     }
   }
 
   async close(...args) {
-    // Public transport lifecycle API.
-    // Streamer calls this wrapper; subclasses implement doClose().
-    // Do not override this method in protocol transports.
-    // Closing an already closed transport is a no-op. Shutdown paths can call
-    // cleanup after live/recording output has already closed the source.
+    // A replacement must never join a retiring session's open.
+    let opening = this.#opening;
+    this.#opening = undefined;
     if (this.closed === true) {
       return;
     }
@@ -217,6 +255,8 @@ export default class StreamTransport {
       return await this.doClose(...args);
     } catch (error) {
       this?.log?.debug?.('Stream transport close failed for uuid "%s": %s', this.uuid, error?.message || String(error));
+    } finally {
+      opening?.resolve(false);
     }
   }
 
@@ -269,6 +309,7 @@ export default class StreamTransport {
     let maxPackets = Number.isFinite(options.maxPackets) === true && options.maxPackets > 0 ? options.maxPackets : 64;
     return {
       groupByTimestamp: options.groupByTimestamp === true,
+      gapMs: Number.isFinite(options.gapMs) === true ? options.gapMs : undefined,
       delayMs: Number.isFinite(options.delayMs) === true ? options.delayMs : 0,
       maxPackets,
       sequenceWrap: Number.isFinite(options.sequenceWrap) === true && options.sequenceWrap > 0 ? options.sequenceWrap : RTP_SEQUENCE_WRAP,
@@ -279,10 +320,11 @@ export default class StreamTransport {
         Number.isFinite(options.timestampMaxDelta) === true && options.timestampMaxDelta > 0
           ? options.timestampMaxDelta
           : RTP_TIMESTAMP_MAX_DELTA,
-      // Ungrouped queues sort and splice in place. Grouped queues retain the
+      // Ungrouped queues keep packets in sequence order. Grouped queues retain the
       // ring's head release without mirroring packet references into an array.
       queue: options.groupByTimestamp === true ? new RingBuffer(0, maxPackets, maxPackets) : [],
       groupIndex: options.groupByTimestamp === true ? new Map() : undefined,
+      onOverflow: typeof options.onOverflow === 'function' ? options.onOverflow : undefined,
       packetCount: 0,
       groupsSorted: true,
       lastReleasedSequence: undefined,
@@ -310,9 +352,6 @@ export default class StreamTransport {
   releaseJitterPackets(jitter, force = false) {
     let now = Date.now();
     let released = [];
-    let packet = undefined;
-    let seqDelta = 0;
-    let ageMs = 0;
     let releaseCount = 0;
     let queue = jitter?.queue;
 
@@ -321,29 +360,29 @@ export default class StreamTransport {
       return released;
     }
 
-    // Sort queued packets by RTP sequence with wraparound handling.
-    queue.sort((left, right) => this.#jitterSort(jitter, left, right, 'sequenceNumber', jitter.sequenceWrap, jitter.sequenceWrap / 2));
-
+    jitter.releaseAt = undefined;
     while (releaseCount < queue.length) {
-      packet = queue[releaseCount];
-      ageMs = now - (packet?.receivedAt || now);
+      let packet = queue[releaseCount];
+      let deadline = packet.receivedAt + jitter.delayMs;
+      if (typeof jitter.lastReleasedSequence === 'number') {
+        let delta = (packet.sequenceNumber - jitter.lastReleasedSequence + jitter.sequenceWrap) % jitter.sequenceWrap;
+        if (delta === 0 || delta > jitter.sequenceWrap / 2) {
+          releaseCount++;
+          continue;
+        }
 
-      // Wait for jitter delay unless buffer is full or force requested.
-      if (force !== true && ageMs < jitter.delayMs && queue.length < jitter.maxPackets) {
+        // Once anchored, an expected packet needs no further reordering.
+        if (jitter.gapMs !== undefined) {
+          deadline = delta === 1 ? now : packet.gapDeadline;
+        }
+      }
+
+      if (force !== true && now < deadline && queue.length < jitter.maxPackets) {
+        jitter.releaseAt = deadline;
         break;
       }
 
       releaseCount++;
-
-      // Skip duplicate or clearly stale/out-of-order packets.
-      if (typeof jitter.lastReleasedSequence === 'number') {
-        seqDelta = (packet.sequenceNumber - jitter.lastReleasedSequence + jitter.sequenceWrap) % jitter.sequenceWrap;
-
-        if (seqDelta === 0 || seqDelta > jitter.sequenceWrap / 2) {
-          continue;
-        }
-      }
-
       jitter.lastReleasedSequence = packet.sequenceNumber;
       jitter.lastReleasedTimestamp = packet.rtpTimestamp;
       released.push(packet);
@@ -376,13 +415,9 @@ export default class StreamTransport {
       return released;
     }
 
-    // Rebuild only after actual timestamp reordering. In-order arrivals and
-    // incomplete frames leave the ring intact across repeated drain attempts.
+    jitter.budgetReached = false;
     if (jitter.groupsSorted !== true) {
-      let queue = Array.from(jitter.queue);
-      queue.sort((left, right) => this.#jitterSort(jitter, left, right, 'rtpTimestamp', jitter.timestampWrap, jitter.timestampMaxDelta));
-      this.#jitterReplace(jitter, queue);
-      jitter.groupsSorted = true;
+      this.#sortJitterGroups(jitter);
     }
 
     while (jitter.queue.size > 0) {
@@ -398,6 +433,7 @@ export default class StreamTransport {
         ((typeof maxGroups === 'number' && released.length >= maxGroups) ||
           (typeof maxPackets === 'number' && releasedPackets > 0 && releasedPackets + groupPackets > maxPackets))
       ) {
+        jitter.budgetReached = true;
         break;
       }
 
@@ -432,7 +468,7 @@ export default class StreamTransport {
     }
 
     group.packets.sort((left, right) =>
-      this.#jitterSort(jitter, left, right, 'sequenceNumber', jitter.sequenceWrap, jitter.sequenceWrap / 2),
+      this.#jitterSort(left, right, 'sequenceNumber', jitter.sequenceWrap, jitter.sequenceWrap / 2),
     );
     group.hasSequenceGap = false;
 
@@ -444,7 +480,6 @@ export default class StreamTransport {
       expectedSequence = (packet.sequenceNumber + 1) & jitter.sequenceMask;
     }
 
-    group.lastSequence = group.packets.at(-1)?.sequenceNumber;
     group.packetsSorted = true;
 
     return group.hasSequenceGap === true;
@@ -480,6 +515,7 @@ export default class StreamTransport {
     jitter.groupIndex?.clear();
     jitter.packetCount = 0;
     jitter.groupsSorted = true;
+    jitter.releaseAt = undefined;
     jitter.lastReleasedSequence = undefined;
     jitter.lastReleasedTimestamp = undefined;
     jitter.lastDropLogTime = undefined;
@@ -686,6 +722,7 @@ export default class StreamTransport {
     return 0;
   }
 
+  // Return true only for accepted media so a rejected keyframe cannot signal readiness.
   emitMedia(media) {
     let now = Date.now();
     let gapMs = 0;
@@ -739,18 +776,17 @@ export default class StreamTransport {
     if (mediaType === 'video') {
       // Select one parser per source. The RTP endpoint defaults to H.264
       // for transports that declare the codec only on individual frames.
-      let Codec = StreamTransport.VIDEO_CODECS.get(codec);
-      if (Codec === undefined || codec !== (this.video.codec ?? StreamTransport.CODEC_TYPE.H264)) {
+      if (codec !== (this.video.codec ?? StreamTransport.CODEC_TYPE.H264)) {
         return;
       }
-      this.#videoParser ??= new Codec();
-      if (this.#videoParser.constructor !== Codec) {
+      let parser = this.videoParser;
+      if (parser === undefined) {
         return;
       }
 
       // Accept raw NAL views or split Annex-B once for all viewers.
-      media.nals ??= Codec.getNALUnits(media.data).map((nal) => nal.data);
-      if (Array.isArray(media.nals) === false || media.nals.length === 0 || this.#videoParser.prepareFrame(media) === false) {
+      media.nals ??= parser.constructor.getNALUnits(media.data).map((nal) => nal.data);
+      if (Array.isArray(media.nals) === false || media.nals.length === 0 || parser.prepareFrame(media) === false) {
         return;
       }
       delete media.data;
@@ -824,6 +860,7 @@ export default class StreamTransport {
     } catch (error) {
       this?.log?.debug?.('Stream transport media consumer failed for uuid "%s": %s', this.uuid, error?.message || String(error));
     }
+    return true;
   }
 
   setState(type, options = {}) {
@@ -879,6 +916,9 @@ export default class StreamTransport {
       this.stats.lifecycle.closedAt = now;
     }
 
+    if (type === StreamTransport.STATE.RECONNECTING || type === StreamTransport.STATE.CLOSED) {
+      this.#opening = undefined;
+    }
     this.#state = type;
 
     // Keep routine transitions in video diagnostics. A reconnect or failure
@@ -1071,7 +1111,6 @@ export default class StreamTransport {
     let seqDelta = 0;
     let queue = jitter?.queue;
 
-    // Append in place; release sorts the bounded queue by RTP sequence.
     if (typeof sequenceNumber !== 'number' || Array.isArray(queue) !== true) {
       return false;
     }
@@ -1084,19 +1123,28 @@ export default class StreamTransport {
       }
     }
 
-    for (let packet of queue) {
-      if (packet?.sequenceNumber === sequenceNumber) {
+    // In-order audio only checks the tail. Walk backwards for a late packet
+    // so overflow always removes the oldest sequence, even across rollover.
+    let index = queue.length;
+    while (index > 0) {
+      seqDelta = (sequenceNumber - queue[index - 1].sequenceNumber + jitter.sequenceWrap) % jitter.sequenceWrap;
+      if (seqDelta === 0) {
         return false;
       }
+      if (seqDelta < jitter.sequenceWrap / 2) {
+        break;
+      }
+      index--;
     }
 
-    queue.push({
-      ...packetInfo,
-      sequenceNumber: sequenceNumber,
-      receivedAt: Number.isFinite(packetInfo.receivedAt) === true ? packetInfo.receivedAt : Date.now(),
-    });
-
-    while (queue.length > jitter.maxPackets) {
+    if (index === 0 && queue.length >= jitter.maxPackets) {
+      return false;
+    }
+    let receivedAt = Number.isFinite(packetInfo.receivedAt) === true ? packetInfo.receivedAt : Date.now();
+    // A late insertion cannot extend the wait started by a later sequence.
+    let gapDeadline = queue[index]?.gapDeadline ?? receivedAt + (jitter.gapMs ?? jitter.delayMs);
+    queue.splice(index, 0, { ...packetInfo, sequenceNumber, receivedAt, gapDeadline });
+    if (queue.length > jitter.maxPackets) {
       queue.shift();
     }
 
@@ -1125,13 +1173,35 @@ export default class StreamTransport {
     }
 
     group = jitter.groupIndex.get(rtpTimestamp);
+    if (group?.sequences.has(sequenceNumber) === true) {
+      return false;
+    }
+
+    // Make room before appending, including when every packet has a distinct
+    // timestamp. Retire the entire picture so its late tail cannot start a new one.
+    if (jitter.packetCount >= jitter.maxPackets) {
+      if (jitter.groupsSorted !== true) {
+        this.#sortJitterGroups(jitter);
+      }
+      droppedGroup = jitter.queue.getByOffset(0);
+      if ((rtpTimestamp - droppedGroup.rtpTimestamp + jitter.timestampWrap) % jitter.timestampWrap > jitter.timestampMaxDelta) {
+        return false;
+      }
+      jitter.queue.shift(1);
+      jitter.groupIndex.delete(droppedGroup.rtpTimestamp);
+      jitter.packetCount -= droppedGroup.packets.length;
+      jitter.lastReleasedTimestamp = droppedGroup.rtpTimestamp;
+      jitter.onOverflow?.(droppedGroup);
+      if (group === droppedGroup) {
+        return false;
+      }
+    }
 
     if (group === undefined) {
       group = {
         rtpTimestamp: rtpTimestamp,
         firstReceivedAt: receivedAt,
         lastReceivedAt: receivedAt,
-        lastSequence: undefined,
         markerSeen: false,
         hasSequenceGap: false,
         packetsSorted: true,
@@ -1149,14 +1219,10 @@ export default class StreamTransport {
       jitter.groupIndex.set(rtpTimestamp, group);
       if (
         previous !== undefined &&
-        this.#jitterSort(jitter, previous, group, 'rtpTimestamp', jitter.timestampWrap, jitter.timestampMaxDelta) > 0
+        this.#jitterSort(previous, group, 'rtpTimestamp', jitter.timestampWrap, jitter.timestampMaxDelta) > 0
       ) {
         jitter.groupsSorted = false;
       }
-    }
-
-    if (group.sequences.has(sequenceNumber) === true) {
-      return false;
     }
 
     group.firstReceivedAt = Math.min(group.firstReceivedAt, receivedAt);
@@ -1165,13 +1231,8 @@ export default class StreamTransport {
 
     // Preserve the sorted fast path for the overwhelmingly common case where
     // RTP packets arrive in sequence. Re-sort only after actual reordering.
-    if (
-      group.packets.length !== 0 &&
-      (group.packetsSorted !== true ||
-        typeof group.lastSequence !== 'number' ||
-        sequenceNumber !== ((group.lastSequence + 1) & jitter.sequenceMask))
-    ) {
-      group.packetsSorted = false;
+    if (group.packetsSorted === true && group.packets.length > 0) {
+      group.packetsSorted = sequenceNumber === ((group.packets.at(-1).sequenceNumber + 1) & jitter.sequenceMask);
     }
 
     // Protocol-specific grouped metadata can be supplied in packetInfo.group.
@@ -1190,25 +1251,12 @@ export default class StreamTransport {
       receivedAt: receivedAt,
     });
     group.sequences.add(sequenceNumber);
-    if (group.packetsSorted === true) {
-      group.lastSequence = sequenceNumber;
-    }
     jitter.packetCount++;
-
-    while (jitter.packetCount > jitter.maxPackets && jitter.queue.size > 0) {
-      droppedGroup = jitter.queue.getByOffset(0);
-      jitter.queue.shift(1);
-      jitter.groupIndex.delete(droppedGroup?.rtpTimestamp);
-      jitter.packetCount = Math.max(
-        0,
-        jitter.packetCount - (Array.isArray(droppedGroup?.packets) === true ? droppedGroup.packets.length : 0),
-      );
-    }
 
     return true;
   }
 
-  #jitterSort(jitter, left, right, field, wrap, maxDelta) {
+  #jitterSort(left, right, field, wrap, maxDelta) {
     // Push invalid entries to the end of the sort order.
     if (typeof left?.[field] !== 'number') {
       return 1;
@@ -1228,25 +1276,14 @@ export default class StreamTransport {
     return (right[field] - left[field] + wrap) % wrap < maxDelta ? -1 : 1;
   }
 
-  #jitterReplace(jitter, items = []) {
-    let index = 0;
-
-    // Invalid jitter state.
-    if (typeof jitter !== 'object' || jitter === null) {
-      return;
-    }
-
-    // Ensure jitter queue exists.
-    if (jitter.queue instanceof RingBuffer !== true) {
-      jitter.queue = new RingBuffer(0, jitter.maxPackets, jitter.maxPackets);
-    }
-
-    // Replace queue contents with the supplied ordered items.
+  #sortJitterGroups(jitter) {
+    // Only a reordered arrival requires rebuilding the ring before release or eviction.
+    let groups = Array.from(jitter.queue);
+    groups.sort((left, right) => this.#jitterSort(left, right, 'rtpTimestamp', jitter.timestampWrap, jitter.timestampMaxDelta));
     jitter.queue.clear(0);
-
-    while (index < items.length) {
-      jitter.queue.push(items[index]);
-      index++;
+    for (let group of groups) {
+      jitter.queue.push(group);
     }
+    jitter.groupsSorted = true;
   }
 }

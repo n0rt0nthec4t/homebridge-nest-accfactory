@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import test from 'node:test';
 
-import H264 from '../src/plugins/camera/h264.js';
+import H264 from '../src/camera/h264.js';
 import { sequenceParameterSet } from './helpers/h264-fixtures.js';
 
 // Annex-B framing and malformed access units.
