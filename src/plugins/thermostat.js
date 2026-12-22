@@ -94,6 +94,7 @@ export default class NestThermostat extends HomeKitDevice {
   thermostatService = undefined;
   batteryService = undefined;
   humidityService = undefined;
+  temperatureService = undefined; // Built-in temperature sensor
   fanService = undefined; // Fan control
   humidifierDehumidifierService = undefined; // humidifier & dehumidifier control
   #external = undefined; // Optional equipment update callback
@@ -338,6 +339,25 @@ export default class NestThermostat extends HomeKitDevice {
       this.humidityService = undefined;
     }
 
+    // Setup built-in temperature sensor if configured, as CurrentTemperature follows any active remote sensor
+    if (this.deviceData?.temperatureSensor === true) {
+      this.temperatureService = this.addService(this.hap.Service.TemperatureSensor, '', 1);
+      this.thermostatService.addLinkedService(this.temperatureService);
+
+      this.addCharacteristic(this.temperatureService, this.hap.Characteristic.CurrentTemperature, {
+        onGet: () => {
+          return Number.isFinite(Number(this.deviceData.backplate_temperature)) === true
+            ? Number(this.deviceData.backplate_temperature)
+            : null;
+        },
+      });
+    }
+    if (this.deviceData?.temperatureSensor === false) {
+      // No longer have a separate temperature sensor configured, so remove it if present
+      this.removeService(this.hap.Service.TemperatureSensor, 1);
+      this.temperatureService = undefined;
+    }
+
     // Eco control via custom characteristic
     this.addCharacteristic(
       this.thermostatService,
@@ -366,17 +386,20 @@ export default class NestThermostat extends HomeKitDevice {
 
     // Extra setup details for output
     this.humidityService !== undefined && this.postSetupDetail('Separate humidity sensor');
+    this.temperatureService !== undefined && this.postSetupDetail('Separate temperature sensor');
   }
 
   onRemove() {
     this.removeService(this.thermostatService);
     this.removeService(this.batteryService);
     this.removeService(this.humidityService);
+    this.removeService(this.temperatureService);
     this.removeService(this.fanService);
     this.removeService(this.humidifierDehumidifierService);
     this.thermostatService = undefined;
     this.batteryService = undefined;
     this.humidityService = undefined;
+    this.temperatureService = undefined;
     this.fanService = undefined;
     this.humidifierDehumidifierService = undefined;
     this.#external = undefined;
@@ -468,6 +491,11 @@ export default class NestThermostat extends HomeKitDevice {
     // Update separate humidity sensor if configured to do so
     if (this.humidityService !== undefined && deviceData.current_humidity !== undefined) {
       this.humidityService.updateCharacteristic(this.hap.Characteristic.CurrentRelativeHumidity, deviceData.current_humidity);
+    }
+
+    // Update separate temperature sensor if configured to do so
+    if (this.temperatureService !== undefined && deviceData.backplate_temperature !== undefined) {
+      this.temperatureService.updateCharacteristic(this.hap.Characteristic.CurrentTemperature, deviceData.backplate_temperature);
     }
 
     // Update humidity on thermostat
@@ -2683,6 +2711,8 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         // A full snapshot can lose charging or model information when the selected source changes.
         tempDevice.battery_rechargeable ??= null;
         tempDevice.battery_charging ??= null;
+        // Likewise the built-in temperature, so a reading the new source no longer supplies is not kept as current.
+        tempDevice.backplate_temperature ??= null;
 
         // EU/UK thermostat variants with hot water control
         if (tempDevice.has_hot_water_control === true) {
@@ -2698,6 +2728,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 
         tempDevice.eveHistory = eveHistory;
         tempDevice.humiditySensor = deviceOptions?.humiditySensor === true;
+        tempDevice.temperatureSensor = deviceOptions?.temperatureSensor === true;
         tempDevice.logThermostatEvents =
           deviceOptions?.logThermostatEvents !== undefined
             ? deviceOptions.logThermostatEvents === true

@@ -248,6 +248,10 @@
               "type": "boolean",
               "description": "Expose the thermostat's humidity reading as a separate Apple Home sensor"
             },
+            "temperatureSensor": {
+              "type": "boolean",
+              "description": "Expose the thermostat's built-in temperature as a separate Apple Home sensor, even when a remote temperature sensor is active"
+            },
             "logHotWaterEvents": {
               "type": "boolean",
               "description": "Write hot-water boost, heating activity and target-temperature changes to the Homebridge log"

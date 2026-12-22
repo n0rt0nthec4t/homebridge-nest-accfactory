@@ -8,6 +8,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Thermostats can expose their built-in temperature as a separate sensor with the `temperatureSensor` device option. The thermostat's current temperature follows the active remote sensor, so this keeps the thermostat's own room reading available in Apple Home.
+
 ### Fixed
 
 - Thermostats using a Google Home account no longer report a permanent fault in Apple Home. Google Home data does not say whether the thermostat is on its base, so that missing value is no longer treated as removed.

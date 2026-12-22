@@ -1107,6 +1107,43 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     assert.deepEqual(flow.warnings, []);
   });
 
+  test('thermostat temperature sensor drops a stale built-in reading and recovers', async (context) => {
+    let flow = await setup(context, 'thermostat', { temperatureSensor: true, backplate_temperature: 21, current_temperature: 23 });
+    let reading = flow.device.temperatureService.getCharacteristic(C.CurrentTemperature);
+    assert.equal(await reading.handleGetRequest(), 21);
+    // A partial update without the reading keeps the last value
+    await flow.device.update({ current_temperature: 18 });
+    assert.equal(await reading.handleGetRequest(), 21);
+    assert.equal(reading.value, 21);
+    // A full snapshot that no longer supplies the reading maps it to null, so the old value is not kept
+    await flow.device.update({ backplate_temperature: null });
+    assert.notEqual(await reading.handleGetRequest(), 21);
+    await flow.device.update({ backplate_temperature: 20.5 });
+    assert.equal(reading.value, 20.5);
+    assert.equal(await reading.handleGetRequest(), 20.5);
+    assert.equal(value(flow.device.thermostatService, C.CurrentTemperature), 18);
+    assert.deepEqual(flow.writes, []);
+  });
+
+  test('thermostat built-in temperature sensor reports the backplate reading independently of the active sensor', async (context) => {
+    let flow = await setup(context, 'thermostat', { temperatureSensor: true, backplate_temperature: 19.5, current_temperature: 23 });
+    let sensor = flow.device.temperatureService;
+    assert.equal(sensor, flow.device.accessory.getServiceById(hap.Service.TemperatureSensor, 1));
+    assert.equal(flow.device.thermostatService.linkedServices.includes(sensor), true);
+    assert.equal(await sensor.getCharacteristic(C.CurrentTemperature).handleGetRequest(), 19.5);
+    await flow.device.update({ backplate_temperature: 20, current_temperature: 17.5 });
+    assert.equal(value(sensor, C.CurrentTemperature), 20);
+    assert.equal(value(flow.device.thermostatService, C.CurrentTemperature), 17.5);
+    await flow.device.update({ current_temperature: 18 });
+    assert.equal(value(sensor, C.CurrentTemperature), 20);
+    flow.device.deviceData.temperatureSensor = false;
+    await flow.device.onAdd();
+    assert.equal(flow.device.temperatureService, undefined);
+    assert.equal(flow.device.accessory.getService(hap.Service.TemperatureSensor), undefined);
+    assert.deepEqual(flow.writes, []);
+    assert.deepEqual(flow.warnings, []);
+  });
+
   test('thermostat equipment changes update mode constraints without recreating the service', async (context) => {
     let flow = await setup(context, 'thermostat', { has_air_filter: true });
     let service = flow.device.thermostatService;
@@ -1177,7 +1214,17 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
   }
 
   for (let [name, data] of [
-    ['thermostat', { has_fan: true, has_humidifier: true, has_dehumidifier: true, humiditySensor: true }],
+    [
+      'thermostat',
+      {
+        has_fan: true,
+        has_humidifier: true,
+        has_dehumidifier: true,
+        humiditySensor: true,
+        temperatureSensor: true,
+        backplate_temperature: 21,
+      },
+    ],
     ['heatlink', {}],
     ['lock', {}],
     ['protect', {}],

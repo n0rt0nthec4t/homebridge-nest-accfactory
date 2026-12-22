@@ -416,6 +416,24 @@ import hap from './helpers/homebridge-hap.js';
     )?.THERMOSTAT;
   }
 
+  test('HomeGraph built-in temperature is null in a full snapshot without it and kept by unrelated changes', () => {
+    let raw = homeGraphThermostat();
+    let key = getResourceKey('account', 'HomeGraph', 'thermostat');
+    let result = mappedHomeGraph(raw);
+    assert.equal(result.full, true);
+    assert.equal(result.data.backplate_temperature, 22);
+    delete raw[key].value['temperatureSetting.backplateAmbientAirTemperatureC'];
+    result = mappedHomeGraph(raw);
+    assert.equal(result.full, true);
+    assert.equal(result.data.backplate_temperature, null);
+    raw[key].value['temperatureSetting.backplateAmbientAirTemperatureC'] = { number: 21.5 };
+    assert.equal(mappedHomeGraph(raw).data.backplate_temperature, 21.5);
+    raw[key].value['temperatureSetting.ambientAirTemperatureC'] = { number: 19 };
+    result = mappedHomeGraph(raw, new Map([[key, { fields: new Set(['temperatureSetting.ambientAirTemperatureC']) }]]));
+    assert.equal(result.data.current_temperature, 19);
+    assert.equal(result.data.backplate_temperature, 21.5);
+  });
+
   test('HomeGraph thermostat maps Cool 24.5, humidity, fan and stable physical identity', () => {
     let raw = homeGraphThermostat();
     let before = structuredClone(raw);
@@ -1794,4 +1812,37 @@ import hap from './helpers/homebridge-hap.js';
       assert.deepEqual(heatlink(undefined, raw, { options: {} }, 'Lock'), {});
     });
   }
+}
+
+// Built-in temperature from Protobuf: a full snapshot without the reading maps it to null, then recovers.
+{
+  let { processRawData } = await importSource(new URL('../src/plugins/thermostat.js', import.meta.url));
+  test('protobuf built-in temperature is null in a full snapshot without it and kept by unrelated changes', () => {
+    let value = {
+      device_identity: { serialNumber: 'BACKPLATE_FIXTURE', softwareVersion: '6.2.3' },
+      configuration_done: { deviceReady: true },
+      device_info: { typeName: 'nest.resource.NestLearningThermostat3Resource', pairerId: { resourceId: 'STRUCTURE_HOME' } },
+      display_settings: { temperatureScale: 'TEMPERATURE_SCALE_C' },
+      liveness: { status: 'LIVENESS_DEVICE_STATUS_ONLINE' },
+      label: { label: 'Kitchen' },
+      current_temperature: { temperatureValue: { temperature: { value: 19 } } },
+      backplate_temperature: { temperatureValue: { temperature: { value: 21 } } },
+    };
+    let raw = {
+      DEVICE_TEST: { kind: 'DEVICE', source: DATA_SOURCE.PROTOBUF, value },
+      STRUCTURE_HOME: { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} },
+    };
+    let mapped = (changes) => processRawData(undefined, raw, { options: {} }, undefined, changes).BACKPLATE_FIXTURE;
+    assert.equal(mapped().full, true);
+    assert.equal(mapped().data.backplate_temperature, 21);
+    delete value.backplate_temperature;
+    assert.equal(mapped().full, true);
+    assert.equal(mapped().data.backplate_temperature, null);
+    value.backplate_temperature = { temperatureValue: { temperature: { value: 20.5 } } };
+    assert.equal(mapped().data.backplate_temperature, 20.5);
+    value.current_temperature = { temperatureValue: { temperature: { value: 18 } } };
+    let result = mapped(new Map([['DEVICE_TEST', { fields: new Set(['current_temperature']) }]]));
+    assert.equal(result.data.current_temperature, 18);
+    assert.equal(result.data.backplate_temperature, 20.5);
+  });
 }

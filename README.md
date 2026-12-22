@@ -440,6 +440,7 @@ Options for individual devices include:
 | `motionCooldown` | How long motion remains active after the latest event | `30s` |
 | `name` | Optional label to help identify this device entry | — |
 | `serialNumber` | Serial number of the device these settings apply to | — |
+| `temperatureSensor` | Enable a separate sensor for the thermostat's built-in temperature, unaffected by the active remote sensor | `false` |
 
 Duration options accept strings such as `"60s"`, `"30m"` or `"1h"`. Plain numeric strings are interpreted as seconds. Camera motion and doorbell cooldowns are limited to 0–300 seconds. Hot water temperature limits are numeric values in °C, without a unit suffix (for example `70`). After rounding to the nearest 0.5°C, the minimum must be lower than the maximum. If the limits in `config.json` are equal or reversed, Heat Link uses 30–70°C.
 
