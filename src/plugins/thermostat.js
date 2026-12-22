@@ -346,11 +346,9 @@ export default class NestThermostat extends HomeKitDevice {
 
       this.addCharacteristic(this.temperatureService, this.hap.Characteristic.CurrentTemperature, {
         onGet: () => {
-          // Report no response rather than null, which HAP would warn about and could show as 0°C
-          if (Number.isFinite(this.deviceData.backplate_temperature) === false) {
-            throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-          }
-          return this.deviceData.backplate_temperature;
+          return Number.isFinite(Number(this.deviceData.backplate_temperature)) === true
+            ? Number(this.deviceData.backplate_temperature)
+            : null;
         },
       });
     }
@@ -495,17 +493,9 @@ export default class NestThermostat extends HomeKitDevice {
       this.humidityService.updateCharacteristic(this.hap.Characteristic.CurrentRelativeHumidity, deviceData.current_humidity);
     }
 
-    // Update separate temperature sensor if configured to do so. A full snapshot without a reading sets null,
-    // which marks the sensor as not responding until a valid reading arrives; partial updates leave it unchanged
-    if (this.temperatureService !== undefined) {
-      if (Number.isFinite(deviceData.backplate_temperature) === true) {
-        this.temperatureService.updateCharacteristic(this.hap.Characteristic.CurrentTemperature, deviceData.backplate_temperature);
-      } else if (deviceData.backplate_temperature === null) {
-        this.temperatureService.updateCharacteristic(
-          this.hap.Characteristic.CurrentTemperature,
-          new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE),
-        );
-      }
+    // Update separate temperature sensor if configured to do so
+    if (this.temperatureService !== undefined && deviceData.backplate_temperature !== undefined) {
+      this.temperatureService.updateCharacteristic(this.hap.Characteristic.CurrentTemperature, deviceData.backplate_temperature);
     }
 
     // Update humidity on thermostat

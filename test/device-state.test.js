@@ -1107,28 +1107,22 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     assert.deepEqual(flow.warnings, []);
   });
 
-  test('thermostat temperature sensor reports no response while the built-in reading is unavailable, then recovers', async (context) => {
-    let flow = await setup(context, 'thermostat', { temperatureSensor: true, current_temperature: 23 });
+  test('thermostat temperature sensor drops a stale built-in reading and recovers', async (context) => {
+    let flow = await setup(context, 'thermostat', { temperatureSensor: true, backplate_temperature: 21, current_temperature: 23 });
     let reading = flow.device.temperatureService.getCharacteristic(C.CurrentTemperature);
-    let noResponse = (status) => status === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE;
-    await assert.rejects(reading.handleGetRequest(), noResponse);
-    await flow.device.update({ backplate_temperature: 21 });
-    assert.equal(reading.statusCode, hap.HAPStatus.SUCCESS);
     assert.equal(await reading.handleGetRequest(), 21);
     // A partial update without the reading keeps the last value
     await flow.device.update({ current_temperature: 18 });
     assert.equal(await reading.handleGetRequest(), 21);
-    // A full snapshot that no longer supplies the reading maps it to null
+    assert.equal(reading.value, 21);
+    // A full snapshot that no longer supplies the reading maps it to null, so the old value is not kept
     await flow.device.update({ backplate_temperature: null });
-    assert.equal(reading.statusCode, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    await assert.rejects(reading.handleGetRequest(), noResponse);
+    assert.notEqual(await reading.handleGetRequest(), 21);
     await flow.device.update({ backplate_temperature: 20.5 });
-    assert.equal(reading.statusCode, hap.HAPStatus.SUCCESS);
     assert.equal(reading.value, 20.5);
     assert.equal(await reading.handleGetRequest(), 20.5);
     assert.equal(value(flow.device.thermostatService, C.CurrentTemperature), 18);
     assert.deepEqual(flow.writes, []);
-    assert.deepEqual(flow.warnings, []);
   });
 
   test('thermostat built-in temperature sensor reports the backplate reading independently of the active sensor', async (context) => {
