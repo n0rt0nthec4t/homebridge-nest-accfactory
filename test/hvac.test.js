@@ -416,7 +416,7 @@ import hap from './helpers/homebridge-hap.js';
     )?.THERMOSTAT;
   }
 
-  test('HomeGraph built-in temperature is null in a full snapshot without it and kept by unrelated changes', () => {
+  test('HomeGraph leaves missing built-in temperature undefined and accepts later readings', () => {
     let raw = homeGraphThermostat();
     let key = getResourceKey('account', 'HomeGraph', 'thermostat');
     let result = mappedHomeGraph(raw);
@@ -425,7 +425,7 @@ import hap from './helpers/homebridge-hap.js';
     delete raw[key].value['temperatureSetting.backplateAmbientAirTemperatureC'];
     result = mappedHomeGraph(raw);
     assert.equal(result.full, true);
-    assert.equal(result.data.backplate_temperature, null);
+    assert.equal(result.data.backplate_temperature, undefined);
     raw[key].value['temperatureSetting.backplateAmbientAirTemperatureC'] = { number: 21.5 };
     assert.equal(mappedHomeGraph(raw).data.backplate_temperature, 21.5);
     raw[key].value['temperatureSetting.ambientAirTemperatureC'] = { number: 19 };
@@ -1814,10 +1814,10 @@ import hap from './helpers/homebridge-hap.js';
   }
 }
 
-// Built-in temperature from Protobuf: a full snapshot without the reading maps it to null, then recovers.
+// Built-in temperature from Protobuf: a missing reading leaves the previous value available to HomeKit.
 {
   let { processRawData } = await importSource(new URL('../src/plugins/thermostat.js', import.meta.url));
-  test('protobuf built-in temperature is null in a full snapshot without it and kept by unrelated changes', () => {
+  test('protobuf leaves missing built-in temperature undefined and accepts later readings', () => {
     let value = {
       device_identity: { serialNumber: 'BACKPLATE_FIXTURE', softwareVersion: '6.2.3' },
       configuration_done: { deviceReady: true },
@@ -1837,7 +1837,7 @@ import hap from './helpers/homebridge-hap.js';
     assert.equal(mapped().data.backplate_temperature, 21);
     delete value.backplate_temperature;
     assert.equal(mapped().full, true);
-    assert.equal(mapped().data.backplate_temperature, null);
+    assert.equal(mapped().data.backplate_temperature, undefined);
     value.backplate_temperature = { temperatureValue: { temperature: { value: 20.5 } } };
     assert.equal(mapped().data.backplate_temperature, 20.5);
     value.current_temperature = { temperatureValue: { temperature: { value: 18 } } };

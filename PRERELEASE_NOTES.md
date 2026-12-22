@@ -10,7 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- Thermostats can expose their built-in temperature as a separate sensor with the `temperatureSensor` device option. The thermostat's current temperature follows the active remote sensor, so this keeps the thermostat's own room reading available in Apple Home.
+- Thermostats can expose their built-in temperature as a separate sensor with the `temperatureSensor` device option. The separate sensor retains its last reading if an update omits it. The thermostat still follows the active sensor. [#396](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/396) [@mdinic](https://github.com/mdinic)
 
 ### Fixed
 

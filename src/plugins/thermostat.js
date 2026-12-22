@@ -89,7 +89,7 @@ function thermostatModel(raw) {
 
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.12.21'; // Code version
+  static VERSION = '2026.12.22'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;
@@ -2711,8 +2711,6 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         // A full snapshot can lose charging or model information when the selected source changes.
         tempDevice.battery_rechargeable ??= null;
         tempDevice.battery_charging ??= null;
-        // Likewise the built-in temperature, so a reading the new source no longer supplies is not kept as current.
-        tempDevice.backplate_temperature ??= null;
 
         // EU/UK thermostat variants with hot water control
         if (tempDevice.has_hot_water_control === true) {
