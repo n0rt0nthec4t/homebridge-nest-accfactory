@@ -39,7 +39,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Live views and recordings tolerate system clock changes. Delayed callbacks from a stopped session can no longer interrupt its replacement.
 - Modern HomeKit talkback handles RTP extensions and padding and rejects malformed packets.
 - Fixed false thermostat faults in Apple Home when Google Home omits the base status. [#397](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/397) [@mdinic](https://github.com/mdinic)
-- Isolated FFmpeg test probes so cached encoder capabilities cannot affect other tests. [#375](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/375) [@no1knows](https://github.com/no1knows)
+- Isolated FFmpeg test probes to prevent cached capabilities from affecting other tests. The VideoToolbox test now uses the simulated macOS executable name on Windows runners. [#375](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/375) [@no1knows](https://github.com/no1knows)
 
 ## [1.0.0-beta.26] - 2026-12-21
 

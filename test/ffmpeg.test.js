@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.22
+// Code version 2026.12.23
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -1285,7 +1285,7 @@ test('independent starts do not replace each other', async (t) => {
 
 function capabilityBinary(context) {
   let directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ffmpeg-capabilities-'));
-  let binary = path.join(directory, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+  let binary = path.join(directory, os.platform() === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
   fs.writeFileSync(binary, 'fixture', { mode: 0o755 });
   context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   return binary;
@@ -2034,8 +2034,8 @@ test('talkback requires a complete conversion path and preserves Speex packets a
 });
 
 test('software-only FFmpeg sessions skip hardware validation until requested', (t) => {
-  let binary = capabilityBinary(t);
   t.mock.method(os, 'platform', () => 'darwin');
+  let binary = capabilityBinary(t);
   let attempts = 0;
   t.mock.method(child_process, 'spawnSync', (name, args) => {
     if (args.includes('h264_videotoolbox') === true) {
