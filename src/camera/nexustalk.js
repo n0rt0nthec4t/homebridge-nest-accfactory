@@ -14,7 +14,7 @@
 //
 // Note: Based on foundational work from https://github.com/Brandawg93/homebridge-nest-cam
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -1340,7 +1340,7 @@ export default class NexusTalk extends StreamTransport {
     video.initialTimestampDelta = undefined;
 
     try {
-      this.emitMedia({
+      let accepted = this.emitMedia({
         type: StreamTransport.MEDIA_TYPE.VIDEO,
         codec: this.video.codec,
         timestamp: pendingTimestamp,
@@ -1352,7 +1352,7 @@ export default class NexusTalk extends StreamTransport {
         nals: video.pendingParts,
       });
 
-      if (this.connected === true && this.ready !== true) {
+      if (accepted === true && video.pendingKeyFrame === true && this.connected === true && this.ready !== true) {
         // Transition to READY only after a complete video frame has actually
         // been emitted to Streamer.
         this.setState(StreamTransport.STATE.READY, { host: this.#host, sessionId: this.#sessionId });

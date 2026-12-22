@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.21
+// Code version 2026.12.22
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -244,7 +244,7 @@ function createMockFFmpeg(t) {
     children.push(child);
     return child;
   });
-  let ffmpeg = new FFmpeg('ffmpeg');
+  let ffmpeg = new FFmpeg('ffmpeg-test-mock');
   t.mock.method(ffmpeg, 'start', (options) => {
     let handle = FFmpeg.prototype.start.call(ffmpeg, options);
     processes.set(handle, spawn.mock.calls.at(-1).result);
@@ -252,6 +252,28 @@ function createMockFFmpeg(t) {
   });
   return { ffmpeg, children, spawn };
 }
+
+test('mock managers do not seed capabilities for FFmpeg installed on PATH', (context) => {
+  let binary = capabilityBinary(context);
+  if (path.basename(binary) !== 'ffmpeg') {
+    binary = path.join(path.dirname(binary), 'ffmpeg');
+    fs.writeFileSync(binary, 'fixture', { mode: 0o755 });
+  }
+  let originalPath = process.env.PATH;
+  context.after(() => {
+    if (originalPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = originalPath;
+    }
+  });
+  process.env.PATH = path.dirname(binary);
+  createMockFFmpeg(context);
+  let probe = context.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Unavailable') }));
+  let ffmpeg = new FFmpeg('ffmpeg');
+  assert.equal(probe.mock.callCount(), 1);
+  assert.equal(ffmpeg.supportsEncoder('libx264'), false);
+});
 
 test('live SRTP brackets IPv6 destinations and rejects invalid transcode settings before spawning', (context) => {
   let { ffmpeg } = createMockFFmpeg(context);
@@ -415,7 +437,7 @@ test('minimum transport support distinguishes demuxers, aliases and protocol dir
 
 test('capability queries return false when the binary probe fails', (t) => {
   t.mock.method(child_process, 'spawnSync', () => ({ error: new Error('Unavailable') }));
-  let ffmpeg = new FFmpeg('ffmpeg');
+  let ffmpeg = new FFmpeg('ffmpeg-test-probe-failure');
   assert.equal(ffmpeg.supportsEncoder('libx264'), false);
   assert.equal(ffmpeg.supportsDecoder('libspeex'), false);
   assert.equal(ffmpeg.supportsMuxer('mp4'), false);
@@ -602,7 +624,7 @@ test('device shutdown awaits replacements and other session types without affect
   let second = ffmpeg.start({ id: 'camera:one:live', args: [] });
   processFor(second).emit('spawn');
   let record = ffmpeg.start({ id: 'camera:two:record', args: [] });
-  let otherManager = new FFmpeg('ffmpeg');
+  let otherManager = new FFmpeg(ffmpeg.binary);
   let other = otherManager.start({ id: 'one:live', args: [] });
   processes.set(other, children.at(-1));
   assert.equal(first.state, FFmpeg.SESSION_STATE.STOPPING);
@@ -851,7 +873,7 @@ test('inaccessible DRM metadata disables QSV without failing construction or sof
     status: 0,
     stdout: args[0] === '-version' ? 'ffmpeg version 8.0 ' : args[0] === '-encoders' ? ' V..... libx264\n V..... h264_qsv' : '',
   }));
-  let ffmpeg = new FFmpeg('ffmpeg');
+  let ffmpeg = new FFmpeg('ffmpeg-test-drm-metadata');
   assert.equal(ffmpeg.hasMinimumSupport({ encoders: ['libx264'] }), true);
   assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
   assert.equal(ffmpeg.getVideoEncoderOptions('hevc'), undefined);
@@ -1014,8 +1036,8 @@ test('hardware discovery rejects inaccessible render nodes and malformed video e
     };
   });
   let ffmpeg = new FFmpeg('fixture-rejected-hardware-nodes');
-  assert.deepEqual(devices, ['/dev/dri/renderD129']);
   assert.equal(ffmpeg.supportsHardwareEncoder('h264'), false);
+  assert.deepEqual(devices, ['/dev/dri/renderD129']);
   assert.equal(ffmpeg.getVideoEncoderOptions('h264', true).codec, 'libx264');
 });
 
@@ -1643,7 +1665,7 @@ test('H264 conversion returns the last decoded JPEG through the configured proce
   closeConversion(child);
   assert.deepEqual(await conversion, last);
   let [binary, args, options] = spawn.mock.calls[0].arguments;
-  assert.equal(binary, 'ffmpeg');
+  assert.equal(binary, ffmpeg.binary);
   assert.equal(args.includes('-frames:v'), false, 'conversion must not stop at the older first picture');
   assert.equal(args[args.indexOf('-f') + 1], 'h264');
   assert.equal(args.includes('mpjpeg'), true);
@@ -2009,4 +2031,27 @@ test('talkback requires a complete conversion path and preserves Speex packets a
   assert.equal(child.kill.mock.callCount(), 1);
   closeConversion(child);
   await conversion.finished;
+});
+
+test('software-only FFmpeg sessions skip hardware validation until requested', (t) => {
+  let binary = capabilityBinary(t);
+  t.mock.method(os, 'platform', () => 'darwin');
+  let attempts = 0;
+  t.mock.method(child_process, 'spawnSync', (name, args) => {
+    if (args.includes('h264_videotoolbox') === true) {
+      attempts++;
+      return { status: 0, stdout: Buffer.of(1) };
+    }
+    let info = capabilityProbe(name, args);
+    if (args[0] === '-encoders') {
+      info.stdout += '\n V..... h264_videotoolbox';
+    }
+    return info;
+  });
+  let manager = new FFmpeg(binary);
+  assert.equal(manager.getVideoEncoderOptions('h264', false).codec, 'libx264');
+  assert.equal(attempts, 0);
+  assert.equal(manager.getVideoEncoderOptions('h264', true).codec, 'h264_videotoolbox');
+  assert.equal(manager.supportsHardwareEncoder('h264'), true);
+  assert.equal(attempts, 1);
 });

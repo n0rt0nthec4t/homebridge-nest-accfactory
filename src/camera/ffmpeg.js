@@ -16,7 +16,7 @@
 // after exit; requested stop may discard an incomplete tail. HKSV owns the recording
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -34,6 +34,9 @@ import EventEmitter from 'node:events';
 
 // Define constants
 import { FFMPEG_VERSION } from '../consts.js';
+
+// Keep variable source cadence and RTP timestamp precision on every video encoder.
+const VIDEO_ENCODER_TIMING = ['-fps_mode', 'passthrough', '-enc_time_base:v', '1:90000'];
 
 const MAX_DIAGNOSTIC_CHARACTERS = 16384;
 const MAX_DIAGNOSTIC_LINES = 20;
@@ -113,8 +116,7 @@ export default class FFmpeg extends EventEmitter {
   #binary = undefined;
   #version = undefined;
   #features = {};
-  #hardwareH264 = undefined;
-  #hardwareHEVC = undefined; // Probed only for modern cameras requesting acceleration.
+  #hardware = {};
 
   #sessions = new Set(); // Private records, including replacements still shutting down
   #shutdown = undefined; // A terminal instance shutdown shares one completion promise.
@@ -193,13 +195,13 @@ export default class FFmpeg extends EventEmitter {
     return this.#version;
   }
 
-  // H.264 is checked at startup. Probe optional HEVC hardware only when requested.
+  // Cache both successful and failed validation per requested codec.
   supportsHardwareEncoder(format) {
-    if (format === 'hevc') {
-      this.#hardwareHEVC ??= this.#probeHardwareEncoder(format, this.#getBinaryMetadata()) ?? null;
-      return this.#hardwareHEVC !== null;
+    if (format !== 'h264' && format !== 'hevc') {
+      return false;
     }
-    return format === 'h264' && this.#hardwareH264 !== undefined;
+    this.#hardware[format] ??= this.#probeHardwareEncoder(format, this.#getBinaryMetadata()) ?? null;
+    return this.#hardware[format] !== null;
   }
 
   // Return independent FFmpeg options for 'h264' or 'hevc', preferring verified hardware when requested.
@@ -207,7 +209,7 @@ export default class FFmpeg extends EventEmitter {
   getVideoEncoderOptions(format, hardware = false) {
     let encoding = undefined;
     if (hardware === true && this.supportsHardwareEncoder(format) === true) {
-      encoding = format === 'h264' ? this.#hardwareH264 : this.#hardwareHEVC;
+      encoding = this.#hardware[format];
     } else if (format === 'h264') {
       encoding = SOFTWARE_H264;
     } else if (format === 'hevc' && this.supportsEncoder(SOFTWARE_HEVC.codec) === true) {
@@ -255,6 +257,7 @@ export default class FFmpeg extends EventEmitter {
       throw new TypeError('Invalid HEVC encoder or tier output');
     }
     let { frameRate, bitrate, sound } = tier;
+    let peak = (tier.peakBitrate ?? bitrate) + 'k';
     let workers = FFmpeg.#videoWorkers(encoding.codec, tier);
     if (encoding.codec === SOFTWARE_HEVC.codec) {
       let threading = workers > 1 ? 'pools=' + workers + ':frame-threads=1:wpp=1' : 'pools=none:frame-threads=1:wpp=0';
@@ -278,10 +281,7 @@ export default class FFmpeg extends EventEmitter {
       ...encoding.outputArguments,
       '-tag:v',
       'hvc1',
-      '-fps_mode',
-      'passthrough',
-      '-enc_time_base:v',
-      '1:90000',
+      ...VIDEO_ENCODER_TIMING,
       '-force_key_frames:v',
       'expr:gte(t+1/90000,n_forced)',
       '-g',
@@ -289,9 +289,9 @@ export default class FFmpeg extends EventEmitter {
       '-b:v',
       bitrate + 'k',
       '-maxrate',
-      (tier.peakBitrate ?? bitrate) + 'k',
+      peak,
       '-bufsize',
-      (tier.peakBitrate ?? bitrate) + 'k',
+      peak,
       ...(sound === true
         ? [
             '-map',
@@ -365,11 +365,7 @@ export default class FFmpeg extends EventEmitter {
             ...this.#h264Arguments(video, encoding, workers),
             '-filter:v',
             this.#liveFilter(this.#scaleFilter(video), video.fps, encoding.filter),
-            '-fps_mode',
-            'passthrough',
-            // Preserve RTP timestamps when the source cadence differs from its nominal frame rate.
-            '-enc_time_base:v',
-            '1:90000',
+            ...VIDEO_ENCODER_TIMING,
             '-g:v',
             '15',
             '-b:v',
@@ -647,10 +643,7 @@ export default class FFmpeg extends EventEmitter {
       this.#scaleFilter({ width, height }, { flags: 'bilinear', upscale: false }) + ',' + encoding.filter,
       // Preserve source cadence and timestamp precision. A frame-count GOP alone
       // cannot bound fragment duration when the camera's frame rate changes.
-      '-fps_mode',
-      'passthrough',
-      '-enc_time_base:v',
-      '1:90000',
+      ...VIDEO_ENCODER_TIMING,
       '-force_key_frames:v',
       // A target frame may round one encoder tick early; do not delay its IDR by a full frame.
       'expr:gte(t+1/90000,n_forced*' + video.iFrameInterval / 1000 + ')',
@@ -1389,7 +1382,6 @@ export default class FFmpeg extends EventEmitter {
     if (cached !== undefined && cached.identity === identity) {
       this.#version = cached.version;
       this.#features = cached.features;
-      this.#hardwareH264 = this.#probeHardwareEncoder('h264', binaryMetadata);
       return;
     }
 
@@ -1459,7 +1451,6 @@ export default class FFmpeg extends EventEmitter {
       }
       FFmpeg.#capabilityCache.set(binaryMetadata[0], { identity, version: this.#version, features: this.#features });
     }
-    this.#hardwareH264 = this.#probeHardwareEncoder('h264', binaryMetadata);
   }
 
   #getBinaryMetadata() {

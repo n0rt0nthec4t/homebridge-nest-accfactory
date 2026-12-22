@@ -9,13 +9,14 @@
 // media and supplies each recording with fragmented MP4 output from FFmpeg.
 // The recording delegate delivers complete fragments to HAP-NodeJS.
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
 // Define node.js modules
 import { Buffer } from 'node:buffer';
 import dgram from 'node:dgram';
+import { performance } from 'node:perf_hooks';
 
 // Define our modules
 import FFmpeg from './ffmpeg.js';
@@ -25,13 +26,13 @@ import { UDPPorts } from '../utils.js';
 // Define constants
 import { CAMERA_PREBUFFER_LENGTH } from '../consts.js';
 
-// Legacy HKSV offers a smaller set of recording modes than live viewing.
-const RECORDING_HEIGHTS = new Map([
-  [16 / 9, [1080, 720, 540]],
-  [4 / 3, [1200, 960, 720]],
-  [3 / 4, [1280, 1024, 640]],
-  [9 / 16, [1920, 1280, 960]],
-  [1, [1440, 1080, 720]],
+// HomeKit advertises a smaller set of recording heights than live heights.
+const VIDEO_MODES = new Map([
+  [16 / 9, { live: [1440, 1080, 720, 540, 360, 180], recording: [1080, 720, 540] }],
+  [4 / 3, { live: [1440, 1200, 1080, 960, 864, 768, 720, 480, 384, 360, 240], recording: [1200, 960, 720] }],
+  [3 / 4, { live: [1280, 1024, 640, 480, 320], recording: [1280, 1024, 640] }],
+  [9 / 16, { live: [1920, 1280, 960, 640, 320], recording: [1920, 1280, 960] }],
+  [1, { live: [1440, 1080, 720, 540, 480, 320], recording: [1440, 1080, 720] }],
 ]);
 
 // HKSV object
@@ -41,16 +42,14 @@ export default class HKSV {
   audioCodec = 'aac-eld';
 
   #camera = undefined;
-  #setup = undefined;
   #closed = false;
   #liveSessions = new Map(); // Own each live session from port allocation through teardown
   #recordingSessions = new Map(); // Exact recording owners from RTP preparation through FFmpeg completion
   #declinedRecording = undefined; // HAP permits one recording request at a time and echoes its cancellation on close
   #recordingConfig = {}; // HomeKit Secure Video recording configuration
 
-  constructor(camera, setup = camera.videoSetup()) {
+  constructor(camera) {
     this.#camera = camera;
-    this.#setup = setup;
   }
 
   get controllerOptions() {
@@ -79,13 +78,8 @@ export default class HKSV {
       if (Number.isFinite(ratio) === false || ratio <= 0) {
         continue;
       }
-      let modes = ratio === this.#setup.modes.ratio ? this.#setup.modes : undefined;
-      let recording = RECORDING_HEIGHTS.get(ratio);
-      for (let height of modes?.heights ?? [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180]) {
-        // Legacy portrait cameras use at most 960x1280.
-        if (ratio === 3 / 4 && height > 1280) {
-          continue;
-        }
+      let modes = VIDEO_MODES.get(ratio);
+      for (let height of modes?.live ?? [1440, 1200, 1080, 960, 864, 768, 720, 540, 480, 384, 360, 240, 180]) {
         let width = Math.round((height * ratio) / 2) * 2;
         if (width <= 0 || width > 2560) {
           continue;
@@ -94,8 +88,8 @@ export default class HKSV {
         resolutions.push([width, height, 30]);
 
         // For unlisted ratios, limit recordings to 1080p by area and exclude preview sizes.
-        let record = recording?.includes(height) ?? (width * height <= 1920 * 1080 && Math.min(width, height) >= 360);
-        if (height === modes?.limit || record === true) {
+        let record = modes?.recording.includes(height) ?? (width * height <= 1920 * 1080 && Math.min(width, height) >= 360);
+        if (record === true) {
           recordingResolutions.push([width, height, 30]);
         }
       }
@@ -106,9 +100,7 @@ export default class HKSV {
       if (ratio === 3 / 4) {
         // Keep landscape compatibility options after the native portrait modes.
         resolutions.push([320, 240, 30]);
-        if (modes.limit === undefined || modes.limit >= 1280) {
-          recordingResolutions.push([1280, 720, 30]);
-        }
+        recordingResolutions.push([1280, 720, 30]);
       }
       break;
     }
@@ -118,7 +110,7 @@ export default class HKSV {
 
     let profiles = [hap.H264Profile.BASELINE, hap.H264Profile.MAIN];
     let levels = [hap.H264Level.LEVEL3_1, hap.H264Level.LEVEL3_2, hap.H264Level.LEVEL4_0];
-    let transport = this.#setup.transport;
+    let transport = camera.selectTransport()?.module;
     return {
       ...controller,
       streamingOptions: {
@@ -324,7 +316,7 @@ export default class HKSV {
           talkbackCodec: codecs.talkback,
           hardware: camera.deviceData.ffmpeg.hwaccel === true,
           transcode: camera.deviceData.ffmpeg.transcode === true || codecs.video === Streamer.CODEC_TYPE.H265,
-          onCommand: (kind, args) => camera.logCommand(kind, args),
+          onCommand: camera.logCommand,
         });
 
         // Allow startup time for the first RTCP report, then require regular HomeKit feedback.
@@ -333,7 +325,10 @@ export default class HKSV {
           session.rtcpSocket = dgram.createSocket(session.family);
           camera.addTimer(timer, { delay: 30000, message: { sessionID: request.sessionID } });
           session.rtcpSocket.on('message', (packet) => {
-            if (packet.length < 4 || packet[0] >> 6 !== 2 || packet[1] < 192 || packet[1] > 223) {
+            if (
+              this.#liveSessions.get(request.sessionID) !== session ||
+              packet.length < 4 || packet[0] >> 6 !== 2 || packet[1] < 192 || packet[1] > 223
+            ) {
               return;
             }
             camera.addTimer(timer, {
@@ -449,7 +444,7 @@ export default class HKSV {
         sessionID,
         options: {
           includeAudio,
-          recordTime: Date.now() - CAMERA_PREBUFFER_LENGTH,
+          recordTime: performance.now() - CAMERA_PREBUFFER_LENGTH,
           signal: recording.controller.signal,
           onClose: (error, cause) => {
             if (error !== undefined) {
@@ -484,7 +479,7 @@ export default class HKSV {
         includeAudio,
         sourceAudio: camera.streamer.codecs.audio,
         hardware: camera.deviceData.ffmpeg.hwaccel === true,
-        onCommand: (kind, args) => camera.logCommand(kind, args),
+        onCommand: camera.logCommand,
       });
       camera.log?.info?.('Started recording from "%s"%s', camera.deviceData.description, includeAudio === false ? ' without audio' : '');
 

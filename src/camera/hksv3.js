@@ -9,7 +9,7 @@
 // while another continues streaming. Local and remote sessions can overlap
 // during a single live view.
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -23,24 +23,31 @@ import Streamer from './streamer.js';
 // Define constants
 import { CAMERA_PREBUFFER_LENGTH } from '../consts.js';
 
+// High, medium and low heights follow the HAP resolution classes.
+const TIER_HEIGHTS = new Map([
+  [16 / 9, [1080, 720, 360]],
+  [4 / 3, [1200, 1080, 240]],
+  [3 / 4, [1600, 1280, 640]],
+  [9 / 16, [1920, 1280, 640]],
+  [1, [1440, 1080, 480]],
+]);
+
 // Tier IDs are one-based in the order advertised by controllerOptions.
 const TIER_LABELS = ['high tier', 'medium tier', 'low tier'];
 
 // HKSV3 object
 export default class HKSV3 {
-  name = 'HomeKit Secure Video 3';
+  name = 'Modern HomeKit camera';
   videoCodec = 'hevc';
   audioCodec = 'opus';
 
   #camera = undefined;
-  #setup = undefined;
   #closed = false;
   #viewSource = undefined;
   #unsubscribe = [];
 
-  constructor(camera, setup = camera.videoSetup()) {
+  constructor(camera) {
     this.#camera = camera;
-    this.#setup = setup;
   }
 
   // Check the supplied HAP implementation without creating a controller or touching the accessory.
@@ -80,7 +87,7 @@ export default class HKSV3 {
       camera.deviceData.has_microphone !== true ||
       HKSV3.isSupported(hap) === false ||
       camera.ffmpeg?.supportsEncoder('libopus') !== true ||
-      this.supportsTransport(this.#setup.transport) === false
+      this.supportsTransport(camera.selectTransport()?.module) === false
     ) {
       return;
     }
@@ -90,30 +97,15 @@ export default class HKSV3 {
       return;
     }
 
-    let { ratio, hap: heights, tierLimit, quality } = this.#setup.modes;
-    // Round up to the smallest HAP size covering the selected quality. Reserve
-    // a smaller size for previews even when the source is already very small.
-    let sensorHeight = heights[0];
-    let index = Math.min(heights.findLastIndex((height) => height >= (tierLimit ?? sensorHeight)), heights.length - 2);
-    let sizes = [heights[index], heights[index + 1], heights.at(-1)];
+    let ratio = TIER_HEIGHTS.has(camera.deviceData.aspect_ratio) === true ? camera.deviceData.aspect_ratio : 16 / 9;
+    let heights = TIER_HEIGHTS.get(ratio);
     let { HIGH, MEDIUM, LOW } = hap.CameraVideoQuality;
     let qualities = [HIGH, MEDIUM, LOW];
-    // HAP caps the 1080p, 720p and smaller classes at 1800, 800 and 190 kbps.
-    // When medium and low share a size, their frame rate and bitrate still differ.
+    // HAP caps the three resolution classes at 1800, 800 and 190 kbps.
     let bitrates = [1700, 760, 180];
-    if (ratio === 4 / 3 && quality === 'optimised') {
-      // HAP limits 1440x1080 to 800 kbps. Use the 1600x1200 class for
-      // the shared high tier while keeping the smaller preview sizes.
-      sizes[0] = sensorHeight;
-      bitrates = [1700, 180, 120];
-    } else if (index === 1) {
-      bitrates = [quality === 'low' ? 400 : 760, 180, 120];
-    } else if (index > 1) {
-      bitrates = [190, 150, 120];
-    }
     // HAP can keep the high tier running for pre-event recording and share it
     // with live viewers. The other two encoders only serve live views.
-    let tiers = sizes.map((height, index) => ({
+    let tiers = heights.map((height, index) => ({
       id: index + 1,
       width: height * ratio,
       height,
@@ -125,7 +117,7 @@ export default class HKSV3 {
     // Keep the sensor identity and dimensions stable when the user changes quality.
     let sensor = {
       uuid: hap.uuid.generate('Nest camera sensor ' + camera.deviceData.serialNumber),
-      dimensions: { width: sensorHeight * ratio, height: sensorHeight },
+      dimensions: { width: tiers[0].width, height: tiers[0].height },
       intent: hap.CameraSensorIntent.MAIN,
       tiers,
       audio: { bitrate: 24 },
@@ -346,7 +338,7 @@ export default class HKSV3 {
       tier,
       hardware,
       sourceAudio: source.codecs.audio,
-      onCommand: (kind, args) => camera.logCommand(kind, args),
+      onCommand: camera.logCommand,
       onData: (chunk) => stream.write(chunk),
     });
     started = true;

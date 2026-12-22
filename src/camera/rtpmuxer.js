@@ -28,12 +28,11 @@
 // type. After prepare, ports exposes the internal audioControl and talkback ports
 // for FFmpeg arguments. FFmpeg retains SRTP and codec handling.
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
 // Define external modules
-import { RtpPacket } from 'werift';
 import { OggPager, createOpusHead, createOpusTags, getOpusPacketSamples } from 'werift/nonstandard';
 
 // Define node.js modules
@@ -49,6 +48,7 @@ import H265 from './h265.js';
 import { UDPPorts } from '../utils.js';
 
 // Define constants
+const RTP_PACKET_HEADER_SIZE = 12;
 const OPUS_TICKS_PER_MS = 48; // Opus RTP always uses a 48 kHz clock.
 const MAX_TALKBACK_DELAY_MS = 250;
 const RECEIVER_ADMISSION_TIMEOUT_MS = 5000;
@@ -145,7 +145,7 @@ export default class RTPMuxer {
       videoFrameRate: Number.isInteger(videoFrameRate) === true && videoFrameRate > 0 ? videoFrameRate : undefined,
       audio: format,
       writePacket,
-      payloadBytes: maxPacketBytes - 12,
+      payloadBytes: maxPacketBytes - RTP_PACKET_HEADER_SIZE,
       closed: false,
       tracks: new Map(),
       epochMs: undefined,
@@ -629,19 +629,49 @@ export default class RTPMuxer {
     }
   }
 
+  // Read a decrypted RTP packet. Skip CSRCs and extension words, then return a view excluding padding.
+  static parsePacket(data) {
+    if (Buffer.isBuffer(data) === false || data.length < RTP_PACKET_HEADER_SIZE || data[0] >> 6 !== 2) {
+      return;
+    }
+    let start = RTP_PACKET_HEADER_SIZE + (data[0] & 15) * 4;
+    if ((data[0] & 16) !== 0) {
+      if (start + 4 > data.length) {
+        return;
+      }
+      start += 4 + data.readUInt16BE(start + 2) * 4;
+    }
+    let end = data.length;
+    if ((data[0] & 32) !== 0) {
+      let padding = data[end - 1];
+      if (padding === 0) {
+        return;
+      }
+      end -= padding;
+    }
+    if (start >= end) {
+      return;
+    }
+    return {
+      header: {
+        marker: (data[1] & 128) !== 0,
+        payloadType: data[1] & 127,
+        sequenceNumber: data.readUInt16BE(2),
+        timestamp: data.readUInt32BE(4),
+        ssrc: data.readUInt32BE(8),
+      },
+      payload: data.subarray(start, end),
+    };
+  }
+
   // HAP supplies unencrypted RTP, sometimes in bursts. A forward clock jump starts a new
   // timing segment after the last accepted packet, never ahead of audio still awaiting playback.
   static opusTalkbackFrame(packet, previous, now) {
-    if (Buffer.isBuffer(packet) !== true || packet.length < 13 || packet.length > 4096 || packet[0] >> 6 !== 2) {
+    if (Buffer.isBuffer(packet) === false || packet.length > 4096) {
       return;
     }
-    let rtp = undefined;
-    try {
-      rtp = RtpPacket.deSerialize(packet);
-    } catch {
-      return;
-    }
-    if (rtp.payload.length === 0) {
+    let rtp = RTPMuxer.parsePacket(packet);
+    if (rtp === undefined) {
       return;
     }
 
@@ -812,6 +842,11 @@ export default class RTPMuxer {
     this.#onReady?.();
   }
 
+  // The muxer alone knows which source clock is mapped onto this RTP session.
+  get sourceGeneration() {
+    return this.#generation;
+  }
+
   setSourceEpoch(timestamp, generation = 0) {
     if (Number.isFinite(timestamp) !== true) {
       return;
@@ -820,12 +855,11 @@ export default class RTPMuxer {
     if (this.#generation !== generation) {
       // A reconnect changes the source epoch, not the established output clock.
       // Translate both tracks once; never repair individual packet durations.
-      let last = Math.max(
-        ...[...this.#output.tracks.values()].map(
-          (track) => track.endTimestamp ?? (track.lastTimestamp === undefined ? Number.NEGATIVE_INFINITY : track.lastTimestamp + 1),
-        ),
-      );
-      this.#sourceOffset = Number.isFinite(last) === true ? Math.max(0, last - timestamp) : 0;
+      let end = timestamp;
+      for (let track of this.#output.tracks.values()) {
+        end = Math.max(end, track.endTimestamp ?? timestamp);
+      }
+      this.#sourceOffset = end - timestamp;
       this.#nextAudioTimestamp = undefined;
       this.#generation = generation;
     }
@@ -1112,7 +1146,7 @@ export default class RTPMuxer {
   #packet(output, track, payload, timestamp, marker, { start = 0, end = payload.length, format = undefined } = {}) {
     let prefixBytes = format === 'fu' ? output.codec.NALUS.HEADER_BYTES + 1 : format === 'aac' ? 4 : 0;
     let payloadBytes = prefixBytes + end - start;
-    let data = this.#allocatePacket(output, track, 'rtp', 12 + payloadBytes);
+    let data = this.#allocatePacket(output, track, 'rtp', RTP_PACKET_HEADER_SIZE + payloadBytes);
     let offset = output.writePacket === undefined ? 4 : 0;
 
     // Fixed RTP v2 header, without CSRCs, extensions or padding.
@@ -1122,7 +1156,7 @@ export default class RTPMuxer {
     track.sequence = (track.sequence + 1) & 0xffff;
     data.writeUInt32BE(timestamp, offset + 4);
     data.writeUInt32BE(track.ssrc, offset + 8);
-    offset += 12;
+    offset += RTP_PACKET_HEADER_SIZE;
 
     // Write codec payload headers into their final positions. FU-A replaces the
     // original NAL header; AAC carries a 13-bit AU size and zero AU index.

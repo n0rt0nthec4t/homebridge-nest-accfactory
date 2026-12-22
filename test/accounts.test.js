@@ -1558,3 +1558,134 @@ test('Protobuf camera ID queries use their owning account HomeGraph client', asy
     assert.equal(await previous, undefined, 'a removed source cannot receive a late identity result');
   }
 });
+
+const DUPLICATE_HOME_ACCOUNT = {
+  name: 'First',
+  type: ACCOUNT_TYPE.GOOGLE_HOME,
+  refreshToken: 'fabricated-refresh',
+  deviceId: '11111111-2222-3333-4444-555555555555',
+  useHomeGraph: true,
+};
+
+test('Accounts connection reuse: identical connections have one runtime owner and preserve input', (context) => {
+  let input = [DUPLICATE_HOME_ACCOUNT, { ...DUPLICATE_HOME_ACCOUNT, name: 'Duplicate' }];
+  let before = structuredClone(input);
+  let { manager } = setup(context, input);
+  assert.equal(manager.size, 1);
+  assert.equal([...manager.entries()][0][1].name, 'First');
+  assert.deepEqual(input, before);
+});
+
+for (let [label, change] of [
+  ['API selection', { useHomeGraph: false }],
+  ['environment', { fieldTest: true }],
+  ['refresh credential', { refreshToken: 'fabricated-other-refresh' }],
+  ['configured device ID', { deviceId: '22222222-2222-3333-4444-555555555555' }],
+]) {
+  test('Accounts connection reuse: different ' + label + ' remains isolated', (context) => {
+    let { manager } = setup(context, [DUPLICATE_HOME_ACCOUNT, { ...DUPLICATE_HOME_ACCOUNT, ...change }]);
+    let entries = [...manager.entries()];
+    assert.equal(entries.length, 2);
+    assert.notEqual(entries[0][0], entries[1][0]);
+    assert.notEqual(entries[0][1].session, entries[1][1].session);
+    assert.notEqual(entries[0][1].homegraphAPI, entries[1][1].homegraphAPI);
+    assert.notEqual(entries[0][1].googleProtobufAPI, entries[1][1].googleProtobufAPI);
+  });
+}
+
+test('Accounts connection reuse: production/test and HomeGraph/Protobuf yield four connections', (context) => {
+  let input = [];
+  for (let fieldTest of [false, true]) {
+    for (let useHomeGraph of [false, true]) {
+      input.push({ ...DUPLICATE_HOME_ACCOUNT, fieldTest, useHomeGraph });
+      input.push({ ...DUPLICATE_HOME_ACCOUNT, fieldTest, useHomeGraph, name: 'Duplicate' });
+    }
+  }
+  let { manager } = setup(context, input);
+  assert.equal(manager.size, 4);
+  assert.equal([...manager.entries()].filter(([, entry]) => entry.primarySource === DATA_SOURCE.HOMEGRAPH).length, 2);
+  assert.equal([...manager.entries()].filter(([, entry]) => entry.primarySource === DATA_SOURCE.PROTOBUF).length, 2);
+});
+
+test('Accounts connection reuse: a disabled first entry cannot own or suppress an enabled duplicate', (context) => {
+  let { manager } = setup(context, [
+    { ...DUPLICATE_HOME_ACCOUNT, exclude: true },
+    { ...DUPLICATE_HOME_ACCOUNT, name: 'Enabled' },
+    { ...DUPLICATE_HOME_ACCOUNT, name: 'Later duplicate' },
+  ]);
+  assert.equal(manager.size, 1);
+  assert.equal([...manager.entries()][0][1].name, 'Enabled');
+});
+
+test('Accounts connection reuse: omitted device IDs are compared before runtime UUID generation', (context) => {
+  let missing = { ...DUPLICATE_HOME_ACCOUNT };
+  delete missing.deviceId;
+  let { manager } = setup(context, [missing, { ...missing, name: 'Duplicate' }]);
+  assert.equal(manager.size, 1);
+  assert.match([...manager.entries()][0][1].deviceId, /^[a-f0-9-]{36}$/u);
+});
+
+test('Accounts connection reuse: validation trims credentials and treats absent flags as false', (context) => {
+  let { manager } = setup(context, [
+    { ...DUPLICATE_HOME_ACCOUNT, refreshToken: '  fabricated-refresh  ', fieldTest: undefined, useHomeGraph: undefined },
+    { ...DUPLICATE_HOME_ACCOUNT, fieldTest: false, useHomeGraph: false },
+  ]);
+  assert.equal(manager.size, 1);
+});
+
+test('Accounts connection reuse: primary APIs start once per unique connection and shutdown once per session', (context) => {
+  let { manager } = setup(context, [
+    DUPLICATE_HOME_ACCOUNT,
+    { ...DUPLICATE_HOME_ACCOUNT, name: 'Duplicate' },
+    { ...DUPLICATE_HOME_ACCOUNT, useHomeGraph: false },
+  ]);
+  let started = [];
+  let stopped = [];
+  for (let [uuid, entry] of manager.entries()) {
+    context.mock.method(entry.homegraphAPI, 'connect', async () => {
+      started.push(DATA_SOURCE.HOMEGRAPH);
+    });
+    context.mock.method(entry.googleProtobufAPI, 'connect', async () => {
+      started.push(DATA_SOURCE.PROTOBUF);
+    });
+    entry.session.on('disconnect', () => stopped.push(uuid));
+    manager.start(uuid);
+  }
+  assert.deepEqual(started, [DATA_SOURCE.HOMEGRAPH, DATA_SOURCE.PROTOBUF]);
+  manager.shutdown();
+  assert.equal(stopped.length, 2);
+  assert.equal(new Set(stopped).size, 2);
+  assert.equal(manager.size, 0);
+});
+
+test('Accounts connection reuse: duplicates authenticate and refresh through one stable runtime owner', async (context) => {
+  let { manager, uuid, connection } = setup(context, [DUPLICATE_HOME_ACCOUNT, { ...DUPLICATE_HOME_ACCOUNT, name: 'Duplicate' }]);
+  assert.equal(manager.size, 1);
+  let requests = context.mock.method(network, 'request', async () =>
+    response({ token: 'fabricated-access-' + requests.mock.callCount(), expiresIn: 3600 }),
+  );
+  assert.deepEqual(await Promise.all([connection.session.connect(), connection.session.connect()]), [true, true]);
+  assert.equal(requests.mock.callCount(), 1);
+  context.mock.timers.tick(connection.refreshDelay);
+  await setImmediate();
+  assert.equal(requests.mock.callCount(), 2);
+  assert.equal(manager.get(uuid), connection);
+  assert.equal(connection.authorised, true);
+});
+
+test('Accounts connection reuse: shutdown cancels a duplicate connection login without restoring its owner', async (context) => {
+  let { manager, uuid, connection } = setup(context, [DUPLICATE_HOME_ACCOUNT, { ...DUPLICATE_HOME_ACCOUNT, name: 'Duplicate' }]);
+  assert.equal(manager.size, 1);
+  let signal = undefined;
+  context.mock.method(network, 'request', async (_method, _url, options) => {
+    signal = options.signal;
+    return await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  let pending = connection.session.connect();
+  await setImmediate();
+  manager.shutdown();
+  assert.equal(await pending, false);
+  assert.equal(signal.aborted, true);
+  assert.equal(manager.get(uuid), undefined);
+  assert.equal(connection.authorised, false);
+});

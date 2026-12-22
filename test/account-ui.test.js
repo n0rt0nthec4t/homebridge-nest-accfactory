@@ -2597,6 +2597,47 @@ test('empty and failed discovery retain manual home and device entry', async () 
   assert.equal(flow.get('add-device').hidden, true, 'retained discovered devices still use tiles');
 });
 
+test('Heat Link editors follow refreshed capabilities without changing saved settings', async () => {
+  let original = { serialNumber: 'LINK', hotwaterBoostTime: '60m', hotwaterMinTemp: '35', eveHistory: false, custom: 'keep' };
+  let device = { serialNumber: 'LINK', name: 'Water', type: 'Heatlink' };
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [device] }), [original]);
+  for (let [boost, temperature] of [[true, false], [false, true], [true, true], [undefined, undefined]]) {
+    device.capabilities = { hotWaterBoost: boost, hotWaterTemperature: temperature };
+    await flow.get('discover-devices').emit();
+    let row = await openDevice(flow);
+    let keys = row.querySelectorAll('.setting-row').map((field) => field['data-option']);
+    assert.equal(keys.includes('hotwaterBoostTime'), boost !== false);
+    assert.equal(keys.includes('hotwaterMinTemp'), temperature !== false);
+    assert.equal(keys.includes('hotwaterMaxTemp'), temperature !== false);
+    assert.equal(keys.includes('eveHistory'), true);
+    assert.equal(keys.includes('logHotWaterEvents'), true);
+    assert.equal(row.querySelector('.editor-inclusion').querySelector('input').disabled, false);
+  }
+  device.capabilities = { hotWaterBoost: false, hotWaterTemperature: false };
+  await flow.get('discover-devices').emit();
+  assert.equal(flow.get('device-gallery').querySelectorAll('.device-tile').length, 0);
+  assert.deepEqual(flow.config.devices, [original]);
+});
+
+test('Saving a boost duration preserves hidden Heat Link temperature limits', async () => {
+  let original = { serialNumber: 'LINK', name: 'Water', hotwaterMinTemp: '35', hotwaterMaxTemp: '60', eveHistory: false };
+  let device = { serialNumber: 'LINK', name: 'Water', type: 'Heatlink', capabilities: { hotWaterBoost: true, hotWaterTemperature: false } };
+  let discover = async () => ({ status: 'success', devices: [device] });
+  let flow = await deviceSettings(discover, [original]);
+  await flow.get('discover-devices').emit();
+  let boost = (await openDevice(flow)).querySelectorAll('select').at(-1);
+  boost.value = '60';
+  await boost.emit('change');
+  await setImmediate();
+  await flow.get('native-save').emit();
+  assert.deepEqual(flow.persisted.devices, [{ ...original, hotwaterBoostTime: '60m' }]);
+  device.capabilities.hotWaterTemperature = true;
+  let reopened = await deviceSettings(discover, flow.persisted.devices);
+  await reopened.get('discover-devices').emit();
+  let limits = (await openDevice(reopened)).querySelectorAll('input').filter((input) => input.type === 'number');
+  assert.deepEqual(limits.map((input) => input.value), ['35', '60']);
+});
+
 test('Heat Link rejects conflicting limits before staging and can reopen the editor to correct them', async () => {
   let flow = await deviceSettings(
     async () => ({ status: 'success', devices: [{ serialNumber: 'HEATLINK', name: 'Hot water', type: 'Heatlink' }] }),
@@ -3184,7 +3225,7 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   await flow.get('discover-devices').emit();
   let global = control('options-fields');
   assert.equal(global.checked, false);
-  assert.equal(transcode('options-fields').hidden, false);
+  assert.equal(transcode('options-fields'), undefined);
   global.checked = true;
   await global.emit('change');
   await setImmediate();
@@ -3196,15 +3237,14 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   await openDevice(flow);
   let device = control('devices-list');
   assert.equal(device.checked, true);
-  assert.equal(transcode('options-fields').hidden, true);
-  assert.equal(transcode('devices-list').hidden, true);
   device.checked = false;
   await device.emit('change');
   await setImmediate();
   assert.equal(flow.config.devices[0].modernCamera, false);
-  assert.equal(transcode('devices-list').hidden, false);
-  assert.equal(transcode('options-fields').hidden, true);
+  assert.equal(transcode('devices-list'), undefined);
   await flow.get('native-save').emit();
+  assert.equal(flow.persisted.options.ffmpegTranscode, true);
+  assert.equal(flow.persisted.devices[0].ffmpegTranscode, false);
   flow = await deviceSettings(discover, flow.persisted.devices, undefined, { cameraSupport, options: flow.persisted.options });
   await flow.get('discover-devices').emit();
   await openDevice(flow);
@@ -3213,22 +3253,20 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   assert.equal(ffmpegFields(flow).hardware.checked, true);
   let rows = flow.get('devices-list').querySelectorAll('.setting-row');
   assert.equal(rows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input').checked, false);
-  assert.equal(transcode('devices-list').hidden, false);
-  assert.equal(transcode('devices-list').querySelector('input').checked, false);
-  assert.equal(transcode('options-fields').hidden, true);
   global = control('options-fields');
   global.checked = false;
   await global.emit('change');
   await setImmediate();
-  assert.equal(transcode('options-fields').hidden, false);
-  assert.equal(transcode('options-fields').querySelector('input').checked, true);
   assert.equal(ffmpegFields(flow).hardware.checked, false);
+  assert.equal(transcode('options-fields'), undefined);
+  assert.equal(transcode('devices-list'), undefined);
+  assert.equal(flow.config.options.ffmpegTranscode, true);
   assert.equal(flow.config.devices[0].ffmpegTranscode, false);
 });
 
-test('device video options share global labels and help without changing scope or defaults', async () => {
+test('doorbell settings group video before logging and keep device help and overrides scoped', async () => {
   let flow = await deviceSettings(
-    async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] }),
+    async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Doorbell' }] }),
     [{ serialNumber: 'CAMERA', custom: 'preserved' }],
     undefined,
     { cameraSupport: async () => true },
@@ -3241,25 +3279,35 @@ test('device video options share global labels and help without changing scope o
   ];
   await openDevice(flow);
   let deviceRows = flow.get('devices-list').querySelectorAll('.setting-row');
+  assert.deepEqual(deviceRows.map((row) => row['data-option']), [
+    'eveHistory', 'doorbellCooldown', 'motionCooldown', 'maxStreams', 'modernCamera',
+    'ffmpegHWAccel', 'logMotionEvents', 'ffmpegDebug',
+  ]);
+  let deviceHelp = {
+    maxStreams: 'How many devices can watch this camera simultaneously.',
+    ffmpegHWAccel: 'Use a supported hardware video encoder when available.',
+    logMotionEvents: 'Write detected motion events to the Homebridge log',
+    modernCamera: 'Enable iOS 27 camera features, including multi-quality live viewing and HEVC recording.',
+  };
   for (let [key, title] of Object.entries({
     maxStreams: 'Maximum simultaneous viewers',
     logMotionEvents: 'Motion event logging',
     ffmpegDebug: 'Video processing logging',
     ffmpegHWAccel: 'Video hardware acceleration',
-    ffmpegTranscode: 'Live video transcoding',
-    modernCamera: 'HomeKit Secure Video 3 (experimental)',
+    modernCamera: 'Modern HomeKit cameras (experimental)',
   })) {
     let global = globalRows.find((row) => row['data-option'] === key);
     let device = deviceRows.find((row) => row['data-option'] === key);
     for (let row of [global, device]) {
       let label = row.querySelector('label');
-      assert.equal(label.textContent || label.children.at(-1)?.textContent, title);
+      let expected = row === device && key === 'modernCamera' ? 'Modern HomeKit (experimental)' : title;
+      assert.equal(label.textContent || label.children.at(-1)?.textContent, expected);
       assert.equal(row.querySelector('input')['aria-describedby'], row.querySelector('.form-text').id);
     }
-    assert.equal(
-      device.querySelector('.form-text').textContent,
-      key === 'logMotionEvents' ? 'Write detected motion events to the Homebridge log' : global.querySelector('.form-text').textContent,
-    );
+    assert.equal(device.querySelector('.form-text').textContent, deviceHelp[key] ?? global.querySelector('.form-text').textContent);
+    if (key === 'modernCamera') {
+      assert.match(global.querySelector('.form-text').textContent, /home hub and viewing devices/);
+    }
   }
   assert.deepEqual(flow.config, before, 'rendering shared copy does not save inherited defaults');
   let modern = deviceRows.find((row) => row['data-option'] === 'modernCamera').querySelector('input');
@@ -3292,7 +3340,7 @@ test('global FFmpeg changes refresh inherited camera settings and preserve expli
       .querySelectorAll('.setting-row')
       .find((row) => row['data-option'] === key)
       .querySelector('input');
-  for (let key of ['ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']) {
+  for (let key of ['ffmpegDebug', 'ffmpegHWAccel']) {
     let global = input('options-fields', key);
     global.checked = true;
     await global.emit('change');
@@ -3313,7 +3361,7 @@ test('grouped Options switches retain defaults, accessible descriptions and stag
     assert.equal(group.querySelector('.options-card') !== null, true);
   }
   let rows = options.querySelectorAll('.setting-row');
-  assert.equal(rows.length, 7);
+  assert.equal(rows.length, 6);
   for (let row of rows) {
     let input = row.querySelector('input');
     assert.equal(row.querySelector('label').htmlFor, input.id);
@@ -6357,7 +6405,6 @@ function ffmpegFields(flow) {
     check: path.querySelector('button'),
     message: path.querySelector('.ffmpeg-check-status'),
     hardware: rows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input'),
-    transcode: rows.find((row) => row['data-option'] === 'ffmpegTranscode').querySelector('input'),
   };
 }
 
@@ -6468,7 +6515,6 @@ for (let hardware of [false, true]) {
     await flow.get('device-gallery').querySelector('.device-tile').emit();
     await flow.get('device-gallery').querySelector('.device-tile').emit();
     assert.equal(camera().disabled, hardware === false, 'reopened camera editors use the current probe result');
-    assert.notEqual(fields.transcode.disabled, true);
     assert.deepEqual(flow.config, before, 'a capability check does not rewrite configuration');
     if (hardware === false) {
       fields.hardware.checked = false;

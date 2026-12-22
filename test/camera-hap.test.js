@@ -166,20 +166,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       // HAP assigns the class maximum as the peak, or the target bitrate for an unlisted size.
       let tiers = controller.streaming.tiers[0].tiers;
       assert.deepEqual([...tiers.values()].map((tier) => tier.peakBitrate), [1800, 800, 190]);
-      for (let quality of ['optimised', 'low']) {
+      let sensor = options.cameraCapabilities.videoSensors[0];
+      assert.deepEqual(sensor.tiers.map((tier) => tier.frameRate), [30, 30, 15]);
+      assert.ok(sensor.tiers.every((tier) => tier.width % 2 === 0 && tier.height % 2 === 0));
+      for (let quality of ['premium', 'optimised', 'low']) {
         device.deviceData.media_quality = quality;
-        let reduced = new HKSV3(device).controllerOptions;
-        reduced.cameraCapabilities.strict = true;
-        let sensor = reduced.cameraCapabilities.videoSensors[0];
-        assert.deepEqual(sensor.dimensions, options.cameraCapabilities.videoSensors[0].dimensions);
-        let highPeak = ratio === 4 / 3 ? (quality === 'optimised' ? 1800 : 190) : 800;
-        assert.equal(sensor.tiers[0].height === sensor.dimensions.height, highPeak === 1800);
-        assert.ok(sensor.tiers[0].height <= sensor.dimensions.height);
-        let reducedTiers = new hap.DoorbellController(reduced).streaming.tiers[0].tiers;
-        assert.deepEqual([...reducedTiers.values()].map((tier) => tier.peakBitrate), [highPeak, 190, 190]);
-        assert.deepEqual(sensor.tiers.map((tier) => tier.frameRate), [30, 30, 15]);
-        assert.ok(sensor.tiers.every((tier) => tier.width % 2 === 0 && tier.height % 2 === 0));
-        assert.ok(sensor.tiers[1].bitrate > sensor.tiers[2].bitrate);
+        let current = new HKSV3(device).controllerOptions.cameraCapabilities.videoSensors[0];
+        assert.deepEqual(current, sensor);
       }
       delete device.deviceData.media_quality;
     }
@@ -222,7 +215,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         return accessory;
       });
       let modern = protocol === 'PROTOCOL_WEBRTC' && classes.camera.supportsHKSV3(hap) === true;
-      let expected = 'HomeKit Secure Video' + (modern === true ? ' 3' : '') + (battery === true ? ' (on battery)' : '');
+      let expected = (modern === true ? 'Modern HomeKit camera' : 'HomeKit Secure Video') + (battery === true ? ' (on battery)' : '');
       assert.deepEqual(details.filter((line) => line.includes('HomeKit')), [expected]);
       assert.deepEqual(details.filter((line) => line === 'Two-way audio'), ['Two-way audio']);
       assert.equal(details.at(-1), expected);
@@ -649,7 +642,14 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   for (let modernCamera of [undefined, false, true]) {
     test('H.264 remains available without an HEVC encoder with modernCamera=' + modernCamera, async (context) => {
       let probe = context.mock.method(FFmpeg.prototype, 'getVideoEncoderOptions', () => undefined);
-      let { device } = await setup(context, 'doorbell', { modernCamera, aspect_ratio: 4 / 3 });
+      let warnings = [];
+      let { device } = await setup(context, 'doorbell', { modernCamera, aspect_ratio: 4 / 3 }, (accessory, camera) => {
+        camera.log = { warn: (...args) => warnings.push(format(...args)) };
+      });
+      assert.equal(warnings.length, modernCamera === true ? 1 : 0);
+      if (modernCamera === true) {
+        assert.match(warnings[0], /Using standard HomeKit video for "doorbell"\. Modern HomeKit requires HAP-NodeJS/);
+      }
       assert.ok(device.video instanceof HKSV);
       assert.equal(probe.mock.callCount(), modernCamera === true && classes.camera.supportsHKSV3(hap) === true ? 1 : 0);
       assertSingleVideoFragments(device);
@@ -765,12 +765,12 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNwFAAAEBKAPAAADCwECgAcCAjgEAwEeAxQBAQACDwEBAQIBAAMBAQQEIAAAAA==',
     ],
   ]) {
-    test('inferred quality preserves the cached HKSV selection and live modes for ' + name, async (context) => {
-      let previous = await setup(context, name, { aspect_ratio: ratio });
+    test('changing Google quality preserves the cached HKSV selection and live modes for ' + name, async (context) => {
+      let previous = await setup(context, name, { aspect_ratio: ratio, media_quality: 'premium' });
       let management = previous.device.controller.recordingManagement;
       await management.recordingManagementService.getCharacteristic(C.SelectedCameraRecordingConfiguration).handleSetRequest(selected);
       let saved = management.serialize();
-      let { device } = await setup(context, name, { aspect_ratio: ratio, media_quality: 'optimised', media_quality_inferred: true });
+      let { device } = await setup(context, name, { aspect_ratio: ratio, media_quality: 'optimised' });
       assert.deepEqual(
         device.video.controllerOptions.streamingOptions.video.resolutions,
         previous.device.video.controllerOptions.streamingOptions.video.resolutions,
@@ -780,48 +780,29 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.deepEqual(replay.mock.calls.at(-1).arguments[0].videoCodec.resolution, resolution);
       if (HKSV3.isSupported(hap) === true) {
         let sensor = new HKSV3(device).controllerOptions.cameraCapabilities.videoSensors[0];
-        assert.equal(sensor.tiers[0].height, ratio === 4 / 3 ? 1200 : 720);
+        assert.equal(sensor.tiers[0].height, ratio === 4 / 3 ? 1200 : 1080);
       }
     });
   }
 
-  test('Optimised widescreen cameras offer 720p for live and recording with the Watch mode intact', async (context) => {
-    let { device } = await setup(context, 'camera', { aspect_ratio: 16 / 9, media_quality: 'optimised' });
-    let options = device.video.controllerOptions;
-    assert.deepEqual(options.streamingOptions.video.resolutions[0], [1280, 720, 30]);
-    assert.deepEqual(options.streamingOptions.video.resolutions.at(-1), [320, 240, 15]);
-    assert.deepEqual(options.recording.options.video.resolutions, [[1280, 720, 30], [960, 540, 30]]);
-    device.deviceData.media_quality = 'unknown';
-    assert.equal(device.video.controllerOptions.streamingOptions.video.resolutions[0][0], 1280);
-    assert.equal(new HKSV(device).controllerOptions.streamingOptions.video.resolutions[0][0], 2560);
-  });
-
-  for (let [media_quality, height] of [['premium', 1200], ['optimised', 864], ['low', 384]]) {
-    test('Camera quality caps legacy live and recording modes at ' + height, async (context) => {
-      let { device } = await setup(context, 'doorbell', { aspect_ratio: 4 / 3, media_quality });
+  for (let media_quality of ['premium', 'optimised', 'low']) {
+    test('Widescreen live and recording modes stay independent of ' + media_quality, async (context) => {
+      let { device } = await setup(context, 'camera', { aspect_ratio: 16 / 9, media_quality });
       let options = device.video.controllerOptions;
       assertSingleVideoFragments(device);
-      for (let modes of [options.streamingOptions.video.resolutions, options.recording.options.video.resolutions]) {
-        assert.deepEqual(modes[0], [height * 4 / 3, height, 30]);
-        assert.ok(modes.every((mode) => mode[1] <= height));
-      }
+      assert.deepEqual(options.streamingOptions.video.resolutions[0], [2560, 1440, 30]);
       assert.deepEqual(options.streamingOptions.video.resolutions.at(-1), [320, 240, 15]);
+      assert.deepEqual(options.recording.options.video.resolutions, [[1920, 1080, 30], [1280, 720, 30], [960, 540, 30]]);
     });
-  }
 
-  for (let [media_quality, high, medium, rates] of [
-    ['premium', [1600, 1200], [1440, 1080], [1700, 760, 180]],
-    ['optimised', [1600, 1200], [640, 480], [1700, 180, 120]],
-    ['low', [640, 480], [480, 360], [190, 150, 120]],
-  ]) {
     test('4:3 HKSV3 uses HAP sizes at ' + media_quality, { skip: HKSV3.isSupported(hap) === false }, async (context) => {
       let { device } = await setup(context, 'doorbell', { modernCamera: true, aspect_ratio: 4 / 3, media_quality });
       let sensor = device.video.controllerOptions.cameraCapabilities.videoSensors[0];
       assert.deepEqual(sensor.dimensions, { width: 1600, height: 1200 });
       assert.deepEqual(sensor.tiers.map((tier) => [tier.width, tier.height, tier.bitrate, tier.use]), [
-        [...high, rates[0], 'both'],
-        [...medium, rates[1], 'view'],
-        [320, 240, rates[2], 'view'],
+        [1600, 1200, 1700, 'both'],
+        [1440, 1080, 760, 'view'],
+        [320, 240, 180, 'view'],
       ]);
     });
   }
@@ -2574,7 +2555,6 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let changed = new Map([['DEVICE_PROTO', { fields: new Set(['recording_encoder_settings']) }]]);
     value.recording_encoder_settings = { recordingQuality: 'RECORDING_QUALITY_MEDIUM' };
     assert.equal(map(raw).data.media_quality, 'optimised');
-    assert.equal(map(raw).data.media_quality_inferred, true);
     assert.equal(map(raw, changed).data.media_quality, 'optimised');
     for (let [mediaQuality, expected] of [
       ['MEDIA_QUALITY_HIGH', 'premium'],
@@ -2735,9 +2715,6 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       for (let mode of modes) {
         raw[id].value.cameraVideoSettings = { [key]: mode };
         assert.equal(map(raw).data[key], mode);
-        if (key === 'media_quality') {
-          assert.equal(map(raw).data.media_quality_inferred, false);
-        }
         assert.equal(map(raw, new Map([[id, { fields: new Set(['cameraVideoSettings']) }]])).data[key], mode);
       }
     });

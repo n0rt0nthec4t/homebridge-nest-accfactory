@@ -8,9 +8,10 @@
 //
 // onData accepts field deltas before the cache commits. Connection, token and
 // device ownership checks prevent retired work from updating a replacement.
-// GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion.
+// GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion
+// and optional persistence of that receiver's enrollment through HAP storage.
 //
-// Code version 2026.12.21
+// Code version 2026.12.22
 // Mark Hulskamp
 
 // Define node.js modules
@@ -542,6 +543,17 @@ export default class HomeGraphAPI {
   constructor(options = {}) {
     this.#options = { ...options };
     this.#pushEnrollment = { uuid: options.uuid };
+    try {
+      let saved = options.pushStorage?.store?.getItem?.(options.pushStorage.key);
+      if (saved !== undefined) {
+        this.#pushEnrollment.state = saved?.version === 1 ? GoogleHomePush.restoreEnrollment(saved.state) : undefined;
+        if (this.#pushEnrollment.state === undefined) {
+          options.log?.debug?.('Ignoring invalid Google Home push enrollment');
+        }
+      }
+    } catch {
+      options.log?.debug?.('Unable to read Google Home push enrollment; starting fresh');
+    }
     options.session?.on('disconnect', (refreshing) => {
       // First login announces credential replacement before any transport exists.
       if (refreshing !== true || this.#connection?.transport !== undefined || this.#cameraLookup !== undefined) {
@@ -1357,6 +1369,24 @@ export default class HomeGraphAPI {
       account: this.#options.session?.account,
       register: this.#options.registerPush,
       enrollmentState: this.#pushEnrollment,
+      onEnrollment:
+        this.#options.pushStorage === undefined
+          ? undefined
+          : (state) => {
+              // Storage is synchronous. Retired registrations must not overwrite the
+              // next receiver's enrollment, even when their network reply arrives late.
+              if (isCurrent() !== true) {
+                return;
+              }
+              try {
+                let saved = GoogleHomePush.restoreEnrollment(state);
+                if (saved !== undefined) {
+                  this.#options.pushStorage.store.setItemSync(this.#options.pushStorage.key, { version: 1, state: saved });
+                }
+              } catch {
+                this.#options.log?.debug?.('Unable to save Google Home push enrollment; continuing in memory');
+              }
+            },
       onStatus: (ready) => {
         if (isCurrent() !== true) {
           return;
@@ -3056,12 +3086,25 @@ export default class HomeGraphAPI {
       }
     };
 
-    // One baseline per identified thermostat and a fresh read after push
-    // reconnects. Ordinary polling/discovery-only reads add no status loop.
+    // Settings discovery needs one status read only for thermostats with a
+    // paired Heat Link or a separate Heat Link in the same home.
+    let heatLinkParents = new Set();
+    if (this.#options.discoveryOnly === true) {
+      for (let link of resources.values()) {
+        if (link.metadata.type === DEVICE_TYPE.HEATLINK && link.structureId !== undefined) {
+          let parent = resources.get(link.device.parentDevice?.googleUuid);
+          if (parent?.structureId === link.structureId) {
+            heatLinkParents.add(parent.id);
+          }
+        }
+      }
+    }
     let readThermostatBaseline = async (resource) => {
       if (
-        this.#options.discoveryOnly === true ||
         resource.metadata.type !== DEVICE_TYPE.THERMOSTAT ||
+        (this.#options.discoveryOnly === true &&
+          resource.value.heatLinkInformation === undefined &&
+          heatLinkParents.has(resource.id) === false) ||
         resource.value.technicalInformation === undefined ||
         (refreshStatus !== true &&
           this.#isDeviceCurrent(resource.id, resource) === true &&
@@ -3084,8 +3127,8 @@ export default class HomeGraphAPI {
         return;
       }
 
-      // Collect only the temperature selections for the normal HomeGraph
-      // snapshot and support dump. Ordinary polling reuses the accepted values.
+      // Discovery and runtime collect the same temperature selections.
+      // Ordinary polling reuses the accepted values.
       if (resource.value.thermostatStatus.hotWater === undefined) {
         delete resource.value.hotWaterPreferences;
         return;

@@ -13,7 +13,7 @@
 // Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
 // both reports exist, and synchronisation must never rewind either track.
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -74,14 +74,16 @@ const RTP_H264_VIDEO_PAYLOAD_TYPE = 98; // H.264 video payload type
 const RTP_H264_VIDEO_RTX_PAYLOAD_TYPE = 99; // H.264 RTX payload type for retransmissions
 const RTP_OPUS_AUDIO_PAYLOAD_TYPE = 111; // Opus audio payload type
 const KEYFRAME_PLAYBACK_BASE_MS = 2500; // Initial incomplete keyframe deadline during playback
-const KEYFRAME_MAX_ASSEMBLY_MS = 4000; // Startup allowance and absolute cap for progressing playback keyframes
-const KEYFRAME_BLOCKING_MAX_ASSEMBLY_MS = 900; // Inactivity limit when an incomplete keyframe blocks newer groups
+const VIDEO_MAX_ASSEMBLY_MS = 4000; // Startup allowance and absolute assembly limit per picture
+const VIDEO_FRAGMENT_WAIT_MS = 900; // Inactivity limit for a progressing picture
 const KEYFRAME_DEFAULT_BYTES = 2 * 1024 * 1024; // Startup allowance before source resolution/bitrate is known
 const KEYFRAME_MAX_BYTES = 4 * 1024 * 1024; // Absolute bound for unusually large high-resolution keyframes
 const KEYFRAME_BYTES_PER_PIXEL = 0.5; // Conservative compressed-keyframe allowance derived from learned resolution
 const KEYFRAME_BITRATE_SECONDS = 4; // Allow a keyframe burst up to four seconds of the learned average bitrate
 const VIDEO_SILENCE_MS = 1000; // Ask for a picture before the HomeKit two-second stall warning.
 const STALLED_TIMEOUT = 10000; // Time with no playback packets before we consider stream stalled and attempt restart
+const CLOCK_RATE_WINDOW_MS = 30000; // Average sender clock error across multiple reports.
+const CLOCK_RATE_TOLERANCE = 0.002; // Larger changes indicate a discontinuity, not oscillator drift.
 const CLOCK_SYNC_MAX_ADJUSTMENT_MS = 10000; // Allow startup skew, but never apply a correction beyond the source stall allowance.
 // Allow delayed Opus packets to arrive within the existing 300 ms playout headroom.
 const AUDIO_RTP_REORDER_DELAY_MS = 150;
@@ -266,6 +268,7 @@ export default class WebRTC extends StreamTransport {
       initialPlaybackState: 'INITIAL_PLAYBACK_STATE_PLAYING',
       // Learn the actual source dimensions from the received stream.
       requestedVideoResolution: 'VIDEO_RESOLUTION_QUAD_HIGH',
+      //requestedVideoResolution: 'VIDEO_RESOLUTION_FULL_HIGH',
       // setLocalDescription() gathers ICE candidates and updates the peer's SDP.
       // The earlier createOffer() value does not contain those candidates.
       sdp: webRTCOffer.sdp,
@@ -639,7 +642,7 @@ export default class WebRTC extends StreamTransport {
       await diagnostics;
       // Streamer has already retired the previous timeline on reconnect.
       if (this.reconnecting !== true) {
-        this.#drainPlaybackVideoJitterBuffer(true);
+        this.#drainPlaybackVideoJitterBuffer(undefined, true);
       }
       this.#lastVideoFrameAt = undefined;
 
@@ -960,8 +963,8 @@ export default class WebRTC extends StreamTransport {
     if (mediaType === StreamTransport.MEDIA_TYPE.VIDEO) {
       track.drainAt = undefined;
       track.sampleRate = this.video.clockRate;
-      track.health = this.getMediaState('video');
-      track.deltaAudit = { hasAcceptedKeyframe: false, recoveryRequests: 0 };
+      track.health = { hasAcceptedKeyframe: false, recoveryRequests: 0 };
+      this.videoState = track.health;
       track.rtxSsrc = undefined;
       track.config = {};
       track.jitter = this.createJitterBuffer({
@@ -970,16 +973,10 @@ export default class WebRTC extends StreamTransport {
         maxPackets: VIDEO_RTP_REORDER_MAX_PACKETS,
         onOverflow: (group) => {
           this.recordVideoReorder('overflowDrops');
-          this.recordVideoDrop(group.hasKeyFrame === true ? 'jitter-keyframe-incomplete' : 'jitter-frame-incomplete');
-          if (group === track.deltaAudit.recoveryGroup) {
-            track.deltaAudit.recoveryGroup = undefined;
+          if (group === track.jitter.recoveryGroup) {
+            track.jitter.recoveryGroup = undefined;
           }
-          if (group.hasKeyFrame === true) {
-            track.deltaAudit.hasAcceptedKeyframe = false;
-            if (track.deltaAudit.recoveryGroup === undefined) {
-              this.#requestVideoRecovery('jitter-keyframe-incomplete');
-            }
-          }
+          this.#loseVideoReference(group.hasKeyFrame === true ? 'jitter-keyframe-incomplete' : 'jitter-frame-incomplete', group);
         },
       });
       this.#requestVideoKeyframe();
@@ -1011,10 +1008,16 @@ export default class WebRTC extends StreamTransport {
     if (mediaType === 'video' && this.ffmpegDebug === true) {
       track.clock.lastReportAt = Date.now();
     }
+    let clock = track.clock;
+    // Reject stale RTP references before they can influence either track.
+    if (clock.lastTimestamp !== undefined &&
+      Math.abs((packet.senderInfo.rtpTimestamp - clock.rtpTimestamp) | 0) > track.sampleRate * CLOCK_SYNC_MAX_ADJUSTMENT_MS / 1000) {
+      return;
+    }
     if (this.#clockSync !== undefined && packet.senderInfo.ntpTimestamp <= this.#clockSync[mediaType]) {
       return;
     }
-    track.clock.report = { ssrc: packet.ssrc, ntpTimestamp: packet.senderInfo.ntpTimestamp, rtpTimestamp: packet.senderInfo.rtpTimestamp };
+    clock.report = { ssrc: packet.ssrc, ntpTimestamp: packet.senderInfo.ntpTimestamp, rtpTimestamp: packet.senderInfo.rtpTimestamp };
     this.#synchronisePlaybackClocks();
   }
 
@@ -1040,7 +1043,7 @@ export default class WebRTC extends StreamTransport {
       let clock = track.clock;
       return (
         (Number(clock.report.ntpTimestamp - video) * 1000) / 0x100000000 +
-        ((((clock.rtpTimestamp ?? clock.report.rtpTimestamp) - clock.report.rtpTimestamp) | 0) * 1000) / track.sampleRate
+        ((((clock.rtpTimestamp ?? clock.report.rtpTimestamp) - clock.report.rtpTimestamp) | 0) * 1000) / (clock.rate ?? track.sampleRate)
       );
     });
     let origins = tracks.map((track, index) =>
@@ -1048,17 +1051,44 @@ export default class WebRTC extends StreamTransport {
     );
     let localOrigin = Math.max(...origins);
 
-    // A bad report pair must not move a track minutes ahead and evict the other
-    // track from shared retention. For unseen media, compare its proposed anchor
+    // Reject implausible jumps. For unseen media, compare the proposed anchor
     // with now. Keep the RTP estimates and retry later reports instead of clamping.
     let now = Date.now();
     let correctionMs = Math.max(
       ...tracks.map((track, index) => Math.abs(localOrigin + sourceTimes[index] - (track.clock.timestamp ?? now))),
     );
-    let rejected = Number.isFinite(correctionMs) !== true || correctionMs > CLOCK_SYNC_MAX_ADJUSTMENT_MS;
+    if (Number.isFinite(correctionMs) !== true || correctionMs > CLOCK_SYNC_MAX_ADJUSTMENT_MS) {
+      if (this.#clockSync !== undefined) {
+        this.#clockSync.shift = undefined;
+      }
+      if (this.#clockSyncRejected === false) {
+        this?.log?.debug?.(
+          'Ignoring implausible WebRTC source clock correction for uuid "%s": %s ms; retaining RTP timeline and waiting for later reports',
+          this.uuid,
+          correctionMs,
+        );
+        this.#clockSyncRejected = true;
+      }
+      return;
+    }
+
+    // Measure each sender's actual rate against NTP. Change only the slope
+    // for future packets, keeping the last emitted presentation time anchored.
+    for (let { clock, sampleRate } of tracks) {
+      clock.rateBase ??= clock.report;
+      let base = clock.rateBase;
+      let elapsed = Number(clock.report.ntpTimestamp - base.ntpTimestamp) * 1000 / 0x100000000;
+      if (elapsed >= CLOCK_RATE_WINDOW_MS) {
+        let ticks = (clock.report.rtpTimestamp - base.rtpTimestamp) | 0;
+        let rate = ticks * 1000 / elapsed;
+        clock.rate = Math.abs(rate - sampleRate) <= sampleRate * CLOCK_RATE_TOLERANCE ? rate : sampleRate;
+        clock.rateBase = clock.report;
+      }
+    }
+
     // After startup, require two fresh report pairs to agree on which clock
     // fell behind and by how much. Arrival delays alone never move either clock.
-    if (this.#clockSync !== undefined && rejected === false) {
+    if (this.#clockSync !== undefined) {
       let previous = this.#clockSync.shift;
       this.#clockSync = { video, audio };
       let shift = origins[1] - origins[0];
@@ -1077,23 +1107,6 @@ export default class WebRTC extends StreamTransport {
         return;
       }
     }
-    if (rejected === true && this.#clockSync !== undefined) {
-      this.#clockSync.shift = undefined;
-    }
-    if (rejected === true && this.#clockSyncRejected === true) {
-      return;
-    }
-
-    if (rejected === true) {
-      this?.log?.debug?.(
-        'Ignoring implausible WebRTC source clock correction for uuid "%s": %s ms; retaining RTP timeline and waiting for later reports',
-        this.uuid,
-        correctionMs,
-      );
-      this.#clockSyncRejected = true;
-      return;
-    }
-
     // Late reports replace arrival-based estimates for both tracks together.
     // Choose one translation that never rewinds either emitted track. A one-time
     // forward gap is preferable to rewriting retained media or shifting tracks independently.
@@ -1120,7 +1133,7 @@ export default class WebRTC extends StreamTransport {
     if (deltaTicks === 0 && clock.lastTimestamp !== undefined) {
       return undefined;
     }
-    let timestamp = clock.timestamp + (deltaTicks * 1000) / track.sampleRate;
+    let timestamp = clock.timestamp + (deltaTicks * 1000) / (clock.rate ?? track.sampleRate);
     if (timestamp <= clock.lastTimestamp) {
       return undefined;
     }
@@ -1140,7 +1153,7 @@ export default class WebRTC extends StreamTransport {
     );
   }
 
-  #drainPlaybackVideoJitterBuffer(force = false) {
+  #drainPlaybackVideoJitterBuffer(updated, force = false) {
     let video = this.#tracks?.video;
     let jitter = video?.jitter;
     let now = Date.now();
@@ -1149,70 +1162,103 @@ export default class WebRTC extends StreamTransport {
       return;
     }
 
-    if (video.deltaAudit.recoveryGroup !== undefined && jitter.groupIndex.has(video.deltaAudit.recoveryGroup.rtpTimestamp) !== true) {
-      video.deltaAudit.recoveryGroup = undefined;
+    // More packets invalidate a prepared candidate still waiting behind a drain budget.
+    if (updated?.frame !== undefined) {
+      updated.frame = undefined;
+      if (jitter.recoveryGroup === updated) {
+        jitter.recoveryGroup = undefined;
+      }
+    }
+    if (
+      updated?.hasKeyFrame === true &&
+      jitter.queue.getByOffset(0) !== updated &&
+      video.Codec.isTimestampGroupComplete(updated, updated.hasSequenceGap) === true
+    ) {
+      updated.frame = this.#assemblePlaybackVideoGroup(updated);
+      // Preview only complete recovery pictures. An earlier queued frame may
+      // still need the active configuration before this group reaches delivery.
+      let frame = updated.frame;
+      if (frame?.keyFrame === true && frame.failure === undefined && frame.bytes <= KEYFRAME_MAX_BYTES) {
+        let preview = { nals: frame.parts, codecConfig: video.config };
+        if (
+          video.headers.every((name) => (frame[name] ?? video.config[name]) !== undefined) &&
+          this.videoParser?.prepareFrame(preview, true) === true &&
+          frame.bytes <= this.#keyframeByteLimit(preview.config)
+        ) {
+          frame.preview = preview.config;
+          jitter.recoveryGroup = updated;
+        }
+      }
     }
 
+    // A whole missing picture leaves no timestamp group. Check adjacent
+    // groups within the same drain as well as the last delivered packet.
+    let previous = video.health.hasAcceptedKeyframe === true ? jitter.lastReleasedSequence : undefined;
     for (let group of this.releaseJitterGroups(jitter, {
       force,
       maxGroups: VIDEO_RTP_DRAIN_MAX_GROUPS,
       maxPackets: VIDEO_RTP_DRAIN_MAX_PACKETS,
       isComplete: (entry) => {
-        entry.complete = video.Codec.isTimestampGroupComplete(entry, this.sortJitterGroupPackets(jitter, entry));
+        let gap = entry.hasSequenceGap;
+        if (previous !== undefined && entry.hasKeyFrame !== true) {
+          let step = (entry.firstSequence - previous) & RTP_SEQUENCE_MASK;
+          gap ||= step > 1 && step < RTP_SEQUENCE_WRAP / 2;
+        }
+        entry.complete = video.Codec.isTimestampGroupComplete(entry, gap);
+        previous = entry.complete === true ? entry.lastSequence : undefined;
         return entry.complete;
       },
       canWait: (entry) => {
         // A validated newer keyframe can replace an incomplete predecessor immediately.
         // Keep the normal drain budgets; remember the candidate across bounded drains.
         if (
-          video.deltaAudit.recoveryGroup !== undefined &&
-          jitter.groupIndex.has(video.deltaAudit.recoveryGroup.rtpTimestamp) === true &&
-          (video.deltaAudit.recoveryGroup.rtpTimestamp - entry.rtpTimestamp + RTP_TIMESTAMP_MASK) % RTP_TIMESTAMP_MASK <
+          jitter.recoveryGroup !== undefined &&
+          jitter.groupIndex.has(jitter.recoveryGroup.rtpTimestamp) === true &&
+          (jitter.recoveryGroup.rtpTimestamp - entry.rtpTimestamp + RTP_TIMESTAMP_MASK) % RTP_TIMESTAMP_MASK <
             RTP_TIMESTAMP_MAX_DELTA
         ) {
-          entry.assemblyLimitMs = undefined;
+          entry.expiresAt = undefined;
           return false;
         }
 
+        let blocking = jitter.queue.size > 1;
+        let limit = entry.firstReceivedAt + VIDEO_MAX_ASSEMBLY_MS;
+        // The first successor starts the repair window but cannot revive an idle picture.
+        if (blocking === true) {
+          entry.blockedAt ??= now - entry.lastReceivedAt < VIDEO_FRAGMENT_WAIT_MS ? now : entry.lastReceivedAt;
+        }
         if (entry.hasKeyFrame !== true) {
-          nextDrain = entry.firstReceivedAt + jitter.delayMs;
+          // Once a delta blocks playback, later fragments cannot extend its reorder window.
+          let assembling =
+            blocking === false && entry.hasFragmentStart === true && entry.markerSeen === false && entry.hasSequenceGap === false;
+          let progress = Math.min(entry.lastReceivedAt, entry.blockedAt ?? Infinity);
+          nextDrain = Math.min(limit, progress + (assembling === true ? VIDEO_FRAGMENT_WAIT_MS : jitter.delayMs));
           return now < nextDrain && jitter.packetCount < jitter.maxPackets;
         }
 
-        // Check expiry before crediting new progress. A late fragment cannot
-        // indefinitely renew the deadline for an unfinished picture.
-        entry.assemblyLimitMs ??= this.ready === true ? KEYFRAME_PLAYBACK_BASE_MS : KEYFRAME_MAX_ASSEMBLY_MS;
-        let blocking = jitter.queue.size > 1;
-        if (blocking === true && now - entry.lastReceivedAt >= KEYFRAME_BLOCKING_MAX_ASSEMBLY_MS) {
-          entry.assemblyLimitMs = KEYFRAME_BLOCKING_MAX_ASSEMBLY_MS;
+        // Only a complete picture can win a race with its previous deadline.
+        let base = this.ready === true ? entry.firstReceivedAt + KEYFRAME_PLAYBACK_BASE_MS : limit;
+        entry.expiresAt ??= base;
+        if (now >= entry.expiresAt) {
           return false;
         }
-        if (now - entry.firstReceivedAt >= entry.assemblyLimitMs) {
-          return false;
-        }
-        if (this.ready === true && entry.hasFragmentStart === true) {
-          entry.assemblyLimitMs = Math.min(
-            KEYFRAME_MAX_ASSEMBLY_MS,
-            Math.max(KEYFRAME_PLAYBACK_BASE_MS, entry.lastReceivedAt - entry.firstReceivedAt + KEYFRAME_BLOCKING_MAX_ASSEMBLY_MS),
-          );
-        }
-        nextDrain = entry.firstReceivedAt + entry.assemblyLimitMs;
+        let deadline = entry.hasFragmentStart === true ? Math.max(base, entry.lastReceivedAt + VIDEO_FRAGMENT_WAIT_MS) : base;
         if (blocking === true) {
-          // Allow an outstanding retransmission one blocking interval from
-          // the first queued successor, even if packet delivery pauses here.
-          entry.blockedAt ??= now;
-          nextDrain = Math.min(nextDrain, Math.max(entry.blockedAt, entry.lastReceivedAt) + KEYFRAME_BLOCKING_MAX_ASSEMBLY_MS);
+          // Only new fragments of this keyframe can extend its repair window.
+          let progress = Math.max(entry.blockedAt, entry.lastReceivedAt);
+          deadline = Math.min(deadline, progress + VIDEO_FRAGMENT_WAIT_MS);
         }
-        return true;
+        entry.expiresAt = Math.min(deadline, limit);
+        nextDrain = entry.expiresAt;
+        return now < nextDrain;
       },
     })) {
       // Forced teardown bypasses the normal release predicate.
       let complete = force === true
-        ? video.Codec.isTimestampGroupComplete(group, this.sortJitterGroupPackets(jitter, group))
+        ? video.Codec.isTimestampGroupComplete(group, group.hasSequenceGap)
         : group.complete;
       if (complete !== true) {
-        this.recordVideoDrop(group?.hasKeyFrame === true ? 'jitter-keyframe-incomplete' : 'jitter-frame-incomplete');
-
+        let reason = group.hasKeyFrame === true ? 'jitter-keyframe-incomplete' : 'jitter-frame-incomplete';
         if (group?.hasKeyFrame === true) {
           if (typeof jitter.lastDropLogTime !== 'number' || now - jitter.lastDropLogTime >= 10000) {
             jitter.lastDropLogTime = now;
@@ -1226,7 +1272,7 @@ export default class WebRTC extends StreamTransport {
               Math.round(now - group.firstReceivedAt),
               Math.round(now - group.lastReceivedAt),
               Math.round(group.lastReceivedAt - group.firstReceivedAt),
-              force === true ? 'n/a' : (group.assemblyLimitMs ?? 'n/a'),
+              force === true || group.expiresAt === undefined ? 'n/a' : group.expiresAt - group.firstReceivedAt,
               force,
               group.markerSeen === true ? 'true' : 'false',
               group.hasFragmentStart === true ? 'true' : 'false',
@@ -1236,22 +1282,15 @@ export default class WebRTC extends StreamTransport {
               this.stats.media.videoReorder.retransmissions ?? 0,
             );
           }
-
-          // A validated replacement may be several bounded drains away. Keep
-          // intervening deltas blocked until it passes final decoder validation.
-          if (video.deltaAudit.recoveryGroup !== undefined || force === true) {
-            video.deltaAudit.hasAcceptedKeyframe = false;
-          } else {
-            this.#requestVideoRecovery('jitter-keyframe-incomplete');
-          }
         }
 
+        this.#loseVideoReference(reason, group);
         continue;
       }
 
       let frame = group.frame ?? this.#assemblePlaybackVideoGroup(group);
-      if (video.deltaAudit.recoveryGroup === group) {
-        video.deltaAudit.recoveryGroup = undefined;
+      if (jitter.recoveryGroup === group) {
+        jitter.recoveryGroup = undefined;
       }
       if (frame !== undefined) {
         this.#emitPlaybackVideoFrame(group, frame);
@@ -1281,8 +1320,8 @@ export default class WebRTC extends StreamTransport {
           // feedback now, but only discard it once it actually blocks delivery
           // or the next fragment still leaves it incomplete.
           if (jitter.queue.size === 1 && head.hasKeyFrame === true && head.complete === false &&
-            Date.now() - head.firstReceivedAt >= head.assemblyLimitMs) {
-            this.#requestVideoRecovery();
+            Date.now() >= head.expiresAt) {
+            this.#loseVideoReference();
             return;
           }
           this.#drainPlaybackVideoJitterBuffer();
@@ -1328,39 +1367,26 @@ export default class WebRTC extends StreamTransport {
     let marker = header.marker === true;
     let sequenceNumber = Number.isInteger(header.sequenceNumber) === true ? header.sequenceNumber : 0;
     let rtpTimestamp = Number.isInteger(header.timestamp) === true ? header.timestamp >>> 0 : 0;
-    let payloadType = Number.isInteger(header.payloadType) === true ? header.payloadType : undefined;
+    let payloadType = header.payloadType;
     let ssrc = Number.isInteger(header.ssrc) === true ? header.ssrc >>> 0 : undefined;
     let packetReceivedAt = Number.isFinite(rtpPacket.receivedAt) === true ? rtpPacket.receivedAt : Date.now();
     let video = this.#tracks.video;
     let jitter = video.jitter;
-    let payloadInfo = undefined;
-    let queueSequenceNumber = 0;
     let learnedPrimarySsrc = false;
-    let isRtxPacket = typeof payloadType === 'number' && payloadType === video.rtxId;
-
-    if (isRtxPacket === true) {
-      if (typeof video.rtxSsrc !== 'number' && typeof ssrc === 'number') {
-        video.rtxSsrc = ssrc;
+    if (typeof payloadType === 'number' && payloadType === video.rtxId) {
+      // Raw RTX carries the original sequence number before the media payload.
+      // A premature or truncated repair cannot establish the repair SSRC.
+      if (payload.length < 3 || typeof video.ssrc !== 'number') {
+        return;
       }
-
-      if (typeof video.rtxSsrc === 'number' && typeof ssrc === 'number' && ssrc !== video.rtxSsrc) {
+      video.rtxSsrc ??= ssrc;
+      if (ssrc !== undefined && ssrc !== video.rtxSsrc) {
         return;
       }
 
-      if (Buffer.isBuffer(payload) !== true || payload.length < 3 || typeof video.ssrc !== 'number') {
-        return;
-      }
-
-      queueSequenceNumber = payload.readUInt16BE(0);
+      sequenceNumber = payload.readUInt16BE(0);
       payload = payload.subarray(2);
-      payloadType = video.id;
       ssrc = video.ssrc;
-    } else {
-      queueSequenceNumber = sequenceNumber;
-    }
-
-    if (typeof payloadType === 'number' && payloadType !== video.id) {
-      return;
     }
 
     // Learn the primary video SSRC before jitter release so startup PLI can
@@ -1387,7 +1413,7 @@ export default class WebRTC extends StreamTransport {
             rtpStepMs: Math.round((((rtpTimestamp - clock.primaryTimestamp) | 0) * 1000) / video.sampleRate),
             senderReportAgeMs: clock.lastReportAt === undefined ? null : packetReceivedAt - clock.lastReportAt,
             audioAgeMs: this.stats.media.lastAudioAt === undefined ? null : packetReceivedAt - this.stats.media.lastAudioAt,
-            requestedPicture: video.lastKeyframeRequestTime >= clock.primaryAt,
+            requestedPicture: video.health.lastKeyframeRequestTime >= clock.primaryAt,
           };
           if (video.google !== undefined) {
             gap.google = { ...video.google.status, ageMs: packetReceivedAt - video.google.receivedAt };
@@ -1409,20 +1435,21 @@ export default class WebRTC extends StreamTransport {
         clock.primaryTimestamp = rtpTimestamp;
       }
     }
-    payloadInfo = video.Codec.getPayloadInfo(payload);
+    let payloadInfo = video.Codec.getPayloadInfo(payload);
 
-    if (learnedPrimarySsrc === true && this.ready !== true && payloadInfo.hasKeyFrame !== true) {
+    if (learnedPrimarySsrc === true && video.health.hasAcceptedKeyframe !== true && payloadInfo.hasKeyFrame !== true) {
       this.#requestVideoKeyframe();
     }
 
     if (
       this.pushJitterPacket(jitter, {
         rtpTimestamp: rtpTimestamp,
-        sequenceNumber: queueSequenceNumber,
+        sequenceNumber,
         receivedAt: packetReceivedAt,
         marker: marker,
         group: {
           hasKeyFrame: payloadInfo.hasKeyFrame === true,
+          hasKeyFrameStart: payloadInfo.hasKeyFrameStart,
           hasFragmentedNal: payloadInfo.hasFragmentedNal === true,
           hasFragmentStart: payloadInfo.hasFragmentStart === true,
           hasFragmentEnd: payloadInfo.hasFragmentEnd === true,
@@ -1441,42 +1468,12 @@ export default class WebRTC extends StreamTransport {
       return;
     }
 
-    let group = jitter.groupIndex.get(rtpTimestamp);
-    // More packets invalidate a prepared candidate still waiting behind a drain budget.
-    if (group?.frame !== undefined) {
-      group.frame = undefined;
-      if (video.deltaAudit.recoveryGroup === group) {
-        video.deltaAudit.recoveryGroup = undefined;
-      }
-    }
-    if (
-      group?.hasKeyFrame === true &&
-      jitter.queue.getByOffset(0) !== group &&
-      video.Codec.isTimestampGroupComplete(group) === true &&
-      this.sortJitterGroupPackets(jitter, group) !== true
-    ) {
-      group.frame = this.#assemblePlaybackVideoGroup(group);
-      // Preview only complete recovery pictures. An earlier queued frame may
-      // still need the active configuration before this group reaches delivery.
-      let frame = group.frame;
-      if (frame?.keyFrame === true && frame.failure === undefined && frame.bytes <= KEYFRAME_MAX_BYTES) {
-        let preview = { nals: frame.parts, codecConfig: video.config };
-        if (
-          video.headers.every((name) => (frame[name] ?? video.config[name]) !== undefined) &&
-          this.videoParser?.prepareFrame(preview, true) === true &&
-          frame.bytes <= this.#keyframeByteLimit(preview.config)
-        ) {
-          frame.preview = preview.config;
-          video.deltaAudit.recoveryGroup = group;
-        }
-      }
-    }
-
-    this.#drainPlaybackVideoJitterBuffer();
+    this.#drainPlaybackVideoJitterBuffer(jitter.groupIndex.get(rtpTimestamp));
   }
 
   #assemblePlaybackVideoGroup(group) {
     let video = this.#tracks.video;
+    this.sortJitterGroupPackets(video.jitter, group);
     let frame = { parts: [], bytes: 0, keyFrame: false, hasVcl: false, vps: undefined, sps: undefined, pps: undefined };
     let fragments = {};
     let failure = undefined;
@@ -1551,32 +1548,23 @@ export default class WebRTC extends StreamTransport {
 
   #emitPlaybackVideoFrame(group, frame) {
     let video = this.#tracks.video;
-    let deltaAudit = video.deltaAudit;
-    let pendingRtpTimestamp = group.rtpTimestamp;
-    // Keep the existing source-clock anchor: the first packet in sequence
-    // order, rather than an end fragment that happened to arrive ahead of it.
-    let pendingFirstPacketTime = group.packets[0].receivedAt;
-    let pendingKeyFrame = frame.keyFrame;
-    let pendingTimestamp = undefined;
+    let { health, clock } = video;
+    let { rtpTimestamp, packets } = group;
+    let { keyFrame } = frame;
     let now = Date.now();
-    let deltaTicks = 0;
-    let recoveringDeltaProbe = false;
 
     if (frame.failure !== undefined) {
-      this.recordVideoDrop(frame.failure);
       this?.log?.debug?.(
         'Dropping invalid WebRTC timestamp group for uuid "%s": rtpTs="%s" reason="%s"',
         this.uuid,
         group.rtpTimestamp,
         frame.failure,
       );
-      if (group.hasKeyFrame === true) {
-        this.#requestVideoRecovery(frame.failure);
-      }
+      this.#loseVideoReference(frame.failure, group);
       return;
     }
 
-    video.jitter.lastReleasedSequence = group.packets.at(-1).sequenceNumber;
+    video.jitter.lastReleasedSequence = packets.at(-1).sequenceNumber;
     this.#markPlayback();
     for (let name of video.headers) {
       video.config[name] = frame[name] ?? video.config[name];
@@ -1586,45 +1574,20 @@ export default class WebRTC extends StreamTransport {
       return;
     }
 
-    // While suppression is enabled, UNSTABLE drops deltas.
-    // RECOVERING lets a delta attempt pass deeper checks, but does not clear
-    // suppression until that delta is actually accepted for emission.
-    if (pendingKeyFrame !== true && video?.health?.suppressDeltas === true) {
-      if (video?.health?.state === StreamTransport.MEDIA_STATE.UNSTABLE) {
-        if (typeof video?.health?.lastSuppressedLogTime !== 'number' || Date.now() - video.health.lastSuppressedLogTime >= 1000) {
-          video.health.lastSuppressedLogTime = Date.now();
-          this?.log?.debug?.('Suppressing WebRTC delta frame for uuid "%s" while stream health is "%s"', this.uuid, video.health.state);
-        }
-
-        return;
-      }
-
-      if (video?.health?.state === StreamTransport.MEDIA_STATE.RECOVERING) {
-        recoveringDeltaProbe = true;
-        this?.log?.debug?.('Probing WebRTC delta frame in RECOVERING for uuid "%s"', this.uuid);
-      }
-    }
-
-    // Do not emit delta frames until at least one keyframe has been accepted
-    if (pendingKeyFrame !== true && deltaAudit.hasAcceptedKeyframe !== true) {
+    if (keyFrame !== true && health.hasAcceptedKeyframe !== true) {
       this.recordVideoDrop('pre-keyframe-delta');
-
-      if (deltaAudit.loggedSkippedDelta !== true) {
-        deltaAudit.loggedSkippedDelta = true;
-        this?.log?.debug?.(
+      if (health.loggedSkippedDelta !== true) {
+        health.loggedSkippedDelta = true;
+        this.log?.debug?.(
           'Dropping pre-keyframe WebRTC video frame for uuid "%s": bytes="%s" rtpTs="%s"',
           this.uuid,
           frame.bytes,
-          pendingRtpTimestamp,
+          rtpTimestamp,
         );
       }
-
       return;
     }
-
-    // Only keyframes need the size and parameter-set checks. An intervening
-    // group may have changed the SPS since the recovery preview.
-    if (pendingKeyFrame === true) {
+    if (keyFrame === true) {
       // Larger startup pictures need dimensions before delivery. Preview through
       // the same parser so final validation can reuse the parameter sets.
       let config = frame.preview?.sps.equals(video.config.sps) === true ? frame.preview : undefined;
@@ -1639,33 +1602,30 @@ export default class WebRTC extends StreamTransport {
       }
       let keyframeByteLimit = this.#keyframeByteLimit(config);
       if (frame.bytes > keyframeByteLimit) {
-        this.recordVideoDrop('oversized-keyframe');
-        this.#requestVideoRecovery('oversized-keyframe');
+        this.#loseVideoReference('oversized-keyframe');
         return;
       }
 
       let keyframeHasParameterSets = video.headers.every((name) => video.config[name] !== undefined);
       if (keyframeHasParameterSets !== true) {
-        this.recordVideoDrop('invalid-keyframe');
-
         this?.log?.debug?.(
           'Dropping invalid keyframe for uuid "%s": rtpTs=%s bytes=%s hasParameterSets=%s limitBytes=%s',
           this.uuid,
-          pendingRtpTimestamp,
+          rtpTimestamp,
           frame.bytes,
           keyframeHasParameterSets === true ? 'true' : 'false',
           keyframeByteLimit,
         );
 
-        this.#requestVideoRecovery('invalid-keyframe');
+        this.#loseVideoReference('invalid-keyframe');
         return;
       }
     }
 
     // Map RTP video time onto source media time without output pacing policy.
     // Source clock validation stays here; Streamer owns retention and delivery pacing.
-    if (typeof video.clock.lastTimestamp === 'number') {
-      deltaTicks = (pendingRtpTimestamp - video.clock.rtpTimestamp + RTP_TIMESTAMP_MASK) % RTP_TIMESTAMP_MASK;
+    if (typeof clock.lastTimestamp === 'number') {
+      let deltaTicks = (rtpTimestamp - clock.rtpTimestamp + RTP_TIMESTAMP_MASK) % RTP_TIMESTAMP_MASK;
 
       if (deltaTicks > RTP_TIMESTAMP_MAX_DELTA) {
         this.recordVideoDrop('backwards-timestamp');
@@ -1673,8 +1633,8 @@ export default class WebRTC extends StreamTransport {
         this?.log?.debug?.(
           'Dropping reordered/backwards WebRTC video frame for uuid "%s": pendingTs="%s" lastTs="%s" deltaTicks="%s"',
           this.uuid,
-          pendingRtpTimestamp,
-          video.clock.rtpTimestamp,
+          rtpTimestamp,
+          clock.rtpTimestamp,
           deltaTicks,
         );
 
@@ -1682,10 +1642,9 @@ export default class WebRTC extends StreamTransport {
       }
     }
 
-    pendingTimestamp = this.#mapPlaybackTimestamp('video', pendingRtpTimestamp, pendingFirstPacketTime ?? now);
-    if (pendingTimestamp === undefined) {
-      this.recordVideoDrop('non-increasing-timestamp');
-      this.#requestVideoRecovery('non-increasing-timestamp');
+    let timestamp = this.#mapPlaybackTimestamp('video', rtpTimestamp, packets[0].receivedAt ?? now);
+    if (timestamp === undefined) {
+      this.#loseVideoReference('non-increasing-timestamp');
       return;
     }
 
@@ -1694,45 +1653,32 @@ export default class WebRTC extends StreamTransport {
     let accepted = this.emitMedia({
       type: StreamTransport.MEDIA_TYPE.VIDEO,
       codec: this.video.codec,
-      timestamp: pendingTimestamp,
-      keyFrame: pendingKeyFrame,
+      timestamp,
+      keyFrame,
       codecConfig: video.config,
       nals: frame.parts,
     });
     if (accepted !== true) {
-      this.recordVideoDrop('invalid-frame');
-      this.#requestVideoRecovery('invalid-frame');
+      // Streamer accounts for retention drops. Only parser failures count as invalid video.
+      this.#loseVideoReference(accepted === false ? undefined : 'invalid-frame');
       return;
     }
 
     // A preview alone cannot end recovery. Wait for the consumer to accept it.
-    if (pendingKeyFrame === true) {
-      if (deltaAudit.recoveryStartedAt !== undefined) {
-        this.log?.debug?.('WebRTC keyframe recovery for uuid "%s" took %dms', this.uuid, now - deltaAudit.recoveryStartedAt);
-        deltaAudit.recoveryStartedAt = undefined;
+    if (keyFrame === true) {
+      health.loggedSkippedDelta = false;
+      if (this.ready !== true && this.closed !== true && this.#closeTask === undefined) {
+        this.setState(StreamTransport.STATE.READY);
       }
-      deltaAudit.hasAcceptedKeyframe = true;
-      deltaAudit.loggedSkippedDelta = false;
     }
 
-    // Mark source ready once the first decodable keyframe is emitted
-    if (pendingKeyFrame === true && this.ready !== true && this.closed !== true && this.#closeTask === undefined) {
-      this.setState(StreamTransport.STATE.READY);
+    if (health.recoveryRequests > 0) {
+      this.log?.debug?.('WebRTC video recovered for "%s" after %dms (%d keyframe request%s)',
+        this.description ?? this.uuid, now - health.recoveryStartedAt, health.recoveryRequests, health.recoveryRequests === 1 ? '' : 's');
+      health.recoveryStartedAt = undefined;
+      health.recoveryRequests = 0;
     }
-
-    if (
-      recoveringDeltaProbe === true &&
-      video?.health?.state === StreamTransport.MEDIA_STATE.RECOVERING &&
-      video?.health?.suppressDeltas === true
-    ) {
-      video.health.suppressDeltas = false;
-      video.health.lastSuppressedLogTime = undefined;
-      this?.log?.debug?.('Re-enabled WebRTC deltas in RECOVERING after accepted delta for uuid "%s"', this.uuid);
-    }
-
-    deltaAudit.recoveryRequests = 0;
     this.#lastVideoFrameAt = now;
-    this.markMediaFrame('video', { keyFrame: pendingKeyFrame === true });
   }
 
   #markPlayback() {
@@ -1752,11 +1698,9 @@ export default class WebRTC extends StreamTransport {
       }
 
       let now = Date.now();
-      let video = this.#tracks.video;
-      let audit = video.deltaAudit;
       if (this.ready !== true) {
         let elapsed = now - started;
-        if (elapsed >= STARTUP_KEYFRAME_REQUEST_MAX_MS + KEYFRAME_MAX_ASSEMBLY_MS) {
+        if (elapsed >= STARTUP_KEYFRAME_REQUEST_MAX_MS + VIDEO_MAX_ASSEMBLY_MS) {
           this.#requestReconnect('startup-stall');
         } else if (elapsed >= KEYFRAME_REQUEST_INTERVAL_MS && elapsed <= STARTUP_KEYFRAME_REQUEST_MAX_MS && this.hasConsumers() === true) {
           this.#requestVideoKeyframe();
@@ -1777,27 +1721,7 @@ export default class WebRTC extends StreamTransport {
         this.#requestReconnect(packetStalled === true ? 'stall' : 'video-stall');
         return;
       }
-      if (audit === undefined || audit.recoveryGroup !== undefined || this.hasConsumers() === false) {
-        return;
-      }
-
-      // Request a replacement while a missing tail can still arrive. A quiet
-      // interval alone does not invalidate references or require a fixed FPS.
-      let head = video.jitter.queue.getByOffset(0);
-      if (head?.hasKeyFrame === true && now - head.lastReceivedAt < KEYFRAME_IDLE_MS) {
-        return;
-      }
-      if (audit.recoveryRequests >= PLAYBACK_REQUEST_LIMIT) {
-        // Give the last request a full response interval before retiring the peer.
-        if (now - video.lastKeyframeRequestTime >= KEYFRAME_REQUEST_INTERVAL_MS) {
-          this.#requestReconnect('video-stall');
-        }
-        return;
-      }
-      if (audit.hasAcceptedKeyframe === false || head?.hasKeyFrame === true ||
-        (silence >= VIDEO_SILENCE_MS && now - this.stats.media.lastAudioAt < VIDEO_SILENCE_MS)) {
-        this.#requestVideoKeyframe({ recovery: true });
-      }
+      this.#checkVideoRecovery(now, true);
     }, VIDEO_RTP_REORDER_DELAY_MS);
   }
 
@@ -1883,27 +1807,46 @@ export default class WebRTC extends StreamTransport {
   // A new live viewer can ask for a decodable frame on the existing session.
   // Share the transport's rate limit with startup and packet-loss recovery.
   requestKeyframe() {
-    if (this.ready === true && this.#tracks.video.deltaAudit?.recoveryRequests === 0) {
+    if (this.ready === true && this.#tracks.video.health?.recoveryRequests === 0) {
       this.#requestVideoKeyframe();
     }
   }
 
-  #requestVideoRecovery(reason) {
-    // A lost keyframe invalidates following deltas immediately, independently of the
-    // health counter threshold. Only an accepted replacement keyframe restores them.
-    let video = this.#tracks.video;
-    let audit = video.deltaAudit;
-    audit.hasAcceptedKeyframe = false;
-    if (this.closing === true || this.closed === true || this.#closeTask !== undefined) {
+  #loseVideoReference(reason, group) {
+    let { health, jitter } = this.#tracks.video;
+    if (reason !== undefined) {
+      this.recordVideoDrop(reason);
+    }
+    // Count dependent losses once each, but only the first breaks continuity.
+    if (group !== undefined && group.hasKeyFrame !== true && health.hasAcceptedKeyframe !== true) {
       return;
     }
-    if (reason !== undefined) {
-      this.markMediaIssue('video', reason);
+    health.hasAcceptedKeyframe = false;
+    if (this.closing === true || this.closed === true || this.#closeTask !== undefined || jitter.recoveryGroup !== undefined) {
+      return;
     }
-    if (this.ready === true) {
-      audit.recoveryStartedAt ??= Date.now();
+    this.#checkVideoRecovery(Date.now());
+  }
+
+  #checkVideoRecovery(now, watchdog = false) {
+    let { health, jitter } = this.#tracks.video;
+    let head = jitter?.queue.getByOffset(0);
+    // Allow a queued replacement or a progressing keyframe to finish.
+    if (health === undefined || jitter.recoveryGroup !== undefined ||
+      (head?.hasKeyFrame === true && now - head.lastReceivedAt < KEYFRAME_IDLE_MS) || this.hasConsumers() !== true) {
+      return;
     }
-    if (audit.recoveryGroup === undefined && this.hasConsumers() === true) {
+    if (health.recoveryRequests >= PLAYBACK_REQUEST_LIMIT) {
+      // Only the watchdog can retire the peer, after the last response interval.
+      if (watchdog === true && now - health.lastKeyframeRequestTime >= KEYFRAME_REQUEST_INTERVAL_MS) {
+        this.log?.warn?.('WebRTC video stalled for "%s" after %d keyframe requests. Reconnecting',
+          this.description ?? this.uuid, health.recoveryRequests);
+        this.#requestReconnect('video-stall');
+      }
+      return;
+    }
+    if (health.hasAcceptedKeyframe === false || head?.hasKeyFrame === true ||
+      (now - this.#lastVideoFrameAt >= VIDEO_SILENCE_MS && now - this.stats.media.lastAudioAt < VIDEO_SILENCE_MS)) {
       this.#requestVideoKeyframe({ recovery: this.ready === true });
     }
   }
@@ -1918,25 +1861,21 @@ export default class WebRTC extends StreamTransport {
       return;
     }
 
-    if (video.keyframeRequestInFlight === true) {
+    let health = video.health;
+    if (health.keyframeRequestInFlight === true) {
       return;
     }
-
-    let audit = video.deltaAudit;
-    if (recovery === true && audit.recoveryRequests >= PLAYBACK_REQUEST_LIMIT) {
-      return;
-    }
-    // A recent viewer request should not hold up the first loss response.
-    let interval = recovery === true && audit.recoveryRequests === 0 ? KEYFRAME_IDLE_MS : KEYFRAME_REQUEST_INTERVAL_MS;
-    if (now - video.lastKeyframeRequestTime < interval) {
+    let interval = recovery === true && health.recoveryRequests === 0 ? KEYFRAME_IDLE_MS : KEYFRAME_REQUEST_INTERVAL_MS;
+    if (now - health.lastKeyframeRequestTime < interval) {
       return;
     }
 
     if (recovery === true) {
-      audit.recoveryRequests++;
+      health.recoveryStartedAt ??= now;
+      health.recoveryRequests++;
     }
-    video.lastKeyframeRequestTime = now;
-    video.keyframeRequestInFlight = true;
+    health.lastKeyframeRequestTime = now;
+    health.keyframeRequestInFlight = true;
     this.recordKeyframeRequest();
 
     try {
@@ -1948,9 +1887,7 @@ export default class WebRTC extends StreamTransport {
             this?.log?.debug?.('Error sending WebRTC PLI for uuid "%s": %s', this.uuid, String(error));
           })
           .finally(() => {
-            if (this.#tracks?.video === video) {
-              video.keyframeRequestInFlight = false;
-            }
+            health.keyframeRequestInFlight = false;
           });
       }
     } catch (error) {
@@ -1958,11 +1895,11 @@ export default class WebRTC extends StreamTransport {
     }
 
     if (pliSendResult instanceof Promise === false) {
-      video.keyframeRequestInFlight = false;
+      health.keyframeRequestInFlight = false;
     }
 
     // While decoder references are usable, send only a picture loss indication.
-    let pliOnly = recovery === true && audit.hasAcceptedKeyframe === true;
+    let pliOnly = recovery === true && health.hasAcceptedKeyframe === true;
     if (pliOnly === true || typeof receiver.rtcpSsrc !== 'number' || typeof receiver.dtlsTransport?.sendRtcp !== 'function') {
       return;
     }

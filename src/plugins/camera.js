@@ -66,19 +66,6 @@ const CAMERA_MODELS = [
   [/^nq-user$/, 'Cam (2nd gen, battery)'],
 ];
 
-// Legacy H.264 can use native source sizes. HEVC tiers use HAP resolution classes.
-// Heights are descending. Keep the sensor dimensions fixed across quality changes.
-const VIDEO_MODES = new Map([
-  [16 / 9, { heights: [1440, 1080, 720, 540, 360, 180], hap: [1080, 720, 360], premium: 1080, optimised: 720, low: 540 }],
-  [4 / 3, {
-    heights: [1440, 1200, 1080, 960, 864, 768, 720, 480, 384, 360, 240],
-    hap: [1200, 1080, 480, 360, 240], premium: 1200, optimised: 864, low: 384,
-  }],
-  [3 / 4, { heights: [1600, 1280, 1024, 640, 480, 320], hap: [1600, 1280, 640], premium: 1600, optimised: 1024, low: 640 }],
-  [9 / 16, { heights: [1920, 1280, 960, 640, 320], hap: [1920, 1280, 640], premium: 1920, optimised: 1280, low: 960 }],
-  [1, { heights: [1440, 1080, 720, 540, 480, 320], hap: [1440, 1080, 480], premium: 1440, optimised: 1080, low: 720 }],
-]);
-
 const STREAMING_PROTOCOL = {
   WEBRTC: 'PROTOCOL_WEBRTC',
   NEXUSTALK: 'PROTOCOL_NEXUSTALK',
@@ -94,7 +81,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.21'; // Code version
+  static VERSION = '2026.12.23'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -160,11 +147,10 @@ export default class NestCamera extends HomeKitDevice {
     this.motionService.updateCharacteristic(this.hap.Characteristic.Active, true);
     this.motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
 
-    let setup = this.videoSetup();
     // A failed initial UPDATE can retry ADD on this same instance. Its controller
     // and services already belong to the accessory, so keep their HomeKit identity.
     if (this.controller === undefined) {
-      this.#configureController(setup);
+      this.#configureController();
     }
 
     // Apple Home must be able to turn a cloud-disabled camera back on.
@@ -206,7 +192,8 @@ export default class NestCamera extends HomeKitDevice {
       this?.log?.warn?.('Migration between Nest <-> Google Home apps is underway for "%s"', this.deviceData.description);
     }
 
-    setup.transport === undefined &&
+    let transport = this.selectTransport()?.module;
+    transport === undefined &&
       this?.log?.error?.(
         'No suitable streaming protocol is present for "%s". Streaming and recording will be unavailable',
         this.deviceData.description,
@@ -226,34 +213,38 @@ export default class NestCamera extends HomeKitDevice {
       this.ffmpeg?.supportsHardwareEncoder(this.video.videoCodec) === true &&
       this.postSetupDetail('Hardware video acceleration');
     this.video instanceof HKSV && this.deviceData.ffmpeg.transcode === true && this.postSetupDetail('Video transcoding');
-    this.supportsTalkback(this.video.audioCodec, setup.transport?.TALKBACK_CODEC) === true &&
+    this.supportsTalkback(this.video.audioCodec, transport?.TALKBACK_CODEC) === true &&
       this.postSetupDetail('Two-way audio');
     this.postSetupDetail(this.video.name + (this.batteryService ? ' (on battery)' : ''));
 
     this.addTimer(TIMERS.CAMERA_EVENTS.name, { interval: TIMERS.CAMERA_EVENTS.interval });
   }
 
-  #configureController(setup) {
+  #configureController() {
     let Controller = this.deviceData.type === DEVICE_TYPE.DOORBELL ? this.hap.DoorbellController : this.hap.CameraController;
     if (this.deviceData.modernCamera === true) {
-      let video = new HKSV3(this, setup);
+      let video = new HKSV3(this);
       let options = video.controllerOptions;
       if (options !== undefined) {
         try {
           this.controller = new Controller(options);
           this.video = video;
         } catch {
-          this.log?.warn?.('HAP rejected modern camera options for "%s". Using legacy video', this.deviceData.description);
+          this.log?.warn?.(
+            'HAP rejected Modern HomeKit camera options for "%s". Using standard HomeKit video',
+            this.deviceData.description,
+          );
         }
       } else {
         this.log?.warn?.(
-          'Using legacy video for "%s". HKSV3 requires HAP-NodeJS 2.4.0 or later, a microphone, HEVC and compatible audio',
+          'Using standard HomeKit video for "%s". Modern HomeKit requires HAP-NodeJS 2.4.0 or later, ' +
+            'a microphone, HEVC and compatible audio',
           this.deviceData.description,
         );
       }
     }
     if (this.controller === undefined) {
-      this.video = new HKSV(this, setup);
+      this.video = new HKSV(this);
       this.controller = new Controller(this.video.controllerOptions);
     }
     this.video.configureController?.((field) => this.#updateOperatingMode(this.deviceData, field));
@@ -783,33 +774,7 @@ export default class NestCamera extends HomeKitDevice {
     );
   }
 
-  // Prepare both mode lists before HAP selects the controller, including H.264 fallback.
-  videoSetup() {
-    let { aspect_ratio: ratio, media_quality: quality } = this.deviceData;
-    if (VIDEO_MODES.has(ratio) === false) {
-      ratio = 16 / 9;
-      quality = undefined;
-    } else if (['premium', 'optimised', 'low'].includes(quality) === false) {
-      quality = undefined;
-    }
-    let modes = VIDEO_MODES.get(ratio);
-    // Inferred quality can rank HEVC tiers. Changing the standard HKSV mode
-    // list invalidates HAP's saved recording selection for existing cameras.
-    let limit = this.deviceData.media_quality_inferred === true ? undefined : modes[quality];
-    return {
-      transport: this.#selectTransport(this.deviceData)?.module,
-      modes: {
-        ratio,
-        hap: modes.hap,
-        quality,
-        tierLimit: modes[quality],
-        limit,
-        heights: modes.heights.filter((height) => limit === undefined || height <= limit),
-      },
-    };
-  }
-
-  #selectTransport(deviceData) {
+  selectTransport(deviceData = this.deviceData) {
     let protocols = deviceData.streaming_protocols;
     if (Array.isArray(protocols) === true) {
       // Prefer WebRTC when a camera offers both transports.
@@ -819,7 +784,7 @@ export default class NestCamera extends HomeKitDevice {
   }
 
   #createStreamer(deviceData, reason = '') {
-    let transport = this.#selectTransport(deviceData);
+    let transport = this.selectTransport(deviceData);
     let TransportClass = transport?.module;
     if (TransportClass === undefined) {
       return undefined;
@@ -875,7 +840,7 @@ export default class NestCamera extends HomeKitDevice {
     });
   }
 
-  logCommand(kind, args) {
+  logCommand = (kind, args) => {
     if (this.deviceData.ffmpeg?.debug !== true) {
       return;
     }
@@ -885,8 +850,7 @@ export default class NestCamera extends HomeKitDevice {
       args[index - 1] === '-srtp_out_params' || /^(?:rtsp|srtp):\/\//i.test(arg) === true ? REDACTED : arg,
     );
     this.log?.debug?.('FFmpeg %s for "%s": %s', kind, this.deviceData.description, safe.join(' '));
-  }
-
+  };
 }
 
 // Camera field translation map
@@ -1497,12 +1461,6 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         (typeof deviceType === 'string' && deviceType !== '' && result.data.type !== deviceType)
       ) {
         continue;
-      }
-      // Only the Protobuf encoder pairing infers Optimised. An explicit
-      // Google Home preference takes precedence when both sources exist.
-      if (result.data.media_quality !== undefined) {
-        let preference = camera.context.sources.googlehome?.raw.value.cameraVideoSettings?.media_quality;
-        result.data.media_quality_inferred = result.data.media_quality === 'optimised' && preference !== 'optimised';
       }
       let tempDevice = { manufacturer: 'Nest', ...result.data };
       if (result.hasRequired === true) {

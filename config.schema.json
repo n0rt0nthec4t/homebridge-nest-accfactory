@@ -139,8 +139,8 @@
           "modernCamera": {
             "type": "boolean",
             "default": false,
-            "title": "HomeKit Secure Video 3 (experimental)",
-            "description": "Enable next-generation HomeKit camera support with HEVC video for live viewing and recordings. NexusTalk cameras with speakers require Speex encoding for two-way audio. Use software version 27 or later on your home hub and the Apple devices you use to view this camera. This may increase CPU usage on your Homebridge server."
+            "title": "Modern HomeKit cameras (experimental)",
+            "description": "Enable iOS 27 camera features, including live viewing at multiple quality levels and HEVC recording. Your home hub and viewing devices must run software version 27 or later. This may increase CPU usage on your Homebridge server. NexusTalk cameras require Speex encoding for two-way audio."
           },
           "logMotionEvents": {
             "type": "boolean",
@@ -186,6 +186,7 @@
             },
             "maxStreams": {
               "type": "integer",
+              "description": "How many devices can watch this camera simultaneously.",
               "minimum": 1,
               "maximum": 4
             },
@@ -212,13 +213,15 @@
               "type": "boolean"
             },
             "ffmpegHWAccel": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Use a supported hardware video encoder when available."
             },
             "ffmpegTranscode": {
               "type": "boolean"
             },
             "modernCamera": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Enable iOS 27 camera features, including multi-quality live viewing and HEVC recording."
             },
             "hotwaterBoostTime": {
               "type": "string",
@@ -515,12 +518,7 @@
         {
           "key": "options.ffmpegHWAccel",
           "title": "Video hardware acceleration",
-          "description": "Use a supported hardware video encoder when available. Enabled by default for HKSV3"
-        },
-        {
-          "key": "options.ffmpegTranscode",
-          "title": "Live video transcoding",
-          "description": "Re-encode live video instead of passing through the source stream. Uses more processing power"
+          "description": "Use a supported hardware video encoder when available. Enabled by default for modern HomeKit cameras."
         },
         {
           "key": "options.maxStreams",

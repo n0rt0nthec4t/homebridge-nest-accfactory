@@ -6,7 +6,7 @@
 // Responsibilities:
 // - Keep stable track indexes through eviction and source resets
 // - Enforce shared item and payload-byte bounds without waiting for readers
-// - Trim expired source time and seek delivery watermarks within a decode-ordered track
+// - Trim by monotonic arrival time and seek delivery watermarks within a decode-ordered track
 // - Retain frame payloads and their original decoder configuration references
 //
 // Notes:
@@ -14,7 +14,7 @@
 // - A stalled reader cannot pin this buffer or block current source media
 // - Default capacity is per ring; maximum items and bytes are shared across both
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -93,7 +93,8 @@ export default class MediaTimeline {
     }
 
     let track = this.#tracks[item.type];
-    if (track === undefined || Number.isFinite(item.time) !== true || Number.isFinite(item.bytes) !== true || item.bytes < 0) {
+    if (Number.isFinite(item.arrivedAt) !== true || Number.isFinite(item.time) !== true ||
+      Number.isFinite(item.bytes) !== true || item.bytes < 0) {
       return undefined;
     }
 
@@ -102,12 +103,12 @@ export default class MediaTimeline {
       return undefined;
     }
 
-    // Evict oldest delivery watermark until both limits admit this complete unit.
+    // Evict oldest arrival until both limits admit this complete unit.
     // Readers detect their expired cursor and recover at the next decodable IDR.
     while (this.size >= this.#maxItems || this.#bytes + item.bytes > this.#maxBytes) {
       let video = this.#tracks.video.getByOffset(0);
       let audio = this.#tracks.audio.getByOffset(0);
-      this.#shift(video !== undefined && (audio === undefined || video.time <= audio.time) ? MEDIA_TYPE.VIDEO : MEDIA_TYPE.AUDIO);
+      this.#shift(video !== undefined && (audio === undefined || video.arrivedAt <= audio.arrivedAt) ? MEDIA_TYPE.VIDEO : MEDIA_TYPE.AUDIO);
     }
 
     item.index = track.tailIndex;
@@ -125,7 +126,7 @@ export default class MediaTimeline {
     }
 
     for (let type of Object.values(MEDIA_TYPE)) {
-      while (this.#tracks[type].getByOffset(0)?.time < cutoffTime) {
+      while (this.#tracks[type].getByOffset(0)?.arrivedAt < cutoffTime) {
         this.#shift(type);
       }
     }

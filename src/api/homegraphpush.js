@@ -8,7 +8,7 @@
 // Owns receiver credentials, the TLS socket, queued delivery and recovery timers.
 // AccountSession owns OAuth; HomeGraphAPI owns the gRPC transport and device cache.
 //
-// Code version 2026.12.20
+// Code version 2026.12.22
 // Mark Hulskamp
 
 // Define node.js modules
@@ -108,6 +108,50 @@ export default class GoogleHomePush {
       throw new Error('Push enrollment belongs to a different account');
     }
     this.#enrollment = options.enrollmentState?.state;
+  }
+
+  // Restore only bounded protocol fields, including partially completed enrollment.
+  // Runtime UUIDs, account OAuth and any unrelated stored metadata are never imported.
+  static restoreEnrollment(state) {
+    try {
+      let text = (value) => typeof value === 'string' && /^[^\s]{1,8192}$/.test(value) === true;
+      if (
+        state?.constructor !== Object ||
+        JSON.stringify(state).length > 65536 ||
+        typeof state.fid !== 'string' ||
+        /^[A-Za-z0-9_-]{22}$/.test(state.fid ?? '') !== true ||
+        (state.checkin !== undefined && GoogleHomePush.#validReceiverCredentials(state.checkin) !== true) ||
+        (state.fis !== undefined &&
+          (state.checkin === undefined ||
+            text(state.fis?.refreshToken) !== true ||
+            text(state.fis?.authToken?.token) !== true ||
+            typeof state.fis?.authToken?.expiresIn !== 'string' ||
+            /^[1-9][0-9]{0,5}s$/.test(state.fis.authToken.expiresIn) !== true ||
+            Number.isFinite(state.fisExpires) !== true ||
+            state.fisExpires <= 0)) ||
+        (state.gcmToken !== undefined && (state.fis === undefined || text(state.gcmToken) !== true))
+      ) {
+        return;
+      }
+      return {
+        fid: state.fid,
+        ...(state.checkin === undefined
+          ? {}
+          : { checkin: { androidId: state.checkin.androidId, securityToken: state.checkin.securityToken } }),
+        ...(state.fis === undefined
+          ? {}
+          : {
+              fis: {
+                refreshToken: state.fis.refreshToken,
+                authToken: { token: state.fis.authToken.token, expiresIn: state.fis.authToken.expiresIn },
+              },
+              fisExpires: state.fisExpires,
+            }),
+        ...(state.gcmToken === undefined ? {} : { gcmToken: state.gcmToken }),
+      };
+    } catch {
+      return;
+    }
   }
 
   // Replace the requested device subscription and wait for MCS login and Foyer acceptance.
@@ -232,7 +276,7 @@ export default class GoogleHomePush {
 
     // These decimal strings are uint64 credentials. Converting through Number
     // would corrupt values beyond Number.MAX_SAFE_INTEGER.
-    if (credentials?.uuid !== this.#options.uuid || this.#validReceiverCredentials(credentials) !== true) {
+    if (credentials?.uuid !== this.#options.uuid || GoogleHomePush.#validReceiverCredentials(credentials) !== true) {
       throw new Error('Push registration does not belong to this account');
     }
 
@@ -618,17 +662,18 @@ export default class GoogleHomePush {
     };
     try {
       // Reuse completed enrollment stages across socket retries and OAuth renewal.
-      // The UUID-bound holder lets the API retain this state without writing secrets to disk.
+      // The UUID-bound holder retains state; the owning API may persist snapshots.
       current();
       if (this.#enrollment === undefined) {
         // Initialize private enrollment once; the account owner can retain it
-        // across receiver replacements without persisting credentials.
+        // across receiver replacements and optionally across restarts.
         let bytes = crypto.randomBytes(17);
         bytes[0] = 0x70 | (bytes[0] & 0x0f);
         this.#enrollment = { fid: bytes.toString('base64url').slice(0, 22) };
         if (this.#options.enrollmentState !== undefined) {
           this.#options.enrollmentState.state = this.#enrollment;
         }
+        this.#options.onEnrollment?.(this.#enrollment);
       }
       let enrollment = this.#enrollment;
       // Establish the Android receiver before app installation setup. Firebase
@@ -683,10 +728,11 @@ export default class GoogleHomePush {
             reader.skipType(tag & 7);
           }
         }
-        if (this.#validReceiverCredentials(checkin) !== true) {
+        if (GoogleHomePush.#validReceiverCredentials(checkin) !== true) {
           throw new Error('Invalid checkin');
         }
         enrollment.checkin = checkin;
+        this.#options.onEnrollment?.(enrollment);
       }
       if (enrollment.fis === undefined || enrollment.fisExpires <= Date.now() + 60000) {
         let renew = enrollment.fis !== undefined;
@@ -717,6 +763,7 @@ export default class GoogleHomePush {
         }
         enrollment.fis = renew === true ? { ...enrollment.fis, authToken: auth } : response;
         enrollment.fisExpires = Date.now() + Math.min(Number(auth.expiresIn.slice(0, -1)), 604800) * 1000;
+        this.#options.onEnrollment?.(enrollment);
       }
       if (enrollment.gcmToken === undefined) {
         // Bind the installation and Android receiver to a GCM routing token.
@@ -774,6 +821,7 @@ export default class GoogleHomePush {
             throw new Error('Invalid GCM registration');
           }
           enrollment.gcmToken = response.slice(6);
+          this.#options.onEnrollment?.(enrollment);
           break;
         }
       }
@@ -844,7 +892,7 @@ export default class GoogleHomePush {
     }
   }
 
-  #validReceiverCredentials(credentials) {
+  static #validReceiverCredentials(credentials) {
     // Receiver credentials are exact uint64 decimal strings, never rounded JS numbers.
     return ['androidId', 'securityToken'].every(
       (key) =>

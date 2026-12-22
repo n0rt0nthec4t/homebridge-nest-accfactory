@@ -8,13 +8,38 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.27] - 2026-12-23
+
+🎄 **Merry Christmas, everyone!** Beta.27 is our final release of 2026. Thanks to everyone who tested a beta, reported a bug or contributed code this year. See you in 2027!
+
+> [!IMPORTANT]
+> **Homebridge 2.6.0 or later is required for all devices.** If you use Homebridge 2.4 or 2.5, upgrade Homebridge before installing beta.27.
+
+> [!NOTE]
+> HKSV3 is now called **Modern HomeKit cameras (experimental)** in global settings and **Modern HomeKit (experimental)** on individual cameras and doorbells. Existing settings still apply.
+
 ### Added
 
-- Thermostats can expose their built-in temperature as a separate sensor with the `temperatureSensor` device option. The separate sensor retains its last reading if an update omits it. The thermostat still follows the active sensor. [#396](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/396) [@mdinic](https://github.com/mdinic)
+- Thermostats can expose their built-in temperature as a separate sensor with `temperatureSensor`. It keeps the last reported reading while the thermostat continues to follow the active sensor. [#396](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/396) [@mdinic](https://github.com/mdinic)
+
+### Changed
+
+- WebRTC logs a debug message when video resumes after a keyframe request and warns when repeated requests fail to restore video before reconnecting.
+- Updated `HomeKitHistory` to v2026.12.23. HAP now saves device history in the background so accessory updates can continue during disk writes. Existing history files need no migration.
+- HomeKit now offers the same resolutions and video tiers across Google quality settings. HomeKit may reselect recording settings after upgrading. Low and Optimised cameras may use more bandwidth or processing power.
+- Camera settings group video options together and put logging last. **Live video transcoding** is now available only through `ffmpegTranscode` in `config.json`.
+- HomeGraph push reuses saved registration details after a restart. [#399](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/discussions/399) [@no1knows](https://github.com/no1knows)
+- Duplicate enabled Google Home connections share a session under the first entry’s name when credentials, Device ID, environment and API selection match.
+- The Devices tab hides heating-only Heat Links and shows hot water controls when supported or when capabilities are unknown. Saved overrides are preserved. [#358](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/358)
 
 ### Fixed
 
-- Thermostats using a Google Home account no longer report a permanent fault in Apple Home. Google Home data does not say whether the thermostat is on its base, so that missing value is no longer treated as removed.
+- WebRTC recovers delayed or retransmitted keyframe fragments and waits for the first slice of multi-slice H.264 keyframes. Snapshots and new live views avoid stale frames during recovery.
+- Camera prebuffers use local arrival time, and WebRTC corrects gradual audio and video clock drift during long sessions.
+- Live views and recordings tolerate system clock changes. Delayed callbacks from a stopped session can no longer interrupt its replacement.
+- Modern HomeKit talkback handles RTP extensions and padding and rejects malformed packets.
+- Fixed false thermostat faults in Apple Home when Google Home omits the base status. [#397](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/397) [@mdinic](https://github.com/mdinic)
+- Isolated FFmpeg test probes so cached encoder capabilities cannot affect other tests. [#375](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/375) [@no1knows](https://github.com/no1knows)
 
 ## [1.0.0-beta.26] - 2026-12-21
 
@@ -1934,7 +1959,8 @@ Due to the volume of changes in this release, versioning has been reverted to al
 
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
-[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.26...HEAD
+[Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.27...HEAD
+[1.0.0-beta.27]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.26...v1.0.0-beta.27
 [1.0.0-beta.26]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.25...v1.0.0-beta.26
 [1.0.0-beta.25]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.24...v1.0.0-beta.25
 [1.0.0-beta.24]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.23...v1.0.0-beta.24

@@ -280,7 +280,12 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
     assert.equal(Object.hasOwn(schema.schema.properties.options.properties, 'useNestAPI'), false);
     assert.equal(Object.hasOwn(schema.schema.properties.options.properties, 'useGoogleAPI'), false);
     assert.deepEqual(schema.schema.properties.options.properties.maxStreams, { type: 'integer', default: 2, minimum: 1, maximum: 4 });
-    assert.deepEqual(schema.schema.properties.devices.items.properties.maxStreams, { type: 'integer', minimum: 1, maximum: 4 });
+    assert.deepEqual(schema.schema.properties.devices.items.properties.maxStreams, {
+      type: 'integer',
+      description: 'How many devices can watch this camera simultaneously.',
+      minimum: 1,
+      maximum: 4,
+    });
     assert.equal(Object.hasOwn(schema.schema.properties.options.properties, 'logHomeAwayEvents'), false);
     assert.equal(Object.hasOwn(schema.schema.properties.devices.items.properties, 'logHomeAwayEvents'), false);
     assert.equal(schema.schema.properties.homes.items.properties.logHomeAwayEvents.default, true);

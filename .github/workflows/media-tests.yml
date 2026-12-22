@@ -10,10 +10,6 @@ jobs:
   media:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        homebridge: [locked, '2.6.0']
     steps:
       - uses: actions/checkout@v5
         with:
@@ -24,9 +20,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - name: Install Homebridge for HKSV3
-        if: matrix.homebridge != 'locked'
-        run: npm install --no-save --ignore-scripts homebridge@${{ matrix.homebridge }}
       # Download the pinned Linux x64 binary directly: the npm installer can exit successfully without installing it.
       - name: Install Homebridge FFmpeg
         run: |
@@ -40,11 +33,7 @@ jobs:
       # A failed install must fail this job rather than turn its cases into skips.
       - name: Verify media binary
         run: '"$RUNNER_TEMP/media-ffmpeg/ffmpeg" -version'
-      - name: Run real media regressions
-        if: matrix.homebridge == 'locked'
-        run: FFMPEG_TEST_BINARY="$RUNNER_TEMP/media-ffmpeg/ffmpeg" node --test test/rtpmuxer-media.test.js
-      - name: Verify HKSV3 and run controller and HEVC media tests
-        if: matrix.homebridge != 'locked'
+      - name: Verify HKSV3 and run controller and media tests
         run: |
           export FFMPEG_TEST_BINARY="$RUNNER_TEMP/media-ffmpeg/ffmpeg"
           # Missing capabilities would otherwise silently skip the HKSV3 integration tests.
@@ -57,4 +46,4 @@ jobs:
           assert.ok(new FFmpeg(process.env.FFMPEG_TEST_BINARY).supportsEncoder('libx265'), 'FFmpeg must provide libx265');
           JS
           node --test test/camera-hap.test.js test/camera.test.js
-          node --test --test-name-pattern='^modern ' test/rtpmuxer-media.test.js
+          node --test test/rtpmuxer-media.test.js

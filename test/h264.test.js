@@ -112,6 +112,16 @@ for (let [label, payload, expected] of [
     assert.deepEqual([info.hasKeyFrame, info.hasFragmentedNal, info.hasFragmentStart, info.hasFragmentEnd], expected);
   });
 }
+for (let [label, prefix] of [
+  ['single NAL', [0x65]],
+  ['FU-A start', [0x7c, 0x85]],
+  ['STAP-A', [0x78, 0, 2, 0x65]],
+]) {
+  test('only an IDR slice beginning at macroblock zero starts a picture in ' + label, () => {
+    assert.equal(H264.getPayloadInfo(Buffer.of(...prefix, 0x80)).hasKeyFrameStart, true);
+    assert.equal(H264.getPayloadInfo(Buffer.of(...prefix, 0x40)).hasKeyFrameStart, false);
+  });
+}
 for (let [label, overrides, gap, expected] of [
   ['complete fragments', {}, false, true],
   ['missing marker', { markerSeen: false }, false, false],

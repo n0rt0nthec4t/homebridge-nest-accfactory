@@ -8,7 +8,7 @@
 // Camera UDP allocation rejects socket failures. Endpoint owners must release
 // port reservations during teardown.
 //
-// Code version 2026.12.19
+// Code version 2026.12.21
 // Mark Hulskamp
 'use strict';
 
@@ -19,7 +19,6 @@ import dgram from 'node:dgram';
 // Define constants
 import { RESOURCE_KIND } from './consts.js';
 
-// Define constants
 const RESERVED_UDP_PORTS = new Set(); // Shared across Camera and RTPMuxer instances
 const CRC24_HASH_TABLE = [
   0x000000, 0x864cfb, 0x8ad50d, 0x0c99f6, 0x93e6e1, 0x15aa1a, 0x1933ec, 0x9f7f17, 0xa18139, 0x27cdc2, 0x2b5434, 0xad18cf, 0x3267d8,

@@ -58,8 +58,18 @@ async function inventory(context, useHomeGraph, options = {}) {
   fields.heat_link.heatLinkSerialNumber.value = 'HEATLINK123';
   options.prepare?.({ graph, home, device, page, states, fields });
   let calls = [];
+  let preferencePages = [];
   context.mock.method(Transport.prototype, 'command', async (prefix, service, method, request) => {
     calls.push(method);
+    if (method === 'GetUserPreferences') {
+      preferencePages.push(...request.pageCode);
+    }
+    if (method === 'GetThermostatStatus') {
+      return { status: 0, data: [{ thermostatStatus: options.status }] };
+    }
+    if (method === 'GetUserPreferences' && request.uuid.value === 'link') {
+      return { status: 0, data: [{ item: { itemRef: { id: 238 }, subtitle: 'Serial no.: LINK456' } }] };
+    }
     if (method === 'GetUserPreferences' && (options.failPage === true || request.uuid.value === options.failedId)) {
       throw new Error('private-failure');
     }
@@ -105,7 +115,7 @@ async function inventory(context, useHomeGraph, options = {}) {
     assert.equal(reply.status, 'success');
     assert.doesNotMatch(JSON.stringify(reply), /private-/);
     assert.equal(calls[0], useHomeGraph === true ? 'GetHomeGraph' : 'Observe');
-    return { ...ui.snapshot, reply, calls: [...calls] };
+    return { ...ui.snapshot, reply, calls: [...calls], preferencePages: [...preferencePages] };
   };
   let initial = await read();
   if (options.refresh !== undefined) {
@@ -114,6 +124,76 @@ async function inventory(context, useHomeGraph, options = {}) {
   }
   stream.resolve({ status: 0 });
   return initial;
+}
+
+for (let [name, status, boost] of [
+  ['boost only', { deviceId: 'thermostat', hotWater: { hotWaterState: 3 } }, true],
+  ['heating only', { deviceId: 'thermostat' }, false],
+  ['unavailable', undefined, undefined],
+  ['wrong device', { deviceId: 'other', hotWater: { hotWaterState: 3 } }, undefined],
+  ['invalid state', { deviceId: 'thermostat', hotWater: {} }, undefined],
+]) {
+  test('HomeGraph Heat Link settings discovery: ' + name, async (context) => {
+    let result = await inventory(context, true, { status });
+    assert.equal(result.calls.filter((method) => method === 'GetThermostatStatus').length, 1);
+    let hasHotWater = status?.deviceId === 'thermostat' && status.hotWater !== undefined;
+    assert.deepEqual(result.preferencePages, hasHotWater === true ? [18, 247] : [18]);
+    assert.equal(result.devices.has('THERMO123'), true);
+    let link = result.devices.get('HEATLINK123');
+    assert.equal(link !== undefined, boost !== false);
+    assert.equal(link?.capabilities?.hotWaterBoost, boost === true ? true : undefined);
+    assert.equal(link?.capabilities?.hotWaterTemperature, boost === true ? false : undefined);
+    assert.doesNotMatch(JSON.stringify(result.reply), /thermostatStatus|hotWaterState|hotWaterPreferences/);
+  });
+}
+
+for (let sameHome of [true, false]) {
+  test('HomeGraph checks a separate Heat Link parent only within its home: ' + sameHome, async (context) => {
+    let result = await inventory(context, true, {
+      status: { deviceId: 'thermostat', hotWater: { hotWaterState: 3 } },
+      prepare: ({ graph, home, page, states }) => {
+        page.item.subitems.pop();
+        let link = {
+          id: { googleUuid: 'link', thirdPartyId: { idType: 'nest-home-assistant-prod' } },
+          parentDevice: { googleUuid: 'thermostat' },
+          type: 'action.devices.types.SENSOR',
+          displayName: 'Upstairs',
+          hardware: { model: 'Heat Link E' },
+        };
+        if (sameHome === true) {
+          home.devices.push(link);
+        } else {
+          graph.homes.push({ uuid: 'other', name: 'Other', devices: [link] });
+        }
+        states.device.push({ uuid: { value: 'link' }, category: [] });
+      },
+    });
+    assert.equal(result.calls.includes('GetThermostatStatus'), sameHome);
+    assert.equal(result.devices.get('LINK456').capabilities?.hotWaterBoost, sameHome === true ? true : undefined);
+  });
+}
+
+for (let [boost, temperature] of [[true, false], [false, true], [true, true], [false, false]]) {
+  test('Protobuf Heat Link settings discovery: boost=' + boost + ', temperature=' + temperature, async (context) => {
+    let result = await inventory(context, false, {
+      prepare: ({ fields }) => {
+        fields.hvac_equipment_capabilities = { hasStage1Heat: true };
+        if (boost === true) {
+          fields.hvac_equipment_capabilities.hasHotWaterControl = true;
+        }
+        if (temperature === true) {
+          fields.hvac_equipment_capabilities.hasHotWaterTemperature = true;
+        }
+      },
+    });
+    assert.equal(result.devices.has('THERMO123'), true);
+    let link = result.devices.get('HEATLINK123');
+    assert.equal(link !== undefined, boost === true || temperature === true);
+    if (link !== undefined) {
+      assert.equal(link.capabilities.hotWaterBoost, boost);
+      assert.equal(link.capabilities.hotWaterTemperature, temperature);
+    }
+  });
 }
 
 for (let useHomeGraph of [true, false]) {

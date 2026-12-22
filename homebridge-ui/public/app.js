@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.21
+// Code version 2026.12.22
 // Mark Hulskamp
 
 // Define our modules
@@ -263,8 +263,8 @@ export async function startSettings(homebridge, document) {
       if (device.hotwaterMinTemp === undefined && device.hotwaterMaxTemp === undefined) {
         return false;
       }
-      let type = accountState.devices.get(overrideKey(device.serialNumber))?.type;
-      if (type !== undefined && type !== DEVICE_TYPE.HEATLINK) {
+      let identity = accountState.devices.get(overrideKey(device.serialNumber));
+      if (identity?.capabilities?.hotWaterTemperature === false || (identity !== undefined && identity.type !== DEVICE_TYPE.HEATLINK)) {
         return false;
       }
       // Match the half-degree steps and defaults used by Heat Link.
@@ -842,7 +842,7 @@ export async function startSettings(homebridge, document) {
 
       set(next);
       if (key === 'modernCamera') {
-        updateVideoControls(parent, next === true);
+        updateHardwareAcceleration(parent, next === true);
       }
       showSource?.(next === undefined);
     };
@@ -853,8 +853,8 @@ export async function startSettings(homebridge, document) {
     }
 
     parent.append(wrapper);
-    if (key === 'ffmpegTranscode') {
-      updateVideoControls(parent);
+    if (key === 'ffmpegHWAccel') {
+      updateHardwareAcceleration(parent);
     }
 
     return input;
@@ -888,7 +888,7 @@ export async function startSettings(homebridge, document) {
 
   // Define the option schema shared by global device settings and plugin options.
   let optionDefinitions = schema.schema.properties.options.properties;
-  // Video and diagnostic labels are shared with device overrides; event logging has device-specific copy.
+  // Device controls reuse global labels and help unless they supply their own.
   let optionEntries = new Map(
     schema.layout.find((section) => section.title === 'Options').items.map((entry) => [entry.key.slice(8), entry]),
   );
@@ -897,15 +897,11 @@ export async function startSettings(homebridge, document) {
     optionEntries.set('modernCamera', { key: 'options.modernCamera', ...optionDefinitions.modernCamera });
   }
 
-  // The switch already reflects inheritance. Keep the H.264 preference for a later switch back.
-  function updateVideoControls(parent, enablingHKSV3 = false) {
+  // The Modern HomeKit switch already reflects inheritance.
+  function updateHardwareAcceleration(parent, enablingHKSV3 = false) {
     let rows = [...parent.querySelectorAll('.setting-row')];
     let modern = rows.find((row) => row.getAttribute('data-option') === 'modernCamera');
-    let transcode = rows.find((row) => row.getAttribute('data-option') === 'ffmpegTranscode');
     let hevc = modern?.querySelector('input').checked === true;
-    if (transcode !== undefined) {
-      transcode.hidden = hevc;
-    }
     let row = rows.find((entry) => entry.getAttribute('data-option') === 'ffmpegHWAccel');
     if (row === undefined) {
       return;
@@ -914,7 +910,8 @@ export async function startSettings(homebridge, document) {
     let unavailable = ffmpegResult?.status === 'ready' && available === false;
     let hardware = row.querySelector('input');
     hardware.disabled = unavailable;
-    let preference = parent.closest('.override-row')?.settingScope?.ffmpegHWAccel ?? block().options?.ffmpegHWAccel;
+    let device = parent.closest('.override-row')?.settingScope;
+    let preference = device?.ffmpegHWAccel ?? block().options?.ffmpegHWAccel;
     if (preference === undefined) {
       // Reflect the runtime default without creating an override on render or discovery.
       hardware.checked = hevc === true && unavailable === false;
@@ -923,8 +920,9 @@ export async function startSettings(homebridge, document) {
       hardware.checked = true;
       hardware.dispatchEvent(new Event('change'));
     }
+    let help = device === undefined ? optionEntries.get('ffmpegHWAccel') : deviceDefinitions.ffmpegHWAccel;
     row.querySelector('.form-text').textContent =
-      unavailable === true ? 'Hardware encoding is not available on this system' : optionEntries.get('ffmpegHWAccel').description;
+      unavailable === true ? 'Hardware encoding is not available on this system' : help.description;
   }
 
   function updateFFmpegStatus() {
@@ -966,7 +964,7 @@ export async function startSettings(homebridge, document) {
     for (let host of [get('options-fields'), get('devices-list')]) {
       for (let row of host.querySelectorAll('.setting-row')) {
         if (row.getAttribute('data-option') === 'ffmpegHWAccel') {
-          updateVideoControls(row.parentElement);
+          updateHardwareAcceleration(row.parentElement);
         }
       }
     }
@@ -1035,7 +1033,7 @@ export async function startSettings(homebridge, document) {
       [
         'Video Processing and Streaming',
         'streaming',
-        ['ffmpegPath', 'maxStreams', ...modernCameraKeys, 'ffmpegHWAccel', 'ffmpegTranscode'],
+        ['ffmpegPath', 'maxStreams', ...modernCameraKeys, 'ffmpegHWAccel'],
       ],
       ['Diagnostics and Troubleshooting', 'logging', ['debug', 'ffmpegDebug', 'supportDump']],
     ]) {
@@ -1504,6 +1502,7 @@ export async function startSettings(homebridge, document) {
     humiditySensor: 'Humidity sensor',
     temperatureSensor: 'Temperature sensor',
     fanDuration: 'Fan duration',
+    modernCamera: 'Modern HomeKit (experimental)',
     logMotionEvents: 'Motion event logging',
     logThermostatEvents: 'Thermostat change logging',
     logHotWaterEvents: 'Hot water change logging',
@@ -1528,7 +1527,7 @@ export async function startSettings(homebridge, document) {
   function deviceField(grid, device, key, update) {
     let shared = optionEntries.get(key);
     let definition = { ...deviceDefinitions[key], inherited: Object.hasOwn(device, key) === false };
-    definition.description = shared?.description ?? definition.description;
+    definition.description ??= shared?.description;
     let value = device[key] ?? block().options?.[key] ?? optionDefinitions[key]?.default;
     let presets = durations[key];
     if (presets !== undefined) {
@@ -1583,6 +1582,8 @@ export async function startSettings(homebridge, document) {
       previous.name === current.name &&
       previous.type === current.type &&
       previous.model === current.model &&
+      previous.capabilities?.hotWaterBoost === current.capabilities?.hotWaterBoost &&
+      previous.capabilities?.hotWaterTemperature === current.capabilities?.hotWaterTemperature &&
       previous.homeName === current.homeName
     ) {
       return;
@@ -1676,11 +1677,15 @@ export async function startSettings(homebridge, document) {
       let camera = [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(identity?.type);
       let keys =
         camera === true
-          ? ['motionCooldown', 'maxStreams', 'logMotionEvents', ...modernCameraKeys, 'ffmpegDebug', 'ffmpegHWAccel', 'ffmpegTranscode']
+          ? ['motionCooldown', 'maxStreams', ...modernCameraKeys, 'ffmpegHWAccel', 'logMotionEvents', 'ffmpegDebug']
           : identity?.type === DEVICE_TYPE.THERMOSTAT
             ? ['humiditySensor', 'temperatureSensor', 'fanDuration', 'logThermostatEvents']
             : identity?.type === DEVICE_TYPE.HEATLINK
-              ? ['hotwaterBoostTime', 'hotwaterMinTemp', 'hotwaterMaxTemp', 'logHotWaterEvents']
+              ? [
+                  ...(identity.capabilities?.hotWaterBoost === false ? [] : ['hotwaterBoostTime']),
+                  ...(identity.capabilities?.hotWaterTemperature === false ? [] : ['hotwaterMinTemp', 'hotwaterMaxTemp']),
+                  'logHotWaterEvents',
+                ]
               : identity?.type === DEVICE_TYPE.PROTECT && identity.model?.endsWith(', wired)') === true
                 ? ['logMotionEvents']
                 : [];

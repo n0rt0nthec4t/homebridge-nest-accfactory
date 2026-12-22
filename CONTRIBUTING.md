@@ -2,7 +2,7 @@
 
 ## Development setup
 
-Use Node.js 22.20.0 or later within Node 22, Node 24 or Node 26 with Homebridge 2.4.0 or later within 2.x. Node 22 support is retained until 30 April 2027. The declared compatibility ranges in `package.json` are authoritative. Preserve independently supported standalone HAP environments in shared modules.
+Use Node.js 22.20.0 or later within Node 22, Node 24 or Node 26 with Homebridge 2.6.0 or later. Node 22 support is retained until 30 April 2027. The declared compatibility ranges in `package.json` are authoritative. Preserve independently supported standalone HAP environments in shared modules.
 
 Clone the repository with its shared submodules and install dependencies:
 
@@ -135,7 +135,7 @@ Choose verification that covers the affected behaviour, including native-app and
 
 Describe what you tested and what remains unverified. For live checks, record relevant runtime, Homebridge/HAP and FFmpeg versions, device models, source API and observed outcomes. Never include credentials, cookies or tokens in fixtures, logs or issue reports.
 
-CI is configured to run checks with Node.js 22.20.0, 24 and 26 against Homebridge 2.4.0 and 2.5.0 on Ubuntu. Publish validation runs Node.js 22.20.0, 24 and 26 on Ubuntu, Windows and macOS using the locked Homebridge dependency. The shared media workflow runs real FFmpeg checks with Node.js 24. It tests the locked Homebridge version and runs the HKSV3 controller, HEVC and talkback tests separately with Homebridge 2.6.0. See `.github/workflows/test.yml`, `.github/workflows/npm-publish.yml` and `.github/workflows/media-tests.yml` for the configured jobs, and `package.json` for the declared compatibility ranges. A local pass does not establish that all CI combinations passed.
+CI is configured to run checks with Node.js 22.20.0, 24 and 26 against the locked Homebridge version on Ubuntu. Publish validation runs Node.js 22.20.0, 24 and 26 on Ubuntu, Windows and macOS using the locked Homebridge dependency. The shared media workflow uses Node.js 24 and the locked Homebridge version for real FFmpeg, HKSV3 controller, HEVC and talkback tests. See `.github/workflows/test.yml`, `.github/workflows/npm-publish.yml` and `.github/workflows/media-tests.yml` for the configured jobs, and `package.json` for the declared compatibility ranges. A local pass does not establish that all CI combinations passed.
 
 ## Release notes
 

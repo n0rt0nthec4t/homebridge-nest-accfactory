@@ -12,7 +12,7 @@
 // timing and transport lifecycle. Each instance holds one source's decoder
 // configuration. Static RTP helpers use the caller's fragment state.
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -395,7 +395,7 @@ export default class H264 {
   }
 
   static getPayloadInfo(payload) {
-    let info = { hasKeyFrame: false, hasFragmentedNal: false, hasFragmentStart: false, hasFragmentEnd: false };
+    let info = { hasKeyFrame: false, hasKeyFrameStart: false, hasFragmentedNal: false, hasFragmentStart: false, hasFragmentEnd: false };
     if (Buffer.isBuffer(payload) === false || payload.length === 0) {
       return info;
     }
@@ -406,6 +406,8 @@ export default class H264 {
       info.hasFragmentStart = (payload[1] & 0x80) !== 0;
       info.hasFragmentEnd = (payload[1] & 0x40) !== 0;
       info.hasKeyFrame = H264.isKeyFrame(payload[1] & 31);
+      // first_mb_in_slice is unsigned Exp-Golomb. A leading one encodes macroblock zero.
+      info.hasKeyFrameStart = info.hasKeyFrame === true && info.hasFragmentStart === true && (payload[2] & 0x80) !== 0;
     } else if (type === H264.NALUS.TYPES.STAP_A) {
       // Keep the parsed views for ordered assembly. Reject the entire STAP-A
       // if a later length or NAL header is invalid.
@@ -425,7 +427,10 @@ export default class H264 {
           return info;
         }
         info.units.push({ type: unitType, data });
-        info.hasKeyFrame = info.hasKeyFrame === true || H264.isKeyFrame(unitType);
+        if (H264.isKeyFrame(unitType) === true) {
+          info.hasKeyFrame = true;
+          info.hasKeyFrameStart = info.hasKeyFrameStart === true || (data[1] & 0x80) !== 0;
+        }
         offset += length;
       }
       if (offset !== payload.length || info.units.length === 0) {
@@ -433,6 +438,7 @@ export default class H264 {
       }
     } else {
       info.hasKeyFrame = H264.isKeyFrame(type);
+      info.hasKeyFrameStart = info.hasKeyFrame === true && (payload[1] & 0x80) !== 0;
     }
     return info;
   }
@@ -440,6 +446,7 @@ export default class H264 {
   static isTimestampGroupComplete(group, hasSequenceGap = false) {
     // A missing packet can also carry an entire slice in a multi-NAL picture.
     return group?.markerSeen === true && hasSequenceGap === false &&
+      (group.hasKeyFrame !== true || group.hasKeyFrameStart !== false) &&
       (group.hasFragmentedNal !== true || (group.hasFragmentStart === true && group.hasFragmentEnd === true));
   }
 

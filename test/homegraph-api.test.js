@@ -32,9 +32,12 @@ let pushBoundary =
   'data:text/javascript,' +
   encodeURIComponent(
     'export const kind = \'push\'; export const runtime = {}; ' +
-      'export default class { constructor(options) { return runtime.create(options); } }',
+      'export default class { constructor(options) { return runtime.create(options); } ' +
+      'static restoreEnrollment(state) { return runtime.restoreEnrollment(state); } }',
   );
 let { runtime: pushRuntime } = await import(pushBoundary);
+let { default: GoogleHomePush } = await importSource(new URL('../src/api/homegraphpush.js', import.meta.url));
+pushRuntime.restoreEnrollment = GoogleHomePush.restoreEnrollment;
 let { runtime, default: MockTransport } = await import(boundary);
 MockTransport.STATUS = GrpcTransport.STATUS;
 let location = new URL('../src/api/homegraph.js', import.meta.url);
@@ -6597,3 +6600,90 @@ test('retired camera video read cannot publish settings after disconnect', async
   await pending;
   assert.equal(flow.client.resources.has('camera'), false);
 });
+
+const STORED_PUSH_ENROLLMENT = {
+  fid: 'c' + 'a'.repeat(21),
+  checkin: { androidId: '18446744073709551614', securityToken: '18446744073709551613' },
+  fis: { refreshToken: 'fabricated-fis-refresh', authToken: { token: 'fabricated-fis-auth', expiresIn: '3600s' } },
+  fisExpires: Date.now() + 3600000,
+  gcmToken: 'fabricated-gcm-route',
+};
+
+test('push enrollment survives API restart without persisting runtime identity or account OAuth', async (context) => {
+  let records = new Map();
+  let store = {
+    getItem: context.mock.fn((key) => structuredClone(records.get(key))),
+    setItemSync: context.mock.fn((key, value) => records.set(key, structuredClone(value))),
+  };
+  let pushStorage = { store, key: 'fixture-push-enrollment' };
+  let flow = setup(context, { pushStorage, registerPush: pushRegistration });
+  await flow.client.connect();
+  let first = flow.pushes[0];
+  let state = { ...structuredClone(STORED_PUSH_ENROLLMENT), uuid: 'old-runtime', oauth2: 'fabricated-private-oauth' };
+  first.options.onEnrollment(state);
+  state.fis.authToken.token = 'changed-in-memory';
+  assert.deepEqual(records.get(pushStorage.key), { version: 1, state: STORED_PUSH_ENROLLMENT });
+  flow.client.disconnect();
+  first.options.onEnrollment(state);
+  assert.equal(store.setItemSync.mock.callCount(), 1, 'late completion after shutdown cannot save');
+  let restarted = new HomeGraphAPI({
+    uuid: 'new-runtime',
+    session: flow.session,
+    poll: false,
+    pushStorage,
+    registerPush: pushRegistration,
+  });
+  context.after(() => restarted.disconnect());
+  await restarted.connect();
+  let next = flow.pushes.at(-1);
+  assert.equal(next.options.enrollmentState.uuid, 'new-runtime');
+  assert.deepEqual(next.options.enrollmentState.state, STORED_PUSH_ENROLLMENT);
+  flow.session.emit('disconnect', true);
+  flow.session.emit('authorised');
+  await flushPush();
+  let current = flow.pushes.at(-1);
+  next.options.onEnrollment(state);
+  assert.equal(store.setItemSync.mock.callCount(), 1, 'superseded receiver cannot save');
+  current.options.onEnrollment(STORED_PUSH_ENROLLMENT);
+  assert.equal(store.setItemSync.mock.callCount(), 2);
+  assert.equal(store.getItem.mock.callCount(), 2, 'refresh retains memory without rereading disk');
+});
+
+for (let mode of ['read-error', 'version', 'invalid-state', 'write-error']) {
+  test('push enrollment storage failures preserve the receiver and keep errors private: ' + mode, async (context) => {
+    let logs = [];
+    let saved = undefined;
+    let failWrite = mode === 'write-error';
+    let store = {
+      getItem() {
+        if (mode === 'read-error') {
+          throw new Error('fabricated-private-storage-error');
+        }
+        return { version: mode === 'version' ? 99 : 1, state: mode === 'invalid-state' ? {} : STORED_PUSH_ENROLLMENT };
+      },
+      setItemSync(_key, value) {
+        if (failWrite === true) {
+          throw new Error('fabricated-private-storage-error');
+        }
+        saved = value;
+      },
+    };
+    let flow = setup(context, {
+      pushStorage: { store, key: 'fixture-push-enrollment' },
+      registerPush: pushRegistration,
+      log: { debug: (...args) => logs.push(args) },
+    });
+    await flow.client.connect();
+    assert.equal(flow.pushes.length, 1);
+    if (mode !== 'write-error') {
+      assert.equal(flow.pushes[0].options.enrollmentState.state, undefined);
+    }
+    assert.doesNotThrow(() => flow.pushes[0].options.onEnrollment(STORED_PUSH_ENROLLMENT));
+    failWrite = false;
+    flow.pushes[0].options.onEnrollment({ fid: STORED_PUSH_ENROLLMENT.fid });
+    assert.deepEqual(saved, { version: 1, state: { fid: STORED_PUSH_ENROLLMENT.fid } });
+    flow.pushes[0].options.onEnrollment({ fid: 'invalid' });
+    assert.deepEqual(saved, { version: 1, state: { fid: STORED_PUSH_ENROLLMENT.fid } });
+    assert.equal(JSON.stringify(logs).includes('fabricated-private'), false);
+  });
+}

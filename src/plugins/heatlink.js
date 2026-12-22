@@ -26,7 +26,7 @@ import {
   parseDurationToSeconds,
   buildDeviceDescription,
 } from '../utils.js';
-import { buildMappedObject, createMappingContext, hasRequiredFields, normaliseSourceContext } from '../translator.js';
+import { buildMappedObject, createMappingContext, hasRequiredFields, normaliseSourceContext, resolveMappedField } from '../translator.js';
 import { buildDeviceIdentity } from '../devices.js';
 import { getProtoType } from '../protobuf.js';
 
@@ -66,7 +66,7 @@ const HEATLINK_MODELS = [
 
 export default class NestHeatlink extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HEATLINK;
-  static VERSION = '2026.12.15'; // Code version
+  static VERSION = '2026.12.22'; // Code version
 
   thermostatService = undefined; // Hotwater temperature control
   switchService = undefined; // Hotwater heating boost control
@@ -727,34 +727,18 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
   let contexts = new Map();
   Object.entries(rawData).forEach(([object_key, value]) => {
     try {
-      let identity = identifyDevice(rawData, object_key, DEVICE_TYPE.HEATLINK, config);
-      if (identity === undefined) {
+      let resolved = resolveHeatLink(rawData, object_key, DEVICE_TYPE.HEATLINK, config);
+      if (resolved === undefined) {
         return;
       }
 
+      let { identity, parentId, parentUUID, context } = resolved;
       let serial = identity.serialNumber;
       let homegraph = value.source === DATA_SOURCE.HOMEGRAPH;
       let homeId =
         homegraph === true
           ? getResourceKey(value.connection, value.source, value.value.structureId, RESOURCE_KIND.STRUCTURE)
           : value.value?.device_info?.pairerId?.resourceId;
-      let parentId =
-        homegraph === true && value.value.googleHome.type === 'action.devices.types.THERMOSTAT'
-          ? object_key
-          : homegraph === true && typeof value.value.googleHome.parentDevice?.googleUuid === 'string'
-            ? getResourceKey(value.connection, value.source, value.value.googleHome.parentDevice.googleUuid)
-            : undefined;
-      let parent = rawData[parentId];
-      // Cloud parent references may arrive before the thermostat. Only resolve
-      // a Nest thermostat in this same account and home; never borrow another API's ID.
-      let parentUUID =
-        parent?.source === value.source &&
-        parent?.connection === value.connection &&
-        parent?.value?.structureId === value.value.structureId &&
-        parent?.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' &&
-        parent.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true
-          ? parentId
-          : undefined;
       let relatedIds = [
         homeId,
         parentId,
@@ -786,7 +770,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         homegraph === true ? 'googlehome' : 'google',
         object_key,
         value,
-        { homeUUID: homeId, parentUUID, parent: parentUUID === undefined ? undefined : parent },
+        { homeUUID: homeId, parentUUID, parent: context.parent },
       );
       for (let id of [object_key, ...relatedIds]) {
         for (let field of Object.keys(rawData[id]?.value ?? {})) {
@@ -868,8 +852,8 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
 
 // Identify this plugin's physical devices before operational traits are ready.
 // Runtime uses the serial even if the display name has not arrived yet.
-// Operational readiness and related-device state remain in processRawData.
-export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEATLINK, config = undefined) {
+// Discovery and runtime must use the same account and home for the parent.
+function resolveHeatLink(rawData, objectKey, deviceType, config) {
   let raw = rawData?.[objectKey];
   let parentSerial =
     raw?.source === DATA_SOURCE.PROTOBUF
@@ -927,5 +911,47 @@ export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEAT
       : undefined;
   let context = createMappingContext(rawData, objectKey, { [source]: raw }, { homeUUID });
   context.sources[source].identity = heatLinkIdentity;
-  return buildDeviceIdentity(HEATLINK_FIELD_MAP, context, deviceType);
+  let identity = buildDeviceIdentity(HEATLINK_FIELD_MAP, context, deviceType);
+  if (identity === undefined) {
+    return;
+  }
+  let homegraph = raw.source === DATA_SOURCE.HOMEGRAPH;
+  let parentId =
+    homegraph === true && raw.value.googleHome.type === 'action.devices.types.THERMOSTAT'
+      ? objectKey
+      : homegraph === true && typeof raw.value.googleHome.parentDevice?.googleUuid === 'string'
+        ? getResourceKey(raw.connection, raw.source, raw.value.googleHome.parentDevice.googleUuid)
+        : undefined;
+  let parent = parentId === undefined ? undefined : rawData[parentId];
+  // Cloud parent references may arrive before the thermostat. Only resolve
+  // a Nest thermostat in this same account and home; never borrow another API's ID.
+  let parentUUID =
+    parent?.source === raw.source &&
+    parent?.connection === raw.connection &&
+    parent?.value?.structureId === raw.value.structureId &&
+    parent?.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' &&
+    parent.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true
+      ? parentId
+      : undefined;
+  context.parent = parentUUID === undefined ? undefined : parent;
+  return { identity, context, parentId, parentUUID };
+}
+
+// Project only known capabilities. Identity can arrive before equipment traits or thermostat status.
+export function identifyDevice(rawData, objectKey, deviceType = DEVICE_TYPE.HEATLINK, config = undefined) {
+  let resolved = resolveHeatLink(rawData, objectKey, deviceType, config);
+  if (resolved === undefined) {
+    return;
+  }
+  let { identity, context } = resolved;
+  let equipment = context.sources.google?.raw.value.hvac_equipment_capabilities;
+  let status = context.parent?.value.thermostatStatus;
+  if (equipment?.constructor === Object || status?.constructor === Object) {
+    let boost = resolveMappedField('has_hot_water_control', HEATLINK_FIELD_MAP.has_hot_water_control, context);
+    let temperature = resolveMappedField('has_hot_water_temperature', HEATLINK_FIELD_MAP.has_hot_water_temperature, context);
+    if (typeof boost === 'boolean' && typeof temperature === 'boolean') {
+      identity.capabilities = { hotWaterBoost: boost, hotWaterTemperature: temperature };
+    }
+  }
+  return identity;
 }

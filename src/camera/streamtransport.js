@@ -16,7 +16,7 @@
 // and preserves fractional source timestamps. Shared jitter/recovery utilities are
 // bounded and handle RTP rollover; parameter-set reuse avoids repeated SPS parsing.
 //
-// Code version 2026.12.21
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -37,9 +37,6 @@ const RTP_SEQUENCE_WRAP = 0x10000; // Default 16-bit RTP sequence wrap value
 const RTP_SEQUENCE_MASK = 0xffff; // Default 16-bit RTP sequence mask
 const RTP_TIMESTAMP_WRAP = 0x100000000; // Default 32-bit RTP timestamp wrap value
 const RTP_TIMESTAMP_MAX_DELTA = 0x7fffffff; // Default max positive RTP timestamp delta
-const MEDIA_BAD_WINDOW_MS = 3000; // Default rolling window for media recovery events
-const MEDIA_UNSTABLE_BAD_THRESHOLD = 4; // Default bad event count that enters unstable media state
-const MEDIA_RECOVERING_CLEAN_TARGET = 6; // Default clean score needed to return to stable media state
 const MEDIA_BITRATE_WINDOW_MS = 5000; // Rolling window used to estimate emitted media bitrate
 const MEDIA_BITRATE_MIN_WINDOW_MS = 1000; // Minimum sample duration before reporting estimated bitrate
 
@@ -54,12 +51,6 @@ export default class StreamTransport {
     RECONNECTING: 'transport-reconnecting',
     CLOSING: 'transport-closing',
     CLOSED: 'transport-closed',
-  };
-
-  static MEDIA_STATE = {
-    STABLE: 'stable',
-    UNSTABLE: 'unstable',
-    RECOVERING: 'recovering',
   };
 
   static MEDIA_TYPE = {
@@ -129,14 +120,10 @@ export default class StreamTransport {
 
   #opening = undefined; // The pending acquisition owns its deadline and failure cleanup.
   #state = StreamTransport.STATE.CLOSED; // Current transport lifecycle state
-  #mediaStates = {}; // Per-media recovery/acceptance state
-  #reportedVideoMetadata = {
-    width: undefined,
-    height: undefined,
-    fps: undefined,
-    lastFPSLogTime: undefined,
-  }; // Last video metadata values reported to debug logs
-
+  // Replace on reconnect or track change. An explicit false blocks dependent
+  // pictures until the consumer accepts a keyframe. Ordered sources start unset.
+  videoState = {};
+  #reportedVideoMetadata = {}; // Last video metadata reported to debug logs
   #videoFPSSamples = 0; // Saturates once the inferred startup sample is complete
   #videoFPSEstimate = undefined; // Startup smoothing before FPS is published
   #lastVideoMetadataTimestamp = undefined; // Last source video timestamp used for FPS learning
@@ -449,10 +436,7 @@ export default class StreamTransport {
   }
 
   sortJitterGroupPackets(jitter, group) {
-    let expectedSequence = undefined;
-
-    // Sort a timestamp group once and cache whether a sequence gap exists.
-    // This avoids repeated sort/gap scans during video jitter release checks.
+    // Gap detection happens on insertion. Only assembly requires ordered packets.
     if (
       typeof jitter !== 'object' ||
       jitter === null ||
@@ -470,35 +454,9 @@ export default class StreamTransport {
     group.packets.sort((left, right) =>
       this.#jitterSort(left, right, 'sequenceNumber', jitter.sequenceWrap, jitter.sequenceWrap / 2),
     );
-    group.hasSequenceGap = false;
-
-    for (let packet of group.packets) {
-      if (typeof expectedSequence === 'number' && packet.sequenceNumber !== expectedSequence) {
-        group.hasSequenceGap = true;
-      }
-
-      expectedSequence = (packet.sequenceNumber + 1) & jitter.sequenceMask;
-    }
-
     group.packetsSorted = true;
 
     return group.hasSequenceGap === true;
-  }
-
-  countJitterPackets(jitter) {
-    // Grouped queues count all held packets, not just timestamp groups.
-    if (jitter?.groupByTimestamp === true) {
-      return jitter.queue instanceof RingBuffer ? jitter.packetCount : 0;
-    }
-    return this.sizeJitterBuffer(jitter);
-  }
-
-  sizeJitterBuffer(jitter) {
-    // Ungrouped queues hold packets directly; rings hold timestamp groups.
-    if (Array.isArray(jitter?.queue) === true) {
-      return jitter.queue.length;
-    }
-    return jitter?.queue instanceof RingBuffer ? jitter.queue.size : 0;
   }
 
   clearJitterBuffer(jitter) {
@@ -519,103 +477,6 @@ export default class StreamTransport {
     jitter.lastReleasedSequence = undefined;
     jitter.lastReleasedTimestamp = undefined;
     jitter.lastDropLogTime = undefined;
-  }
-
-  getMediaState(name = 'video', options = {}) {
-    // Return built-in recovery/acceptance state for a named media stream.
-    // This keeps media recovery inside StreamTransport rather than requiring
-    // each transport to create and store its own state object.
-    name = typeof name === 'string' && name !== '' ? name : 'video';
-
-    if (typeof this.#mediaStates[name] !== 'object' || this.#mediaStates[name] === null) {
-      this.#mediaStates[name] = this.#createMediaState(options);
-    }
-
-    return this.#mediaStates[name];
-  }
-
-  resetMediaState(name = undefined) {
-    let state = undefined;
-    let options = {};
-
-    // Reset one named media recovery state, or all media recovery state if no
-    // name is supplied. The lifecycle state is not affected.
-    if (typeof name === 'string' && name !== '') {
-      state = this.getMediaState(name);
-
-      options = {
-        badWindowMs: state.badWindowMs,
-        unstableBadThreshold: state.unstableBadThreshold,
-        recoveringCleanTarget: state.recoveringCleanTarget,
-      };
-
-      this.#mediaStates[name] = this.#createMediaState(options);
-      return this.#mediaStates[name];
-    }
-
-    this.#mediaStates = {};
-    return this.#mediaStates;
-  }
-
-  markMediaIssue(name = 'video', type = '', options = {}) {
-    let state = this.getMediaState(name, options);
-    let now = Date.now();
-
-    // Record a media issue and update media recovery state.
-    // Protocols decide what should be considered a media issue.
-    this.#pruneMediaStateEvents(state, now);
-
-    // Count each reported source fault once in the rolling recovery window.
-    state.events.push({ time: now, type: typeof type === 'string' ? type : '' });
-    state.badEvents++;
-
-    if (state.state === StreamTransport.MEDIA_STATE.RECOVERING) {
-      state.state = StreamTransport.MEDIA_STATE.UNSTABLE;
-      state.cleanScore = 0;
-      state.suppressDeltas = true;
-      return state;
-    }
-
-    if (state.badEvents >= state.unstableBadThreshold && state.state !== StreamTransport.MEDIA_STATE.UNSTABLE) {
-      state.state = StreamTransport.MEDIA_STATE.UNSTABLE;
-      state.cleanScore = 0;
-      state.suppressDeltas = true;
-    }
-
-    return state;
-  }
-
-  markMediaFrame(name = 'video', options = {}) {
-    let state = this.getMediaState(name, options);
-    let now = Date.now();
-    let isKeyFrame = options?.keyFrame === true;
-
-    // Record an accepted clean media frame. Keyframes can start recovery from
-    // an unstable decoder state, and enough clean frames return media to stable.
-    this.#pruneMediaStateEvents(state, now);
-
-    if (state.state === StreamTransport.MEDIA_STATE.UNSTABLE && isKeyFrame === true) {
-      state.state = StreamTransport.MEDIA_STATE.RECOVERING;
-      state.suppressDeltas = true;
-      state.cleanScore = 2;
-      return state;
-    }
-
-    if (state.state === StreamTransport.MEDIA_STATE.RECOVERING) {
-      state.cleanScore += isKeyFrame === true ? 2 : 1;
-
-      if (state.cleanScore >= state.recoveringCleanTarget) {
-        state.state = StreamTransport.MEDIA_STATE.STABLE;
-        state.cleanScore = 0;
-        state.suppressDeltas = false;
-        state.events = [];
-        state.eventsStart = 0;
-        state.badEvents = 0;
-        state.lastSuppressedLogTime = undefined;
-      }
-    }
-
-    return state;
   }
 
   #learnVideoMetadata(media) {
@@ -725,38 +586,23 @@ export default class StreamTransport {
   // Return true only for accepted media so a rejected keyframe cannot signal readiness.
   emitMedia(media) {
     let now = Date.now();
-    let gapMs = 0;
-    let mediaType = undefined;
-    let codec = undefined;
-
-    // Emit only complete media frames.
-    mediaType = typeof media?.type === 'string' ? media.type.toLowerCase() : undefined;
-
+    let mediaType = typeof media?.type === 'string' ? media.type.toLowerCase() : undefined;
+    let hasNals = mediaType === 'video' && Array.isArray(media.nals) === true;
     if (
       typeof media !== 'object' ||
       media === null ||
       (mediaType !== 'video' && mediaType !== 'audio' && mediaType !== 'talk' && mediaType !== 'meta') ||
-      (mediaType === 'video'
-        ? Array.isArray(media.nals) !== true && (Buffer.isBuffer(media.data) !== true || media.data.length === 0)
-        : Buffer.isBuffer(media.data) !== true || media.data.length === 0)
+      (hasNals === false && (Buffer.isBuffer(media.data) !== true || media.data.length === 0))
     ) {
       return;
     }
 
     // Normalise the transport media contract before handing frames to Streamer.
     // Timestamps are source media time; Streamer later maps them onto output playout time.
-    codec =
-      typeof media.codec === 'string' && media.codec.trim() !== ''
-        ? media.codec
-        : mediaType === 'video'
-          ? this.video.codec
-          : mediaType === 'audio'
-            ? this.audio.codec
-            : mediaType === 'talk'
-              ? this.talkback.codec
-              : mediaType === 'meta'
-                ? StreamTransport.CODEC_TYPE.META
-                : undefined;
+    let codec = typeof media.codec === 'string' ? media.codec.trim() : '';
+    if (codec === '') {
+      codec = mediaType === 'meta' ? StreamTransport.CODEC_TYPE.META : mediaType === 'talk' ? this.talkback.codec : this[mediaType].codec;
+    }
 
     // Publish one canonical frame contract. Streamer consumes this metadata
     // directly, so missing/invalid codecs must not reach retention or statistics.
@@ -795,71 +641,54 @@ export default class StreamTransport {
       media.bytes = media.data.length;
     }
 
-    // Codec shape stays on the transport. Frames carry only media needed for
-    // retention and delivery; metadata learning still runs at this boundary.
+    // A lost reference affects every reader. Keep this separate from a single
+    // output losing its place through eviction or backpressure.
+    let video = mediaType === 'video' ? this.videoState : undefined;
+    if (video?.hasAcceptedKeyframe === false && media.keyFrame !== true) {
+      this.recordVideoDrop('timestamp-recovery');
+      return false;
+    }
+
+    // Only accepted media can advance the source clock statistics or restore
+    // decoder continuity. Existing observers may return void.
+    let accepted = false;
+    try {
+      accepted = this.consumer?.media?.(media) !== false;
+    } catch (error) {
+      this.log?.debug?.('Stream transport media consumer failed for uuid "%s": %s', this.uuid, error?.message || String(error));
+    }
+    if (video !== undefined && (accepted === false || media.keyFrame === true)) {
+      video.hasAcceptedKeyframe = accepted;
+    }
+    if (accepted === false) {
+      return false;
+    }
+
+    let stats = this.stats.media;
     if (mediaType === 'video') {
       this.#updateMediaBitrate(mediaType, media.bytes, now, media.bitrate ?? this.video.bitrate);
       this.#learnVideoMetadata(media);
-    }
-    if (mediaType === 'audio') {
-      this.#updateMediaBitrate(mediaType, media.bytes, now, media.bitrate ?? this.audio.bitrate);
-    }
-
-    // Track transport video delivery stats before handing off to Streamer.
-    if (mediaType === 'video') {
-      if (typeof this.stats.media.firstVideoAt !== 'number') {
-        this.stats.media.firstVideoAt = now;
-      }
-
-      if (typeof this.stats.media.lastVideoAt === 'number') {
-        gapMs = now - this.stats.media.lastVideoAt;
-
-        if (gapMs > this.stats.media.maxVideoGapMs) {
-          this.stats.media.maxVideoGapMs = gapMs;
-        }
-      }
-
-      this.stats.media.lastVideoAt = now;
-      this.stats.media.videoFrames++;
-
+      stats.firstVideoAt ??= now;
+      stats.maxVideoGapMs = Math.max(stats.maxVideoGapMs, now - (stats.lastVideoAt ?? now));
+      stats.lastVideoAt = now;
+      stats.videoFrames++;
       if (media.keyFrame === true) {
-        if (typeof this.stats.media.firstKeyframeAt !== 'number') {
-          this.stats.media.firstKeyframeAt = now;
-        }
-
-        this.stats.media.lastKeyframeAt = now;
-        this.stats.media.keyframes++;
+        stats.firstKeyframeAt ??= now;
+        stats.lastKeyframeAt = now;
+        stats.keyframes++;
+      }
+    } else if (mediaType === 'audio') {
+      this.#updateMediaBitrate(mediaType, media.bytes, now, media.bitrate ?? this.audio.bitrate);
+      let gapMs = now - (stats.lastAudioAt ?? now);
+      stats.firstAudioAt ??= now;
+      stats.maxAudioGapMs = Math.max(stats.maxAudioGapMs, gapMs);
+      stats.lastAudioAt = now;
+      stats.audioFrames++;
+      if (gapMs > 100) {
+        stats.largeAudioGaps++;
       }
     }
 
-    // Track transport audio delivery stats before handing off to Streamer.
-    if (mediaType === 'audio') {
-      if (typeof this.stats.media.firstAudioAt !== 'number') {
-        this.stats.media.firstAudioAt = now;
-      }
-
-      if (typeof this.stats.media.lastAudioAt === 'number') {
-        gapMs = now - this.stats.media.lastAudioAt;
-
-        if (gapMs > this.stats.media.maxAudioGapMs) {
-          this.stats.media.maxAudioGapMs = gapMs;
-        }
-
-        if (gapMs > 100) {
-          this.stats.media.largeAudioGaps++;
-        }
-      }
-
-      this.stats.media.lastAudioAt = now;
-      this.stats.media.audioFrames++;
-    }
-
-    // Emit a complete media frame to the consumer.
-    try {
-      this?.consumer?.media?.(media);
-    } catch (error) {
-      this?.log?.debug?.('Stream transport media consumer failed for uuid "%s": %s', this.uuid, error?.message || String(error));
-    }
     return true;
   }
 
@@ -882,9 +711,15 @@ export default class StreamTransport {
     // Runtime media metadata and media timing stats should be relearned.
     if (type === StreamTransport.STATE.CONNECTING || type === StreamTransport.STATE.RECONNECTING) {
       this.#videoParser = undefined;
-      this.resetVideoMetadata();
+      this.video.width = undefined;
+      this.video.height = undefined;
+      this.video.fps = undefined;
+      this.#lastVideoMetadataTimestamp = undefined;
+      this.#videoFPSSamples = 0;
+      this.#videoFPSEstimate = undefined;
+      this.#reportedVideoMetadata = {};
       this.resetMediaStats();
-      this.resetMediaState();
+      this.videoState = {};
     }
 
     // Track transport lifecycle timing here, because StreamTransport owns state.
@@ -989,21 +824,6 @@ export default class StreamTransport {
     this.#reportedVideoMetadata.lastFPSLogTime = now;
   }
 
-  resetVideoMetadata() {
-    // Clear session-learned video shape so the next emitted frames can relearn it
-    // from SPS/timing and report fresh media metadata for the new stream.
-    this.video.width = undefined;
-    this.video.height = undefined;
-    this.video.fps = undefined;
-    this.#lastVideoMetadataTimestamp = undefined;
-    this.#videoFPSSamples = 0;
-    this.#videoFPSEstimate = undefined;
-    this.#reportedVideoMetadata.width = undefined;
-    this.#reportedVideoMetadata.height = undefined;
-    this.#reportedVideoMetadata.fps = undefined;
-    this.#reportedVideoMetadata.lastFPSLogTime = undefined;
-  }
-
   hasConsumers() {
     // True when there are active consumers of this transport's media.
     return this.consumer?.active?.() === true;
@@ -1060,50 +880,6 @@ export default class StreamTransport {
 
   recordKeyframeRequest() {
     this.stats.media.keyframeRequests++;
-  }
-
-  #createMediaState(options = {}) {
-    // Initialise all recovery fields here for both creation and reset. Frame
-    // processing maintains this contract without repairing state on every call.
-    return {
-      state: StreamTransport.MEDIA_STATE.STABLE,
-      events: [],
-      eventsStart: 0,
-      badEvents: 0,
-      cleanScore: 0,
-      suppressDeltas: false,
-      lastSuppressedLogTime: undefined,
-      badWindowMs: Number.isFinite(options?.badWindowMs) === true && options.badWindowMs > 0 ? options.badWindowMs : MEDIA_BAD_WINDOW_MS,
-      unstableBadThreshold:
-        Number.isFinite(options?.unstableBadThreshold) === true && options.unstableBadThreshold > 0
-          ? options.unstableBadThreshold
-          : MEDIA_UNSTABLE_BAD_THRESHOLD,
-      recoveringCleanTarget:
-        Number.isFinite(options?.recoveringCleanTarget) === true && options.recoveringCleanTarget > 0
-          ? options.recoveringCleanTarget
-          : MEDIA_RECOVERING_CLEAN_TARGET,
-    };
-  }
-
-  #pruneMediaStateEvents(state, now = Date.now()) {
-    // Expire old media state events without reallocating on every packet.
-    let expired = undefined;
-
-    while (state.eventsStart < state.events.length) {
-      expired = state.events[state.eventsStart];
-
-      if (typeof expired?.time !== 'number' || now - expired.time <= state.badWindowMs) {
-        break;
-      }
-
-      state.badEvents = Math.max(0, state.badEvents - 1);
-      state.eventsStart++;
-    }
-
-    if (state.eventsStart > 0 && (state.eventsStart >= 64 || state.eventsStart * 2 >= state.events.length)) {
-      state.events = state.events.slice(state.eventsStart);
-      state.eventsStart = 0;
-    }
   }
 
   #jitterPushPacket(jitter, packetInfo = {}) {
@@ -1205,6 +981,8 @@ export default class StreamTransport {
         markerSeen: false,
         hasSequenceGap: false,
         packetsSorted: true,
+        firstSequence: sequenceNumber,
+        lastSequence: sequenceNumber,
         sequences: new Set(),
         packets: [],
       };
@@ -1229,15 +1007,20 @@ export default class StreamTransport {
     group.lastReceivedAt = Math.max(group.lastReceivedAt, receivedAt);
     group.markerSeen = group.markerSeen === true || packetInfo.marker === true;
 
-    // Preserve the sorted fast path for the overwhelmingly common case where
-    // RTP packets arrive in sequence. Re-sort only after actual reordering.
-    if (group.packetsSorted === true && group.packets.length > 0) {
-      group.packetsSorted = sequenceNumber === ((group.packets.at(-1).sequenceNumber + 1) & jitter.sequenceMask);
+    // Distinct packet count equals the inclusive sequence span only when no
+    // packets are missing. Sort once at assembly, including across rollover.
+    if (group.packets.length > 0) {
+      let step = (sequenceNumber - group.lastSequence) & jitter.sequenceMask;
+      if (step < jitter.sequenceWrap / 2) {
+        group.lastSequence = sequenceNumber;
+      } else {
+        group.packetsSorted = false;
+        if (((sequenceNumber - group.firstSequence) & jitter.sequenceMask) >= jitter.sequenceWrap / 2) {
+          group.firstSequence = sequenceNumber;
+        }
+      }
+      group.hasSequenceGap = ((group.lastSequence - group.firstSequence) & jitter.sequenceMask) !== group.packets.length;
     }
-
-    // Protocol-specific grouped metadata can be supplied in packetInfo.group.
-    // Boolean flags accumulate across packets so later fragments cannot clear
-    // facts learned from earlier packets in the same timestamp group.
     if (typeof packetInfo.group === 'object' && packetInfo.group !== null) {
       for (let [key, value] of Object.entries(packetInfo.group)) {
         group[key] = typeof value === 'boolean' ? group[key] === true || value === true : value;

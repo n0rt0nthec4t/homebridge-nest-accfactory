@@ -12,7 +12,7 @@
 // buildDeviceIdentity() selects and validates identity fields from their maps.
 // getDeviceHKCategory() maps supported device types to HomeKit categories.
 //
-// Code version 2026.12.12
+// Code version 2026.12.22
 // Mark Hulskamp
 'use strict';
 
@@ -117,8 +117,9 @@ function buildDeviceIdentity(fieldMap, context, deviceType) {
 }
 
 // Read an accumulated normalized resource cache, using the registered plugins.
-// Returns [{ serialNumber, name, type, homeName?, model?, softwareVersion? }]. Accounts optionally supplies the existing
-// source priorities; credentials, raw traits and routing IDs never enter the result.
+// Returns identity rows with optional home, model, firmware and capabilities.
+// Plugins choose fixed capability names and boolean values. Omit unknown flags.
+// Accounts supplies source priorities. Credentials, raw traits and routing IDs stay private.
 function discoverDevices(rawData, deviceModules, accounts = undefined, log = undefined, config = undefined) {
   if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData) === true || deviceModules instanceof Map !== true) {
     return [];
@@ -162,12 +163,16 @@ function discoverDevices(rawData, deviceModules, accounts = undefined, log = und
           }
           let previous = identities.get(identity.serialNumber);
           if (previous === undefined || view.priority > previous.priority) {
+            let flags = identity.capabilities?.constructor === Object
+              ? Object.entries(identity.capabilities).filter(([, value]) => typeof value === 'boolean')
+              : [];
             identities.set(identity.serialNumber, {
               priority: view.priority,
               data: {
                 serialNumber: identity.serialNumber,
                 name: identity.name,
                 type: identity.type,
+                ...(flags.length > 0 ? { capabilities: Object.fromEntries(flags) } : {}),
                 ...(typeof identity.model === 'string' && identity.model.trim() !== '' ? { model: identity.model.trim() } : {}),
                 ...(typeof identity.softwareVersion === 'string' && identity.softwareVersion.trim() !== ''
                   ? { softwareVersion: identity.softwareVersion.trim() }

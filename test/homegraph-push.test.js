@@ -1076,6 +1076,75 @@ import { DATA_SOURCE } from '../src/consts.js';
     await assert.rejects(flow.registration.register(flow.signal), /Google Home push registration failed/);
     assert.equal(flow.requests.length, 0);
   });
+
+  test('restored enrollment skips provisioning and still binds the current authorised account', async (context) => {
+    let flow = await setup(context);
+    let snapshots = [];
+    let holder = { uuid: 'account' };
+    let first = new Registration({
+      ...flow.options,
+      enrollmentState: holder,
+      onEnrollment: (state) => snapshots.push(Registration.restoreEnrollment(state)),
+    });
+    await first.register(flow.signal);
+    assert.equal(snapshots.length, 4);
+    assert.deepEqual(Object.keys(snapshots[0]), ['fid']);
+    assert.deepEqual(Object.keys(snapshots[1]), ['fid', 'checkin']);
+    assert.deepEqual(Object.keys(snapshots[2]), ['fid', 'checkin', 'fis', 'fisExpires']);
+    let disk = JSON.parse(JSON.stringify({ version: 1, state: snapshots[3] }));
+    let restored = { uuid: 'restarted-account', state: Registration.restoreEnrollment(disk.state) };
+    flow.requests.length = 0;
+    flow.account.oauth2 = 'fabricated-current-oauth';
+    let changed = context.mock.fn();
+    let next = new Registration({ ...flow.options, uuid: restored.uuid, enrollmentState: restored, onEnrollment: changed });
+    assert.deepEqual(await next.register(flow.signal), { uuid: restored.uuid, ...checkin });
+    assert.equal(flow.requests.length, 1);
+    assert.equal(flow.requests[0].url, 'https://notifications-pa.googleapis.com/v1/storetarget');
+    assert.equal(flow.requests[0].options.headers.Authorization, 'Bearer fabricated-current-oauth');
+    assert.equal(changed.mock.callCount(), 0);
+    restored.state.fisExpires = Date.now() - 1;
+    await next.register(flow.signal);
+    assert.equal(flow.requests.length, 3);
+    assert.equal(flow.requests[1].url.endsWith('/authTokens:generate'), true);
+    assert.equal(changed.mock.callCount(), 1);
+    flow.requests.length = 0;
+    let partial = new Registration({ ...flow.options, enrollmentState: { uuid: 'account', state: snapshots[1] } });
+    await partial.register(flow.signal);
+    assert.equal(flow.requests.length, 3);
+    assert.equal(flow.requests[0].url.endsWith('/installations'), true, 'saved check-in is not repeated');
+  });
+
+  test('enrollment restoration imports only bounded protocol fields and rejects malformed credentials', () => {
+    let state = { fid: 'c' + 'a'.repeat(21), checkin, fis: install, fisExpires: Date.now() - 1, gcmToken: 'fixture-route' };
+    let restored = Registration.restoreEnrollment({ ...state, uuid: 'old-runtime', oauth2: 'must-not-import' });
+    assert.deepEqual(restored, state);
+    assert.notEqual(restored.checkin, checkin);
+    assert.notEqual(restored.fis.authToken, install.authToken);
+    let cyclic = { ...state };
+    cyclic.loop = cyclic;
+    for (let value of [
+      undefined,
+      null,
+      [],
+      {},
+      cyclic,
+      { ...state, fid: 123 },
+      { ...state, fid: '../invalid' },
+      { ...state, extra: 'x'.repeat(65536) },
+      ...[undefined, '0', '18446744073709551616', 123].map((androidId) => ({ ...state, checkin: { ...checkin, androidId } })),
+      { ...state, checkin: undefined },
+      { ...state, fis: { ...install, refreshToken: '' } },
+      { ...state, fis: { ...install, authToken: { token: 'bad\nheader', expiresIn: '3600s' } } },
+      { ...state, fis: { ...install, authToken: { token: 'fixture', expiresIn: 3600 } } },
+      { ...state, fis: { ...install, authToken: { token: 'fixture', expiresIn: 'invalid' } } },
+      { ...state, fisExpires: Infinity },
+      { ...state, fisExpires: 0 },
+      { ...state, fis: undefined },
+      { ...state, gcmToken: 'invalid route' },
+    ]) {
+      assert.equal(Registration.restoreEnrollment(value), undefined);
+    }
+  });
 }
 
 // accounts push fixtures and contracts.
@@ -1161,5 +1230,33 @@ import { DATA_SOURCE } from '../src/consts.js';
         assert.equal(source.api.options.discoveryOnly, true);
       }
     }
+  });
+
+  test('push storage keys survive runtime UUID changes and stay isolated by connection settings', (context) => {
+    let storage = {};
+    let base = { name: 'Home', type: 'googlehome', refreshToken: 'fabricated-refresh', useHomeGraph: true };
+    let create = (entry, extra = {}) => {
+      let manager = Accounts.fromConfig({ accounts: [entry] }, { storage, ...extra });
+      context.after(() => manager.shutdown());
+      return [...manager.entries()][0][1];
+    };
+    let first = create(base);
+    let next = create({ ...base, name: 'Renamed' });
+    let options = first.homegraphAPI.options;
+    assert.equal(options.pushStorage.store, storage);
+    assert.equal(options.pushStorage.key, next.homegraphAPI.options.pushStorage.key);
+    assert.notEqual(options.uuid, next.homegraphAPI.options.uuid);
+    assert.match(options.pushStorage.key, /^homebridge-nest-accfactory\.push\.[a-f0-9]{64}\.json$/u);
+    assert.equal(first.googleProtobufAPI.options.pushStorage, undefined);
+    for (let entry of [
+      { ...base, fieldTest: true },
+      { ...base, refreshToken: 'fabricated-other' },
+      { ...base, deviceId: '11111111-2222-3333-4444-555555555555' },
+    ]) {
+      assert.notEqual(create(entry).homegraphAPI.options.pushStorage.key, options.pushStorage.key);
+    }
+    assert.equal(create({ ...base, useHomeGraph: false }).homegraphAPI.options.pushStorage, undefined);
+    assert.equal(create(base, { discoveryOnly: true }).homegraphAPI.options.pushStorage, undefined);
+    assert.equal(options.pushStorage.key.includes(base.refreshToken), false);
   });
 }

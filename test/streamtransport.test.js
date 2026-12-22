@@ -54,86 +54,45 @@ test('StreamTransport preserves sequential ordering across RTP wraparound', () =
   assert.equal(transport.sortJitterGroupPackets(jitter, group), false);
 });
 
-test('media health suppresses deltas, recovers via keyframes and falls back on a new failure', (context) => {
-  context.mock.timers.enable({ apis: ['Date'], now: 100000 });
-  let transport = new StreamTransport();
-  let state = transport.getMediaState('video', { badWindowMs: 100, unstableBadThreshold: 2, recoveringCleanTarget: 3 });
-  assert.equal(transport.getMediaState('video').suppressDeltas !== true, true);
-  transport.markMediaIssue('video', 'loss');
-  transport.markMediaIssue('video', 'loss');
-  assert.equal(state.state, StreamTransport.MEDIA_STATE.UNSTABLE);
-  assert.equal(transport.getMediaState('video').suppressDeltas !== true, false);
-  transport.markMediaFrame('video', { keyFrame: true });
-  assert.equal(state.state, StreamTransport.MEDIA_STATE.RECOVERING);
-  transport.markMediaIssue('video', 'loss');
-  assert.equal(state.state, StreamTransport.MEDIA_STATE.UNSTABLE);
-  transport.markMediaFrame('video', { keyFrame: true });
-  transport.markMediaFrame('video');
-  assert.equal(state.state, StreamTransport.MEDIA_STATE.STABLE);
-  assert.equal(transport.getMediaState('video').suppressDeltas !== true, true);
-  assert.equal(state.events.length, 0);
-  assert.equal(transport.resetMediaState('video').badWindowMs, 100);
-  assert.deepEqual(transport.resetMediaState(), {});
-});
-test('recovery counts only faults inside the configured rolling window', (context) => {
-  context.mock.timers.enable({ apis: ['Date'], now: 100000 });
-  let transport = new StreamTransport();
-  let state = transport.getMediaState('video', { badWindowMs: 100, unstableBadThreshold: 2 });
-  transport.markMediaIssue('video', 'loss');
-  assert.equal(state.badEvents, 1);
-  context.mock.timers.tick(101);
-  transport.markMediaIssue('video', 'loss');
-  assert.equal(state.badEvents, 1);
-  assert.equal(state.state, StreamTransport.MEDIA_STATE.STABLE);
-  transport.markMediaIssue('video', 'incomplete-frame');
-  assert.equal(state.badEvents, 2);
-  assert.equal(state.state, StreamTransport.MEDIA_STATE.UNSTABLE);
-});
-test('media state starts complete and bounds its expired event history', (context) => {
-  context.mock.timers.enable({ apis: ['Date'], now: 100000 });
-  let transport = new StreamTransport();
-  let state = transport.getMediaState();
-  assert.equal(transport.getMediaState('video').suppressDeltas !== true, true);
-  assert.equal(state.state, StreamTransport.MEDIA_STATE.STABLE);
-  for (let index = 0; index < 100; index++) {
-    transport.markMediaIssue('video', 'loss');
-  }
-  context.mock.timers.tick(10000);
-  transport.markMediaFrame();
-  assert.equal(state.events.length, 0);
-  assert.equal(state.eventsStart, 0);
-});
-test('media recovery resets replace state, retain configured thresholds and isolate sessions', () => {
-  let transport = new StreamTransport();
-  let state = transport.getMediaState('video', { badWindowMs: 100, unstableBadThreshold: 1, recoveringCleanTarget: 3 });
-  let audio = transport.getMediaState('audio');
-  transport.markMediaIssue('video', 'loss');
-  assert.equal(state.state, StreamTransport.MEDIA_STATE.UNSTABLE);
+for (let failure of ['reject', 'throw']) {
+  test('consumer ' + failure + ' invalidates video references until an accepted keyframe, independently of audio', () => {
+    let accepted = [];
+    let reject = false;
+    let transport = new StreamTransport({
+      consumer: {
+        media(frame) {
+          if (reject === true && frame.type === 'video') {
+            if (failure === 'throw') {
+              throw new Error('fixture');
+            }
+            return false;
+          }
+          accepted.push(frame.type);
+        },
+      },
+    });
+    let send = (keyFrame) =>
+      transport.emitMedia({ type: 'video', codec: 'h264', keyFrame, nals: [Buffer.of(keyFrame ? 0x65 : 0x41, 0x81)] });
+    assert.equal(send(true), true);
+    reject = true;
+    assert.equal(send(false), false);
+    assert.equal(send(true), false);
+    assert.equal(transport.emitMedia({ type: 'audio', codec: 'opus', data: Buffer.of(1) }), true);
+    reject = false;
+    assert.equal(send(false), false);
+    assert.equal(send(true), true);
+    assert.equal(send(false), true);
+    assert.deepEqual(accepted, ['video', 'audio', 'video', 'video']);
+  });
+}
 
-  let reset = transport.resetMediaState('video');
-  assert.notEqual(reset, state);
-  assert.equal(transport.getMediaState('audio'), audio);
-  assert.deepEqual(
-    reset,
-    new StreamTransport().getMediaState('video', {
-      badWindowMs: 100,
-      unstableBadThreshold: 1,
-      recoveringCleanTarget: 3,
-    }),
-  );
-  assert.equal(transport.getMediaState('video').suppressDeltas !== true, true);
-  transport.markMediaIssue('video', 'loss');
-  transport.markMediaFrame('video', { keyFrame: true });
-  assert.equal(reset.state, StreamTransport.MEDIA_STATE.RECOVERING);
-  transport.markMediaFrame('video');
-  assert.equal(reset.state, StreamTransport.MEDIA_STATE.STABLE);
-  assert.equal(reset.badEvents, 0);
-  assert.equal(reset.suppressDeltas, false);
-
-  transport.resetMediaState();
-  assert.notEqual(transport.getMediaState('video'), reset);
-  assert.notEqual(transport.getMediaState('audio'), audio);
-  assert.equal(transport.getMediaState('video').suppressDeltas !== true, true);
+test('reconnecting isolates the old video reference and outstanding feedback', () => {
+  let transport = new StreamTransport();
+  let old = transport.videoState;
+  old.hasAcceptedKeyframe = true;
+  transport.setState(StreamTransport.STATE.RECONNECTING);
+  old.hasAcceptedKeyframe = false;
+  assert.equal(transport.videoState.hasAcceptedKeyframe, undefined);
 });
 
 test('transport lifecycle publishes each state once and resets session-learned metadata on reconnect', () => {
@@ -268,15 +227,14 @@ test('audio jitter waits for its delay, sorts rollover packets and rejects dupli
   );
   assert.equal(transport.pushJitterPacket(jitter, { sequenceNumber: 0 }), false);
   assert.equal(transport.pushJitterPacket(jitter, { sequenceNumber: 1 }), false);
-  assert.equal(transport.countJitterPackets(jitter), 0);
+  assert.equal(jitter.queue.length, 0);
 });
 test('audio jitter stays bounded and forced release bypasses delay', () => {
   let transport = new StreamTransport();
   let jitter = transport.createJitterBuffer({ delayMs: 1000, maxPackets: 3 });
   for (let sequenceNumber = 0; sequenceNumber < 10; sequenceNumber++) {
     transport.pushJitterPacket(jitter, { sequenceNumber });
-    assert.ok(transport.countJitterPackets(jitter) <= 3);
-    assert.equal(transport.sizeJitterBuffer(jitter), transport.countJitterPackets(jitter));
+    assert.equal(jitter.queue.length, Math.min(sequenceNumber + 1, 3));
   }
   assert.deepEqual(
     transport.releaseJitterPackets(jitter, true).map((entry) => entry.sequenceNumber),
@@ -307,7 +265,7 @@ for (let limit of ['groups', 'packets', 'force']) {
       released.map((entry) => entry.rtpTimestamp),
       limit === 'force' ? [0xfffffff0, 100, 200] : [0xfffffff0],
     );
-    assert.equal(transport.countJitterPackets(jitter), limit === 'force' ? 0 : 2);
+    assert.equal(jitter.packetCount, limit === 'force' ? 0 : 2);
     assert.equal(jitter.groupIndex.size, limit === 'force' ? 0 : 2);
     assert.equal(transport.pushJitterPacket(jitter, { rtpTimestamp: 0xfffffff0, sequenceNumber: 4 }), false);
   });
@@ -326,9 +284,10 @@ test('video jitter bounds whole groups, accumulates flags and reports unrepaired
   transport.pushJitterPacket(jitter, { rtpTimestamp: 200, sequenceNumber: 4 });
   transport.pushJitterPacket(jitter, { rtpTimestamp: 200, sequenceNumber: 5 });
   assert.equal(jitter.groupIndex.has(100), false, 'overflow discards the whole oldest frame');
-  assert.equal(transport.countJitterPackets(jitter), 2);
+  assert.equal(jitter.packetCount, 2);
   transport.clearJitterBuffer(jitter);
-  assert.equal(transport.sizeJitterBuffer(jitter), 0);
+  assert.equal(jitter.queue.size, 0);
+  assert.equal(jitter.packetCount, 0);
   assert.equal(jitter.groupIndex.size, 0);
 });
 test('invalid jitter state is rejected without producing media', () => {
@@ -337,8 +296,6 @@ test('invalid jitter state is rejected without producing media', () => {
     assert.equal(transport.pushJitterPacket(invalid), false);
     assert.deepEqual(transport.releaseJitterPackets(invalid), []);
     assert.deepEqual(transport.releaseJitterGroups(invalid), []);
-    assert.equal(transport.countJitterPackets(invalid), 0);
-    assert.equal(transport.sizeJitterBuffer(invalid), 0);
     assert.equal(transport.sortJitterGroupPackets(invalid, {}), false);
     transport.clearJitterBuffer(invalid);
   }

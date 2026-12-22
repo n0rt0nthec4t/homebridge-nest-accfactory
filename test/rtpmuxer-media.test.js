@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import dgram from 'node:dgram';
 import tls from 'node:tls';
+import { performance } from 'node:perf_hooks';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
@@ -69,18 +70,15 @@ for (let [sourceAudio, includeAudio] of [
       }
       let service = new hap.Service.CameraRecordingManagement();
       service.updateCharacteristic(hap.Characteristic.RecordingAudioActive, includeAudio === true ? 1 : 0);
-      let delegate = new HKSV(
-        {
-          hap,
-          deviceData,
-          streamer,
-          ffmpeg,
-          controller: { recordingManagement: { recordingManagementService: service } },
-          message: (target, type, message) => streamer.onMessage(type, message),
-          logCommand() {},
-        },
-        {},
-      );
+      let delegate = new HKSV({
+        hap,
+        deviceData,
+        streamer,
+        ffmpeg,
+        controller: { recordingManagement: { recordingManagementService: service } },
+        message: (target, type, message) => streamer.onMessage(type, message),
+        logCommand() {},
+      });
       delegate.updateRecordingConfiguration({
         videoCodec: {
           resolution: [1600, 1200, 30],
@@ -630,17 +628,23 @@ for (let [
           transport.emitMedia({ ...event, timestamp: epoch + sourceClockOffset + event.timestamp });
         }
       };
+      // Replay the original arrival cadence independently of the camera's PTS origin.
+      let arrivalOrigin = performance.now() - 6000;
+      let arrival = arrivalOrigin;
+      let clock = context.mock.method(performance, 'now', () => arrival);
       for (let event of events.filter(
         (event) =>
           (arriveDuringStart === false || event.deliverAt < 1500) &&
           (lateBufferedAudio === false || event.type === 'video' || event.deliverAt < 1500),
       )) {
+        arrival = arrivalOrigin + event.deliverAt;
         deliver(event);
       }
+      clock.mock.restore();
 
       let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, {
         sessionID: 'prebuffer-marker',
-        options: { includeAudio: true, recordTime: epoch + requestOffset, signal: controller.signal },
+        options: { includeAudio: true, recordTime: arrivalOrigin + requestOffset, signal: controller.signal },
       });
       let manager = new FFmpeg(binary);
       let handle = undefined;
@@ -743,8 +747,13 @@ for (let [
       let availableIDRs = events.filter(
         (event) => event.type === 'video' && event.keyFrame === true && (arriveDuringStart === false || event.deliverAt < 1500),
       );
-      let precedingIDR = availableIDRs.filter((event) => sourceClockOffset + event.timestamp <= requestOffset).at(-1);
-      let expectedIDR = precedingIDR ?? availableIDRs.find((event) => sourceClockOffset + event.timestamp >= requestOffset);
+      // NexusTalk completes each picture when the next video timestamp arrives.
+      let expectedIDR = availableIDRs.filter((event) => {
+        let completed = viaNexus === true
+          ? events.find((next) => next.type === 'video' && next.deliverAt > event.deliverAt)
+          : event;
+        return completed?.deliverAt <= requestOffset;
+      }).at(-1) ?? availableIDRs[0];
       assert.equal(firstVideoTime, epoch + sourceClockOffset + expectedIDR.timestamp, 'Recording lost its preceding retained IDR');
       context.diagnostic('Selected source IDR=' + (firstVideoTime - epoch) + 'ms; requested=' + requestOffset + 'ms');
       controller.abort();
@@ -1002,6 +1011,8 @@ for (let scenario of [
       let controller = new AbortController();
       let streamer = undefined;
       let transport = undefined;
+      // Keep the harness deadlines on real time during accelerated playback.
+      let realNow = performance.now.bind(performance);
       let sourceNow = 4000;
       let epoch = 1700000000000;
       let writes = { audio: 0, video: 0 };
@@ -1017,6 +1028,7 @@ for (let scenario of [
         // Advance one shared test clock with source delivery. The production
         // scheduler still owns prebuffer replay, live pacing and RTP reports.
         context.mock.method(Date, 'now', () => epoch + sourceNow);
+        context.mock.method(performance, 'now', () => sourceNow);
         transport = new StreamTransport();
         Object.assign(transport.audio, { codec: audioCodec, sampleRate: scenario.sampleRate, channels: 1 });
         transport.open = async () => transport.setState(StreamTransport.STATE.READY);
@@ -1043,7 +1055,7 @@ for (let scenario of [
         }
         recording = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, {
           sessionID: 'opus-markers',
-          options: { includeAudio: true, recordTime: epoch + 100, signal: controller.signal },
+          options: { includeAudio: true, signal: controller.signal },
         });
       } else {
         output = new RTPMuxer({ audio: { codec: audioCodec, sampleRate: scenario.sampleRate, channels: 1 } });
@@ -1108,22 +1120,22 @@ for (let scenario of [
           chunks.push(fragment);
         }
       })();
-      let deadline = performance.now() + 5000;
-      while (output.blocked('video') === true && handle.active === true && performance.now() < deadline) {
+      let deadline = realNow() + 5000;
+      while (output.blocked('video') === true && handle.active === true && realNow() < deadline) {
         await delay(5);
       }
       assert.equal(output.blocked('video'), false, handle.diagnosticLines.join('\n'));
-      let started = performance.now();
+      let started = realNow();
       let deliveryDeadline = started + (duration * 1000) / scenario.speed + 10000;
       for (let event of events) {
         if (scenario.throughStreamer === true && event.timestamp < 4000) {
           continue;
         }
         let due = started + (event.timestamp - (scenario.throughStreamer === true ? 4000 : 0)) / scenario.speed;
-        if (due > performance.now()) {
-          await delay(Math.max(0, due - performance.now()));
+        if (due > realNow()) {
+          await delay(Math.max(0, due - realNow()));
         }
-        while (output.blocked(event.type) === true && handle.active === true && performance.now() < deliveryDeadline) {
+        while (output.blocked(event.type) === true && handle.active === true && realNow() < deliveryDeadline) {
           await delay(5);
         }
         assert.equal(handle.active, true, handle.diagnosticLines.join('\n'));
@@ -1141,14 +1153,14 @@ for (let scenario of [
         sourceNow += 1000;
         let expectedVideo = events.filter((event) => event.type === 'video').length;
         let expectedAudio = events.length - expectedVideo;
-        while ((writes.video < expectedVideo || writes.audio < expectedAudio) && performance.now() < deliveryDeadline) {
+        while ((writes.video < expectedVideo || writes.audio < expectedAudio) && realNow() < deliveryDeadline) {
           await delay(5);
           // Streamer may yield mid-batch. Its next deadline still uses the mocked source clock.
           sourceNow += 5;
         }
         assert.deepEqual(writes, { audio: expectedAudio, video: expectedVideo }, 'Streamer lost retained or paced media');
       }
-      while (output.queuedBytes() > 0 && performance.now() < deliveryDeadline) {
+      while (output.queuedBytes() > 0 && realNow() < deliveryDeadline) {
         await delay(5);
       }
       if (scenario.throughStreamer === true) {

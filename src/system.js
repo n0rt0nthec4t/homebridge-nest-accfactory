@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.21
+// Code version 2026.12.22
 // Mark Hulskamp
 'use strict';
 
@@ -150,10 +150,17 @@ export default class NestAccfactory {
   }
 
   #createAccounts() {
+    let storage = undefined;
+    try {
+      storage = this.api?.hap?.HAPStorage?.storage?.();
+    } catch {
+      this.log?.debug?.('Google Home push storage unavailable; enrollment will stay in memory');
+    }
     // API clients own their source caches. These callbacks commit their changes
     // to System's combined view and refresh credentials on existing camera accessories.
     return Accounts.fromConfig(this.config, {
       log: this.log,
+      storage,
       onData: (uuid, batch) => this.#applyData(uuid, batch),
 
       onAuthorised: async (uuid, account) => {

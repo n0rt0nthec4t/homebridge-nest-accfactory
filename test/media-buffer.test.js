@@ -100,7 +100,7 @@ import MediaTimeline from '../src/camera/mediatimeline.js';
   // Verify bounded track retention, stable cursors, byte limits and timestamp lookup.
 
   function item(type, time, bytes = 1) {
-    return { type, time, bytes };
+    return { type, time, arrivedAt: time, bytes };
   }
 
   test('track cursors advance independently and binary seek handles mixed arrival order', () => {
@@ -211,3 +211,20 @@ import MediaTimeline from '../src/camera/mediatimeline.js';
     assert.equal(timeline.start('video'), 4);
   });
 }
+
+test('arrival retention keeps both tracks through source drift', () => {
+  let timeline = new MediaTimeline();
+  for (let arrivedAt = 0; arrivedAt <= 12000; arrivedAt += 20) {
+    timeline.trim(arrivedAt - 8000);
+    timeline.add({ type: 'audio', time: arrivedAt + 10400, arrivedAt, bytes: 1 });
+    if (arrivedAt % 100 === 0) {
+      timeline.add({ type: 'video', time: arrivedAt - 3000, arrivedAt, bytes: 1 });
+    }
+  }
+  assert.equal(timeline.stats.videoItems, 81);
+  assert.equal(timeline.stats.audioItems, 401);
+  assert.equal(timeline.get('video', timeline.start('video')).arrivedAt, 4000);
+  timeline.trim(21000);
+  assert.equal(timeline.stats.videoItems, 0);
+  assert.equal(timeline.stats.audioItems, 0);
+});

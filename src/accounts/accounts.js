@@ -1,7 +1,8 @@
 // Accounts
 // Part of homebridge-nest-accfactory
 //
-// Registers one shared AccountSession and two API clients per configured account.
+// Registers AccountSessions and API clients for enabled configured accounts.
+// Identical Google Home connections use the first enabled entry's runtime owner.
 // Startup selects protobuf unless a Google Home account opts into HomeGraph.
 //
 // AccountSession owns authentication and refresh; API clients own source caches,
@@ -9,7 +10,7 @@
 // acknowledge System cache commits independently of HomeKit delivery. System owns
 // the combined resource view and accessories.
 //
-// Code version 2026.12.21
+// Code version 2026.12.22
 // Mark Hulskamp
 'use strict';
 
@@ -37,6 +38,7 @@ export default class Accounts {
 
   static fromConfig(config = {}, options = {}) {
     let manager = new Accounts(options);
+    let connections = new Set();
 
     // Configuration processing supplies defaults. Build fresh
     // runtime state here so timers, credentials and API clients stay out of config.
@@ -60,6 +62,27 @@ export default class Accounts {
       } catch {
         // Incomplete or invalid rows must not allocate sessions or API clients.
         continue;
+      }
+
+      let fingerprint = undefined;
+      if (type === ACCOUNT_TYPE.GOOGLE_HOME) {
+        // Compare validated configuration before the session generates a missing
+        // device ID. The first enabled match owns authentication and both clients.
+        fingerprint = crypto
+          .createHash('sha256')
+          .update(
+            JSON.stringify([
+              credentials.refreshToken,
+              credentials.deviceId ?? null,
+              account.fieldTest === true,
+              account.useHomeGraph === true,
+            ]),
+          )
+          .digest('hex');
+        if (connections.has(fingerprint) === true) {
+          continue;
+        }
+        connections.add(fingerprint);
       }
 
       let uuid = crypto.randomUUID();
@@ -86,13 +109,13 @@ export default class Accounts {
         type === ACCOUNT_TYPE.GOOGLE_HOME && account.useHomeGraph === true ? DATA_SOURCE.HOMEGRAPH : DATA_SOURCE.PROTOBUF;
 
       manager.#accounts.set(uuid, entry);
-      manager.#createAPIClients(uuid, entry, options ?? {});
+      manager.#createAPIClients(uuid, entry, options ?? {}, fingerprint);
     }
 
     return manager;
   }
 
-  #createAPIClients(uuid, account, { onData, discoveryOnly }) {
+  #createAPIClients(uuid, account, { onData, discoveryOnly, storage }, fingerprint) {
     let dataQueue = Promise.resolve(); // Serialize notifications to System for this account.
     let options = {
       uuid,
@@ -123,7 +146,15 @@ export default class Accounts {
     };
 
     // Clients survive session refresh; each owns its subscription identity and retry timer.
-    account.homegraphAPI = new HomeGraphAPI(options);
+    account.homegraphAPI = new HomeGraphAPI({
+      ...options,
+      // Only the primary HomeGraph receiver persists enrollment; UI checks and
+      // Protobuf's lightweight camera lookup must not read or replace it.
+      pushStorage:
+        account.primarySource === DATA_SOURCE.HOMEGRAPH && discoveryOnly !== true && storage !== undefined
+          ? { store: storage, key: 'homebridge-nest-accfactory.push.' + fingerprint + '.json' }
+          : undefined,
+    });
     // Both sources resolve camera IDs through this account's HomeGraph client,
     // keeping the shared request/cache independent of individual camera lifetimes.
     account.googleProtobufAPI = new GoogleProtobufAPI({

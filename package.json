@@ -2,7 +2,7 @@
     "name": "homebridge-nest-accfactory",
     "displayName": "Nest Accfactory",
     "type": "module",
-    "version": "1.0.0-beta.26",
+    "version": "1.0.0-beta.27",
     "description": "Your Nest devices. At home in Apple Home. A Homebridge plugin with HomeKit Secure Video support for cameras and doorbells.",
     "author": "n0rt0nthec4t",
     "license": "Apache-2.0",
@@ -45,7 +45,7 @@
     "main": "dist/index.js",
     "engines": {
         "node": "^22.20.0 || ^24 || ^26",
-        "homebridge": "^2.4.0"
+        "homebridge": "^2.6.0"
     },
     "files": [
         "LICENSE",
@@ -72,7 +72,7 @@
         "@typescript-eslint/parser": "^8.76.0",
         "eslint": "^10.17.0",
         "globals": "^17.15.0",
-        "homebridge": "^2.5.1",
+        "homebridge": "^2.6.0",
         "prettier": "^3.10.3",
         "prettier-eslint": "^17.1.3"
     },

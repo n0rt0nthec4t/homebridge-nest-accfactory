@@ -8,7 +8,7 @@
 // createAccountSession() coordinates verification and discovery through the
 // host's request callback. The host stages and persists configuration changes.
 //
-// Code version 2026.12.14
+// Code version 2026.12.22
 // Mark Hulskamp
 
 // Define constants
@@ -266,6 +266,9 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
           identity[field] = device[field].trim();
         }
       }
+      if (device.capabilities?.constructor === Object) {
+        identity.capabilities = Object.fromEntries(Object.entries(device.capabilities).filter(([, value]) => typeof value === 'boolean'));
+      }
       devices.set(serialNumber, identity);
     }
     for (let home of Array.isArray(result.homes) === true ? result.homes : []) {
@@ -372,6 +375,12 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
     discoveredHomes = new Map([...homes].sort(([, left], [, right]) => collator.compare(left.name, right.name)));
     discoveredDevices = new Map(
       [...devices.values()]
+        // Filter after merging partial results and selecting the owning account.
+        .filter(({ device }) =>
+          device.type !== DEVICE_TYPE.HEATLINK ||
+          device.capabilities?.hotWaterBoost !== false ||
+          device.capabilities?.hotWaterTemperature !== false,
+        )
         .sort(({ device: left }, { device: right }) => {
           if ((left.homeName === undefined) !== (right.homeName === undefined)) {
             return left.homeName === undefined ? 1 : -1;

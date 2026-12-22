@@ -1481,6 +1481,44 @@ import StreamTransport from '../src/camera/streamtransport.js';
   });
 }
 
+test('Raw RTP skips CSRCs, extension words and padding without copying the payload', () => {
+  let packet = Buffer.from('b2e2fffffffffffe80000001' + '0000000100000002' + 'bede000110420000' + 'f8fffe' + '0002', 'hex');
+  let rtp = RTPMuxer.parsePacket(packet);
+  assert.deepEqual(rtp.header, { marker: true, payloadType: 98, sequenceNumber: 65535, timestamp: 4294967294, ssrc: 2147483649 });
+  assert.deepEqual(rtp.payload, Buffer.of(0xf8, 0xff, 0xfe));
+  assert.equal(rtp.payload.buffer, packet.buffer);
+  assert.equal(rtp.payload.byteOffset, packet.byteOffset + 28);
+  assert.deepEqual(RTPMuxer.opusTalkbackFrame(packet, undefined, 100), { timestamp: 4294967294, due: 100, payload: rtp.payload });
+});
+
+test('Raw RTP rejects truncated headers, empty payloads and invalid padding', () => {
+  for (let packet of [undefined, 'invalid', Buffer.alloc(11), Buffer.alloc(12, 128), Buffer.alloc(13)]) {
+    assert.equal(RTPMuxer.parsePacket(packet), undefined);
+  }
+  for (let [flags, tail] of [
+    [0x81, [1]],
+    [0x90, [0, 0, 0]],
+    [0x90, [0, 0, 0, 1, 1]],
+    [0xa0, [1, 0]],
+    [0xa0, [1, 2]],
+    [0xa0, [1, 3]],
+  ]) {
+    let packet = Buffer.alloc(12 + tail.length);
+    packet[0] = flags;
+    packet.set(tail, 12);
+    assert.equal(RTPMuxer.parsePacket(packet), undefined);
+    assert.equal(RTPMuxer.opusTalkbackFrame(packet, undefined, 100), undefined);
+  }
+});
+
+test('Raw RTP accepts packets beyond the talkback size limit', () => {
+  let packet = Buffer.alloc(4097);
+  packet[0] = 128;
+  assert.equal(RTPMuxer.parsePacket(packet).payload.length, 4085);
+  assert.equal(RTPMuxer.opusTalkbackFrame(packet, undefined, 100), undefined);
+  assert.equal(RTPMuxer.opusTalkbackFrame(packet.subarray(0, 4096), undefined, 100).payload.length, 4084);
+});
+
 test('Opus talkback handles RTP rollover and rejects stale packets and excessive queued delay', () => {
   let packet = Buffer.alloc(15);
   packet[0] = 128;

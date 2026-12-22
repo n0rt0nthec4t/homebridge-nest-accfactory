@@ -104,6 +104,42 @@ import { createMappingContext } from '../src/translator.js';
     assert.equal(start.mock.callCount(), 0);
   });
 
+  for (let fail of [false, true]) {
+    test('platform supplies HAP storage to accounts and tolerates unavailable storage: ' + fail, async (context) => {
+      let { default: Accounts } = await importSource(new URL('../src/accounts/accounts.js', import.meta.url));
+      let callbacks = new Map();
+      let storage = {};
+      let logs = [];
+      let create = context.mock.method(Accounts, 'fromConfig', () => ({
+        size: 1,
+        entries: () => [['fixture']],
+        start() {},
+        shutdown() {},
+      }));
+      new Platform(
+        { ...log, debug: (...args) => logs.push(args) },
+        {},
+        {
+          hap: {
+            HAPStorage: {
+              storage() {
+                if (fail === true) {
+                  throw new Error('fabricated-private-storage-error');
+                }
+                return storage;
+              },
+            },
+          },
+          on: (event, handler) => callbacks.set(event, handler),
+        },
+      );
+      context.after(() => callbacks.get('shutdown')());
+      await callbacks.get('didFinishLaunching')();
+      assert.equal(create.mock.calls[0].arguments[1].storage, fail === true ? undefined : storage);
+      assert.equal(JSON.stringify(logs).includes('fabricated-private'), false);
+    });
+  }
+
   test('platform restores valid cached identity, removes stale cache and shuts down without accounts', async (context) => {
     let callbacks = new Map();
     let removed = [];
@@ -159,6 +195,9 @@ import { createMappingContext } from '../src/translator.js';
         type: expected.type,
         model: expected.model,
         softwareVersion: expected.softwareVersion,
+        ...(fixture.type === DEVICE_TYPE.HEATLINK
+          ? { capabilities: { hotWaterBoost: expected.has_hot_water_control, hotWaterTemperature: expected.has_hot_water_temperature } }
+          : {}),
       });
       assert.deepEqual(raw, before);
       raw.STRUCTURE_HOME.home = { name: ' Lawson ', values: { private: 'not projected' } };
@@ -433,6 +472,7 @@ import { createMappingContext } from '../src/translator.js';
       type: DEVICE_TYPE.LOCK,
       model: ' Full model ',
       softwareVersion: ' 1.2.3 ',
+      capabilities: { lock: true, unlock: false, token: 'fabricated-secret', raw: { value: true } },
       secret: 'fabricated-secret',
     };
     let metadataRegistry = new Map([[DEVICE_TYPE.LOCK, { identifyDevice: () => identity }]]);
@@ -443,8 +483,10 @@ import { createMappingContext } from '../src/translator.js';
         type: DEVICE_TYPE.LOCK,
         model: 'Full model',
         softwareVersion: '1.2.3',
+        capabilities: { lock: true, unlock: false },
       },
     ]);
+    identity.capabilities = [true];
     identity.model = {};
     identity.softwareVersion = 123;
     assert.deepEqual(discoverDevices(raw, metadataRegistry), [{ serialNumber: 'TEST', name: 'Device', type: DEVICE_TYPE.LOCK }]);

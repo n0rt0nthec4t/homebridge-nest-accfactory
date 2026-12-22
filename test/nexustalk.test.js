@@ -235,6 +235,22 @@ test('NexusTalk stalled playback requests one reconnect after the old socket clo
   context.sockets[1].handshake();
 });
 
+test('NexusTalk waits for a retained keyframe before signalling readiness', async (context) => {
+  let flow = setup(context);
+  let socket = await open(flow);
+  begin(socket);
+  let receive = flow.transport.consumer.media;
+  flow.transport.consumer.media = () => false;
+  for (let timestampDelta of [0, 9000]) {
+    socket.emit('data', packet(204, 'PlaybackPacket', { channelId: 1, timestampDelta, payload: Buffer.of(0x65, 1) }));
+  }
+  assert.equal(flow.transport.ready, false);
+  flow.transport.consumer.media = receive;
+  socket.emit('data', packet(204, 'PlaybackPacket', { channelId: 1, timestampDelta: 9000, payload: Buffer.of(0x41, 2) }));
+  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.media[0].timestamp, 100100);
+});
+
 test('NexusTalk groups video by timestamp and flushes the final frame on close', async (t) => {
   let context = setup(t);
   let socket = await open(context);
@@ -468,14 +484,10 @@ for (let reason of ['USER_ENDED_SESSION', 'ERROR_TIME_NOT_AVAILABLE']) {
     }
   });
 }
-test('NexusTalk complete frames bypass WebRTC-only loss recovery', async (context) => {
+test('NexusTalk delivers complete TLS pictures in order without RTP recovery', async (context) => {
   let flow = setup(context);
   let socket = await open(flow);
   begin(socket);
-  let health = flow.transport.getMediaState('video');
-  for (let index = 0; index < health.unstableBadThreshold; index++) {
-    flow.transport.markMediaIssue('video', 'fixture-loss');
-  }
   let send = (nal) =>
     socket.emit(
       'data',
@@ -488,13 +500,9 @@ test('NexusTalk complete frames bypass WebRTC-only loss recovery', async (contex
   send(0x41);
   send(0x65);
   assert.equal(flow.media.length, 1);
-  for (let index = 0; index < health.recoveringCleanTarget; index++) {
-    send(0x65);
-  }
-  assert.notEqual(health.state, 'stable');
   send(0x41);
   send(0x41);
-  assert.equal(flow.media.at(-1).keyFrame, false);
+  assert.deepEqual(flow.media.map((frame) => frame.keyFrame), [false, true, false]);
 });
 
 test('NexusTalk without a host stays closed without opening TLS', async (context) => {
@@ -1472,4 +1480,35 @@ test('a requested stop supersedes a pending NexusTalk redirect', async (t) => {
   socket.emit('close');
   assert.equal(flow.transport.closed, true);
   assert.equal(flow.sockets.length, 1);
+});
+
+test('NexusTalk preserves both playback clocks beyond a 32-bit video tick rollover', async (context) => {
+  let flow = setup(context);
+  let socket = await open(flow);
+  socket.emit('data', packet(200));
+  socket.emit('data', packet(202, 'PlaybackBegin', {
+    sessionId: 7,
+    channels: [
+      { channelId: 1, codec: 'H264', sampleRate: 90000, startTime: 100 },
+      { channelId: 2, codec: 'AAC', sampleRate: 48000, startTime: 100.125 },
+    ],
+  }));
+  // Sparse playback samples over 14 hours, retaining the original audio offset.
+  for (let seconds = 0; seconds <= 50400; seconds += 5) {
+    context.mock.timers.setTime(100000 + seconds * 1000);
+    for (let channelId of [1, 2]) {
+      let rate = channelId === 1 ? 90000 : 48000;
+      socket.emit('data', packet(204, 'PlaybackPacket', {
+        channelId,
+        timestampDelta: seconds === 0 ? 0 : rate * 5,
+        payload: channelId === 1 ? Buffer.of(0x65, 1) : Buffer.of(2),
+      }));
+    }
+  }
+  await flow.transport.close();
+  for (let type of ['video', 'audio']) {
+    let frames = flow.media.filter((frame) => frame.type === type);
+    assert.equal(frames.length, 10081);
+    assert.equal(frames.at(-1).timestamp, 50500000 + (type === 'audio' ? 125 : 0));
+  }
 });

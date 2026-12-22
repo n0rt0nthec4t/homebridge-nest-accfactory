@@ -72,6 +72,9 @@ class Transport extends StreamTransport {
   }
 }
 function setup(context, data = {}, options = {}, videoCodec = 'h264') {
+  if (performance.now.mock === undefined) {
+    context.mock.method(performance, 'now', () => Date.now());
+  }
   hooks.instances = [];
   hooks.prepare = undefined;
   hooks.close = undefined;
@@ -106,7 +109,7 @@ function advance(context, milliseconds) {
 
 let keyframe = Buffer.from([0, 0, 0, 1, 0x65, 1]);
 function addVideo(transport, timestamp = 100000, keyFrame = true) {
-  transport.emitMedia({
+  return transport.emitMedia({
     type: 'video',
     codec: 'h264',
     timestamp,
@@ -267,6 +270,7 @@ test('recording reads retained prebuffer while a later live view starts at the l
   assert.equal(media(hooks.instances[1]).length, 3);
 });
 test('live startup can use the newest buffered IDR and matching audio while fresh', async (context) => {
+  context.mock.method(performance, 'now', () => Date.now());
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context, {}, { bufferDuration: 8000 });
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
@@ -292,11 +296,13 @@ test('live startup can use the newest buffered IDR and matching audio while fres
 });
 
 test('recording keeps preceding IDR and its audio in the pre-roll window', async (context) => {
+  context.mock.method(performance, 'now', () => Date.now());
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context, {}, { bufferDuration: 8000 });
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER, { options: {} });
   addVideo(transport, 100000);
   addVideo(transport, 100100, false);
+  advance(context, 200);
   addVideo(transport, 100200);
   addVideo(transport, 100300, false);
   for (let timestamp of [100120, 100220, 100320]) {
@@ -318,6 +324,7 @@ test('recording keeps preceding IDR and its audio in the pre-roll window', async
 });
 
 for (let [requested, selected, frames] of [
+  [undefined, 100000, 4],
   [99900, 100000, 4],
   [100000, 100000, 4],
   [100100, 100000, 4],
@@ -326,11 +333,13 @@ for (let [requested, selected, frames] of [
   [101000, 100200, 2],
 ]) {
   test('recording selects retained IDR for requested time ' + requested, async (context) => {
+    context.mock.method(performance, 'now', () => Date.now());
     context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
     let { streamer, transport } = setup(context, {}, { bufferDuration: 8000, ffmpegDebug: true });
     await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
     addVideo(transport, 100000);
     addVideo(transport, 100100, false);
+    advance(context, 200);
     addVideo(transport, 100200);
     addVideo(transport, 100300, false);
     for (let timestamp of [100020, 100120, 100220, 100320]) {
@@ -433,7 +442,10 @@ for (let codec of ['aac', 'opus']) {
           event.arrival = watermark[event.type] + (event.type === 'video' ? videoDelay : 0);
         }
         events.sort((left, right) => left.arrival - right.arrival);
+        let arrival = 100000;
+        context.mock.method(performance, 'now', () => arrival + Date.now() - 100000);
         let emit = (event) => {
+          arrival = event.arrival;
           if (event.type === 'video') {
             transport.emitMedia({
               type: 'video',
@@ -1212,6 +1224,7 @@ for (let codec of ['opus', 'aac']) {
 
 for (let recovery of ['reconnect', 'eviction']) {
   test('HKSV resets microphone playout after ' + recovery, async (context) => {
+    context.mock.method(performance, 'now', () => Date.now());
     context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
     let { streamer, transport } = setup(context, {}, { bufferDuration: 2000 });
     transport.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
@@ -1312,6 +1325,7 @@ test('Live and HKSV carry Opus silence during a microphone pause and resume on t
 });
 
 test('HKSV starts silence at its IDR and retains late audio for the next recording', async (context) => {
+  context.mock.method(performance, 'now', () => Date.now());
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context, {}, { bufferDuration: 8000 });
   transport.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
@@ -1343,6 +1357,7 @@ test('HKSV starts silence at its IDR and retains late audio for the next recordi
 });
 
 test('HKSV joins an AAC interruption after the last source packet has expired', async (context) => {
+  context.mock.method(performance, 'now', () => Date.now());
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { adts } = await import('./helpers/aac-fixtures.js');
   let { streamer, transport } = setup(context, {}, { bufferDuration: 2000 });
@@ -1760,9 +1775,7 @@ test('close summaries await the exact FFmpeg process while a same-id replacement
 
 test('fixed live playout spaces 200 ms audio batches without changing RTP timing', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
-  // This test measures packet pacing, not processing cost. Host scheduling must
-  // not exhaust the real monotonic work budget while the delivery clock is mocked.
-  context.mock.method(performance, 'now', () => 0);
+
   let { streamer, transport } = setup(context);
   let writes = [];
   hooks.send = (muxer, data, metadata) => {
@@ -1845,10 +1858,10 @@ test('a video timestamp fault keeps both track clocks intact and waits for a key
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context);
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'timestamp-fault', options: { includeAudio: true } });
-  addVideo(transport, 100000);
-  addVideo(transport, 100000, false);
-  addVideo(transport, 100020, false);
-  addVideo(transport, 100040);
+  assert.equal(addVideo(transport, 100000), true);
+  assert.equal(addVideo(transport, 100000, false), false);
+  assert.equal(addVideo(transport, 100020, false), false);
+  assert.equal(addVideo(transport, 100040), true);
   for (let timestamp of [100000, 100000, 99900, 100040]) {
     transport.emitMedia({ type: 'audio', timestamp, data: Buffer.from([0xf8, 0xff, 0xfe]) });
   }
@@ -1980,7 +1993,7 @@ for (let sharedSource of [false, true]) {
     // Packetization consumes the same monotonic clock as the production budget.
     // One complete first access unit exhausts its turn; the next receiver must
     // still get a fresh budget in this same scheduler callback.
-    context.mock.method(performance, 'now', () => work);
+    context.mock.method(performance, 'now', () => Date.now() + work);
     hooks.send = (muxer, data, metadata) => {
       if (muxer === firstMuxer && metadata.kind === 'rtp') {
         work += 6;
@@ -2089,6 +2102,7 @@ test('source timestamp reset keeps live and recording outputs on a continuous RT
 });
 
 test('retained IDRs bootstrap with their own configuration and update it at the next IDR', async (context) => {
+  context.mock.method(performance, 'now', () => Date.now());
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context);
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
@@ -2125,9 +2139,7 @@ test('retained IDRs bootstrap with their own configuration and update it at the 
 
 test('one receiver failure retires its FFmpeg process without stopping concurrent live or recording outputs', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
-  // Verify receiver isolation independently of host scheduling consuming the
-  // monotonic work budget while the playback clock advances synchronously.
-  context.mock.method(performance, 'now', () => 0);
+
   let { streamer, transport } = setup(context);
   let closed = [];
   let failed = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
@@ -2381,7 +2393,7 @@ for (let fps of [15, 30]) {
         let work = 0;
         // Charge recording packetization against the real per-output work budget.
         // The fake wall clock measures scheduling only, not CPU/encoder throughput.
-        context.mock.method(performance, 'now', () => work);
+        context.mock.method(performance, 'now', () => Date.now() + work);
         let deliveries = new Map(live.map((muxer) => [muxer, []]));
         hooks.send = (muxer, data, metadata) => {
           if (muxer === recording) {
@@ -2454,6 +2466,19 @@ for (let fps of [15, 30]) {
     );
   }
 }
+
+test('a synchronous drain during delivery advances only that receiver’s next wake-up', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let { streamer } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'first' });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'second' });
+  let [first, second] = hooks.instances;
+  let firstTicks = context.mock.method(first, 'tick');
+  let secondTicks = context.mock.method(second, 'tick', () => first.settings.onReady());
+  advance(context, 10);
+  assert.equal(firstTicks.mock.callCount(), 2);
+  assert.equal(secondTicks.mock.callCount(), 1);
+});
 
 test('delivered frames do not request a redundant 1 ms scheduler wakeup', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
@@ -2911,10 +2936,12 @@ test('frame capture declines missing IDRs, missing configuration, recovery and c
 });
 
 test('frame capture declines an evicted keyframe and bounds encoded allocation', async (context) => {
-  context.mock.method(performance, 'now', () => 1000);
+  let now = 1000;
+  context.mock.method(performance, 'now', () => now);
   let { streamer, transport } = setup(context, {}, { bufferDuration: 2000 });
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
   addVideo(transport, 100000);
+  now += 3000;
   addVideo(transport, 103000, false);
   assert.equal(streamer.captureFrame(), undefined, 'a fresh delta is not independently decodable');
   let large = Buffer.alloc(8 * 1024 * 1024, 1);
@@ -2926,7 +2953,7 @@ test('frame capture declines an evicted keyframe and bounds encoded allocation',
 for (let type of ['live', 'record']) {
   test('frame capture leaves an active ' + type + ' output and source ownership unchanged', async (context) => {
     context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
-    context.mock.method(performance, 'now', () => 1000);
+
     let { streamer, transport } = setup(context);
     await streamer.onMessage(type === 'live' ? Streamer.MESSAGE_TYPE.START_LIVE : Streamer.MESSAGE_TYPE.START_RECORD, {
       sessionID: 'capture-owner',
@@ -3373,7 +3400,7 @@ test('a rewound source keeps the non-overlapping AAC units of a late batch after
 
 test('live catch-up spreads a delayed batch without blocking current audio or changing recording delivery', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
-  t.mock.method(performance, 'now', () => 0);
+
   let { streamer, transport } = setup(t);
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'live', options: { includeAudio: true } });
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'clip', options: { includeAudio: true } });
@@ -3413,6 +3440,47 @@ test('live catch-up spreads a delayed batch without blocking current audio or ch
   }
 });
 
+test('overlapping camera owners with the same UUID keep independent delivery deadlines', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let transport = new Transport();
+  let first = new Streamer('streamer-test-' + nextID, { online: true, streaming_enabled: true }, { transport });
+  context.after(() => first.stopEverything());
+  let second = setup(context);
+  await first.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'view' });
+  await second.streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'view' });
+  addVideo(transport);
+  addVideo(second.transport);
+  advance(context, 400);
+  for (let muxer of hooks.instances) {
+    assert.equal(media(muxer).length, 3);
+  }
+});
+
+test('a receiver drain wakes only its owner and a late drain cannot wake its replacement', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  let first = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'view' });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'record' });
+  addVideo(transport);
+  advance(context, 400);
+  let [view, recording] = hooks.instances;
+  let ticks = context.mock.method(recording, 'tick');
+  view.resume('video');
+  advance(context, 10);
+  assert.equal(ticks.mock.callCount(), 0);
+  await first.stop();
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'view' });
+  advance(context, 10);
+  let replacement = context.mock.method(hooks.instances[2], 'tick');
+  view.settings.onReady();
+  view.settings.onClose(new Error('retired receiver'));
+  assert.throws(() => first.start({}, {}), /closed/);
+  advance(context, 10);
+  assert.equal(replacement.mock.callCount(), 0);
+  assert.equal(hooks.instances[2].closed, false);
+  assert.equal(recording.closed, false);
+});
+
 test('a late shutdown cannot unregister a new Streamer with the same device UUID', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let retired = new Streamer('streamer-test-' + nextID, {}, { transport: new Transport() });
@@ -3426,6 +3494,24 @@ test('a late shutdown cannot unregister a new Streamer with the same device UUID
   addVideo(transport, 100400);
   advance(t, 500);
   assert.ok(media(muxer).length > before);
+});
+
+test('a lost source reference prevents snapshot and live bootstrap until the replacement keyframe', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  addVideo(transport);
+  assert.ok(streamer.captureFrame());
+  transport.videoState.hasAcceptedKeyframe = false;
+  assert.equal(streamer.captureFrame(), undefined);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'joining', options: { startupBufferMs: 1000 } });
+  assert.equal(addVideo(transport, 100040, false), false);
+  advance(context, 400);
+  assert.equal(media(hooks.instances[0]).length, 0);
+  addVideo(transport, 100400);
+  advance(context, 400);
+  assert.ok(streamer.captureFrame());
+  assert.equal(media(hooks.instances[0]).length, 3);
 });
 
 test('live startup locates a retained keyframe without scanning the following deltas', async (context) => {
@@ -3477,10 +3563,12 @@ test('READY wakes a retained first picture without needing a second packet', asy
 });
 
 test('live startup waits for a fresh keyframe when the retained index has expired', async (context) => {
+  context.mock.method(performance, 'now', () => Date.now());
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context, {}, { bufferDuration: 2000 });
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
   addVideo(transport);
+  advance(context, 3000);
   addVideo(transport, 103000, false);
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer', options: { startupBufferMs: 5000 } });
   advance(context, 400);
@@ -3554,6 +3642,7 @@ for (let shutdown of [false, true]) {
 
 for (let duration of [1000, 6100, 9100]) {
   test('live drain keeps overdue audio with video and rejoins long backlogs at a keyframe, pause=' + duration, async (t) => {
+    t.mock.method(performance, 'now', () => Date.now());
     t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
     let logs = [];
     let { streamer, transport } = setup(t, {}, {
@@ -3607,3 +3696,21 @@ for (let duration of [1000, 6100, 9100]) {
     }
   });
 }
+
+test('a backwards wall-clock correction does not stall live RTP delivery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let elapsed = Date.now;
+  let { streamer, transport } = setup(t);
+  t.mock.method(performance, 'now', elapsed);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer' });
+  let before = 0;
+  for (let ms = 0; ms < 2000; ms += 40) {
+    if (ms === 1000) {
+      before = media(hooks.instances[0]).length;
+      t.mock.method(Date, 'now', () => elapsed() - 5000);
+    }
+    addVideo(transport, 100000 + ms, ms % 1000 === 0);
+    advance(t, 40);
+  }
+  assert.equal(media(hooks.instances[0]).length - before, 25);
+});
