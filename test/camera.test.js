@@ -506,6 +506,27 @@ test('HKSV3 handles overlapping views and releases only its own controller liste
   assert.deepEqual(camera.controller.listeners('live-view-started'), [other]);
 });
 
+test('HKSV3 notifies camera active changes separately from operating mode restores', async (t) => {
+  let { camera } = setup(t);
+  camera.video = new HKSV3(camera);
+  camera.controller = new EventEmitter();
+  camera.controller.updateMotionDetected = t.mock.fn();
+  camera.motionService = {
+    optionalCharacteristics: [],
+    addOptionalCharacteristic: t.mock.fn(),
+    updateCharacteristic: t.mock.fn(),
+  };
+  let restore = t.mock.fn();
+  let onCameraActiveChange = t.mock.fn();
+  camera.video.configureController(restore, onCameraActiveChange);
+  camera.controller.emit('operating-mode-change', { reason: 'restore', field: 'homeKitCameraActive' });
+  assert.equal(onCameraActiveChange.mock.callCount(), 1);
+  assert.equal(restore.mock.callCount(), 0);
+  await camera.onShutdown();
+  camera.controller.emit('operating-mode-change', { reason: 'restore', field: 'homeKitCameraActive' });
+  assert.equal(onCameraActiveChange.mock.callCount(), 1);
+});
+
 test('modern tiers share the existing camera source and release only their own output', async (t) => {
   let { camera, handles, outputs } = setup(t);
   camera.streamer.onMessage = camera.message.bind(camera, Streamer.MESSAGE);

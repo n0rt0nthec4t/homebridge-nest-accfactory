@@ -247,7 +247,13 @@ export default class NestCamera extends HomeKitDevice {
       this.video = new HKSV(this);
       this.controller = new Controller(this.video.controllerOptions);
     }
-    this.video.configureController?.((field) => this.#updateOperatingMode(this.deviceData, field));
+    this.video.configureController?.(
+      (field) => this.#updateOperatingMode(this.deviceData, field),
+      () => {
+        this.#endMotion();
+        this.#advanceMotionWatermark();
+      },
+    );
 
     // Wait for the first UPDATE to install the account-bound source before HAP requests a tier.
     this.controller?.updateSourceState?.('away');
@@ -261,12 +267,14 @@ export default class NestCamera extends HomeKitDevice {
     let { HomeKitCameraActive, CameraOperatingModeIndicator: Indicator, NightVision } = this.hap.Characteristic;
     this.addCharacteristic(service, HomeKitCameraActive, {
       onSet: async (value) => {
+        let enabled = value === HomeKitCameraActive.ON;
         let current = this.deviceData.streaming_enabled;
-        if ((value === HomeKitCameraActive.ON && current === false) || (value === HomeKitCameraActive.OFF && current === true)) {
-          let enabled = value === HomeKitCameraActive.ON;
+        if ((enabled === true && current === false) || (enabled === false && current === true)) {
           await this.set({ uuid: this.deviceData.nest_google_device_uuid, streaming_enabled: enabled });
           this.log?.info?.('Camera on "%s" was turned %s', this.deviceData.description, enabled === true ? 'on' : 'off');
         }
+        this.#endMotion();
+        this.#advanceMotionWatermark();
       },
     });
 
@@ -370,6 +378,8 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     let available = deviceData.online === true && enabled === true && deviceData.migrating !== true;
+    let previousMotion = this.#eventEligibility(previous).motion;
+    let nextMotion = this.#eventEligibility(deviceData).motion;
     await this.#updateSource(deviceData, available);
     this.#updateOperatingMode(deviceData);
 
@@ -385,8 +395,14 @@ export default class NestCamera extends HomeKitDevice {
       this.controller.setSpeakerMuted(muted);
     }
 
-    if (available === true) {
+    if (previousMotion !== nextMotion) {
+      this.#endMotion();
+      this.#advanceMotionWatermark();
+    }
+    if (nextMotion === true) {
       this.#updateMotion(deviceData);
+    } else {
+      this.#endMotion();
     }
   }
 
@@ -439,13 +455,53 @@ export default class NestCamera extends HomeKitDevice {
     }
   }
 
-  #updateMotion(deviceData) {
-    // Without FFmpeg the motion sensor has no recording controller or privacy switch.
-    let recording = this.controller.recordingManagement;
-    let active = this.hap.Characteristic.HomeKitCameraActive;
-    if (recording !== undefined && recording.operatingModeService?.getCharacteristic?.(active).value !== active.ON) {
-      return;
+  #eventEligibility(deviceData = this.deviceData) {
+    let available =
+      this.controller !== undefined &&
+      this.#snapshotRead !== null &&
+      deviceData?.online === true &&
+      deviceData?.migrating !== true;
+    let active = this.hap?.Characteristic?.HomeKitCameraActive;
+    let homeKitActive = true;
+    if (active !== undefined) {
+      let services = [
+        this.controller?.recordingManagement?.operatingModeService,
+        this.hap?.Service?.CameraGlobalOperatingMode !== undefined
+          ? this.accessory?.getService?.(this.hap.Service.CameraGlobalOperatingMode)
+          : undefined,
+      ];
+      for (let service of services) {
+        if (service === undefined || typeof service.getCharacteristic !== 'function') {
+          continue;
+        }
+        if (typeof service.testCharacteristic === 'function' && service.testCharacteristic(active) === false) {
+          continue;
+        }
+        let characteristic = service.getCharacteristic(active);
+        if (characteristic !== undefined && characteristic.value !== active.ON) {
+          homeKitActive = false;
+          break;
+        }
+      }
     }
+    let videoEnabled = deviceData?.streaming_enabled === true && homeKitActive === true;
+    return {
+      poll: available === true && (deviceData?.type === DEVICE_TYPE.DOORBELL || videoEnabled === true),
+      motion: available === true && videoEnabled === true,
+    };
+  }
+
+  #advanceMotionWatermark(at = Date.now()) {
+    let last = this.#lastMotionEvent;
+    let floor = Math.max(last.start, at);
+    this.#lastMotionEvent = {
+      start: floor,
+      end: Math.max(last.end, floor),
+      holdFrom: Math.max(last.holdFrom, floor),
+    };
+  }
+
+  #updateMotion(deviceData) {
     let timer = TIMERS.MOTION_COOLDOWN.name;
     for (let event of deviceData.events || []) {
       if (event.types.includes('motion') === false) {
@@ -546,8 +602,19 @@ export default class NestCamera extends HomeKitDevice {
     }
 
     if (message.timer === TIMERS.CAMERA_EVENTS.name) {
-      let response = await this.get({ uuid: this.deviceData.nest_google_device_uuid, camera_events: true });
-      this.update({ events: Array.isArray(response?.camera_events) === true ? response.camera_events : [] });
+      if (this.#eventEligibility(this.deviceData).poll === false) {
+        this.#endMotion();
+        return;
+      }
+      let uuid = this.deviceData.nest_google_device_uuid;
+      let response = await this.get({ uuid, camera_events: true });
+
+      // Discard late responses after shutdown, route change or polling becoming ineligible.
+      if (this.deviceData.nest_google_device_uuid !== uuid || this.#eventEligibility(this.deviceData).poll === false) {
+        return;
+      }
+
+      await this.update({ events: Array.isArray(response?.camera_events) === true ? response.camera_events : [] });
     } else if (message.timer === TIMERS.MOTION_COOLDOWN.name) {
       // A timer already queued before a reset must not clear the replacement hold.
       if (message.motion === undefined || message.motion === this.#lastMotionEvent) {
