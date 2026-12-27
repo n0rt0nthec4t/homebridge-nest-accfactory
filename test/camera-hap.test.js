@@ -10,10 +10,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import HomeKitDevice from '../src/HomeKitDevice/HomeKitDevice.js';
 import HomeKitHistory from '../src/HomeKitHistory/HomeKitHistory.js';
-import HKSV from '../src/camera/hksv.js';
-import HKSV3 from '../src/camera/hksv3.js';
 import FFmpeg from '../src/camera/ffmpeg.js';
-import Streamer from '../src/camera/streamer.js';
 import { DATA_SOURCE, DEVICE_TYPE, TIMERS } from '../src/consts.js';
 import { processConfig } from '../src/config.js';
 import { importSource } from './helpers/import-source.js';
@@ -23,40 +20,35 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 // camera hap fixtures and contracts.
 {
   // Exercise camera-family setup, characteristic controls, upstream state and removal with real HAP controllers.
-  // Protocol transports and FFmpeg probes are isolated; source lifecycle and Streamer remain real.
+  // WebRTC and FFmpeg probes are isolated; source lifecycle and Streamer remain real.
 
   let C = hap.Characteristic;
   let transport =
     'data:text/javascript,' +
     encodeURIComponent(
-      'import StreamTransport from ' +
-        JSON.stringify(new URL('../src/camera/streamtransport.js', import.meta.url).href) +
+      'import WebRTC from ' +
+        JSON.stringify(new URL('../src/camera/webrtc.js', import.meta.url).href) +
         ';' +
-        'export let latest; export default class extends StreamTransport {' +
-        'constructor(...args) { super(...args); this.talkback.codec = this.constructor.TALKBACK_CODEC;' +
-        'this.allowHEVC = args[0].allowHEVC; this.resolveOliveToken = args[0].resolveOliveToken; latest = this; }' +
-        'async doOpen() { this.setState(StreamTransport.STATE.READY); }' +
-        'async doClose() { this.setState(StreamTransport.STATE.CLOSED); } }',
+        'export let latest; export const STATE = WebRTC.STATE; export default class extends WebRTC {' +
+        'constructor(...args) { super(...args);' +
+        'this.allowHEVC = args[0].allowHEVC; latest = this; }' +
+        'async open() { this.setState(WebRTC.STATE.READY); }' +
+        'async close() { this.setState(WebRTC.STATE.CLOSED); } }',
     );
   let sourceTransport = await import(transport);
-  let location = new URL('../src/plugins/camera.js', import.meta.url);
-  let source = (await readFile(location, 'utf8')).replace(
-    /from '(\.\.\/camera\/(?:webrtc|nexustalk)\.js)'/g,
-    (match, specifier) => {
-      let codec = specifier.includes('nexustalk') === true ? 'speex' : 'opus';
-      let fixture =
-        'import Base from ' + JSON.stringify(transport) + '; export default class extends Base { static TALKBACK_CODEC="' + codec + '"; }';
-      return 'from ' + JSON.stringify('data:text/javascript,' + encodeURIComponent(fixture));
-    },
-  );
-  let cameraModule = await importSource(location, source);
+  let location = new URL('../src/camera/streamer.js', import.meta.url);
+  let source = (await readFile(location, 'utf8')).replace('from \'./webrtc.js\'', 'from ' + JSON.stringify(transport));
+  let { default: Streamer } = await importSource(location, source);
+  let { default: HKSV } = await importSource(new URL('../src/camera/hksv.js', import.meta.url));
+  let { default: HKSV3 } = await importSource(new URL('../src/camera/hksv3.js', import.meta.url));
+  let cameraModule = await importSource(new URL('../src/plugins/camera.js', import.meta.url));
   let classes = { camera: cameraModule.default };
   for (let name of ['doorbell', 'floodlight']) {
     classes[name] = (await importSource(new URL('../src/plugins/' + name + '.js', import.meta.url))).default;
   }
   HomeKitDevice.PLUGIN_NAME = 'camera-hap-test';
   let serial = 0;
-  async function setup(context, name = 'camera', data = {}, prepareAccessory = undefined, lifecycle = false) {
+  async function setup(context, name = 'camera', data = {}, prepareAccessory = undefined, lifecycle = false, read = undefined) {
     context.mock.method(childProcess, 'spawnSync', () => ({ error: new Error('Fixture probe unavailable') }));
     context.mock.method(FFmpeg.prototype, 'supportsEncoder', () => true);
     context.mock.method(FFmpeg.prototype, 'supportsDecoder', (codec) => codec === 'libfdk_aac' || codec === 'opus');
@@ -91,6 +83,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         ffmpeg: { valid: true, binary: 'fixture', hwaccel: false, transcode: false },
         ...data,
       },
+      read,
     );
     device.accessory = new hap.Accessory(name, hap.uuid.generate(device.deviceData.serialNumber));
     device.accessory = prepareAccessory?.(device.accessory, device) ?? device.accessory;
@@ -120,7 +113,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       context.after(() => {
         HomeKitDevice.PLATFORM_NAME = previousPlatform;
       });
-      let { device } = await setup(context, name);
+      let { device, writes } = await setup(context, name);
       let controller = device.controller;
       let services = [...device.accessory.services];
       let update = device.onUpdate.bind(device);
@@ -135,11 +128,59 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       await assert.rejects(device.add({ enableHistory: false }), /fabricated initial UPDATE failure/);
       assert.equal(await device.add({ enableHistory: false }), true);
       assert.equal(device.controller, controller);
+      assert.equal(controller.listenerCount('operating-mode-change'), 1);
+      let operating = controller.recordingManagement.operatingModeService;
+      await operating.getCharacteristic(C.HomeKitCameraActive).handleSetRequest(C.HomeKitCameraActive.OFF);
+      assert.deepEqual(writes, [{ uuid: 'DEVICE_CAMERA', streaming_enabled: false }]);
       for (let service of services) {
         assert.ok(device.accessory.services.includes(service));
       }
     });
   }
+
+  for (let modernCamera of [false, true]) {
+    test('camera retries failed HAP registration with modernCamera=' + modernCamera, async (context) => {
+      let device = undefined;
+      let failed = undefined;
+      let shutdown = undefined;
+      await assert.rejects(setup(context, 'camera', { modernCamera }, (accessory, camera) => {
+        device = camera;
+        context.mock.method(accessory, 'configureController', (controller) => {
+          failed = controller;
+          shutdown = context.mock.method(camera.video, 'shutdown');
+          throw new Error('registration failed');
+        }, { times: 1 });
+      }), /registration failed/);
+
+      assert.equal(failed.listenerCount('operating-mode-change'), 0);
+      assert.equal(failed.listenerCount('live-view-started'), 0);
+      assert.equal(shutdown.mock.callCount(), 1);
+      assert.equal(device.controller, undefined);
+      assert.equal(device.video, undefined);
+
+      await device.onAdd();
+      assert.notEqual(device.controller, failed);
+      assert.equal(device.video instanceof HKSV3, modernCamera);
+      assert.equal(device.controller.listenerCount('operating-mode-change'), 1);
+      let recording = device.accessory.getService(hap.Service.CameraRecordingManagement);
+      assert.ok(recording);
+      assert.equal(device.controller.recordingManagement.recordingManagementService, recording);
+    });
+  }
+
+  test('Streamer owns the camera WebRTC identity and closes it once on shutdown', async (context) => {
+    let { device } = await setup(context, 'camera', {
+      apiAccess: { accountUUID: 'test-account', resourceId: 'test-resource', fieldTest: true },
+      ffmpeg: { debug: true },
+    });
+    let peer = sourceTransport.latest;
+    assert.equal(peer.uuid, 'test-resource');
+    assert.equal(peer.fieldTest, true);
+    assert.equal(peer.ffmpegDebug, true);
+    let close = context.mock.method(peer, 'close');
+    await device.streamer.stopEverything();
+    assert.equal(close.mock.callCount(), 1);
+  });
 
   for (let [modernCamera, decoder, demuxer] of [[false, true, true], [true, false, true], [true, true, false], [true, true, true]]) {
     test('WebRTC HEVC offer for modernCamera=' + modernCamera + ', decoder=' + decoder + ', demuxer=' + demuxer, async (context) => {
@@ -156,13 +197,14 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('HKSV3 tiers match HAP resolution classes and bitrate limits', {
     skip: HKSV3.isSupported(hap) === false,
   }, async (context) => {
-    // Meet both session minimums in this fixture so strict validation isolates the tier settings.
-    let { device } = await setup(context, 'doorbell', { modernCamera: true, maxStreams: 6 });
+    let { device } = await setup(context, 'doorbell', { modernCamera: true, maxStreams: 1 });
     for (let ratio of [16 / 9, 4 / 3, 3 / 4, 9 / 16, 1]) {
       device.deviceData.aspect_ratio = ratio;
       let options = new HKSV3(device).controllerOptions;
       options.cameraCapabilities.strict = true;
       let controller = new hap.DoorbellController(options);
+      assert.equal(controller.streaming.maxSessions, 5);
+      assert.equal(controller.webrtc.options.maxSessions, 6);
       // HAP assigns the class maximum as the peak, or the target bitrate for an unlisted size.
       let tiers = controller.streaming.tiers[0].tiers;
       assert.deepEqual([...tiers.values()].map((tier) => tier.peakBitrate), [1800, 800, 190]);
@@ -205,7 +247,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
-  for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
+  for (let protocol of ['PROTOCOL_WEBRTC']) {
     test('camera setup reports the active video mode once for ' + protocol, async (context) => {
       let details = [];
       let battery = protocol === 'PROTOCOL_WEBRTC';
@@ -228,7 +270,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     [['PROTOCOL_WEBRTC'], false, true, false],
     [['PROTOCOL_WEBRTC'], true, false, false],
   ]) {
-    test('talkback without Speex for ' + protocols.join('/') + ' speaker=' + speaker + ' mic=' + microphone, async (context) => {
+    test('WebRTC talkback for ' + protocols.join('/') + ' speaker=' + speaker + ' mic=' + microphone, async (context) => {
       let details = [];
       let data = { streaming_protocols: protocols, has_speaker: speaker, has_microphone: microphone };
       await setup(context, 'camera', data, (accessory, camera) => {
@@ -294,7 +336,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
-  for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
+  for (let protocol of ['PROTOCOL_WEBRTC']) {
     test('modern recovery follows only the current active source over ' + protocol, {
       skip: HKSV3.isSupported(hap) === false,
     }, async (context) => {
@@ -313,7 +355,8 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.deepEqual(notify.mock.calls.at(-1).arguments, ['away']);
       transport.setState(states.RECONNECTING);
       assert.deepEqual(notify.mock.calls.at(-1).arguments, ['away']);
-      await device.update({ streaming_enabled: true, streaming_protocols: ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK'] });
+      await device.update({ streaming_enabled: true, streaming_protocols: [] });
+      await device.update({ streaming_protocols: ['PROTOCOL_WEBRTC'] });
       assert.notEqual(sourceTransport.latest, transport);
       notify.mock.resetCalls();
       transport.setState(states.READY);
@@ -338,8 +381,8 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       }
     });
     await device.update({ streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
-    assert.deepEqual(notify.mock.calls.map((call) => call.arguments[0]), ['away', 'available']);
-    assert.notEqual(sourceTransport.latest, transport);
+    assert.deepEqual(notify.mock.calls.map((call) => call.arguments[0]), ['away']);
+    assert.equal(device.streamer, undefined);
   });
 
   test('a remote HKSV3 view acquires an idle source before tier demand and releases it after the last viewer', {
@@ -353,14 +396,14 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     device.controller.emit('live-view-started', remote);
     assert.equal(source.isBuffering(), true);
     await setImmediate();
-    assert.equal(sourceTransport.latest.ready, true);
+    assert.equal(sourceTransport.latest.state, sourceTransport.STATE.READY);
     device.controller.emit('live-view-started', local);
     device.controller.emit('live-view-ended', remote);
     assert.equal(source.isBuffering(), true);
     device.controller.emit('live-view-ended', local);
     await setImmediate();
     assert.equal(source.hasActiveStreams(), false);
-    assert.equal(sourceTransport.latest.closed, true);
+    assert.equal(sourceTransport.latest.state, sourceTransport.STATE.CLOSED);
 
     await source.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
     device.controller.emit('live-view-started', remote);
@@ -377,7 +420,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal(source.hasActiveStreams(), false);
     device.controller.emit('live-view-started', remote);
     await setImmediate();
-    assert.equal(sourceTransport.latest.ready, true);
+    assert.equal(sourceTransport.latest.state, sourceTransport.STATE.READY);
     device.controller.emit('live-view-ended', remote);
     await setImmediate();
     assert.equal(source.hasActiveStreams(), false);
@@ -616,28 +659,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     await shutdown;
   });
 
-  test('NexusTalk can use modern video when FFmpeg can convert Opus to Speex', async (context) => {
-    context.mock.method(FFmpeg.prototype, 'supportsMuxer', (format) => format === 'ogg');
-    context.mock.method(FFmpeg.prototype, 'supportsDemuxer', (format) => format === 'ogg');
-    let { device } = await setup(context, 'doorbell', { modernCamera: true, streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
-    let modern = classes.camera.supportsHKSV3(hap);
-    assert.equal(device.accessory.getService(hap.Service.CameraRTPStreamManagement) === undefined, modern);
-    assert.ok(device.accessory.getService(hap.Service.CameraRecordingManagement));
-    if (modern === true) {
-      assert.ok(device.accessory.getService(hap.Service.CameraMultiTierRTPStreamManagement));
-      assert.equal(typeof device.video.controllerOptions.cameraCapabilities.streaming.delegate.talkbackStarted, 'function');
-    }
-  });
 
-  test('NexusTalk retains H.264 when the talkback converter is unavailable', async (context) => {
-    let probe = context.mock.method(FFmpeg.prototype, 'getVideoEncoderOptions', () => ({ codec: 'libx265' }));
-    let { device } = await setup(context, 'doorbell', { modernCamera: true, streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
-    assert.equal(probe.mock.callCount(), 0);
-    assertSingleVideoFragments(device);
-    assert.ok(device.accessory.getService(hap.Service.CameraRTPStreamManagement));
-    assert.ok(device.accessory.getService(hap.Service.CameraRecordingManagement));
-    assert.ok(device.accessory.getService(hap.Service.Speaker));
-  });
 
   for (let modernCamera of [undefined, false, true]) {
     test('H.264 remains available without an HEVC encoder with modernCamera=' + modernCamera, async (context) => {
@@ -866,10 +888,8 @@ import { fixtures } from './helpers/discovery-fixtures.js';
               device_info: { typeName, pairerId: { resourceId: 'STRUCTURE_HOME' } },
               device_identity: { serialNumber: 'HELLO', softwareVersion: '1.0.0' },
               label: { label: 'Front Door' },
-              streaming_protocol: {
-                supportedProtocols: ['PROTOCOL_NEXUSTALK'],
-                nexustalkConnectionParameters: { streamHost: 'camera.invalid' },
-              },
+              camera_migration_status: { state: { where: 'MIGRATED_TO_GOOGLE_HOME' } },
+              streaming_protocol: { supportedProtocols: ['PROTOCOL_WEBRTC'] },
               doorbell_indoor_chime_settings: chime,
               liveness: { status: 'LIVENESS_DEVICE_STATUS_ONLINE' },
               microphone_settings: {},
@@ -919,6 +939,12 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       },
     };
     assert.equal(cameraModule.identifyDevice(raw, 'DEVICE_CAMERA').type, DEVICE_TYPE.CAMERA);
+    assert.equal(cameraModule.identifyDevice(raw, 'DEVICE_CAMERA', DEVICE_TYPE.CAMERA).capabilities, undefined);
+    let supportedProtocols = ['PROTOCOL_NEXUSTALK'];
+    raw.DEVICE_CAMERA.value.streaming_protocol = { supportedProtocols };
+    assert.deepEqual(cameraModule.identifyDevice(raw, 'DEVICE_CAMERA', DEVICE_TYPE.CAMERA).capabilities, { webrtc: false });
+    supportedProtocols.push('PROTOCOL_WEBRTC');
+    assert.deepEqual(cameraModule.identifyDevice(raw, 'DEVICE_CAMERA', DEVICE_TYPE.CAMERA).capabilities, { webrtc: true });
     raw.DEVICE_CAMERA.value.configuration_done = { deviceReady: true };
     assert.equal(cameraModule.identifyDevice(raw, 'DEVICE_CAMERA').type, DEVICE_TYPE.CAMERA);
   });
@@ -978,17 +1004,17 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       });
       device.controller.recordingManagement.recordingManagementService.updateCharacteristic(C.Active, C.Active.ACTIVE);
       await device.video.updateRecordingActive(true);
-      assert.equal(transport.ready, true);
+      assert.equal(transport.state, sourceTransport.STATE.READY);
       await device.update(unavailable);
       assert.equal(close.mock.callCount(), 1);
-      assert.equal(transport.closed, true);
+      assert.equal(transport.state, sourceTransport.STATE.CLOSED);
       assert.equal(device.streamer.captureFrame(), undefined);
       let expected = await requestSnapshot(device);
       assert.deepEqual(await device.controller.handleSnapshotRequest(480, 640, 'doorbell'), expected.snapshot);
       assert.equal(upstream.mock.callCount(), 0);
       assert.equal(open.mock.callCount(), 1, 'requesting a local snapshot must not reopen the source');
       await device.update({ streaming_enabled: true, online: true });
-      assert.equal(transport.ready, true);
+      assert.equal(transport.state, sourceTransport.STATE.READY);
       assert.equal(open.mock.callCount(), 2);
     });
   }
@@ -1098,7 +1124,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.deepEqual(flow.writes, [{ uuid: 'DEVICE_CAMERA', streaming_enabled: false }]);
   });
   for (let name of ['camera', 'doorbell', 'floodlight']) {
-    for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
+    for (let protocol of ['PROTOCOL_WEBRTC']) {
       test(name + ' keeps HKSV audio independent of cloud microphone updates: ' + protocol, async (context) => {
         let flow = await setup(context, name, { streaming_protocols: [protocol] });
         let device = flow.device;
@@ -1479,8 +1505,6 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     ['no optional controls', { video_rotation: null, has_microphone: false, has_speaker: false }],
     ['no FFmpeg', { ffmpeg: {} }],
     ['protocol unavailable', { streaming_protocols: [] }],
-    ['NexusTalk', { streaming_protocols: ['PROTOCOL_NEXUSTALK'] }],
-    ['migration', { migrating: true }],
   ]) {
     test('camera capability setup: ' + label, async (context) => {
       let flow = await setup(context, 'camera', data);
@@ -1492,14 +1516,14 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       if (label === 'no FFmpeg') {
         assert.equal(device.controller.recordingManagement, undefined);
       }
-      if (label === 'protocol unavailable' || label === 'migration') {
+      if (label === 'protocol unavailable') {
         assert.equal(device.streamer, undefined);
       }
       assert.deepEqual(flow.writes, []);
     });
   }
   for (let modernCamera of [false, true]) {
-    test((modernCamera === true ? 'HKSV3' : 'HKSV') + ' clears motion during migration and accepts the next episode', {
+    test((modernCamera === true ? 'HKSV3' : 'HKSV') + ' clears motion on WebRTC loss and accepts the next episode', {
       skip: modernCamera === true && HKSV3.isSupported(hap) === false,
     }, async (context) => {
       let { device } = await setup(context, 'doorbell', { modernCamera });
@@ -1510,13 +1534,13 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(motion.value, true);
       assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), true);
 
-      await device.update({ migrating: true, streaming_protocols: ['PROTOCOL_NEXUSTALK'], battery_level: 78 });
+      await device.update({ streaming_protocols: ['PROTOCOL_NEXUSTALK'], battery_level: 78 });
       assert.equal(device.streamer, undefined);
       assert.equal(device.batteryService.getCharacteristic(C.BatteryLevel).value, 78);
       assert.equal(motion.value, false);
       assert.equal(device.hasTimer(TIMERS.MOTION_COOLDOWN.name), false);
 
-      await device.update({ migrating: false, streaming_protocols: ['PROTOCOL_WEBRTC'] });
+      await device.update({ streaming_protocols: ['PROTOCOL_WEBRTC'] });
       assert.equal(device.controller, controller);
       assert.equal(motion.value, false);
       await device.update({ events: [{ ...event, start_time: event.start_time + 1 }] });
@@ -1524,7 +1548,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
-  test('a simultaneous migration and protocol change retires one source and restores the legacy buffer once', async (context) => {
+  test('WebRTC loss retires one source and restores the legacy buffer once', async (context) => {
     let { device } = await setup(context, 'doorbell');
     let controller = device.controller;
     let service = controller.recordingManagement.recordingManagementService;
@@ -1532,10 +1556,10 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     await device.video.updateRecordingActive(true);
     let original = device.streamer;
     let stop = context.mock.method(original, 'stopEverything');
-    await device.update({ migrating: true, streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
+    await device.update({ streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
     assert.equal(stop.mock.callCount(), 1);
     assert.equal(device.streamer, undefined);
-    await device.update({ migrating: false });
+    await device.update({ streaming_protocols: ['PROTOCOL_WEBRTC'] });
     assert.equal(device.controller, controller);
     assert.notEqual(device.streamer, original);
     assert.equal(device.streamer.isBuffering(), true);
@@ -1546,15 +1570,18 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal(device.streamer.isBuffering(), false);
   });
 
-  test('camera protocol replacement and migration preserve controller identity', async (context) => {
+  test('only WebRTC availability changes replace the source', async (context) => {
     let flow = await setup(context);
     let device = flow.device;
     let controller = device.controller;
+    let original = device.streamer;
+    await device.update({ migrating: true, streaming_protocols: ['PROTOCOL_WEBRTC', 'PROTOCOL_MPEGDASH'] });
+    assert.equal(device.streamer, original);
     await device.update({ streaming_protocols: ['PROTOCOL_NEXUSTALK'] });
     assert.equal(device.controller, controller);
-    await device.update({ migrating: true });
+    await device.update({ streaming_protocols: [] });
     assert.equal(device.streamer, undefined);
-    await device.update({ migrating: false, streaming_protocols: ['PROTOCOL_WEBRTC'] });
+    await device.update({ streaming_protocols: ['PROTOCOL_WEBRTC'] });
     assert.notEqual(device.streamer, undefined);
     assert.equal(device.controller, controller);
   });
@@ -1563,7 +1590,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     ['online', {}, true],
     ['offline', { online: false }, true],
     ['software off', { streaming_enabled: false }, true],
-    ['migration', { migrating: true }, true],
+    ['WebRTC unavailable', { streaming_protocols: [] }, true],
     ['missing upstream image', {}, false],
   ]) {
     test('camera snapshot callback: ' + label, async (context) => {
@@ -1606,6 +1633,48 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.deepEqual(flow.writes, []);
     });
   }
+
+  for (let modernCamera of [false, true]) {
+    test('HAP restores device settings without changing privacy, modern=' + modernCamera, async (context) => {
+      let { device, writes } = await setup(context, 'camera', { modernCamera, night_vision_mode: 'off' });
+      let controller = device.controller;
+      let operating = controller.recordingManagement.operatingModeService;
+      operating.updateCharacteristic(C.HomeKitCameraActive, C.HomeKitCameraActive.OFF);
+      for (let reason of ['restore', 'reset']) {
+        operating.updateCharacteristic(C.NightVision, true);
+        controller.emit('operating-mode-change', { field: 'nightVision', reason, value: true });
+        assert.equal(operating.getCharacteristic(C.NightVision).value, false);
+        assert.equal(controller.streamingAllowed, false);
+      }
+      assert.deepEqual(writes, []);
+      await device.onShutdown();
+      assert.equal(controller.listenerCount('operating-mode-change'), 0);
+    });
+  }
+
+  test('standard recording buffer follows HAP privacy on writes and source restoration', async (context) => {
+    let { device } = await setup(context);
+    await device.update({ speaker_volume: 51 });
+    let { operatingModeService, recordingManagementService } = device.controller.recordingManagement;
+    let active = recordingManagementService.getCharacteristic(C.Active);
+    await active.handleSetRequest(C.Active.ACTIVE);
+    await setImmediate();
+    assert.equal(device.streamer.isBuffering(), true);
+    operatingModeService.updateCharacteristic(C.HomeKitCameraActive, C.HomeKitCameraActive.OFF);
+    await setImmediate();
+    assert.equal(device.streamer.isBuffering(), false);
+    await device.onMessage(HomeKitDevice.ONLINE, {});
+    await active.handleSetRequest(C.Active.INACTIVE);
+    await active.handleSetRequest(C.Active.ACTIVE);
+    await setImmediate();
+    assert.equal(device.streamer.isBuffering(), false);
+    operatingModeService.updateCharacteristic(C.HomeKitCameraActive, C.HomeKitCameraActive.ON);
+    await setImmediate();
+    assert.equal(device.streamer.isBuffering(), true);
+    await active.handleSetRequest(C.Active.INACTIVE);
+    await setImmediate();
+    assert.equal(device.streamer.isBuffering(), false);
+  });
 
   test('HKSV active changes start and stop the real retained buffer without recreating its controller', async (context) => {
     let flow = await setup(context);
@@ -1891,6 +1960,35 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     }
   });
 
+  test('a cold tier opens WebRTC while a camera snapshot is pending', { timeout: 3000 }, async (context) => {
+    let apiAccess = { oauth2: 'fixture', accountUUID: 'account' };
+    let read = async (query, access) => {
+      assert.deepEqual(query, { uuid: 'DEVICE_CAMERA', camera_ids: true });
+      assert.deepEqual(access, apiAccess);
+      return { camera_ids: { googleDeviceId: 'google-camera', streamingDeviceId: query.uuid } };
+    };
+    let { device } = await setup(context, 'camera', { modernCamera: true, apiAccess }, undefined, false, read);
+    let snapshot = Promise.withResolvers();
+    let entered = Promise.withResolvers();
+    await HomeKitDevice.message(device.uuid, HomeKitDevice.GET, async () => {
+      entered.resolve();
+      return snapshot.promise;
+    });
+    let capture = device.get({ camera_snapshot: true });
+    await entered.promise;
+    let opening = device.streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+      sessionID: 'tier-1-cold', options: { tier: { id: 1, height: 1080, width: 1920 }, waitForReady: 2000 },
+    });
+    try {
+      await setImmediate();
+      assert.equal(sourceTransport.latest.state, sourceTransport.STATE.READY);
+    } finally {
+      snapshot.resolve({});
+      await capture;
+      await (await opening)?.stop();
+    }
+  });
+
   for (let online of [true, false]) {
     test('camera update and direct tier demand release the device queue, online=' + online, { timeout: 3000 }, async (context) => {
       let { device } = await setup(context, 'camera', { modernCamera: true, apiAccess: { oauth2: 'fixture', accountUUID: 'account' } });
@@ -1913,10 +2011,10 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       await setImmediate();
       snapshot.resolve();
       await Promise.all([capture, update, opening]);
-      assert.equal(sourceTransport.latest.ready, online);
+      assert.equal(sourceTransport.latest.state === sourceTransport.STATE.READY, online);
       assert.deepEqual(await device.get({ camera_events: true }), { camera_events: [] });
       await device.message(HomeKitDevice.SHUTDOWN);
-      assert.equal(sourceTransport.latest.closed, true);
+      assert.equal(sourceTransport.latest.state, sourceTransport.STATE.CLOSED);
     });
   }
 
@@ -2102,7 +2200,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   }
 
   for (let name of ['camera', 'doorbell', 'floodlight']) {
-    for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
+    for (let protocol of ['PROTOCOL_WEBRTC']) {
       test(name + ' prefers retained video snapshots for ' + protocol, async (context) => {
         let { device } = await setup(context, name, { streaming_protocols: [protocol] });
         await classes.camera.prototype.onUpdate.call(device, device.deviceData);
@@ -2171,12 +2269,14 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let { device } = await setup(context);
     await classes.camera.prototype.onUpdate.call(device, device.deviceData);
     let pending = Promise.withResolvers();
-    context.mock.method(device.streamer, 'captureFrame', () => ({ data: Buffer.from([1]), isCurrent: () => true }));
+    context.mock.method(device.streamer, 'captureFrame', () => undefined).mock.mockImplementationOnce(() => ({
+      data: Buffer.from([1]), isCurrent: () => true,
+    }));
     context.mock.method(device.ffmpeg, 'convertToJpeg', async () => pending.promise);
     let image = Buffer.from([0xff, 0xd8, 2, 0xff, 0xd9]);
     let upstream = context.mock.method(device, 'get', async () => ({ camera_snapshot: image }));
     let request = requestSnapshot(device);
-    await device.update({ streaming_protocols: ['PROTOCOL_NEXUSTALK'], nest_google_device_uuid: 'REPLACEMENT_CAMERA' });
+    await device.update({ nest_google_device_uuid: 'REPLACEMENT_CAMERA' });
     pending.resolve(Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]));
     assert.match((await request).error.message, /Unable to obtain/);
     assert.equal(upstream.mock.callCount(), 0);
@@ -2184,7 +2284,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     assert.equal(upstream.mock.calls[0].arguments[0].uuid, 'REPLACEMENT_CAMERA');
   });
 
-  for (let data of [{ streaming_enabled: false }, { online: false }, { migrating: true }]) {
+  for (let data of [{ streaming_enabled: false }, { online: false }, { streaming_protocols: [] }]) {
     test('a snapshot availability change during conversion uses the existing resource image: ' + JSON.stringify(data), async (context) => {
       let { device } = await setup(context);
       await classes.camera.prototype.onUpdate.call(device, device.deviceData);
@@ -2246,7 +2346,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   });
 
   for (let name of ['camera', 'doorbell', 'floodlight']) {
-    for (let protocol of ['PROTOCOL_WEBRTC', 'PROTOCOL_NEXUSTALK']) {
+    for (let protocol of ['PROTOCOL_WEBRTC']) {
       test(name + ' shares overlapping video conversions and keeps later snapshots fresh for ' + protocol, async (context) => {
         let { device } = await setup(context, name, { streaming_protocols: [protocol] });
         await classes.camera.prototype.onUpdate.call(device, device.deviceData);
@@ -2340,7 +2440,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   });
 
   for (let source of ['stream', 'API']) {
-    for (let data of [{ streaming_enabled: false }, { online: false }, { migrating: true }]) {
+    for (let data of [{ streaming_enabled: false }, { online: false }, { streaming_protocols: [] }]) {
       test(source + ' snapshot sharing retires across availability cycles: ' + JSON.stringify(data), async (context) => {
         let { device } = await setup(context);
         await classes.camera.prototype.onUpdate.call(device, device.deviceData);
@@ -2354,7 +2454,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         );
         let requests = [requestSnapshot(device), requestSnapshot(device)];
         await device.update(data);
-        await device.update({ streaming_enabled: true, online: true, migrating: false });
+        await device.update({ streaming_enabled: true, online: true, streaming_protocols: ['PROTOCOL_WEBRTC'] });
         let image = Buffer.from([0xff, 0xd8, 9, 0xff, 0xd9]);
         pending.resolve(source === 'stream' ? image : { camera_snapshot: image });
         for (let result of await Promise.all(requests)) {
@@ -2366,7 +2466,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     }
   }
 
-  for (let data of [{ streaming_enabled: false }, { online: false }, { migrating: true }]) {
+  for (let data of [{ streaming_enabled: false }, { online: false }, { streaming_protocols: [] }]) {
     test('shared API rejection still returns camera-state images: ' + JSON.stringify(data), async (context) => {
       let { device } = await setup(context);
       let pending = Promise.withResolvers();
@@ -2439,22 +2539,6 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     }
   });
 
-  test('only NexusTalk requests Olive credentials through the selected camera route', async (context) => {
-    for (let protocol of ['PROTOCOL_NEXUSTALK', 'PROTOCOL_WEBRTC']) {
-      let { device } = await setup(context, 'camera', { streaming_protocols: [protocol] });
-      await classes.camera.prototype.onUpdate.call(device, device.deviceData);
-      let resolve = sourceTransport.latest.resolveOliveToken;
-      if (protocol === 'PROTOCOL_WEBRTC') {
-        assert.equal(resolve, undefined);
-        continue;
-      }
-      device.get = async (query) => {
-        assert.deepEqual(query, { uuid: 'DEVICE_CAMERA', camera_olive_token: { rejectedId: 'old-id' } });
-        return { camera_olive_token: { id: 'fresh', token: 'fixture' } };
-      };
-      assert.equal((await resolve('old-id')).id, 'fresh');
-    }
-  });
 
   test('snapshot sharing stays scoped to each camera', async (context) => {
     let first = (await setup(context)).device;
@@ -2478,7 +2562,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
 {
   // Translate captured camera buckets independently of media transport and events.
 
-  let { processRawData } = await importSource(new URL('../src/plugins/camera.js', import.meta.url));
+  let { processRawData, identifyDevice } = await importSource(new URL('../src/plugins/camera.js', import.meta.url));
   let doorbell = await importSource(new URL('../src/plugins/doorbell.js', import.meta.url));
   let config = { options: { ffmpeg: {} }, homes: [], devices: [] };
   function fixture(legacy = false) {
@@ -2601,6 +2685,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       () => {
         let raw = fixture(legacy);
         let before = structuredClone(raw);
+        let type = legacy === true ? DEVICE_TYPE.DOORBELL : DEVICE_TYPE.CAMERA;
+        let identity = identifyDevice(raw, getResourceKey('account', 'HomeGraph', 'camera'), type);
+        assert.deepEqual(identity.capabilities, { webrtc: legacy === false });
         let result = map(raw);
         assert.equal(result.full, false);
         assert.equal(result.data.serialNumber, 'CAMERA');
@@ -2608,7 +2695,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         assert.equal(result.data.model, legacy === true ? 'Nest Doorbell' : 'Cam Outdoor (1st gen, wired)');
         assert.deepEqual(
           result.data.streaming_protocols,
-          legacy === true ? ['PROTOCOL_NEXUSTALK'] : ['PROTOCOL_WEBRTC', 'PROTOCOL_MPEGDASH'],
+          legacy === true ? [] : ['PROTOCOL_WEBRTC', 'PROTOCOL_MPEGDASH'],
         );
         assert.equal(result.data.aspect_ratio, legacy === true ? 4 / 3 : 16 / 9);
         assert.equal(result.data.online, true);
@@ -2621,9 +2708,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
         assert.equal(result.data.events, undefined);
         assert.equal(result.data.apiAccess, undefined);
         assert.equal(result.data.source, undefined);
-        assert.equal(result.data.nexustalk_host, 'nttrap-us1.dropcam.com');
+        assert.equal(result.data.nexustalk_host, undefined);
         assert.equal(result.data.hls_url, 'https://nest-camera-frontend.googleapis.com/hlsplaylist/example');
-        assert.equal(result.data.migrating, legacy === true ? undefined : false);
+        assert.equal(Object.hasOwn(result.data, 'migrating'), false);
         assert.deepEqual(raw, before);
         if (legacy === true) {
           assert.equal(doorbell.processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL).CAMERA.full, false);
@@ -2687,6 +2774,18 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(map(raw).data.model, expected);
     });
   }
+
+  test('HomeGraph camera discovery requires WebRTC even with all other fields present', () => {
+    let raw = fixture();
+    let value = raw[getResourceKey('account', 'HomeGraph', 'camera')].value;
+    value['audioSettings.microphoneEnabled'] = { boolean: true };
+    value['charging.capacityRemainingPercentage'] = { number: 66 };
+    let protocols = value['attributes.cameraStream.cameraStreamSupportedProtocols'].array;
+    protocols.values = [{ text: 'nexustalk' }, { text: 'mpegdash' }];
+    assert.equal(map(raw).full, false);
+    protocols.values.push({ text: 'webrtc' });
+    assert.equal(map(raw).full, true);
+  });
 
   test('HomeGraph charging accepts only booleans and clears unavailable readings on full updates', () => {
     let raw = fixture();
@@ -2824,6 +2923,31 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
+  test('Protobuf sends WebRTC loss to the existing doorbell without making a new camera eligible', () => {
+    let raw = {
+      DEVICE_DOORBELL: {
+        kind: 'DEVICE',
+        source: DATA_SOURCE.PROTOBUF,
+        value: {
+          device_info: { typeName: 'nest.resource.NestHelloResource', pairerId: { resourceId: 'STRUCTURE_HOME' } },
+          device_identity: { serialNumber: 'HELLO' },
+          streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'] },
+        },
+      },
+      STRUCTURE_HOME: { value: {} },
+    };
+    let config = processConfig({}, {}, {});
+    let selected = { isSelected: (serial, id) => serial === 'HELLO' && id === 'DEVICE_DOORBELL' };
+    let changes = new Map([['DEVICE_DOORBELL', {}]]);
+    assert.equal(processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes).HELLO, undefined);
+    let mapped = processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes, selected).HELLO;
+    assert.equal(mapped.full, false);
+    assert.equal(mapped.data.nest_google_device_uuid, 'DEVICE_DOORBELL');
+    assert.deepEqual(mapped.data.streaming_protocols, ['PROTOCOL_NEXUSTALK']);
+    delete raw.DEVICE_DOORBELL.value.streaming_protocol;
+    assert.equal(processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes, selected).HELLO, undefined);
+  });
+
   test('camera scalar limits and protocol fallback preserve unknown values', () => {
     let raw = fixture();
     let value = raw[getResourceKey('account', 'HomeGraph', 'camera')].value;
@@ -2839,6 +2963,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     delete value['attributes.cameraStream.cameraStreamSupportedProtocols'];
     value.attributes = { fields: { cameraStreamSupportedProtocols: { listValue: { values: [{ stringValue: 'webrtc' }] } } } };
     assert.deepEqual(map(raw).data.streaming_protocols, ['PROTOCOL_WEBRTC']);
+    value.attributes.fields.cameraStreamSupportedProtocols.listValue.values = [{ stringValue: 'nexustalk' }];
+    assert.equal(map(raw).full, false);
+    assert.deepEqual(map(raw).data.streaming_protocols, []);
     delete value.attributes;
     assert.equal(map(raw).data.streaming_protocols, undefined);
   });
@@ -3168,7 +3295,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     raw.DEVICE_PROTO.value.device_identity.serialNumber = 'CAMERA';
     raw.STRUCTURE_HOME = { value: {} };
     raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value['deviceStatus.online'].boolean = false;
-    let result = processRawData(undefined, raw, config, undefined, undefined, {
+    let result = processRawData(undefined, raw, config, undefined, undefined, undefined, {
       online: {
         required: true,
         prefer: 'google',
@@ -3203,7 +3330,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('camera FFmpeg overrides take precedence independently and respect encoder availability', () => {
     for (let legacy of [false, true]) {
       let raw = fixture(legacy);
-      raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value['audioSettings.microphoneEnabled'] = { boolean: true };
+      let value = raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value;
+      value['audioSettings.microphoneEnabled'] = { boolean: true };
+      value['attributes.cameraStream.cameraStreamSupportedProtocols'].array.values = [{ text: 'webrtc' }];
       let options = { ffmpeg: { valid: true, hwaccel: true, debug: true }, ffmpegHWAccel: true, ffmpegTranscode: true };
       let device = { serialNumber: 'camera' };
       let read = () => processRawData(undefined, raw, { options, devices: [device] }).CAMERA.data.ffmpeg;
@@ -3240,7 +3369,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
   test('HomeGraph cameras and doorbells honour the device live-view limit with global fallback', () => {
     for (let legacy of [false, true]) {
       let raw = fixture(legacy);
-      raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value['audioSettings.microphoneEnabled'] = { boolean: true };
+      let value = raw[getResourceKey('account', DATA_SOURCE.HOMEGRAPH, 'camera')].value;
+      value['audioSettings.microphoneEnabled'] = { boolean: true };
+      value['attributes.cameraStream.cameraStreamSupportedProtocols'].array.values = [{ text: 'webrtc' }];
       let settings = { options: { ffmpeg: {}, maxStreams: 3 }, devices: [{ serialNumber: 'camera', maxStreams: 1 }] };
       assert.equal(processRawData(undefined, raw, settings).CAMERA.data.maxStreams, 1);
       assert.equal(processRawData(undefined, raw, settings).CAMERA.data.modernCamera, false);

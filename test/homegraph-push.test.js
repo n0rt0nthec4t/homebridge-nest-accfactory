@@ -1020,6 +1020,61 @@ import { DATA_SOURCE } from '../src/consts.js';
     assert.equal(JSON.parse(flow.requests[0].options.body).installation.sdkVersion, sdkVersion);
   });
 
+  for (let [stage, status, reset] of [
+    ['authTokens:generate', 401, true],
+    ['authTokens:generate', 404, true],
+    ['authTokens:generate', 403, false],
+    ['authTokens:generate', 429, false],
+    ['authTokens:generate', 503, false],
+    ['storetarget', 401, false],
+  ]) {
+    test('only rejected Firebase renewals invalidate restored enrollment: ' + stage + ' ' + status, async (t) => {
+      let flow = await setup(t);
+      let fid = 'c' + 'a'.repeat(21);
+      let fisExpires = Date.now() + (stage === 'storetarget' ? 3600000 : -1);
+      let state = Registration.restoreEnrollment({ fid, checkin, fis: install, fisExpires, gcmToken: 'fixture-route' });
+      let holder = { uuid: 'account', state };
+      let changes = [];
+      let logs = [];
+      let receiver = new Registration({
+        ...flow.options,
+        enrollmentState: holder,
+        onEnrollment: (value) => changes.push(value),
+        log: { debug: (...args) => logs.push(args) },
+      });
+      flow.respond = (url) => url.endsWith('/' + stage) === true ? new Response('private-error', { status }) : undefined;
+      await assert.rejects(receiver.register(flow.signal), /^Error: Google Home push registration failed$/);
+      assert.equal(holder.state, reset === true ? undefined : state);
+      assert.deepEqual(changes, reset === true ? [undefined] : []);
+      assert.doesNotMatch(JSON.stringify(logs), /private-error|fixture-|authTokens:generate/);
+
+      flow.respond = undefined;
+      flow.requests.length = 0;
+      await receiver.register(flow.signal);
+      let expected = stage === 'storetarget' ? ['storetarget'] : ['authTokens:generate', 'storetarget'];
+      assert.deepEqual(
+        flow.requests.map(({ url }) => url.split('/').at(-1)),
+        reset === true ? ['checkin', 'installations', 'register3', 'storetarget'] : expected,
+      );
+      assert.equal(holder.state.fid !== fid, reset);
+    });
+  }
+
+  test('a late Firebase rejection cannot clear enrollment after account token replacement', async (t) => {
+    let flow = await setup(t);
+    let state = { fid: 'c' + 'a'.repeat(21), checkin, fis: install, fisExpires: Date.now() - 1 };
+    let holder = { uuid: 'account', state };
+    let changed = t.mock.fn();
+    let receiver = new Registration({ ...flow.options, enrollmentState: holder, onEnrollment: changed });
+    flow.respond = () => {
+      flow.account.oauth2 = 'replacement-oauth';
+      return new Response('private-error', { status: 401 });
+    };
+    await assert.rejects(receiver.register(flow.signal), /registration failed/);
+    assert.equal(holder.state, state);
+    assert.equal(changed.mock.callCount(), 0);
+  });
+
   for (let stage of ['installations', 'checkin', 'register3', 'storetarget']) {
     test('registration failures are private and retryable by the push owner: ' + stage, async (t) => {
       let flow = await setup(t);

@@ -49,7 +49,7 @@ import { importSource } from './helpers/import-source.js';
         googleProtobufAPI: undefined,
         dataQueue: Promise.resolve(),
         grpcTransport: { ...flow.connection.grpcTransport },
-        cameraAuth: { token: 'other-token' },
+        oauth2: 'other-token',
       };
       flow.accounts.set('other', other);
       await flow.authorise('other', other);
@@ -58,7 +58,7 @@ import { importSource } from './helpers/import-source.js';
       for (let wasAuthorised of [false, true]) {
         for (let [owner, account] of flow.accounts) {
           runtime.messages.length = 0;
-          account.cameraAuth = { token: owner + '-refreshed-' + wasAuthorised };
+          account.oauth2 = owner + '-refreshed-' + wasAuthorised;
           await flow.authorise(owner, account, { wasAuthorised });
           assert.equal(runtime.messages.length, type === DEVICE_TYPE.THERMOSTAT ? 0 : 1);
           if (type !== DEVICE_TYPE.THERMOSTAT) {
@@ -67,7 +67,8 @@ import { importSource } from './helpers/import-source.js';
               getResourceKey(owner, DATA_SOURCE.PROTOBUF, owner === 'account' ? 'DEVICE_TEST' : 'DEVICE_OTHER'),
             );
             assert.deepEqual(runtime.messages[0].apiAccess, {
-              ...account.cameraAuth,
+              oauth2: account.oauth2,
+              fieldTest: false,
               accountUUID: owner,
               resourceId: owner === 'account' ? 'DEVICE_TEST' : 'DEVICE_OTHER',
             });
@@ -92,7 +93,7 @@ import { importSource } from './helpers/import-source.js';
       googleProtobufAPI: undefined,
       dataQueue: Promise.resolve(),
       grpcTransport: { ...flow.connection.grpcTransport },
-      cameraAuth: { token: 'google-token' },
+      oauth2: 'google-token',
     };
     flow.accounts.set('other', other);
     await flow.authorise('other', other);
@@ -121,11 +122,16 @@ import { importSource } from './helpers/import-source.js';
       assert.equal(flow.device.deviceData.nest_google_device_uuid, getResourceKey(owner, DATA_SOURCE.PROTOBUF, resource));
       for (let [id, account] of flow.accounts) {
         runtime.messages.length = 0;
-        account.cameraAuth = { token: id + '-refreshed-' + resource };
+        account.oauth2 = id + '-refreshed-' + resource;
         await flow.authorise(id, account, { wasAuthorised: true });
         assert.equal(runtime.messages.length, owner === id ? 1 : 0);
         if (owner === id) {
-          assert.deepEqual(flow.device.deviceData.apiAccess, { ...account.cameraAuth, accountUUID: id, resourceId: resource });
+          assert.deepEqual(flow.device.deviceData.apiAccess, {
+            accountUUID: id,
+            resourceId: resource,
+            oauth2: account.oauth2,
+            fieldTest: false,
+          });
         }
       }
     }
@@ -508,14 +514,17 @@ import { importSource } from './helpers/import-source.js';
     test(type + ' account refresh changes credentials only for its selected resource owner', async (context) => {
       let flow = await platformHarness(context, { type });
       let before = structuredClone(flow.device.deviceData.apiAccess);
-      let other = { ...flow.connection, cameraAuth: { token: 'other-account-token' } };
+      assert.deepEqual(before, { accountUUID: 'account', resourceId: 'DEVICE_TEST', oauth2: 'fixture-oauth', fieldTest: false });
+      let other = { ...flow.connection, oauth2: 'other-account-token' };
       flow.accounts.set('other', other);
       await flow.authorise('other', other, { wasAuthorised: true });
       assert.deepEqual(flow.device.deviceData.apiAccess, before);
-      flow.connection.cameraAuth = { token: 'refreshed-owner-token' };
+      flow.connection.oauth2 = 'refreshed-owner-token';
+      flow.connection.fieldTest = true;
       await flow.authorise('account', flow.connection, { wasAuthorised: true });
       assert.deepEqual(flow.device.deviceData.apiAccess, {
-        ...flow.connection.cameraAuth,
+        oauth2: flow.connection.oauth2,
+        fieldTest: true,
         accountUUID: 'account',
         resourceId: 'DEVICE_TEST',
       });
@@ -688,6 +697,13 @@ import { importSource } from './helpers/import-source.js';
     assert.deepEqual(homegraph.set.mock.calls[0].arguments, [nativeId, { streaming_enabled: false }]);
     assert.deepEqual(await flow.device.get({ uuid: primary, camera_snapshot: true }), { uuid: primary, camera_snapshot: 'reading' });
     assert.equal(homegraph.get.mock.calls[0].arguments[0], nativeId);
+    let ids = { googleDeviceId: 'fixture-google', streamingDeviceId: nativeId };
+    homegraph.get.mock.mockImplementationOnce(async () => ids);
+    let access = flow.device.deviceData.apiAccess;
+    assert.deepEqual(await flow.device.read({ uuid: primary, camera_ids: true }, access), { uuid: primary, camera_ids: ids });
+    assert.deepEqual(homegraph.get.mock.calls[1].arguments, [nativeId, 'camera_ids', undefined]);
+    assert.equal(await flow.device.read({ uuid: foreign, camera_ids: true }, access), undefined);
+    assert.equal(homegraph.get.mock.callCount(), 2);
     await assert.rejects(flow.device.set({ uuid: foreign, streaming_enabled: false }), /authorised device account/);
     await flow.sendBatch(
       {
@@ -893,12 +909,13 @@ import { importSource } from './helpers/import-source.js';
       },
     });
     await entered.promise;
-    flow.connection.cameraAuth = { token: 'fabricated-refreshed-during-add' };
+    flow.connection.oauth2 = 'fabricated-refreshed-during-add';
     await flow.authorise('account', flow.connection, { wasAuthorised: true });
     release.resolve();
     await setImmediate();
     assert.deepEqual(flow.device.deviceData.apiAccess, {
-      token: 'fabricated-refreshed-during-add',
+      oauth2: 'fabricated-refreshed-during-add',
+      fieldTest: false,
       accountUUID: 'account',
       resourceId: 'DEVICE_TEST',
     });
@@ -934,7 +951,7 @@ import { importSource } from './helpers/import-source.js';
       flow.accounts.set('other', {
         name: 'Other',
         authorised: true,
-        cameraAuth: { token: 'fabricated-other-camera' },
+        oauth2: 'fabricated-other-camera',
         googleProtobufAPI: { get: context.mock.fn(async () => 'other-image'), set: context.mock.fn(async () => {}), disconnect() {} },
       });
       let get = context.mock.method(flow.connection.googleProtobufAPI, 'get', async () => 'account-image');
@@ -966,7 +983,7 @@ import { importSource } from './helpers/import-source.js';
       assert.equal(views.get(first).DEVICE_TEST.value.microphone_settings.enableMicrophone, true);
       assert.equal(flow.device.deviceData.nest_google_device_uuid, selected);
       assert.equal(flow.device.deviceData.apiAccess.resourceId, 'DEVICE_TEST');
-      assert.equal(flow.device.deviceData.apiAccess.token, flow.accounts.get(first).cameraAuth.token);
+      assert.equal(flow.device.deviceData.apiAccess.oauth2, flow.accounts.get(first).oauth2);
 
       // Explicitly scoped foreign targets are rejected even though both accounts know this ID.
       await assert.rejects(
@@ -995,7 +1012,7 @@ import { importSource } from './helpers/import-source.js';
         services,
       );
       assert.equal(flow.device.deviceData.nest_google_device_uuid, getResourceKey(second, DATA_SOURCE.PROTOBUF, 'DEVICE_TEST'));
-      assert.equal(flow.device.deviceData.apiAccess.token, flow.accounts.get(second).cameraAuth.token);
+      assert.equal(flow.device.deviceData.apiAccess.oauth2, flow.accounts.get(second).oauth2);
       assert.equal((await flow.device.get({ uuid: 'DEVICE_TEST', camera_snapshot: true })).camera_snapshot, second + '-image');
       let fallbackAPI = flow.accounts.get(second).googleProtobufAPI;
       assert.deepEqual(fallbackAPI.get.mock.calls.at(-1).arguments, ['DEVICE_TEST', 'camera_snapshot', undefined]);
@@ -1214,7 +1231,7 @@ import { importSource } from './helpers/import-source.js';
       let api = { get: context.mock.fn(async () => 'registered-reading'), set: context.mock.fn(async () => {}) };
       let owner = sameAccount === true ? 'account' : 'other';
       if (sameAccount === false) {
-        flow.accounts.set(owner, { name: 'Other', authorised: true, cameraAuth: { token: 'fabricated-other' } });
+        flow.accounts.set(owner, { name: 'Other', authorised: true, oauth2: 'fabricated-other' });
       }
       flow.accounts.get(owner).sources.set('FixtureSource', { api, priority: 2 });
       selected = getResourceKey(owner, 'FixtureSource', 'native', 'DEVICE');
@@ -1254,7 +1271,7 @@ import { importSource } from './helpers/import-source.js';
       );
       assert.equal(flow.registered.length, 1);
       assert.equal(flow.removed.length, 0);
-      assert.equal(flow.device.deviceData.apiAccess.token, flow.accounts.get(owner).cameraAuth.token);
+      assert.equal(flow.device.deviceData.apiAccess.oauth2, flow.accounts.get(owner).oauth2);
       assert.equal(flow.device.deviceData.apiAccess.resourceId, sameAccount === true ? 'DEVICE_TEST' : 'native');
       let protobuf = flow.connection.googleProtobufAPI;
       let get = context.mock.method(protobuf, 'get', async () => 'protobuf-reading');
@@ -1274,6 +1291,48 @@ import { importSource } from './helpers/import-source.js';
     });
   }
 }
+
+test('camera IDs bypass a pending snapshot and reject stale account reads', async (context) => {
+  let flow = await platformHarness(context, { type: DEVICE_TYPE.CAMERA });
+  let uuid = flow.device.deviceData.nest_google_device_uuid;
+  let snapshot = Promise.withResolvers();
+  let entered = Promise.withResolvers();
+  let ids = { googleDeviceId: 'fixture-google', streamingDeviceId: 'DEVICE_TEST' };
+  let get = context.mock.method(flow.connection.googleProtobufAPI, 'get', async (id, key) => {
+    if (key === 'camera_snapshot') {
+      entered.resolve();
+      return snapshot.promise;
+    }
+    return ids;
+  });
+  let capture = flow.device.get({ uuid, camera_snapshot: true });
+  await entered.promise;
+  let access = flow.device.deviceData.apiAccess;
+  let lookup = flow.device.read({ uuid, camera_ids: true }, access);
+  try {
+    await setImmediate();
+    assert.deepEqual(get.mock.calls.map((call) => call.arguments[1]), ['camera_snapshot', 'camera_ids']);
+    assert.deepEqual(await lookup, { uuid, camera_ids: ids });
+  } finally {
+    snapshot.resolve('image');
+    await capture;
+  }
+
+  assert.equal(await flow.device.read({ uuid: 'other', camera_ids: true }, access), undefined);
+  assert.equal(get.mock.callCount(), 2);
+
+  for (let change of [{ authorised: false }, { oauth2: 'fixture-refreshed' }]) {
+    let pending = Promise.withResolvers();
+    get.mock.mockImplementationOnce(() => pending.promise);
+    let stale = flow.device.read({ uuid, camera_ids: true }, access);
+    Object.assign(flow.connection, change);
+    pending.resolve(ids);
+    assert.equal(await stale, undefined);
+    assert.equal(await flow.device.read({ uuid, camera_ids: true }, access), undefined);
+    flow.connection.authorised = true;
+  }
+  assert.equal(get.mock.callCount(), 4);
+});
 
 // Camera setup starts buffering during ADD's forced UPDATE, before publication finishes.
 test('camera identity GETs are routed during ADD and its initial UPDATE', async (context) => {
@@ -1373,13 +1432,13 @@ test('failed camera setup reads refreshed credentials on retry without queueing 
   });
   let instance = flow.device;
   runtime.messages.length = 0;
-  flow.connection.cameraAuth = { token: 'refreshed-during-failed-setup' };
+  flow.connection.oauth2 = 'refreshed-during-failed-setup';
   await flow.authorise('account', flow.connection, { wasAuthorised: true });
   assert.equal(runtime.messages.length, 0);
   await flow.send('DEVICE_TEST', { fixture: { retry: true } });
   assert.equal(flow.device, instance);
   assert.equal(attempts, 2);
-  assert.equal(instance.deviceData.apiAccess.token, 'refreshed-during-failed-setup');
+  assert.equal(instance.deviceData.apiAccess.oauth2, 'refreshed-during-failed-setup');
   assert.equal(flow.registered.length, 1);
 });
 
@@ -1417,7 +1476,7 @@ for (let owner of ['account', 'other']) {
     let instance = flow.device;
     let originalId = instance.deviceData.nest_google_device_uuid;
     if (owner === 'other') {
-      flow.accounts.set(owner, { name: 'Other', authorised: true, cameraAuth: { token: 'other-fixture' } });
+      flow.accounts.set(owner, { name: 'Other', authorised: true, oauth2: 'other-fixture' });
     }
     let api = { get: context.mock.fn(async () => 'new-source'), set: context.mock.fn(async () => {}) };
     flow.accounts.get(owner).sources.set('FixtureSource', { api, priority: 2 });

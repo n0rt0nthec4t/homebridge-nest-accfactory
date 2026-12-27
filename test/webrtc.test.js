@@ -7,9 +7,10 @@ import { setImmediate } from 'node:timers/promises';
 import { URL } from 'node:url';
 import test from 'node:test';
 import { format } from 'node:util';
-import { Event, RTCPeerConnection, RtcpPacketConverter, SessionDescription } from 'werift';
+import { Event, RTCPeerConnection, RtcpPacketConverter, RtpPacket, SessionDescription } from 'werift';
+import { Writer } from 'protobufjs';
 import GrpcTransport from '../src/api/grpctransport.js';
-import StreamTransport from '../src/camera/streamtransport.js';
+
 import H264 from '../src/camera/h264.js';
 import H265 from '../src/camera/h265.js';
 import { sequenceParameterSet } from './helpers/h264-fixtures.js';
@@ -19,12 +20,12 @@ let peerModule =
   'data:text/javascript,' +
   encodeURIComponent(
     'export { GenericNack, RtcpTransportLayerFeedback, RtpHeader, RtpPacket, ' +
-      'RtcpPayloadSpecificFeedback, ReceiverEstimatedMaxBitrate, RTCRtpCodecParameters } from ' +
+      'FullIntraRequest, PictureLossIndication, RtcpPayloadSpecificFeedback, ReceiverEstimatedMaxBitrate, RTCRtpCodecParameters, ' +
+      'useAudioLevelIndication, useTransportWideCC, useTWCC } from ' +
       JSON.stringify(import.meta.resolve('werift')) +
       ';' +
       'export const runtime = {}; ' +
-      'export class RTCPeerConnection { constructor(options) { return runtime.create(options); } } ' +
-      'export function useAudioLevelIndication() { return {}; }',
+      'export class RTCPeerConnection { constructor(options) { return runtime.create(options); } } ',
   );
 let { runtime } = await import(peerModule);
 let timerModule =
@@ -60,13 +61,14 @@ let answer = { status: 0, data: [{ responseType: 'answer', streamId: 'stream', s
 
 function setup(t, responses = {}, peerOptions = {}) {
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 100000 });
+  t.mock.method(performance, 'now', () => Date.now() - 100000);
   let peers = [];
   let media = [];
   let active = true;
-  let commands = t.mock.method(GrpcTransport.prototype, 'command', async (prefix, service, command, values) => {
+  let commands = t.mock.method(GrpcTransport.prototype, 'command', async (prefix, service, command, values, options) => {
     let key = command === 'JoinStream' ? values.command : command;
     if (typeof responses[key] === 'function') {
-      return responses[key](values);
+      return responses[key](values, options);
     }
     return responses[key] ?? (key === 'offer' ? answer : { status: 0 });
   });
@@ -109,7 +111,7 @@ function setup(t, responses = {}, peerOptions = {}) {
     cameraIds: responses.cameraIds ?? { googleDeviceId: 'google-camera', streamingDeviceId: 'camera' },
     consumer: {
       active: () => active,
-      reconnect: t.mock.fn(),
+      state: t.mock.fn(),
       media: (item) =>
         media.push(
           item.nals === undefined ? item : { ...item, data: Buffer.concat(item.nals.flatMap((nal) => [Buffer.from([0, 0, 0, 1]), nal])) },
@@ -127,6 +129,8 @@ function setup(t, responses = {}, peerOptions = {}) {
     media,
     released,
     calls: (command) => commands.mock.calls.filter((call) => call.arguments[2] === command).map((call) => call.arguments[3]),
+    failedClosures: () => transport.consumer.state.mock.calls.filter(({ arguments: [state, , previous] }) =>
+      state === WebRTC.STATE.CLOSED && previous === WebRTC.STATE.RECONNECTING).length,
     stopConsumers: () => {
       active = false;
     },
@@ -150,7 +154,7 @@ test('Streamer recovers WebRTC after ICE loss, rejected offers, a silent peer an
       return answer;
     },
   });
-  let streamer = new Streamer('front', { online: true, streaming_enabled: true }, { transport: flow.transport });
+  let streamer = new Streamer('front', { online: true, streaming_enabled: true }, { webrtc: flow.transport });
   t.after(() => streamer.stopEverything());
   let tick = async (ms) => {
     t.mock.timers.tick(ms);
@@ -166,7 +170,7 @@ test('Streamer recovers WebRTC after ICE loss, rejected offers, a silent peer an
   await setImmediate();
   await tick(0);
   assert.equal(offers, 2);
-  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
   await tick(999);
   assert.equal(offers, 2);
   await tick(1);
@@ -175,7 +179,7 @@ test('Streamer recovers WebRTC after ICE loss, rejected offers, a silent peer an
   assert.equal(flow.transport.stats.lifecycle.reconnectReasons['startup-stall'], 1);
   await tick(2000);
   assert.equal(offers, 4);
-  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
   await tick(4000);
   assert.equal(offers, 5);
   assert.deepEqual(flow.peers.map((peer) => peer.closed), [1, 1, 1, 1, 0]);
@@ -187,7 +191,7 @@ test('Streamer recovers WebRTC after ICE loss, rejected offers, a silent peer an
     header: { payloadType: 98, ssrc: 10, sequenceNumber: 0, timestamp: 0, marker: true },
     payload: Buffer.concat([Buffer.from([0x78, 0, sps.length]), sps, Buffer.from([0, 2, 0x68, 1, 0, 2, 0x65, 0x81])]),
   });
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
   assert.equal(streamer.isBuffering(), true);
   failIce();
   await setImmediate();
@@ -207,11 +211,36 @@ test('WebRTC releases a timed out negotiation and ignores its late answer', asyn
   await setImmediate();
   t.mock.timers.tick(30000);
   assert.equal(await opening, false);
-  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
   pending.resolve(answer);
   await setImmediate();
   assert.equal(flow.peers[0].remoteDescription, undefined);
-  assert.equal(flow.transport.consumer.reconnect.mock.callCount(), 0);
+  assert.equal(flow.failedClosures(), 0);
+});
+
+test('Google failure during SDP setup releases all openers before the stale peer returns', async (t) => {
+  let remote = Promise.withResolvers();
+  let flow = setup(t, {}, { setRemoteDescription: () => remote.promise });
+  let opened = [];
+  for (let viewer = 0; viewer < 2; viewer++) {
+    flow.transport.open().then((result) => opened.push(result));
+  }
+  await setImmediate();
+  assert.equal(flow.peers.length, 1);
+  let onMessage = new Event();
+  flow.peers[0].onDataChannel.emit({ label: 'lms_notifications', onMessage });
+  onMessage.execute(Buffer.from([24, 1, 34, 2, 32, 5]));
+  await setImmediate();
+  assert.equal(flow.peers[0].closed, 1);
+  assert.equal(flow.failedClosures(), 1);
+  assert.deepEqual(opened, [false, false]);
+
+  let replacement = flow.transport.open();
+  await setImmediate();
+  remote.resolve();
+  await replacement;
+  assert.equal(flow.peers[1].closed, 0);
+  assert.equal(flow.transport.state, WebRTC.STATE.CONNECTING);
 });
 
 test('WebRTC caches its device ID across close, shutdown and reopen', async (t) => {
@@ -229,10 +258,20 @@ test('WebRTC caches its device ID across close, shutdown and reopen', async (t) 
   assert.equal(context.peers.length, 2);
 });
 
+test('WebRTC uses the supplied IDs for one open only', async (t) => {
+  let flow = setup(t, { cameraIds: {} });
+  await flow.transport.open(undefined, { googleDeviceId: 'one-google', streamingDeviceId: 'one-stream' });
+  assert.equal(flow.calls('SendCameraViewIntent')[0].request[0].googleDeviceId.googleUuid, 'one-google');
+  assert.equal(flow.calls('JoinStream')[0].deviceId, 'one-stream');
+  await flow.transport.close();
+  assert.equal(await flow.transport.open(), false);
+  assert.equal(flow.peers.length, 1);
+});
+
 test('WebRTC does not create a peer when the device ID is missing', async (t) => {
   let context = setup(t, { cameraIds: {} });
   await context.transport.open();
-  assert.equal(context.transport.closed, true);
+  assert.equal(context.transport.state, WebRTC.STATE.CLOSED);
   assert.equal(context.peers.length, 0);
   assert.equal(context.calls('SendCameraViewIntent').length, 0);
 });
@@ -248,8 +287,8 @@ test('WebRTC prevents duplicate opens and sends gathered SDP, not the initial of
   assert.deepEqual(context.peers[0].remoteDescription, { type: 'answer', sdp: 'answer-sdp' });
   context.peers[0].iceConnectionState = 'connected';
   context.peers[0].iceConnectionStateChange.emit();
-  assert.equal(context.transport.connected, true);
-  assert.equal(context.transport.ready, false);
+  assert.equal(context.transport.state, WebRTC.STATE.CONNECTED);
+  assert.notEqual(context.transport.state, WebRTC.STATE.READY);
 });
 
 for (let failure of ['view-intent', 'offer']) {
@@ -257,7 +296,7 @@ for (let failure of ['view-intent', 'offer']) {
     let context = setup(t, failure === 'offer' ? { offer: { status: 0, data: [{}] } } : { SendCameraViewIntent: { status: 14 } });
     await context.transport.open();
     assert.equal(context.peers[0].closed, 1);
-    assert.equal(context.transport.closed, true);
+    assert.equal(context.transport.state, WebRTC.STATE.CLOSED);
     assert.equal(context.peers[0].remoteDescription, undefined);
     assert.equal(context.released.mock.callCount(), 0);
   });
@@ -273,7 +312,7 @@ test('WebRTC ignores a late JoinStream answer after close', async (t) => {
   await context.transport.close();
   pending.resolve(answer);
   await opening;
-  assert.equal(context.transport.closed, true);
+  assert.equal(context.transport.state, WebRTC.STATE.CLOSED);
   assert.equal(context.peers[0].remoteDescription, undefined);
 });
 
@@ -286,12 +325,12 @@ test('WebRTC ICE failure defers reconnect until close finishes and ignores stale
   await setImmediate();
   assert.equal(peer.closed, 1);
   assert.equal(context.peers.length, 1);
-  assert.equal(context.transport.consumer.reconnect.mock.callCount(), 1);
+  assert.equal(context.failedClosures(), 1);
   await context.transport.open();
   assert.equal(context.peers.length, 2);
   peer.iceConnectionState = 'connected';
   peer.iceConnectionStateChange.emit();
-  assert.equal(context.transport.connecting, true);
+  assert.equal(context.transport.state, WebRTC.STATE.CONNECTING);
   assert.equal(context.calls('GetHomeGraph').length, 0);
 });
 
@@ -357,7 +396,7 @@ for (let local of [false, true]) {
     await setImmediate();
     assert.equal(context.calls('JoinStream').filter((call) => call.command === 'extend').length, 0);
     // Readiness is exercised separately from media decoding in this signalling test.
-    context.transport.setState(StreamTransport.STATE.READY);
+    context.transport.setState(WebRTC.STATE.READY);
     t.mock.timers.tick(30000);
     await setImmediate();
     assert.equal(context.calls('JoinStream').filter((call) => call.command === 'extend').length, local === true ? 0 : 1);
@@ -368,6 +407,23 @@ for (let local of [false, true]) {
     await setImmediate();
     assert.equal(context.calls('JoinStream').length, count);
   });
+}
+
+// Exercise the real RTCP packet serialisation at the protected transport boundary.
+function pictureReceiver(send, extra = async () => {}) {
+  return {
+    rtcpSsrc: 99,
+    pliNegotiation: () => ({ allowed: true }),
+    dtlsTransport: {
+      sendRtcp(packets) {
+        let packet = packets[0].serialize();
+        if (packet[0] === 0x81 && packet[1] === 206) {
+          return send(packet.readUInt32BE(8)) ?? packet.length;
+        }
+        return extra(packets);
+      },
+    },
+  };
 }
 
 // Drive actual WebRTC codec selection through the registered RTP callback.
@@ -415,7 +471,7 @@ for (let [types, expected] of [[[96, 97], 'H265'], [[98, 99], 'H264'], [[96, 97,
     assert.ok(logs.some((line) => line.endsWith('Answer accepted ' + expected)));
     assert.equal(flow.transport.video.codecPending, types.length === 4);
     if (types.length === 2) {
-      assert.equal(flow.transport.codecs.video, expected.toLowerCase());
+      assert.equal(flow.transport.video.codec, expected.toLowerCase());
     }
     assert.doesNotMatch(logs.join('\n'), /answer-sdp|gathered-offer|oauth-token/);
 
@@ -424,6 +480,7 @@ for (let [types, expected] of [[[96, 97], 'H265'], [[98, 99], 'H264'], [[96, 97,
     let local = new RTCPeerConnection(options);
     let remote = new RTCPeerConnection({ codecs: { video: options.codecs.video.filter((codec) => types.includes(codec.payloadType)) } });
     context.after(() => Promise.all([local.close(), remote.close()]));
+    local.addTransceiver('audio', { direction: 'sendrecv' });
     local.addTransceiver('video', { direction: 'recvonly' });
     let offer = await local.createOffer();
     assert.match(offer.sdp, /m=video .* 96 97 98 99\r/);
@@ -431,6 +488,12 @@ for (let [types, expected] of [[[96, 97], 'H265'], [[98, 99], 'H264'], [[96, 97,
     assert.match(offer.sdp, /a=fmtp:97 apt=96/);
     assert.match(offer.sdp, /a=rtpmap:98 H264\/90000/);
     assert.match(offer.sdp, /a=fmtp:99 apt=98/);
+    let mappings = [...offer.sdp.matchAll(/^a=extmap:(\d+) .*transport-wide-cc-extensions-01\r?$/gm)];
+    assert.equal(mappings.length, 2);
+    assert.equal(mappings[0][1], mappings[1][1]);
+    for (let payload of [111, 96, 98]) {
+      assert.ok(offer.sdp.includes('a=rtcp-fb:' + payload + ' transport-cc\r\n'));
+    }
     await remote.setRemoteDescription(offer);
     let response = await remote.createAnswer();
     let video = response.sdp.split('\r\n').find((line) => line.startsWith('m=video '));
@@ -475,7 +538,7 @@ for (let failure of ['reject', 'throw']) {
       return false;
     };
     flow.keyframe();
-    assert.equal(flow.transport.ready, false);
+    assert.notEqual(flow.transport.state, WebRTC.STATE.READY);
     assert.equal(flow.transport.stats.media.videoFrames, 0);
     assert.equal(flow.transport.stats.media.lastVideoAt, undefined);
     flow.transport.consumer.media = receive;
@@ -483,7 +546,7 @@ for (let failure of ['reject', 'throw']) {
     assert.equal(flow.media.length, 0);
     flow.keyframe(6000);
     flow.emit(Buffer.of(0x61, 2), 9000);
-    assert.equal(flow.transport.ready, true);
+    assert.equal(flow.transport.state, WebRTC.STATE.READY);
     assert.deepEqual(flow.media.map((item) => item.keyFrame), [true, false]);
   });
 }
@@ -500,7 +563,7 @@ test('WebRTC distinguishes primary packets from RTX and drops HEVC before H264 a
     flow.emit(picture, 0, true, { payloadType: 96, ssrc: 11 });
   }
   assert.deepEqual(flow.media, []);
-  assert.equal(flow.transport.ready, false);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.READY);
   flow.track.codec.payloadType = 96;
   flow.keyframe(3000);
   flow.keyframe(6000);
@@ -508,6 +571,27 @@ test('WebRTC distinguishes primary packets from RTX and drops HEVC before H264 a
   assert.equal(logs.filter((line) => line.includes('received H265 (PT 96)')).length, 1);
   assert.equal(logs.filter((line) => line.includes('received H264 (PT 98)')).length, 1);
 });
+
+for (let [format, tail, first] of [
+  ['NAL', [Buffer.of(38, 1, 1)], Buffer.of(38, 1, 0xaa)],
+  ['AP', [Buffer.of(96, 1, 0, 3, 38, 1, 1, 0, 3, 38, 1, 2)], Buffer.of(96, 1, 0, 3, 38, 1, 0xaa, 0, 3, 38, 1, 1)],
+  ['FU', [Buffer.of(98, 1, 0x93, 1), Buffer.of(98, 1, 0x53, 0x80)], Buffer.of(38, 1, 0xaa)],
+]) {
+  test('WebRTC waits for the first HEVC slice after a reordered ' + format + ' across rollover', async (context) => {
+    let flow = await videoFlow(context, 'h265');
+    let resource = await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url));
+    let headers = H265.getNALUnits(resource).filter((unit) => unit.type >= 32 && unit.type <= 34).map((unit) => unit.data);
+    flow.emit(Buffer.concat([Buffer.of(96, 1), flow.stap(headers).subarray(1)]), 0, true, { sequenceNumber: 65534 });
+    for (let [index, payload] of tail.entries()) {
+      flow.emit(payload, 3000, index === tail.length - 1, { sequenceNumber: index });
+    }
+    assert.equal(flow.media.length, 0);
+    flow.emit(first, 3000, false, { sequenceNumber: 65535 });
+    assert.equal(flow.media.length, 1);
+    assert.equal(flow.media[0].keyFrame, true);
+    assert.equal(flow.media[0].nals.length, format === 'AP' ? 4 : 2);
+  });
+}
 
 test('WebRTC HEVC validates separate headers and recovers from a mismatched PPS at a fragmented IDR', async (context) => {
   let flow = await videoFlow(context, 'h265');
@@ -520,16 +604,16 @@ test('WebRTC HEVC validates separate headers and recovers from a mismatched PPS 
   let [vps, sps, pps] = H265.getNALUnits(resource).filter((unit) => unit.type >= 32 && unit.type <= 34).map((unit) => unit.data);
   flow.emit(vps, 0);
   assert.equal(flow.transport.video.codecPending, false);
-  assert.equal(flow.transport.codecs.video, 'h265');
+  assert.equal(flow.transport.video.codec, 'h265');
   flow.emit(sps, 3000);
   flow.emit(Buffer.of(68, 1, 0xa0), 6000);
   flow.emit(Buffer.of(38, 1, 0xaa), 9000);
-  assert.equal(flow.transport.ready, false);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.READY);
   assert.deepEqual(flow.media, []);
   flow.emit(pps, 12000);
   flow.emit(Buffer.of(98, 1, 0x93, 0xaa), 15000, false);
   flow.emit(Buffer.of(0, 8, 98, 1, 0x53, 1), 15000, true, { payloadType: 97, ssrc: 11, sequenceNumber: 100 });
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
   assert.equal(flow.media.length, 1);
   assert.equal(flow.media[0].codec, 'h265');
   assert.deepEqual(flow.media[0].nals, [Buffer.of(38, 1, 0xaa, 1)]);
@@ -549,7 +633,7 @@ test('WebRTC reuses the queued HEVC recovery chain when the group reaches delive
   assert.equal(flow.media.length, 1);
   assert.equal(flow.media[0].keyFrame, true);
   assert.equal(parse.mock.callCount(), 3);
-  assert.equal(flow.transport.videoState.hasAcceptedKeyframe, true);
+  assert.equal(flow.transport.decoderReady, true);
 });
 
 test('WebRTC lets a progressing HEVC replacement finish across the final retry deadline', async (t) => {
@@ -557,28 +641,35 @@ test('WebRTC lets a progressing HEVC replacement finish across the final retry d
   let resource = await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url));
   let headers = H265.getNALUnits(resource).filter((unit) => unit.type >= 32 && unit.type <= 34).map((unit) => unit.data);
   let pli = t.mock.fn();
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
   flow.emit(Buffer.concat([Buffer.of(96, 1), flow.stap([...headers, Buffer.of(38, 1, 0xaa)]).subarray(1)]));
   flow.emit(Buffer.of(98, 1, 0x93, 0xaa), 3000, false);
   flow.emit(Buffer.of(2, 1, 0xc0), 6000);
   t.mock.timers.tick(500);
+  await Promise.resolve();
   assert.equal(pli.mock.callCount(), 1);
   t.mock.timers.tick(400);
+  await Promise.resolve();
   assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 1);
   t.mock.timers.tick(1100);
+  await Promise.resolve();
   t.mock.timers.tick(1500);
+  await Promise.resolve();
   assert.equal(pli.mock.callCount(), 3);
   assert.equal(flow.media.length, 1);
   t.mock.timers.tick(1250);
+  await Promise.resolve();
   flow.emit(Buffer.of(98, 1, 0x93, 0xaa), 427500, false);
   t.mock.timers.tick(250);
+  await Promise.resolve();
   flow.emit(Buffer.of(98, 1, 0x53, 1), 427500);
   flow.emit(Buffer.of(2, 1, 0xc0), 432000);
   t.mock.timers.tick(2000);
+  await Promise.resolve();
   assert.deepEqual(flow.media.map((item) => item.keyFrame), [true, true, false]);
   assert.equal(pli.mock.callCount(), 3);
-  assert.equal(flow.transport.consumer.reconnect.mock.callCount(), 0);
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.failedClosures(), 0);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
 });
 
 test('WebRTC HEVC rejects malformed aggregates and interrupted fragments, then resumes on a complete CRA', async (context) => {
@@ -592,10 +683,10 @@ test('WebRTC HEVC rejects malformed aggregates and interrupted fragments, then r
   flow.emit(Buffer.of(98, 1, 0x93, 0xaa), 6000, false);
   flow.emit(aggregate, 6000, false);
   flow.emit(Buffer.of(98, 1, 0x53, 1), 6000);
-  assert.equal(flow.transport.ready, false);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.READY);
   assert.deepEqual(flow.media, []);
   flow.emit(aggregate, 9000);
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
   assert.equal(flow.media.length, 1);
   assert.equal(flow.media[0].keyFrame, true);
   assert.deepEqual(flow.media[0].nals, [picture]);
@@ -612,7 +703,7 @@ test('WebRTC video starts only at an SPS/PPS-backed IDR, then preserves 90kHz so
     H264.getNALUnits(flow.media[0].data).map((nal) => nal.type),
     [7, 8, 5],
   );
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
   flow.emit(Buffer.from([0x41, 2]), 6000);
   assert.equal(flow.media.length, 2);
   assert.ok(Math.abs(flow.media[1].timestamp - flow.media[0].timestamp - 1000 / 30) < 1);
@@ -625,7 +716,7 @@ test('WebRTC accepts a fragmented SPS in the initial keyframe', async (context) 
   flow.emit(Buffer.concat([Buffer.of(0x7c, 0x87), flow.sps.subarray(1, 4)]), 0, false);
   flow.emit(Buffer.concat([Buffer.of(0x7c, 0x47), flow.sps.subarray(4)]), 0, false);
   flow.emit(flow.stap([flow.pps, Buffer.of(0x65, 0x81)]));
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
   assert.deepEqual(flow.media[0].config.sps, flow.sps);
   assert.equal(flow.transport.video.width, 640);
 });
@@ -646,6 +737,66 @@ for (let reverse of [false, true]) {
     assert.deepEqual(H264.getNALUnits(flow.media.at(-1).data).at(-1).data, Buffer.from([0x61, 1, 2, 3, 4]));
   });
 }
+
+test('WebRTC late probe padding closes a fragmented picture across rollover without masking real loss', async (t) => {
+  let flow = await videoFlow(t);
+  flow.emit(flow.stap([flow.sps, flow.pps, Buffer.of(0x65, 0x81)]), 0, true, { sequenceNumber: 65534 });
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false, { sequenceNumber: 65535 });
+  flow.emit(Buffer.of(0x7c, 0x41, 2), 3000, true, { sequenceNumber: 1 });
+  t.mock.timers.tick(20);
+  let padding = { sequenceNumber: 0, padding: true };
+  flow.emit(Buffer.alloc(0), 0, false, { ...padding, ssrc: 11 });
+  flow.emit(Buffer.alloc(0), 0, false, { ...padding, payloadType: 99 });
+  flow.emit(Buffer.alloc(0), 0, false, { sequenceNumber: 0 });
+  assert.equal(flow.media.length, 1);
+  flow.emit(Buffer.alloc(0), 0, false, padding);
+  assert.equal(flow.media.length, 2);
+  assert.deepEqual(flow.media[1].nals, [Buffer.of(0x61, 1, 2)]);
+
+  // Duplicate padding cannot fill the neighbouring missing media sequence.
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 6000, false, { sequenceNumber: 2 });
+  flow.emit(Buffer.of(0x7c, 0x41, 2), 6000, true, { sequenceNumber: 5 });
+  for (let count = 0; count < 2; count++) {
+    flow.emit(Buffer.alloc(0), 6000, false, { sequenceNumber: 3, padding: true });
+  }
+  t.mock.timers.tick(260);
+  assert.equal(flow.media.length, 2);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-frame-incomplete'], 1);
+});
+
+test('WebRTC skips padding between HEVC pictures without choosing a codec or advancing source time', async (t) => {
+  let flow = await videoFlow(t, 'h265');
+  flow.emit(Buffer.alloc(0), 0, false, { padding: true, payloadType: 98 });
+  assert.equal(flow.transport.video.codecPending, true);
+  let resource = await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url));
+  for (let unit of H265.getNALUnits(resource).filter((unit) => unit.type >= 32 && unit.type <= 34)) {
+    flow.emit(unit.data, unit.type * 3000);
+  }
+  flow.emit(Buffer.of(38, 1, 0xaa), 105000);
+  flow.emit(Buffer.alloc(0), 999999, false, { padding: true });
+  let late = flow.packet(Buffer.alloc(0), 0, false, { padding: true });
+  flow.emit(Buffer.of(2, 1, 0xc0), 108600);
+  assert.equal(flow.media.length, 1);
+  flow.track.onReceiveRtp.emit(late);
+  assert.equal(flow.media.length, 2);
+  assert.equal(flow.media[1].timestamp - flow.media[0].timestamp, 40);
+});
+
+test('WebRTC Opus padding fills a sequence gap without emitting audio or advancing its clock', async (t) => {
+  let flow = setup(t);
+  await flow.transport.open();
+  assert.equal(flow.peers[0].options.filterProbePaddingOnReceiveRtp, false);
+  let audio = flow.peers[0].transceivers.find((entry) => entry.kind === 'audio');
+  let track = { codec: audio.codecs[0], onReceiveRtp: event() };
+  audio.onTrack.emit(track);
+  let header = { payloadType: 111, ssrc: 7 };
+  let payload = Buffer.of(0xf8, 0xff, 0xfe);
+  track.onReceiveRtp.emit({ header: { ...header, sequenceNumber: 1, timestamp: 0 }, payload });
+  t.mock.timers.tick(150);
+  track.onReceiveRtp.emit({ header: { ...header, sequenceNumber: 3, timestamp: 960 }, payload });
+  track.onReceiveRtp.emit({ header: { ...header, sequenceNumber: 2, timestamp: 999999, padding: true }, payload: Buffer.alloc(0) });
+  assert.deepEqual(flow.media.map((item) => item.timestamp - flow.media[0].timestamp), [0, 20]);
+});
 
 test('WebRTC ignores premature and truncated RTX before learning the repair source', async (context) => {
   let flow = await videoFlow(context);
@@ -715,11 +866,11 @@ test('WebRTC missing parameter sets suppress an IDR until a decodable keyframe a
   let flow = await videoFlow(context);
   flow.emit(Buffer.from([0x65, 0x81]));
   assert.deepEqual(flow.media, []);
-  assert.equal(flow.transport.ready, false);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.READY);
   assert.equal(flow.transport.stats.media.videoDrops['invalid-keyframe'], 1);
   flow.keyframe(3000);
   assert.equal(flow.media.length, 1);
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
 });
 
 test('WebRTC video rejects malformed track packets and packets after teardown', async (context) => {
@@ -740,15 +891,15 @@ test('WebRTC requested close with retained consumers permits a later source reop
   let flow = await videoFlow(context);
   flow.keyframe();
   await flow.transport.close();
-  assert.equal(flow.transport.closed, true);
-  assert.equal(flow.transport.closing, false);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.CLOSING);
   await flow.transport.open();
   assert.equal(flow.peers.length, 2);
   let track = { codec: { payloadType: 98 }, onReceiveRtp: event() };
   flow.peers[1].transceivers.find((entry) => entry.kind === 'video').onTrack.emit(track);
   track.onReceiveRtp.emit(flow.packet(flow.stap([flow.sps, flow.pps, Buffer.from([0x65, 0x81])]), 0));
   assert.equal(flow.media.length, 2);
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
 });
 
 for (let selected of [true, false]) {
@@ -805,12 +956,30 @@ for (let selected of [true, false]) {
     assert.equal(await flow.transport.refreshDiagnostics(), stats);
   });
 }
+test('WebRTC refreshes OAuth on the open peer and clears credentials and IDs when ownership changes', async (context) => {
+  let flow = setup(context);
+  await flow.transport.open();
+  let state = flow.transport.state;
+  flow.transport.update({ apiAccess: { accountUUID: 'account', resourceId: 'camera', oauth2: 'renewed', fieldTest: false } });
+  assert.equal(flow.transport.token, 'renewed');
+  assert.equal(flow.transport.state, state);
+  assert.equal(flow.released.mock.callCount(), 0);
+  assert.equal(flow.peers[0].closed, 0);
+
+  await flow.transport.close();
+  flow.transport.update({ apiAccess: { accountUUID: 'replacement', resourceId: 'camera', fieldTest: false } });
+  assert.equal(flow.transport.token, undefined);
+  assert.equal(flow.released.mock.callCount(), 1);
+  assert.equal(await flow.transport.open(), false);
+  assert.equal(flow.peers.length, 1);
+});
+
 test('WebRTC partial option refresh preserves existing credentials and accepts explicit field-test changes', async (context) => {
   let flow = setup(context);
-  await flow.transport.update({ fieldTest: true });
+  await flow.transport.update({ apiAccess: { fieldTest: true } });
   assert.equal(flow.transport.token, 'oauth-token');
   assert.equal(flow.transport.fieldTest, true);
-  await flow.transport.update({ uuid: 'replacement', apiAccess: { oauth2: 'new-token' }, fieldTest: false });
+  await flow.transport.update({ apiAccess: { resourceId: 'replacement', oauth2: 'new-token', fieldTest: false } });
   assert.equal(flow.transport.uuid, 'replacement');
   assert.equal(flow.transport.token, 'new-token');
   assert.equal(flow.transport.fieldTest, false);
@@ -825,17 +994,23 @@ test('WebRTC talkback sends real RTP packets with sequential headers and a 48kHz
   sender.ssrc = 1234;
   let packets = [];
   sender.sendRtp = (packet) => packets.push(packet);
-  await flow.transport.sendAudio(Buffer.from([1, 2]));
+  let payload = Buffer.from([1, 2]);
+  await flow.transport.sendAudio(payload);
   await flow.transport.sendAudio(Buffer.from([3, 4]));
   assert.equal(packets.length, 2);
-  assert.equal(packets[0].readUInt16BE(2), 0);
-  assert.equal(packets[1].readUInt16BE(2), 1);
-  assert.equal(packets[0].readUInt32BE(8), 1234);
-  assert.equal((packets[1].readUInt32BE(4) - packets[0].readUInt32BE(4)) >>> 0, 960);
-  assert.deepEqual(packets[0].subarray(12), Buffer.from([1, 2]));
-  await flow.transport.sendAudio(Buffer.from([0xf9, 1, 2]));
+  assert.ok(packets[0] instanceof RtpPacket);
+  assert.equal(packets[0].payload, payload);
+  assert.equal(packets[0].header.payloadType, 111);
+  assert.equal(packets[0].header.marker, true);
+  assert.equal(packets[0].header.sequenceNumber, 0);
+  assert.equal(packets[1].header.sequenceNumber, 1);
+  assert.equal(packets[0].header.ssrc, 1234);
+  assert.equal((packets[1].header.timestamp - packets[0].header.timestamp) >>> 0, 960);
+  let duration = context.mock.method(flow.transport.constructor, 'opusPacketSamples');
+  await flow.transport.sendAudio(Buffer.from([0xf9, 1, 2]), 1920);
+  assert.equal(duration.mock.callCount(), 0);
   await flow.transport.sendAudio(Buffer.from([0xf8, 1]));
-  assert.equal((packets[3].readUInt32BE(4) - packets[2].readUInt32BE(4)) >>> 0, 1920);
+  assert.equal((packets[3].header.timestamp - packets[2].header.timestamp) >>> 0, 1920);
   await flow.transport.sendAudio(Buffer.alloc(0));
   assert.equal(flow.calls('SendTalkback').at(-1).command, 'COMMAND_STOP');
 });
@@ -857,8 +1032,8 @@ test('WebRTC handles a rejected talkback packet and preserves the next RTP times
   await flow.transport.sendAudio(Buffer.from([0xf8, 1]));
   assert.equal(logs.some((line) => line.includes('talkback send failed') && line.includes('fixture packet failure')), true);
   await flow.transport.sendAudio(Buffer.from([0xf8, 2]));
-  assert.equal(packets[1].readUInt16BE(2), 1);
-  assert.equal((packets[1].readUInt32BE(4) - packets[0].readUInt32BE(4)) >>> 0, 960);
+  assert.equal(packets[1].header.sequenceNumber, 1);
+  assert.equal((packets[1].header.timestamp - packets[0].header.timestamp) >>> 0, 960);
 });
 
 for (let failure of ['start', 'stop']) {
@@ -872,27 +1047,45 @@ for (let failure of ['start', 'stop']) {
     assert.ok(flow.calls('SendTalkback').filter((command) => command.command === 'COMMAND_START').length >= 2);
   });
 }
+for (let mode of ['active', 'missing sequence', 'inactive receiver', 'no REMB']) {
+  test('WebRTC keeps FIR and selects bitrate feedback for ' + mode, async (context) => {
+    let flow = await videoFlow(context);
+    let peer = flow.peers[0];
+    let video = peer.transceivers.find((entry) => entry.kind === 'video');
+    let send = context.mock.fn(async () => {});
+    let pli = context.mock.fn();
+    video.receiver = pictureReceiver(pli, send);
+    video.receiver.receiverTWCC = mode === 'inactive receiver' ? undefined : {};
+    if (mode === 'no REMB') {
+      video.codecs[0].rtcpFeedback = [];
+    }
+    let extension = peer.options.headerExtensions.video[0];
+    let extensions = mode === 'missing sequence' || mode === 'no REMB' ? {} : { [extension.uri]: 0 };
+    flow.track.onReceiveRtp.emit(flow.packet(flow.pps), extensions);
+    await setImmediate();
+    assert.equal(pli.mock.callCount(), 1);
+    let packets = send.mock.calls[0].arguments[0];
+    let fallback = mode === 'missing sequence' || mode === 'inactive receiver';
+    assert.deepEqual(packets.map((packet) => packet.serialize()[0]), fallback === true ? [0x84, 0x8f] : [0x84]);
+  });
+}
+
 for (let mode of ['success', 'sync failure', 'async failure']) {
   test('WebRTC startup PLI/FIR/REMB request and recovery: ' + mode, async (context) => {
     let flow = await videoFlow(context);
     let plis = [];
     let feedback = [];
     let transceiver = flow.peers[0].transceivers.find((entry) => entry.kind === 'video');
-    transceiver.receiver = {
-      rtcpSsrc: 99,
-      sendRtcpPLI: (ssrc) => {
+    transceiver.receiver = pictureReceiver(
+      (ssrc) => {
         plis.push(ssrc);
         if (mode === 'sync failure') {
           throw new Error('Fixture PLI failed');
         }
-        return mode === 'async failure' ? Promise.reject(new Error('Fixture PLI rejected')) : Promise.resolve();
+        return mode === 'async failure' ? Promise.reject(new Error('Fixture PLI rejected')) : Promise.resolve(12);
       },
-      dtlsTransport: {
-        sendRtcp: async (packets) => {
-          feedback.push(packets);
-        },
-      },
-    };
+      async (packets) => feedback.push(packets),
+    );
     flow.emit(Buffer.from([0x68, 1]));
     await setImmediate();
     assert.deepEqual(plis, [10]);
@@ -907,7 +1100,8 @@ for (let mode of ['success', 'sync failure', 'async failure']) {
     assert.equal(fir.readUInt32BE(4), 99);
     assert.equal(fir.readUInt32BE(8), 0);
     assert.equal(fir.readUInt32BE(12), 10);
-    assert.equal(fir[16], flow.transport.stats.media.keyframeRequests & 0xff);
+    assert.equal(fir[16], 1);
+    assert.equal(flow.transport.stats.media.keyframeRequests, mode === 'success' ? 1 : 0);
     assert.deepEqual(fir.subarray(17), Buffer.alloc(3));
     let compound = Buffer.concat([fir, remb]);
     let nextPacketOffset = (compound.readUInt16BE(2) + 1) * 4;
@@ -937,7 +1131,7 @@ test('WebRTC drops an oversized keyframe and recovers on the next normal IDR', a
 });
 
 for (let consumers of [true, false]) {
-  test('WebRTC playback stall reconnects only while consumers remain: ' + consumers, async (context) => {
+  test('WebRTC reports failed teardown independently of remaining demand, active= ' + consumers, async (context) => {
     let flow = await videoFlow(context);
     flow.keyframe();
     context.mock.timers.tick(9000);
@@ -951,7 +1145,7 @@ for (let consumers of [true, false]) {
     context.mock.timers.tick(10000);
     await setImmediate();
     assert.equal(flow.peers[0].closed, 1);
-    assert.equal(flow.transport.consumer.reconnect.mock.callCount(), consumers === true ? 1 : 0);
+    assert.equal(flow.failedClosures(), 1);
     assert.equal(flow.peers.length, 1);
     assert.equal(flow.transport.stats.lifecycle.reconnectReasons.stall, 1);
   });
@@ -1001,11 +1195,11 @@ for (let resume of ['paused', 'continuous', 'caught up', 'muted']) {
 test('WebRTC rejected stream extension closes the old peer and requests one replacement', async (context) => {
   let flow = setup(context, { extend: { status: 14 } });
   await flow.transport.open();
-  flow.transport.setState(StreamTransport.STATE.READY);
+  flow.transport.setState(WebRTC.STATE.READY);
   context.mock.timers.tick(30000);
   await setImmediate();
   assert.equal(flow.peers[0].closed, 1);
-  assert.equal(flow.transport.consumer.reconnect.mock.callCount(), 1);
+  assert.equal(flow.failedClosures(), 1);
   assert.equal(flow.peers.length, 1);
   assert.equal(flow.calls('JoinStream').filter((call) => call.command === 'extend').length, 1);
   assert.equal(flow.transport.stats.lifecycle.reconnectReasons['extend-failed'], 1);
@@ -1093,20 +1287,19 @@ for (let feedback of ['', '111 nack pli', '111 nack', '* nack']) {
       },
     });
     await flow.transport.open();
-    assert.equal(onRtp.length, enabled === true ? 1 : 0);
+    assert.equal(onRtp.length, 0, 'Opus feedback uses only the selected track');
     let audio = flow.peers[0].transceivers.find((entry) => entry.kind === 'audio');
     let track = { codec: audio.codecs[0], onReceiveRtp: event() };
     audio.onTrack.emit(track);
     let emit = (index) => {
-      // One padding packet was stripped before delivery to the track.
-      let header = { payloadType: 111, ssrc: 7, timestamp: index * 960, sequenceNumber: (65533 + index) & 65535 };
+      // The track carries original sequence numbers across rollover.
+      let header = { payloadType: 111, ssrc: 7, timestamp: index * 960, sequenceNumber: (65534 + index) & 65535 };
       track.onReceiveRtp.emit({ header, payload: Buffer.from([0xf8, 0xff, index]) });
-      onRtp.execute({ header: { ...header, sequenceNumber: (header.sequenceNumber + 1) & 65535 } });
     };
     emit(0);
     t.mock.timers.tick(150);
-    onRtp.execute({ header: { payloadType: 98, ssrc: 7, sequenceNumber: 5 } });
-    onRtp.execute({ header: { payloadType: 111, ssrc: 8, sequenceNumber: 5 } });
+    track.onReceiveRtp.emit({ header: { payloadType: 98, ssrc: 7, sequenceNumber: 5, timestamp: 960 }, payload: Buffer.of(1) });
+    track.onReceiveRtp.emit({ header: { payloadType: 111, ssrc: 8, sequenceNumber: 5, timestamp: 960 }, payload: Buffer.of(1) });
     emit(4);
     emit(3);
     emit(1);
@@ -1116,10 +1309,20 @@ for (let feedback of ['', '111 nack pli', '111 nack', '* nack']) {
     assert.deepEqual(flow.media.map((item) => item.timestamp - flow.media[0].timestamp), [0, 20, 40, 60, 80]);
     emit(6);
     emit(1000);
+
+    let replacement = { codec: audio.codecs[0], onReceiveRtp: event() };
+    audio.onTrack.emit(replacement);
+    emit(1002);
+    for (let sequenceNumber of [12, 13, 14, 16]) {
+      let padding = sequenceNumber === 13;
+      let header = { payloadType: 111, ssrc: 9, timestamp: sequenceNumber * 960, sequenceNumber, padding };
+      replacement.onReceiveRtp.emit({ header, payload: padding ? Buffer.alloc(0) : Buffer.of(0xf8, 0xff, 0xfe) });
+    }
     await setImmediate();
+    assert.deepEqual(sent[2]?.toJSON(), enabled ? { senderSsrc: 123, mediaSourceSsrc: 9, lost: [15] } : undefined);
     await flow.transport.close();
     assert.equal(onRtp.length, 0);
-    assert.equal(sent.length, enabled ? 2 : 0);
+    assert.equal(sent.length, enabled ? 3 : 0);
   });
 }
 
@@ -1175,7 +1378,7 @@ test('WebRTC preserves native ordered Opus payloads and source timing', async (c
   assert.equal(flow.media.length, 3);
   for (let item of flow.media) {
     assert.equal(item.codec, 'opus');
-    assert.deepEqual(Object.keys(item).sort(), ['bytes', 'codec', 'data', 'keyFrame', 'timestamp', 'type']);
+    assert.deepEqual(Object.keys(item).sort(), ['bytes', 'codec', 'data', 'keyFrame', 'samples', 'timestamp', 'type']);
     assert.deepEqual(item.data, payload);
   }
   assert.equal(flow.media[1].timestamp - flow.media[0].timestamp, 20);
@@ -1202,7 +1405,7 @@ test('WebRTC late remote-description completion cannot install timers on a repla
   await setImmediate();
   await flow.transport.close();
   await flow.transport.open();
-  flow.transport.setState(StreamTransport.STATE.READY);
+  flow.transport.setState(WebRTC.STATE.READY);
   description.resolve();
   await opening;
   context.mock.timers.tick(30000);
@@ -1226,7 +1429,7 @@ for (let [label, response, diagnostic] of [
     let logs = [];
     flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
     await flow.transport.open();
-    assert.equal(flow.transport.closed, true);
+    assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
     assert.equal(flow.peers[0].closed, 1);
     assert.equal(flow.peers[0].remoteDescription, undefined);
     assert.equal(
@@ -1276,7 +1479,7 @@ test('WebRTC close while view intent is pending never joins the ended session', 
   intent.resolve({ status: 0 });
   await opening;
   assert.equal(flow.calls('JoinStream').length, 0);
-  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
 });
 test('WebRTC concurrent closes send one talkback stop and one stream end', async (context) => {
   let ending = Promise.withResolvers();
@@ -1292,7 +1495,7 @@ test('WebRTC concurrent closes send one talkback stop and one stream end', async
   ending.resolve({ status: 0 });
   await Promise.all([closing, second]);
   assert.equal(flow.peers[0].closed, 1);
-  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
 });
 for (let started of [false, true]) {
   test('WebRTC accepts a complete slow IDR; already streaming=' + started, async (context) => {
@@ -1308,7 +1511,7 @@ for (let started of [false, true]) {
     flow.emit(Buffer.from([0x7c, 0x45, 2]), 3000);
     assert.equal(flow.media.length, before + 1);
     assert.equal(flow.media.at(-1).keyFrame, true);
-    assert.equal(flow.transport.ready, true);
+    assert.equal(flow.transport.state, WebRTC.STATE.READY);
     assert.equal(flow.transport.stats.media.videoDrops['invalid-keyframe'], undefined);
     flow.keyframe(6000);
     assert.equal(flow.media.length, before + 2);
@@ -1335,7 +1538,7 @@ test('WebRTC keeps only one PLI in flight and resumes retries after it settles',
   let flow = await videoFlow(context);
   let pending = Promise.withResolvers();
   let request = context.mock.fn(() => pending.promise);
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: request };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(request);
   flow.emit(flow.pps);
   context.mock.timers.tick(4500);
   assert.equal(request.mock.callCount(), 1);
@@ -1348,22 +1551,19 @@ test('WebRTC keeps only one PLI in flight and resumes retries after it settles',
 for (let mode of ['throw', 'reject']) {
   test('WebRTC FIR/REMB ' + mode + ' failure leaves keyframe recovery usable', async (context) => {
     let flow = await videoFlow(context);
-    flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = {
-      rtcpSsrc: 99,
-      sendRtcpPLI: () => Promise.resolve(),
-      dtlsTransport: {
-        sendRtcp: () => {
-          if (mode === 'throw') {
-            throw new Error('Fixture RTCP failed');
-          }
-          return Promise.reject(new Error('Fixture RTCP rejected'));
-        },
+    flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(
+      () => 12,
+      () => {
+        if (mode === 'throw') {
+          throw new Error('Fixture RTCP failed');
+        }
+        return Promise.reject(new Error('Fixture RTCP rejected'));
       },
-    };
+    );
     flow.emit(flow.pps);
     await setImmediate();
     flow.keyframe(3000);
-    assert.equal(flow.transport.ready, true);
+    assert.equal(flow.transport.state, WebRTC.STATE.READY);
     assert.equal(flow.media.length, 1);
   });
 }
@@ -1374,7 +1574,7 @@ test('WebRTC ICE completion after the first keyframe preserves media readiness',
   for (let state of ['connected', 'completed', 'checking']) {
     flow.peers[0].iceConnectionState = state;
     flow.peers[0].iceConnectionStateChange.emit();
-    assert.equal(flow.transport.ready, true, 'ICE ' + state + ' must not downgrade a decoding source');
+    assert.equal(flow.transport.state, WebRTC.STATE.READY, 'ICE ' + state + ' must not downgrade a decoding source');
   }
   flow.emit(Buffer.from([0x41, 9]), 3000);
   assert.equal(flow.media.length, 2);
@@ -1434,7 +1634,7 @@ for (let deferredStop of [false, true]) {
 test('WebRTC bounds startup keyframe retries while an audio-only camera keeps the connection alive', async (context) => {
   let flow = await videoFlow(context);
   let requests = context.mock.fn(() => Promise.resolve());
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: requests };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(requests);
   flow.emit(flow.pps);
   let audio = { codec: { payloadType: 111 }, onReceiveRtp: event() };
   flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(audio);
@@ -1465,11 +1665,33 @@ test('WebRTC RTP arriving from a retired video track cannot initialise the repla
   flow.peers[1].transceivers.find((entry) => entry.kind === 'video').onTrack.emit(current);
   flow.keyframe();
   assert.deepEqual(flow.media, []);
-  assert.equal(flow.transport.ready, false);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.READY);
   current.onReceiveRtp.emit(flow.packet(flow.stap([flow.sps, flow.pps, Buffer.from([0x65, 0x82])]), 3000));
   assert.equal(flow.media.length, 1);
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
 });
+
+test('a video track replaced during delivery cannot make its successor decoder-ready', async (context) => {
+  let flow = await videoFlow(context);
+  let video = flow.peers[0].transceivers.find((entry) => entry.kind === 'video');
+  let replacement = { codec: flow.track.codec, onReceiveRtp: event() };
+  let receive = flow.transport.consumer.media;
+  flow.transport.consumer.media = () => {
+    flow.transport.consumer.media = receive;
+    video.onTrack.emit(replacement);
+    return true;
+  };
+  flow.keyframe();
+  assert.equal(flow.transport.decoderReady, false);
+  assert.equal(flow.transport.stats.media.videoFrames, 0);
+
+  replacement.onReceiveRtp.emit(flow.packet(Buffer.of(0x41, 1), 3000));
+  assert.equal(flow.media.length, 0);
+  replacement.onReceiveRtp.emit(flow.packet(flow.stap([flow.sps, flow.pps, Buffer.of(0x65, 0x81)]), 6000));
+  assert.equal(flow.transport.decoderReady, true);
+  assert.equal(flow.media.length, 1);
+});
+
 test('WebRTC a retired track event cannot reset decoder state on the replacement video track', async (context) => {
   let flow = await videoFlow(context);
   await flow.transport.close();
@@ -1545,7 +1767,7 @@ for (let kind of ['audio', 'video']) {
       context.mock.timers.tick(160);
     }
     assert.deepEqual(flow.media, []);
-    assert.equal(flow.transport.ready, false);
+    assert.notEqual(flow.transport.state, WebRTC.STATE.READY);
   });
 }
 
@@ -1553,7 +1775,7 @@ test('WebRTC a retired extension failure cannot close its replacement peer', asy
   let pending = Promise.withResolvers();
   let flow = setup(context, { extend: () => pending.promise });
   await flow.transport.open();
-  flow.transport.setState(StreamTransport.STATE.READY);
+  flow.transport.setState(WebRTC.STATE.READY);
   context.mock.timers.tick(30000);
   await setImmediate();
   assert.equal(flow.calls('JoinStream').filter((entry) => entry.command === 'extend').length, 1);
@@ -1563,7 +1785,7 @@ test('WebRTC a retired extension failure cannot close its replacement peer', asy
   pending.resolve({ status: 14 });
   await setImmediate();
   assert.equal(replacement.closed, 0);
-  assert.equal(flow.transport.closed, false);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.CLOSED);
 });
 
 for (let delay of [850, 950]) {
@@ -1652,20 +1874,25 @@ test('WebRTC counts every skipped delta but logs only once per keyframe wait', a
   assert.equal(logs.filter((line) => line.startsWith('Dropping pre-keyframe')).length, 2);
 });
 
-test('WebRTC keyframe expiry logs recent fragment progress without changing the deadline', async (context) => {
+test('WebRTC accepts a resumed keyframe burst after the playback deadline', async (context) => {
   let flow = await videoFlow(context);
-  let logs = [];
-  flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
   flow.keyframe(0);
-  flow.emit(Buffer.from([0x7c, 0x85, 0x81]), 3000, false, { sequenceNumber: 1 });
-  context.mock.timers.tick(2501);
-  flow.emit(Buffer.from([0x7c, 0x05, 2]), 3000, false, { sequenceNumber: 2 });
-  let drop = logs.find((line) => line.startsWith('Dropping incomplete jittered'));
-  assert.match(drop, /ageMs="2501" idleMs="0" spanMs="2501" limitMs="2500" forced="false"/);
-  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 1);
+  flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
+  for (let sequence = 2; sequence <= 30; sequence++) {
+    context.mock.timers.tick(8);
+    flow.emit(Buffer.of(0x7c, 0x05, sequence), 3000, false);
+  }
+  // At 2598 ms the first packet back is a continuation, not the marker.
+  context.mock.timers.tick(2366);
+  flow.emit(Buffer.of(0x7c, 0x05, 31), 3000, false);
+  context.mock.timers.tick(5);
+  flow.emit(Buffer.of(0x7c, 0x45, 32), 3000);
+  flow.emit(Buffer.of(0x41, 2), 6000);
+  assert.deepEqual(flow.media.map((frame) => frame.keyFrame), [true, true, false]);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], undefined);
 });
 
-test('WebRTC expiry logs retain the first group deadline when one drain expires multiple keyframes', async (context) => {
+test('WebRTC expires a blocked keyframe while the next keyframe resumes', async (context) => {
   let flow = await videoFlow(context);
   let logs = [];
   flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
@@ -1677,7 +1904,41 @@ test('WebRTC expiry logs retain the first group deadline when one drain expires 
   let drops = logs.filter((line) => line.startsWith('Dropping incomplete jittered'));
   assert.equal(drops.length, 1);
   assert.match(drops[0], /rtpTs="3000".*idleMs="2600" spanMs="0" limitMs="900" forced="false"/);
-  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 2);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 1);
+  flow.emit(Buffer.of(0x7c, 0x45, 4), 6000);
+  assert.deepEqual(flow.media.map((frame) => frame.keyFrame), [true, true]);
+});
+
+for (let keyframe of [false, true]) {
+  test('WebRTC repairs a missing tail exposed after a video pause, keyframe=' + keyframe, async (context) => {
+    let flow = await videoFlow(context);
+    flow.keyframe();
+    flow.emit(Buffer.of(0x7c, keyframe === true ? 0x85 : 0x81, 0x81), 3000, false);
+    context.mock.timers.tick(1129);
+
+    // The next picture is the first evidence of loss. Its predecessor's tail arrives 5 ms later.
+    flow.emit(Buffer.of(0x61, 3), 6000, true, { sequenceNumber: 3 });
+    context.mock.timers.tick(5);
+    flow.emit(Buffer.of(0x7c, keyframe === true ? 0x45 : 0x41, 2), 3000, true, { sequenceNumber: 2 });
+    flow.emit(Buffer.of(0x61, 4), 9000, true, { sequenceNumber: 4 });
+
+    assert.deepEqual(flow.media.map((frame) => frame.nals.at(-1).at(-1)), [0x81, 2, 3, 4]);
+    assert.deepEqual(flow.transport.stats.media.videoDrops, {});
+  });
+}
+
+test('a newly exposed sequence gap cannot extend the four-second picture limit', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
+  context.mock.timers.tick(3990);
+  flow.emit(Buffer.of(0x61, 3), 6000, true, { sequenceNumber: 3 });
+  context.mock.timers.tick(9);
+  assert.equal(flow.media.length, 1);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-frame-incomplete'], undefined);
+  context.mock.timers.tick(1);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-frame-incomplete'], 1);
+  assert.equal(flow.media.length, 1);
 });
 
 test('WebRTC expires an incomplete blocking IDR and ignores its late end fragment', async (context) => {
@@ -1686,6 +1947,9 @@ test('WebRTC expires an incomplete blocking IDR and ignores its late end fragmen
   flow.emit(Buffer.from([0x7c, 0x85, 0x81]), 3000, false, { sequenceNumber: 1 });
   context.mock.timers.tick(901);
   flow.emit(Buffer.from([0x41, 9]), 6000, true, { sequenceNumber: 3 });
+  context.mock.timers.tick(249);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], undefined);
+  context.mock.timers.tick(1);
   assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 1);
   flow.emit(Buffer.from([0x7c, 0x45, 2]), 3000, true, { sequenceNumber: 2 });
   assert.equal(flow.transport.stats.media.videoReorder.latePackets, 1);
@@ -1697,7 +1961,7 @@ test('WebRTC expires an incomplete blocking IDR and ignores its late end fragmen
 test('WebRTC skips feedback for a queued replacement but blocks intervening deltas', async (context) => {
   let flow = await videoFlow(context);
   let pli = context.mock.fn();
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
   flow.keyframe();
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
   flow.emit(Buffer.of(0x41, 1), 6000);
@@ -1705,7 +1969,7 @@ test('WebRTC skips feedback for a queued replacement but blocks intervening delt
   context.mock.timers.tick(3000);
   assert.deepEqual(flow.media.map((item) => item.keyFrame), [true, true]);
   assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 1);
-  assert.equal(flow.transport.videoState.hasAcceptedKeyframe, true);
+  assert.equal(flow.transport.decoderReady, true);
   assert.equal(pli.mock.callCount(), 0);
 });
 
@@ -1714,7 +1978,7 @@ test('WebRTC stays quiet when a keyframe restores video before a recovery reques
   let pli = context.mock.fn();
   let logs = [];
   flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
   flow.keyframe();
   flow.transport.requestKeyframe();
   flow.emit(Buffer.of(0x7c, 0x81, 0x80), 3000, false);
@@ -1727,26 +1991,52 @@ test('WebRTC stays quiet when a keyframe restores video before a recovery reques
   assert.deepEqual(logs.filter((line) => /recovery|recovered/.test(line)), []);
 });
 
+test('WebRTC quietly clears a brief single-request recovery', async (context) => {
+  let flow = await videoFlow(context);
+  let pli = context.mock.fn();
+  let logs = [];
+  flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
+  context.mock.timers.tick(500);
+  await Promise.resolve();
+  assert.equal(pli.mock.callCount(), 1);
+  context.mock.timers.tick(100);
+  await Promise.resolve();
+  flow.keyframe(9000);
+  context.mock.timers.tick(1500);
+  await Promise.resolve();
+  assert.equal(flow.media.length, 2);
+  assert.equal(pli.mock.callCount(), 1);
+  assert.equal(logs.some((line) => line.includes('video recovered')), false);
+});
+
 test('WebRTC prioritises loss over a viewer request and stops recovery on an accepted keyframe', async (context) => {
   let flow = await videoFlow(context);
   let pli = context.mock.fn();
   let logs = [];
   flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
   flow.keyframe();
   flow.transport.requestKeyframe();
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
   context.mock.timers.tick(499);
+  await Promise.resolve();
   assert.equal(pli.mock.callCount(), 1);
   context.mock.timers.tick(1);
+  await Promise.resolve();
   assert.equal(pli.mock.callCount(), 2);
   context.mock.timers.tick(401);
+  await Promise.resolve();
   flow.emit(Buffer.of(0x41, 1), 6000);
   context.mock.timers.tick(599);
+  await Promise.resolve();
   flow.transport.requestKeyframe();
   assert.equal(pli.mock.callCount(), 2);
   flow.keyframe(9000);
   context.mock.timers.tick(3500);
+  await Promise.resolve();
   assert.equal(pli.mock.callCount(), 2);
   assert.equal(flow.media.length, 2);
   assert.ok(logs.includes('WebRTC video recovered for "camera" after 1000ms (1 keyframe request)'));
@@ -1755,17 +2045,20 @@ test('WebRTC prioritises loss over a viewer request and stops recovery on an acc
 test('WebRTC bounds unanswered playback retries and ignores late retransmissions', async (context) => {
   let flow = await videoFlow(context);
   let pli = context.mock.fn();
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
   flow.keyframe();
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
   let late = flow.packet(Buffer.of(0x7c, 0x45, 2), 3000);
   context.mock.timers.tick(901);
+  await Promise.resolve();
   flow.emit(Buffer.of(0x41, 1), 6000);
+  context.mock.timers.tick(251);
   flow.track.onReceiveRtp.emit(late, {}, { type: 'retransmission' });
   assert.equal(flow.transport.stats.media.videoReorder.retransmissions, 1);
   assert.equal(flow.transport.stats.media.videoReorder.latePackets, 1);
   for (let count of [2, 3]) {
     context.mock.timers.tick(1500);
+    await Promise.resolve();
     assert.equal(pli.mock.callCount(), count);
   }
   assert.equal(flow.media.length, 1);
@@ -1777,7 +2070,7 @@ test('WebRTC bounds unanswered playback retries and ignores late retransmissions
 test('WebRTC cancels playback recovery when its peer closes', async (context) => {
   let flow = await videoFlow(context);
   let pli = context.mock.fn();
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
   flow.keyframe();
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
   context.mock.timers.tick(901);
@@ -1785,7 +2078,7 @@ test('WebRTC cancels playback recovery when its peer closes', async (context) =>
   assert.equal(pli.mock.callCount(), 1);
   await flow.transport.close();
   context.mock.timers.tick(12000);
-  assert.equal(flow.transport.consumer.reconnect.mock.callCount(), 0);
+  assert.equal(flow.failedClosures(), 0);
   assert.equal(pli.mock.callCount(), 1);
 });
 
@@ -1899,7 +2192,7 @@ test('WebRTC discards suppressed deltas without reparsing their NAL data', async
   flow.keyframe(0);
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 1500, false);
   context.mock.timers.tick(3000);
-  assert.equal(flow.transport.videoState.hasAcceptedKeyframe, false);
+  assert.equal(flow.transport.decoderReady, false);
   let parse = context.mock.method(flow.transport.videoParser, 'prepareFrame');
   flow.emit(Buffer.from([0x41, 1]), 3000);
   assert.equal(flow.media.length, 1);
@@ -1949,6 +2242,36 @@ test('WebRTC releases audio at its reorder deadline without another arrival and 
   context.mock.timers.tick(300);
   assert.equal(flow.media.length, 2);
 });
+
+for (let full of [false, true]) {
+  test('WebRTC Opus startup handles duplicates, rollover and a missing predecessor, full=' + full, async (t) => {
+    let flow = setup(t);
+    await flow.transport.open();
+    let track = { codec: { payloadType: 111 }, onReceiveRtp: event() };
+    flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(track);
+    let emit = (index) => track.onReceiveRtp.emit({
+      header: { sequenceNumber: (65535 + index) & 65535, timestamp: index * 960, payloadType: 111, ssrc: 7 },
+      payload: Buffer.of(0xf8, 0xff, index),
+    });
+    emit(2);
+    emit(0);
+    emit(2);
+    t.mock.timers.tick(149);
+    assert.equal(flow.media.length, 0);
+    if (full === true) {
+      for (let index = 3; index <= 64; index++) {
+        emit(index);
+      }
+    } else {
+      t.mock.timers.tick(1);
+    }
+    assert.deepEqual(flow.media.map((item) => item.data[2]), [0]);
+    emit(1);
+    emit(0);
+    t.mock.timers.tick(300);
+    assert.deepEqual(flow.media.map((item) => item.data[2]), Array.from({ length: full === true ? 65 : 3 }, (_, index) => index));
+  });
+}
 
 test('WebRTC recovers six delayed Opus packets across rollover and bounds a subsequent loss', async (context) => {
   let flow = setup(context);
@@ -2019,12 +2342,12 @@ test('WebRTC startup connect timing excludes ICE checking and records actual con
   let peer = flow.peers[0];
   peer.iceConnectionState = 'checking';
   peer.iceConnectionStateChange.emit();
-  assert.equal(flow.transport.connected, false);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.CONNECTED);
   assert.equal(flow.transport.stats.lifecycle.connectedAt, undefined);
   context.mock.timers.tick(200);
   peer.iceConnectionState = 'connected';
   peer.iceConnectionStateChange.emit();
-  assert.equal(flow.transport.connected, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.CONNECTED);
   assert.equal(flow.transport.stats.lifecycle.connectedAt, Date.now());
 });
 
@@ -2111,6 +2434,50 @@ for (let [earlyReports, offset, videoOrigin = 0, audioOrigin = 456000, startupDe
       assert.doesNotMatch(JSON.stringify(clockLogs), /source clock synchronisation|reportNtp|oauth-token/);
     },
   );
+}
+
+for (let delayedAudio of [true, false]) {
+  test('WebRTC realigns paused video after ' + (delayedAudio ? 'late audio startup' : 'a backward clock step'), async (context) => {
+    let flow = await videoFlow(context);
+    let audio = { ssrc: 20, codec: { payloadType: 111 }, onReceiveRtp: event(), onReceiveRtcp: event() };
+    flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(audio);
+    let elapsed = 0;
+    let audioTime = 0;
+    context.mock.method(performance, 'now', () => elapsed);
+    for (; elapsed <= 9000; elapsed += 20) {
+      if (elapsed === 2000 && delayedAudio === false) {
+        context.mock.timers.setTime(Date.now() - 4000);
+      }
+
+      // Video loses 1.62 seconds of RTP time while Opus keeps advancing.
+      let ticks = (elapsed >= 4000 ? elapsed - 1620 : elapsed) * 90;
+      if (elapsed >= 1000 && elapsed % 1000 === 0 && elapsed !== 3000) {
+        flow.track.onReceiveRtcp.emit(senderReport(10, ticks, 1000000 + elapsed));
+        audio.onReceiveRtcp.emit(senderReport(20, elapsed * 48, 1000000 + elapsed));
+      }
+      if (elapsed === 0 || elapsed === 4000) {
+        flow.keyframe(ticks);
+      } else if (elapsed < 2380 || elapsed > 4000) {
+        flow.emit(Buffer.of(0x41, 1), ticks);
+      }
+
+      // Release the queued startup packets together before the first report pair.
+      while (audioTime <= elapsed && (delayedAudio === false || elapsed >= 800)) {
+        audio.onReceiveRtp.emit({
+          header: { sequenceNumber: audioTime / 20, timestamp: audioTime * 48, payloadType: 111, ssrc: 20 },
+          payload: Buffer.of(248, 255, 254),
+        });
+        audioTime += 20;
+      }
+      context.mock.timers.tick(20);
+    }
+    context.mock.timers.tick(180);
+    for (let type of ['audio', 'video']) {
+      let frames = flow.media.filter((item) => item.type === type);
+      assert.equal(frames.at(-1).timestamp, delayedAudio ? 109800 : 109000);
+      assert.ok(frames.every((item, index) => index === 0 || item.timestamp > frames[index - 1].timestamp));
+    }
+  });
 }
 
 for (let lag of ['video', 'audio', 'transient']) {
@@ -2342,6 +2709,35 @@ test('WebRTC recovers six delayed Opus packets without creating a source-clock g
   }
 });
 
+test('tail fragments do not repeatedly check an unchanged blocked picture', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe(0);
+  let checks = context.mock.method(H264, 'isTimestampGroupComplete');
+  flow.emit(Buffer.of(0x7c, 0x81, 0x81), 3000, false, { sequenceNumber: 1 });
+  for (let sequenceNumber = 3; sequenceNumber <= 102; sequenceNumber++) {
+    let flags = sequenceNumber === 3 ? 0x81 : sequenceNumber === 102 ? 0x41 : 1;
+    flow.emit(Buffer.of(0x7c, flags, 0x81), 6000, sequenceNumber === 102, { sequenceNumber });
+  }
+  assert.ok(checks.mock.callCount() <= 2);
+  flow.emit(Buffer.of(0x7c, 0x41, 2), 3000, true, { sequenceNumber: 2 });
+  assert.equal(flow.media.length, 3);
+});
+
+test('a queued IDR exceeding the decoder allowance cannot retire a repairable picture', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe(0);
+  flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false, { sequenceNumber: 1 });
+  let large = Buffer.alloc(3 * 1024 * 1024, 1);
+  large.set([0x65, 0x80]);
+  flow.emit(flow.stap([flow.sps, flow.pps]), 6000, false, { sequenceNumber: 3 });
+  flow.emit(large, 6000, true, { sequenceNumber: 4 });
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], undefined);
+  flow.emit(Buffer.of(0x7c, 0x45, 2), 3000, true, { sequenceNumber: 2 });
+  assert.equal(flow.media.length, 2);
+  assert.deepEqual(flow.media[1].nals.at(-1), Buffer.of(0x65, 0x81, 2));
+  assert.equal(flow.transport.stats.media.videoDrops['oversized-keyframe'], 1);
+});
+
 for (let invalid of ['malformed-stap', 'interrupted-fu', 'missing-nal', 'oversized']) {
   test('WebRTC does not promote an invalid newer IDR: ' + invalid, async (context) => {
     let flow = await videoFlow(context);
@@ -2376,7 +2772,7 @@ test('WebRTC recovery IDR can cross both RTP timestamp and sequence rollover', a
   let flow = await videoFlow(context);
   flow.emit(flow.stap([flow.sps, flow.pps, Buffer.from([0x65, 0x81])]), 0xffffe000, true, { sequenceNumber: 65533 });
   flow.emit(Buffer.from([0x7c, 0x85, 0x81]), 0xfffff000, false, { sequenceNumber: 65534 });
-  flow.emit(Buffer.from([0x65, 0x82]), 3000, true, { sequenceNumber: 0 });
+  flow.emit(flow.stap([flow.sps, flow.pps, Buffer.from([0x65, 0x82])]), 3000, true, { sequenceNumber: 0 });
   assert.equal(flow.media.length, 2);
   assert.equal(flow.media[1].keyFrame, true);
   assert.ok(flow.media[1].timestamp > flow.media[0].timestamp);
@@ -2390,6 +2786,9 @@ test('WebRTC duplicate fragments do not extend the blocking inactivity deadline'
   flow.emit(Buffer.from([0x7c, 0x85, 0x81]), 3000, false, { sequenceNumber: 1 });
   context.mock.timers.tick(101);
   flow.emit(Buffer.from([0x41, 2]), 6000, true, { sequenceNumber: 3 });
+  context.mock.timers.tick(200);
+  flow.emit(Buffer.from([0x7c, 0x85, 0x81]), 3000, false, { sequenceNumber: 1 });
+  context.mock.timers.tick(50);
   assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 1);
   assert.equal(flow.media.length, 1);
 });
@@ -2468,8 +2867,8 @@ test('WebRTC retires queued recovery frames on ICE failure without marking the o
   await setImmediate();
   context.mock.timers.tick(1);
   assert.equal(flow.media.length, 1);
-  assert.equal(flow.transport.consumer.reconnect.mock.callCount(), 1);
-  assert.equal(flow.transport.ready, false);
+  assert.equal(flow.failedClosures(), 1);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.READY);
 });
 
 test('WebRTC revalidates a waiting recovery IDR when more packets change its completeness', async (context) => {
@@ -2505,7 +2904,7 @@ test('WebRTC uses supplied Google and PHX IDs throughout stream signalling', asy
   assert.equal(flow.calls('GetHomeGraph').length, 0);
   assert.equal(flow.calls('SendCameraViewIntent')[0].request[0].googleDeviceId.googleUuid, id);
   assert.equal(flow.calls('JoinStream')[0].deviceId, 'DEVICE_CAMERA');
-  flow.transport.setState(StreamTransport.STATE.READY);
+  flow.transport.setState(WebRTC.STATE.READY);
   t.mock.timers.tick(30000);
   await setImmediate();
   flow.stopConsumers();
@@ -2529,21 +2928,22 @@ test('WebRTC does not send a Google UUID as a PHX ID when mapping is incomplete'
   await flow.transport.open();
   assert.equal(flow.calls('JoinStream').length, 0);
   assert.equal(flow.peers.length, 0);
-  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
 });
 
-test('viewers sharing a ready WebRTC session reuse rate-limited PLI, FIR and REMB', async (context) => {
+test('viewers sharing a ready WebRTC session reuse rate-limited PLI without startup FIR or REMB', async (context) => {
   let flow = await videoFlow(context);
   let transceiver = flow.peers[0].transceivers.find((entry) => entry.kind === 'video');
   let pli = context.mock.fn();
   let extra = context.mock.fn(async () => {});
-  transceiver.receiver = { sendRtcpPLI: pli, rtcpSsrc: 1, dtlsTransport: { sendRtcp: extra } };
+  transceiver.receiver = pictureReceiver(pli, extra);
   flow.transport.requestKeyframe();
   assert.equal(pli.mock.callCount(), 0);
   flow.keyframe();
   await setImmediate();
-  assert.equal(flow.transport.ready, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
   context.mock.timers.tick(1500);
+  await Promise.resolve();
   pli.mock.resetCalls();
   extra.mock.resetCalls();
   flow.transport.requestKeyframe();
@@ -2553,13 +2953,10 @@ test('viewers sharing a ready WebRTC session reuse rate-limited PLI, FIR and REM
     [[10]],
   );
   context.mock.timers.tick(1500);
+  await Promise.resolve();
   flow.transport.requestKeyframe();
   assert.equal(pli.mock.callCount(), 2);
-  assert.equal(extra.mock.callCount(), 2);
-  for (let call of extra.mock.calls) {
-    let [packets] = call.arguments;
-    assert.deepEqual(packets.map((packet) => packet.serialize()[0]), [0x84, 0x8f]);
-  }
+  assert.equal(extra.mock.callCount(), 0);
 });
 
 for (let action of ['resume', 'release', 'close', 'reject']) {
@@ -2570,7 +2967,7 @@ for (let action of ['resume', 'release', 'close', 'reject']) {
     let sender = flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').sender;
     sender.ssrc = 1234;
     let packets = [];
-    sender.sendRtp = (data) => packets.push(data.at(-1));
+    sender.sendRtp = (packet) => packets.push(packet.payload.at(-1));
     await flow.transport.sendAudio(Buffer.from([0xf8, 1]));
     let stopping = flow.transport.sendAudio(Buffer.alloc(0));
     await flow.transport.sendAudio(Buffer.from([0xf8, 2]));
@@ -2603,7 +3000,7 @@ test('WebRTC defers a replacement speaker through both pending START and STOP', 
   let sender = flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').sender;
   sender.ssrc = 1234;
   let packets = [];
-  sender.sendRtp = (data) => packets.push(data.at(-1));
+  sender.sendRtp = (packet) => packets.push(packet.payload.at(-1));
   let first = flow.transport.sendAudio(Buffer.from([0xf8, 1]));
   await flow.transport.sendAudio(Buffer.alloc(0));
   await flow.transport.sendAudio(Buffer.from([0xf8, 2]));
@@ -2620,7 +3017,7 @@ test('Streamer shutdown retires a pending WebRTC offer before its answer arrives
   let { default: Streamer } = await import('../src/camera/streamer.js');
   let pending = Promise.withResolvers();
   let flow = setup(t, { offer: () => pending.promise });
-  let streamer = new Streamer('front', { online: true, streaming_enabled: true }, { transport: flow.transport });
+  let streamer = new Streamer('front', { online: true, streaming_enabled: true }, { webrtc: flow.transport });
   let opening = streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
   await setImmediate();
   let stopping = streamer.stopEverything();
@@ -2629,30 +3026,34 @@ test('Streamer shutdown retires a pending WebRTC offer before its answer arrives
   pending.resolve(answer);
   await Promise.all([opening, stopping]);
   assert.equal(flow.peers[0].remoteDescription, undefined);
-  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
 });
 
 test('a requested stop supersedes WebRTC recovery while the old peer is closing', async (t) => {
-  let end = Promise.withResolvers();
-  let flow = setup(t, { end: () => end.promise });
+  let closing = Promise.withResolvers();
+  let flow = setup(t);
   await flow.transport.open();
   let peer = flow.peers[0];
+  peer.close = async () => {
+    peer.closed++;
+    await closing.promise;
+  };
   peer.iceConnectionState = 'failed';
   peer.iceConnectionStateChange.emit();
   await setImmediate();
-  assert.equal(flow.transport.reconnecting, true);
+  assert.equal(flow.transport.state, WebRTC.STATE.RECONNECTING);
   let stopping = flow.transport.close();
-  end.resolve({ status: 0 });
+  closing.resolve();
   await stopping;
-  assert.equal(flow.transport.consumer.reconnect.mock.callCount(), 0);
-  assert.equal(flow.transport.closed, true);
+  assert.equal(flow.failedClosures(), 0);
+  assert.equal(flow.transport.state, WebRTC.STATE.CLOSED);
   assert.equal(peer.closed, 1);
 });
 
 test('WebRTC expires a blocked keyframe and requests recovery without another packet', async (t) => {
   let flow = await videoFlow(t);
   let pli = t.mock.fn();
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
   flow.keyframe();
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
   flow.emit(Buffer.of(0x41, 2), 6000);
@@ -2670,13 +3071,33 @@ test('WebRTC expires a blocked keyframe and requests recovery without another pa
   assert.equal(flow.media.length, 2);
 });
 
+test('WebRTC accepts a repair at the picture limit without discarding queued deltas', async (t) => {
+  let flow = await videoFlow(t);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false, { sequenceNumber: 1 });
+  for (let index = 2; index <= 256; index++) {
+    flow.emit(Buffer.of(0x41, 1), index * 3000, true, { sequenceNumber: index + 1 });
+  }
+  flow.emit(Buffer.of(0x7c, 0x45, 0x82), 3000, true, { sequenceNumber: 2 });
+  assert.equal(flow.transport.stats.media.videoReorder.overflowDrops, 0);
+  assert.deepEqual(flow.media[1].nals[0], Buffer.of(0x65, 0x81, 0x82));
+  for (let tick = 0; tick < 32; tick++) {
+    t.mock.timers.tick(1);
+  }
+  assert.equal(flow.media.length, 257);
+});
+
 test('WebRTC overflow discards the whole IDR and suppresses dependent deltas until recovery', async (t) => {
   let flow = await videoFlow(t);
   flow.keyframe();
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
-  for (let index = 0; index < 4096; index++) {
+  for (let index = 0; index < 4095; index++) {
     flow.emit(Buffer.of(0x7c, 0x05, 1), 3000, false);
   }
+  flow.emit(Buffer.of(0x7c, 0x05, 1), 3000, false, { sequenceNumber: 4096 });
+  assert.equal(flow.transport.stats.media.videoReorder.overflowDrops, 0);
+
+  flow.emit(Buffer.of(0x7c, 0x05, 1), 3000, false, { sequenceNumber: 4097 });
   flow.emit(Buffer.of(0x41, 1), 6000);
   assert.equal(flow.media.length, 1);
   assert.equal(flow.transport.stats.media.videoReorder.overflowDrops, 1);
@@ -2702,6 +3123,28 @@ test('WebRTC parses the first in-order SPS once', async (t) => {
   flow.keyframe();
   assert.equal(flow.transport.video.width, 640);
   assert.equal(parse.mock.callCount(), 1);
+});
+
+test('a sequence hole in an unmarked delta still uses the short repair window', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
+  flow.emit(Buffer.of(0x7c, 0x01, 3), 3000, false, { sequenceNumber: 3 });
+  context.mock.timers.tick(250);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-frame-incomplete'], 1);
+  assert.equal(flow.media.length, 1);
+});
+
+test('a contiguous delta survives a 1101 ms fragment gap without losing its dependants', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
+  context.mock.timers.tick(1101);
+  flow.emit(Buffer.of(0x7c, 0x41, 2), 3000);
+  flow.emit(Buffer.of(0x61, 3), 6000);
+  assert.equal(flow.media.length, 3);
+  assert.deepEqual(flow.media[1].nals.at(-1), Buffer.of(0x61, 1, 2));
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-frame-incomplete'], undefined);
 });
 
 test('WebRTC accepts a delayed delta tail while no later picture is waiting', async (context) => {
@@ -2747,10 +3190,11 @@ test('WebRTC gives a late marker with a sequence gap time for repair and release
 test('WebRTC ignores duplicate delta fragments and bounds continuous progress', async (context) => {
   let flow = await videoFlow(context);
   flow.keyframe();
-  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false, { sequenceNumber: 1 });
+  let first = flow.packet(Buffer.of(0x7c, 0x81, 1), 3000, false);
+  flow.track.onReceiveRtp.emit(first);
   context.mock.timers.tick(800);
-  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false, { sequenceNumber: 1 });
-  context.mock.timers.tick(100);
+  flow.track.onReceiveRtp.emit(first);
+  context.mock.timers.tick(3200);
   assert.equal(flow.transport.stats.media.videoDrops['jitter-frame-incomplete'], 1);
   flow.emit(Buffer.of(0x7c, 0x81, 1), 6000, false);
   for (let index = 1; index < 8; index++) {
@@ -2763,18 +3207,26 @@ test('WebRTC ignores duplicate delta fragments and bounds continuous progress', 
   assert.equal(flow.media.length, 1);
 });
 
-test('WebRTC accepts an HEVC delta that keeps progressing past the initial idle deadline', async (context) => {
+test('WebRTC accepts a contiguous HEVC delta after a long pause between fragments', async (context) => {
   let flow = await videoFlow(context, 'h265');
   let resource = await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url));
   let headers = H265.getNALUnits(resource).filter((unit) => unit.type >= 32 && unit.type <= 34).map((unit) => unit.data);
   flow.emit(Buffer.concat([Buffer.of(96, 1), flow.stap([...headers, Buffer.of(38, 1, 0xaa)]).subarray(1)]));
   flow.emit(Buffer.of(98, 1, 0x81, 0xc0), 3000, false);
-  context.mock.timers.tick(500);
+  context.mock.timers.tick(1101);
   flow.emit(Buffer.of(98, 1, 0x01, 2), 3000, false);
   context.mock.timers.tick(500);
   flow.emit(Buffer.of(98, 1, 0x41, 3), 3000);
   assert.equal(flow.media.length, 2);
   assert.deepEqual(flow.media[1].nals.at(-1), Buffer.of(2, 1, 0xc0, 2, 3));
+
+  flow.emit(Buffer.of(98, 1, 0x81, 0xc0), 6000, false);
+  context.mock.timers.tick(500);
+  flow.emit(Buffer.of(2, 1, 0xc0), 9000, true, { sequenceNumber: 6 });
+  context.mock.timers.tick(5);
+  flow.emit(Buffer.of(98, 1, 0x41, 4), 6000, true, { sequenceNumber: 5 });
+  assert.equal(flow.media.length, 4);
+  assert.deepEqual(flow.media[2].nals.at(-1), Buffer.of(2, 1, 0xc0, 4));
 });
 
 test('WebRTC progress cannot keep a later picture blocked beyond its reorder window', async (context) => {
@@ -2799,7 +3251,7 @@ test('WebRTC abandons incomplete deltas at expiry and suppresses dependent pictu
   let flow = await videoFlow(context);
   flow.keyframe();
   flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
-  context.mock.timers.tick(900);
+  context.mock.timers.tick(4000);
   assert.equal(flow.transport.stats.media.videoDrops['jitter-frame-incomplete'], 1);
   flow.emit(Buffer.of(0x7c, 0x41, 2), 3000);
   assert.equal(flow.media.length, 1);
@@ -2817,7 +3269,7 @@ for (let stalls of [false, true]) {
   test('WebRTC loses a delta while the next keyframe ' + (stalls === true ? 'stalls' : 'is arriving'), async (t) => {
     let flow = await videoFlow(t);
     let pli = t.mock.fn();
-    flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+    flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
     flow.keyframe();
     flow.emit(Buffer.of(0x5c, 0x81, 1), 3000, false);
     t.mock.timers.tick(3);
@@ -2841,7 +3293,7 @@ for (let stalls of [false, true]) {
 test('WebRTC requests a replacement for a silent lone IDR but still accepts a complete late tail', async (t) => {
   let flow = await videoFlow(t);
   let pli = t.mock.fn();
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = { sendRtcpPLI: pli };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
   flow.keyframe();
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
   t.mock.timers.tick(2500);
@@ -2850,14 +3302,30 @@ test('WebRTC requests a replacement for a silent lone IDR but still accepts a co
   t.mock.timers.tick(3500);
   assert.equal(flow.media.length, 2);
   assert.equal(pli.mock.callCount(), 1);
-  assert.equal(flow.transport.videoState.hasAcceptedKeyframe, true);
+  assert.equal(flow.transport.decoderReady, true);
+});
+
+test('WebRTC retires a silent lone IDR at the assembly limit even without a successor', async (t) => {
+  let flow = await videoFlow(t);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
+  t.mock.timers.tick(3999);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], undefined);
+  t.mock.timers.tick(1);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-keyframe-incomplete'], 1);
+  flow.emit(Buffer.of(0x7c, 0x45, 2), 3000);
+  flow.emit(Buffer.of(0x41, 3), 6000);
+  assert.equal(flow.media.length, 1);
+  flow.keyframe(9000);
+  flow.emit(Buffer.of(0x41, 4), 12000);
+  assert.deepEqual(flow.media.map((frame) => frame.keyFrame), [true, true, false]);
 });
 
 test('WebRTC retires a blocked picture deadline when the video track is replaced', async (t) => {
   let flow = await videoFlow(t);
   let transceiver = flow.peers[0].transceivers.find((entry) => entry.kind === 'video');
   let pli = t.mock.fn();
-  transceiver.receiver = { sendRtcpPLI: pli };
+  transceiver.receiver = pictureReceiver(pli);
   flow.keyframe();
   flow.emit(Buffer.of(0x7c, 0x85, 0x81), 3000, false);
   flow.emit(Buffer.of(0x41, 2), 6000);
@@ -2923,43 +3391,42 @@ test('WebRTC retries during video silence, accepts a returning delta and restart
   };
   let pli = t.mock.fn();
   let extra = t.mock.fn();
-  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = {
-    sendRtcpPLI: pli, rtcpSsrc: 1, dtlsTransport: { sendRtcp: extra },
-  };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli, extra);
   let audio = { codec: { payloadType: 111 }, onReceiveRtp: event() };
   flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(audio);
   flow.keyframe();
-  let feed = (start, end) => {
+  let feed = async (start, end) => {
     for (let sequenceNumber = start; sequenceNumber < end; sequenceNumber++) {
       audio.onReceiveRtp.emit({
         header: { sequenceNumber, timestamp: sequenceNumber * 960, ssrc: 20, payloadType: 111 },
         payload: Buffer.of(0xf8, 0xff, 0xfe),
       });
       t.mock.timers.tick(20);
+      await Promise.resolve();
     }
   };
-  feed(0, 45);
+  await feed(0, 45);
   assert.equal(pli.mock.callCount(), 0);
-  feed(45, 75);
+  await feed(45, 75);
   assert.equal(pli.mock.callCount(), 1);
-  feed(75, 200);
+  await feed(75, 200);
   assert.equal(pli.mock.callCount(), 3);
   assert.equal(extra.mock.callCount(), 0);
   flow.emit(Buffer.of(0x41, 2), 360000);
   assert.ok(logs.includes('WebRTC video recovered for "Back door" after 3000ms (3 keyframe requests)'));
   assert.deepEqual(flow.media.filter((item) => item.type === 'video').map((item) => item.keyFrame), [true, false]);
-  assert.equal(flow.transport.ready, true);
-  feed(200, 275);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
+  await feed(200, 275);
   assert.equal(pli.mock.callCount(), 4);
-  feed(275, 474);
+  await feed(275, 474);
   assert.deepEqual(warnings, []);
   assert.equal(pli.mock.callCount(), 6);
   assert.equal(flow.peers[0].closed, 0);
-  feed(474, 475);
+  await feed(474, 475);
   await setImmediate();
   assert.deepEqual(warnings, ['WebRTC video stalled for "Back door" after 3 keyframe requests. Reconnecting']);
   assert.equal(flow.transport.stats.lifecycle.reconnectReasons['video-stall'], 1);
-  assert.equal(flow.transport.consumer.reconnect.mock.callCount(), 1);
+  assert.equal(flow.failedClosures(), 1);
   assert.equal(pli.mock.callCount(), 6);
 });
 
@@ -2988,6 +3455,56 @@ test('video gap diagnostics compare primary sequence and timestamp across rollov
   assert.equal(gap.senderReportAgeMs, 500);
   assert.equal(gap.inbound.lost, 3);
   assert.equal(gap.inbound.nacks, 5);
+});
+
+test('Google timing compares resumed RTP arrival with a rolling clock baseline without changing delivery', async (t) => {
+  let flow = await videoFlow(t);
+  let gaps = [];
+  flow.transport.log = {
+    debug: (message, uuid, gap) => {
+      if (message.startsWith('WebRTC video gap')) {
+        gaps.push(gap);
+      }
+    },
+  };
+  let peer = flow.peers[0];
+  let channel = { label: 'lms_timing', onMessage: new Event() };
+  peer.onDataChannel.emit(channel);
+  assert.equal(channel.onMessage.length, 0);
+  flow.transport.ffmpegDebug = true;
+  peer.onDataChannel.emit(channel);
+  let replacement = { label: 'lms_timing', onMessage: new Event() };
+  peer.onDataChannel.emit(replacement);
+  let timing = (timestamp, sent) => Writer.create().uint32(24).uint32(timestamp).uint32(48).int64(sent).uint32(56).int64(sent).finish();
+  let origin = 0xffff0000;
+  flow.keyframe(origin);
+  replacement.onMessage.execute(timing(origin, 1000000));
+  t.mock.timers.tick(100);
+  replacement.onMessage.execute(timing(origin, 1000000));
+  channel.onMessage.execute(timing(0, 5000000));
+  replacement.onMessage.execute('invalid');
+  replacement.onMessage.execute(Buffer.from([24, 128]));
+  replacement.onMessage.execute(Buffer.alloc(65537));
+  replacement.onMessage.execute(timing(0, 0));
+  replacement.onMessage.execute(timing(0, 5000000).subarray(2));
+  t.mock.timers.tick(1900);
+  flow.keyframe((origin + 135000) >>> 0);
+  await setImmediate();
+  assert.deepEqual(gaps[0].timing, { referenceAgeMs: 1900, relativeArrivalMs: 500, previousFrameSpanMs: 0, previousFrameWaitMs: 0 });
+  assert.equal(flow.media.length, 2);
+  // Once the oldest sample expires, the remaining messages give a 100 ms later baseline.
+  for (let index = 0; index < 7; index++) {
+    replacement.onMessage.execute(timing((origin + 171000) >>> 0, 2900000));
+  }
+  t.mock.timers.tick(1500);
+  flow.keyframe((origin + 270000) >>> 0);
+  await setImmediate();
+  assert.equal(gaps[1].timing.relativeArrivalMs, 400);
+  peer.onDataChannel.emit({ label: 'lms_timing', onMessage: new Event() });
+  t.mock.timers.tick(1500);
+  flow.keyframe((origin + 405000) >>> 0);
+  await setImmediate();
+  assert.equal(gaps[2].timing, undefined);
 });
 
 test('Google stream transitions and fresh uplink counters accompany WebRTC gaps without exposing payloads', async (t) => {
@@ -3032,6 +3549,7 @@ test('Google stream transitions and fresh uplink counters accompany WebRTC gaps 
   });
   notify(4, 5, 2);
   let changes = logs.filter(([message]) => message.startsWith('WebRTC Google stream status'));
+  assert.doesNotMatch(JSON.stringify(changes), /uplink|keyframe/);
   assert.deepEqual(changes.map((args) => args.at(-1).ingressState), ['INGRESS_STALLED', 'INGRESS_FLOWING']);
   assert.doesNotMatch(JSON.stringify(logs), /id1|bad/);
   assert.equal(flow.media.length, 2);
@@ -3052,12 +3570,12 @@ for (let debug of [false, true]) {
     channel.onMessage.execute(Buffer.from([24, 1, 34, 2, 32, 5]));
     channel.onMessage.execute(Buffer.from([24, 3, 34, 2, 32, 5, 34, 0]));
     channel.onMessage.execute(failure.subarray(0, 7));
-    assert.equal(flow.transport.ready, true);
+    assert.equal(flow.transport.state, WebRTC.STATE.READY);
     channel.onMessage.execute(failure);
     channel.onMessage.execute(failure);
     await setImmediate();
     assert.equal(peer.closed, 1);
-    assert.equal(flow.transport.consumer.reconnect.mock.callCount(), 1);
+    assert.equal(flow.failedClosures(), 1);
     assert.equal(flow.transport.stats.lifecycle.reconnectReasons['google-stream-failed'], 1);
     assert.equal(logs.filter(([message]) => message.startsWith('WebRTC Google stream status')).length, debug === true ? 2 : 0);
   });
@@ -3081,7 +3599,7 @@ test('Google notification diagnostics are debug-only and scoped to the current c
   peer.onDataChannel.emit(replacement);
   let failure = Buffer.from([24, 2, 34, 2, 32, 5]);
   channel.onMessage.execute(failure);
-  assert.equal(flow.transport.reconnecting, false);
+  assert.notEqual(flow.transport.state, WebRTC.STATE.RECONNECTING);
   await flow.transport.close();
   await flow.transport.open();
   peer.onDataChannel.emit(channel);
@@ -3090,7 +3608,8 @@ test('Google notification diagnostics are debug-only and scoped to the current c
   flow.peers[1].onDataChannel.emit(channel);
   channel.onMessage.execute(data);
   let changes = logs.filter(([message]) => message.startsWith('WebRTC Google stream status'));
-  assert.deepEqual(changes.map((args) => args.at(-1)), [{ streamState: 'STREAM_WAITING_FOR_KEYFRAME' }]);
+  assert.equal(changes.length, 1);
+  assert.match(format(...changes[0]), /\{"streamState":"STREAM_WAITING_FOR_KEYFRAME"\}$/);
 });
 
 test('delayed video gap stats cannot update a replacement WebRTC session', async (t) => {
@@ -3137,8 +3656,8 @@ for (let repair of [true, false]) {
   });
 }
 
-for (let fast of ['audio', 'video']) {
-  test('WebRTC bounds long-running clock drift across RTP rollover with faster ' + fast, async (context) => {
+for (let [fast, reports] of [['audio', 'both'], ['video', 'both'], ['audio', 'audio'], ['video', 'video']]) {
+  test('WebRTC bounds long-running clock drift across RTP rollover with faster ' + fast + ', reports=' + reports, async (context) => {
     let flow = await videoFlow(context);
     let audio = { ssrc: 20, codec: { payloadType: 111 }, onReceiveRtp: event(), onReceiveRtcp: event() };
     flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(audio);
@@ -3152,14 +3671,18 @@ for (let fast of ['audio', 'video']) {
         header: { sequenceNumber: seconds / 5, timestamp: audioTicks, payloadType: 111, ssrc: 20 },
         payload: Buffer.of(0xf8, 0xff, 0xfe),
       });
-      if (seconds === 0) {
+      if (seconds === 0 && reports === 'both') {
         // The NTP offset masks all but 500 ms of a bogus 11-second RTP jump.
         // Reject it before it can move either track or seed the rate estimate.
         flow.track.onReceiveRtcp.emit(senderReport(10, (videoTicks + 990000) >>> 0, 1010500));
         audio.onReceiveRtcp.emit(senderReport(20, audioTicks, 1000000));
       }
-      flow.track.onReceiveRtcp.emit(senderReport(10, videoTicks, 1000000 + seconds * 1000));
-      audio.onReceiveRtcp.emit(senderReport(20, audioTicks, 1000000 + seconds * 1000));
+      if (reports !== 'audio') {
+        flow.track.onReceiveRtcp.emit(senderReport(10, videoTicks, 1000000 + seconds * 1000));
+      }
+      if (reports !== 'video') {
+        audio.onReceiveRtcp.emit(senderReport(20, audioTicks, 1000000 + seconds * 1000));
+      }
     }
     let video = flow.media.filter((frame) => frame.type === 'video');
     let sound = flow.media.filter((frame) => frame.type === 'audio');
@@ -3188,31 +3711,570 @@ test('a pending picture request belongs only to its original video track', async
   let transceiver = flow.peers[0].transceivers.find((entry) => entry.kind === 'video');
   let pending = Promise.withResolvers();
   let requests = [];
-  transceiver.receiver = {
-    sendRtcpPLI(ssrc) {
-      requests.push(ssrc);
-      return pending.promise;
-    },
-  };
+  transceiver.receiver = pictureReceiver((ssrc) => {
+    requests.push(ssrc);
+    return pending.promise;
+  });
   flow.keyframe();
   flow.transport.requestKeyframe();
   let track = { codec: { payloadType: 98 }, onReceiveRtp: event(), onReceiveRtcp: event() };
   transceiver.onTrack.emit(track);
   track.onReceiveRtp.emit(flow.packet(Buffer.of(0x41, 2), 9000, true, { ssrc: 11 }));
   assert.deepEqual(requests, [10, 11]);
-  pending.resolve();
+  pending.resolve(12);
+  await setImmediate();
+  assert.equal(flow.transport.stats.media.keyframeRequests, 1);
 });
 
-test('a fragmented IDR reordered across sequence rollover is sorted once at assembly', async (t) => {
+test('a fragmented IDR reordered across sequence rollover preserves every fragment without sorting', async (t) => {
   let flow = await videoFlow(t);
   flow.emit(flow.stap([flow.sps, flow.pps, Buffer.of(0x65, 0x81)]), 0, true, { sequenceNumber: 65500 });
-  let sort = t.mock.method(flow.transport, 'sortJitterGroupPackets');
   for (let index = 0; index < 200; index++) {
     let n = index ^ 1;
     let header = n === 0 ? 0x85 : n === 199 ? 0x45 : 0x05;
-    flow.emit(Buffer.of(0x7c, header, 0x81), 3000, n === 199, { sequenceNumber: (65501 + n) & 65535 });
+    flow.emit(Buffer.of(0x7c, header, n === 0 ? 0x81 : n), 3000, n === 199, { sequenceNumber: (65501 + n) & 65535 });
   }
   assert.equal(flow.media.length, 2);
   assert.equal(flow.media[1].nals[0].length, 201);
-  assert.equal(sort.mock.callCount(), 1);
+  assert.deepEqual(flow.media[1].nals[0], Buffer.from([0x65, 0x81, ...Array.from({ length: 199 }, (_, index) => index + 1)]));
 });
+
+for (let repair of ['primary', 'rtx', 'restored', 'missing']) {
+  test('Werift waits for changed SPS/PPS across sequence rollover with ' + repair, async (context) => {
+    let flow = await videoFlow(context);
+    let idr = Buffer.of(0x65, 0x81);
+    flow.emit(flow.stap([flow.sps, flow.pps, idr]), 0, true, { sequenceNumber: 65534 });
+    flow.emit(idr, 3000, true, { sequenceNumber: 0 });
+    assert.equal(flow.media.length, 1);
+    let changed = sequenceParameterSet({ widthMbs: 120, heightMbs: 68 });
+    let headers = flow.stap([changed, flow.pps]);
+    context.mock.timers.tick(12);
+    if (repair === 'missing') {
+      flow.emit(Buffer.of(0x61, 0xc0), 6000, true, { sequenceNumber: 1 });
+      context.mock.timers.tick(1100);
+      assert.equal(flow.media.length, 1);
+      flow.emit(idr, 9000, true, { sequenceNumber: 2 });
+      assert.equal(flow.media.length, 1);
+      flow.emit(flow.stap([changed, flow.pps, idr]), 12000, true, { sequenceNumber: 3 });
+    } else if (repair === 'rtx') {
+      flow.emit(Buffer.concat([Buffer.of(255, 255), headers]), 3000, false, { payloadType: 99, sequenceNumber: 30, ssrc: 11 });
+    } else {
+      flow.track.onReceiveRtp.emit(
+        flow.packet(headers, 3000, false, { sequenceNumber: 65535 }),
+        {},
+        { type: repair === 'restored' ? 'retransmission' : 'primary' },
+      );
+    }
+    assert.deepEqual(
+      flow.media.map((item) => item.config.width),
+      [640, 1920],
+    );
+    flow.peers[0].getStats = async () => new Map([['video', { type: 'inbound-rtp', kind: 'video' }]]);
+    let stats = (await flow.transport.refreshDiagnostics()).inbound.video;
+    let repaired = repair === 'rtx' || repair === 'restored';
+    assert.equal(stats.repairedFrames, repaired ? 1 : 0);
+    assert.equal(stats.retransmissions, repaired ? 1 : 0);
+    assert.equal(stats.reorderMs < 250, repaired);
+  });
+}
+
+for (let codec of ['h264', 'h265']) {
+  for (let repaired of [true, false]) {
+    test('queued ' + codec + ' keyframe waits for the preceding header gap, repaired=' + repaired, async (context) => {
+      let flow = await videoFlow(context, codec);
+      let hevc = codec === 'h265';
+      let idr = hevc === true ? Buffer.of(38, 1, 0xaa) : Buffer.of(0x65, 0x81);
+      let headers = [flow.sps, flow.pps];
+      if (hevc === true) {
+        let resource = await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url));
+        headers = H265.getNALUnits(resource).filter((unit) => unit.type >= 32 && unit.type <= 34).map((unit) => unit.data);
+      }
+      let aggregate = (parts) => hevc === true ? Buffer.concat([Buffer.of(96, 1), flow.stap(parts).subarray(1)]) : flow.stap(parts);
+      flow.emit(aggregate([...headers, idr]));
+      flow.emit(idr, 3000, true, { sequenceNumber: 2 });
+      flow.emit(idr, 6000, true, { sequenceNumber: 3 });
+      assert.equal(flow.media.length, 1, 'a headerless replacement cannot supersede a repairable gap');
+
+      if (repaired === true) {
+        if (hevc === false) {
+          headers[0] = sequenceParameterSet({ widthMbs: 120, heightMbs: 68 });
+        }
+        flow.emit(aggregate(headers), 3000, false, { sequenceNumber: 1 });
+        assert.equal(flow.media.length, 3);
+        assert.deepEqual(flow.media[2].config.sps, headers[hevc === true ? 1 : 0]);
+      } else {
+        context.mock.timers.tick(1100);
+        assert.equal(flow.media.length, 1, 'expired headers cannot be reused');
+        flow.emit(aggregate([...headers, idr]), 9000, true, { sequenceNumber: 4 });
+        assert.equal(flow.media.length, 2);
+      }
+    });
+  }
+}
+
+for (let separate of [true, false]) {
+  test('WebRTC waits for an IDR across an H264 resolution change, separate headers=' + separate, async (context) => {
+    let flow = await videoFlow(context);
+    let changed = sequenceParameterSet({ widthMbs: 160, heightMbs: 90 });
+    let delta = Buffer.of(0x41, 1);
+    flow.keyframe();
+    flow.emit(flow.stap([flow.sps, flow.pps, delta]), 3000);
+    if (separate === true) {
+      flow.emit(flow.stap([changed, flow.pps]), 6000);
+      flow.emit(delta, 9000);
+    } else {
+      flow.emit(flow.stap([changed, flow.pps, delta]), 9000);
+    }
+    flow.emit(delta, 12000);
+    assert.deepEqual(flow.media.map((item) => item.config.width), [640, 640]);
+    assert.equal(flow.transport.video.width, 640);
+
+    let idr = Buffer.of(0x65, 0x81);
+    flow.emit(idr, 15000);
+    flow.emit(delta, 18000);
+    assert.deepEqual(flow.media.map((item) => item.config.width), [640, 640, 2560, 2560]);
+    assert.deepEqual(flow.media[2].startNals, [changed, flow.pps, idr]);
+  });
+}
+
+test('H264 retains new headers on a suppressed delta after a lost reference', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
+  context.mock.timers.tick(1100);
+
+  let changed = sequenceParameterSet({ widthMbs: 160, heightMbs: 90 });
+  flow.emit(flow.stap([changed, flow.pps, Buffer.of(0x41, 1)]), 102000);
+  flow.emit(Buffer.of(0x65, 0x81), 105000);
+  assert.deepEqual(flow.media.map((item) => item.config.width), [640, 2560]);
+  assert.deepEqual(flow.media[1].startNals[0], changed);
+});
+
+test('a queued IDR uses the headers delivered ahead of it during recovery', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
+  let changed = sequenceParameterSet({ widthMbs: 120, heightMbs: 68 });
+  flow.emit(flow.stap([changed, flow.pps]), 6000);
+  flow.emit(Buffer.of(0x65, 0x81), 9000);
+  assert.deepEqual(flow.media.map((item) => item.config.width), [640, 1920]);
+});
+
+test('Werift waits for HEVC VPS/SPS/PPS only across a gap', async (context) => {
+  let flow = await videoFlow(context, 'h265');
+  let resource = await readFile(new URL('../src/res/Nest_camera_off.h265', import.meta.url));
+  let headers = H265.getNALUnits(resource)
+    .filter((unit) => unit.type >= 32 && unit.type <= 34)
+    .map((unit) => unit.data);
+  let idr = Buffer.of(38, 1, 0xaa);
+  flow.emit(Buffer.concat([Buffer.of(96, 1), flow.stap([...headers, idr]).subarray(1)]));
+  flow.emit(idr, 3000);
+  assert.equal(flow.media.length, 2);
+  flow.emit(idr, 6000, true, { sequenceNumber: 3 });
+  assert.equal(flow.media.length, 2);
+  flow.emit(Buffer.concat([Buffer.of(96, 1), flow.stap(headers).subarray(1)]), 6000, false, { sequenceNumber: 2 });
+  assert.equal(flow.media.length, 3);
+});
+
+test('Werift ignores an isolated sender clock jump before the first paired report', async (context) => {
+  let flow = await videoFlow(context);
+  let audio = { ssrc: 20, codec: { payloadType: 111 }, onReceiveRtp: event(), onReceiveRtcp: event() };
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(audio);
+  flow.keyframe(0);
+  flow.track.onReceiveRtcp.emit(senderReport(10, 0, 1000000));
+  flow.track.onReceiveRtcp.emit(senderReport(10, 1800, 1004020));
+  audio.onReceiveRtp.emit({
+    header: { sequenceNumber: 0, timestamp: 0, payloadType: 111, ssrc: 20 },
+    payload: Buffer.of(0xf8, 0xff, 0xfe),
+  });
+  context.mock.timers.tick(160);
+  audio.onReceiveRtcp.emit(senderReport(20, 0, 1000000));
+  flow.emit(Buffer.of(0x41, 2), 1800);
+  flow.track.onReceiveRtcp.emit(senderReport(10, 3600, 1000040));
+  audio.onReceiveRtcp.emit(senderReport(20, 1920, 1000040));
+  flow.emit(Buffer.of(0x41, 3), 3600);
+  let video = flow.media.filter((item) => item.type === 'video');
+  assert.deepEqual(
+    video.map((item) => item.timestamp - video[0].timestamp),
+    [0, 20, 40],
+  );
+});
+
+test('WebRTC retains delayed repairs after fast RTX and restores the full window on expiry', async (context) => {
+  let flow = await videoFlow(context);
+  flow.peers[0].getStats = async () => new Map([['video', { type: 'inbound-rtp', kind: 'video' }]]);
+  flow.keyframe();
+  let sequence = 1;
+  let timestamp = 3000;
+  let repair = (delay) => {
+    flow.emit(Buffer.of(0x7c, 0x81, 1), timestamp, false, { sequenceNumber: sequence });
+    flow.emit(Buffer.of(0x7c, 0x41, 3), timestamp, true, { sequenceNumber: sequence + 2 });
+    context.mock.timers.tick(delay);
+    flow.track.onReceiveRtp.emit(
+      flow.packet(Buffer.of(0x7c, 1, 2), timestamp, false, { sequenceNumber: sequence + 1 }),
+      {},
+      { type: 'retransmission' },
+    );
+    sequence += 3;
+    timestamp += 3000;
+  };
+
+  for (let count = 0; count < 12; count++) {
+    repair(12);
+  }
+  repair(240);
+  assert.equal(flow.media.length, 14);
+  assert.equal((await flow.transport.refreshDiagnostics()).inbound.video.reorderMs, 250);
+  repair(12);
+  repair(270);
+  assert.equal(flow.media.length, 15);
+  assert.equal(flow.transport.stats.media.videoDrops['jitter-frame-incomplete'], 1);
+});
+
+test('Werift samples active video throughput without counting RTX or retired senders', async (context) => {
+  let flow = await videoFlow(context);
+  flow.peers[0].getStats = async () =>
+    new Map([
+      ['active', { type: 'inbound-rtp', kind: 'video', ssrc: 10, packetsReceived: 3 }],
+      ['old', { type: 'inbound-rtp', kind: 'video', ssrc: 11, packetsReceived: 50 }],
+    ]);
+  flow.keyframe();
+  let first = await flow.transport.refreshDiagnostics();
+  assert.equal(first.inbound.video.packets, 3);
+  assert.equal(first.inbound.video.payloadBps, undefined);
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false, { sequenceNumber: 1 });
+  flow.emit(Buffer.of(0x7c, 0x41, 3), 3000, true, { sequenceNumber: 3 });
+  context.mock.timers.tick(20);
+  flow.emit(Buffer.of(0, 2, 0x7c, 1, 2), 3000, false, { sequenceNumber: 30, payloadType: 99, ssrc: 11 });
+  context.mock.timers.tick(980);
+  let second = await flow.transport.refreshDiagnostics();
+  assert.equal(second.inbound.video.payloadBps, 48);
+  assert.equal(second.inbound.video.repairedFrames, 1);
+  assert.ok(second.inbound.video.reorderMs < 250);
+  flow.emit(Buffer.of(0x61, 2), 6000, true, { sequenceNumber: 5 });
+  context.mock.timers.tick(1000);
+  let third = await flow.transport.refreshDiagnostics();
+  assert.equal(third.inbound.video.reorderMs, 250);
+});
+
+test('Werift takes a fresh transport sample on close and omits candidate addresses', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe();
+  let count = 0;
+  flow.peers[0].getStats = async () =>
+    new Map([
+      ['transport', { type: 'transport', bytesReceived: ++count * 100, bytesSent: 60, packetsReceived: 7, packetsSent: 0 }],
+      ['video', { type: 'inbound-rtp', kind: 'video', bytesReceived: 50 }],
+      ['local', { type: 'local-candidate', address: '192.0.2.9' }],
+      ['pair', { type: 'candidate-pair', state: 'succeeded', localCandidateId: 'local' }],
+    ]);
+  let first = await flow.transport.refreshDiagnostics();
+  assert.equal(first.bytesReceived, 100);
+  assert.equal(await flow.transport.refreshDiagnostics(), first);
+  await flow.transport.close();
+  let final = flow.transport.stats.webrtc;
+  assert.equal(final.bytesReceived, 200);
+  assert.equal(final.bytesSent, 60);
+  assert.equal(final.packetsReceived, 7);
+  assert.equal(final.packetsSent, 0);
+  assert.equal(final.inbound.video.bytes, 50);
+  assert.equal(final.transportFeedback.active, false);
+  assert.doesNotMatch(JSON.stringify(final), /192\.0\.2\.9/);
+});
+
+test('Werift teardown never waits on stats and a late final sample cannot replace the next peer', async (context) => {
+  let flow = await videoFlow(context);
+  let pending = Promise.withResolvers();
+  let read = context.mock.fn(() => pending.promise);
+  flow.peers[0].getStats = read;
+  await flow.transport.close();
+  assert.equal(read.mock.callCount(), 1);
+  await flow.transport.open();
+  flow.peers[1].getStats = async () => new Map([['transport', { type: 'transport', bytesReceived: 50 }]]);
+  let current = await flow.transport.refreshDiagnostics();
+  pending.resolve(new Map([['transport', { type: 'transport', bytesReceived: 900 }]]));
+  await setImmediate();
+  assert.equal(flow.transport.stats.webrtc, current);
+  assert.equal(current.bytesReceived, 50);
+});
+
+for (let delay of [100, 2000]) {
+  test('Werift logs only slow teardown with video diagnostics enabled, delay=' + delay, async (context) => {
+    let ending = Promise.withResolvers();
+    let flow = setup(context, { end: () => ending.promise });
+    let logs = [];
+    flow.transport.ffmpegDebug = true;
+    flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
+    await flow.transport.open();
+    let closing = flow.transport.close();
+    await setImmediate();
+    context.mock.timers.tick(delay);
+    ending.resolve({ status: 0 });
+    await closing;
+    assert.deepEqual(
+      logs.filter((line) => line.startsWith('WebRTC teardown')),
+      delay === 100 ? [] : ['WebRTC teardown for "camera" took 2000ms (talkback 0ms, Google end 2000ms, peer close 0ms)'],
+    );
+  });
+}
+
+for (let completes of [true, false]) {
+  test('WebRTC honours assembly after the third PLI, keyframe completes=' + completes, async (t) => {
+    let flow = await videoFlow(t);
+    let pli = t.mock.fn(async () => 12);
+    flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(pli);
+    flow.keyframe();
+    flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
+    flow.emit(Buffer.of(0x41, 2), 6000);
+    for (let delay of [250, 1500, 1500, 850]) {
+      t.mock.timers.tick(delay);
+      await setImmediate();
+    }
+    assert.equal(flow.transport.stats.media.keyframeRequests, 3);
+    flow.emit(Buffer.of(0x7c, 0x85, 0x81), 360000, false);
+    t.mock.timers.tick(800);
+    await setImmediate();
+    assert.equal(flow.peers[0].closed, 0);
+    if (completes === true) {
+      flow.emit(Buffer.of(0x7c, 0x45, 2), 360000);
+    }
+    t.mock.timers.tick(2000);
+    await setImmediate();
+    assert.equal(pli.mock.callCount(), 3);
+    assert.equal(flow.media.length, completes === true ? 2 : 1);
+    assert.equal(flow.failedClosures(), completes === true ? 0 : 1);
+  });
+}
+
+for (let mode of ['disabled', 'stopped', 'zero', 'throw', 'reject']) {
+  test('WebRTC failed PLIs leave the hard video timeout in charge, ' + mode, async (t) => {
+    let flow = await videoFlow(t);
+    let send = t.mock.fn(() => {
+      if (mode === 'throw') {
+        throw new Error('write failed');
+      }
+      return mode === 'reject' ? Promise.reject(new Error('write failed')) : Promise.resolve(0);
+    });
+    let receiver = pictureReceiver(send);
+    receiver.stopped = mode === 'stopped';
+    receiver.pliNegotiation = () => ({ allowed: mode !== 'disabled' });
+    flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = receiver;
+    flow.keyframe();
+    flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
+    flow.emit(Buffer.of(0x41, 2), 6000);
+    for (let count = 0; count < 39; count++) {
+      t.mock.timers.tick(250);
+      await setImmediate();
+    }
+    assert.equal(flow.transport.stats.media.keyframeRequests, 0);
+    assert.equal(flow.peers[0].closed, 0);
+    assert.equal(send.mock.callCount(), mode === 'disabled' || mode === 'stopped' ? 0 : 7);
+    t.mock.timers.tick(250);
+    await setImmediate();
+    assert.equal(flow.failedClosures(), 1);
+  });
+}
+
+test('WebRTC reconnects before Google end settles and its rejection cannot close the replacement', async (t) => {
+  let ending = Promise.withResolvers();
+  let offers = 0;
+  let flow = setup(t, {
+    offer: () => ({ status: 0, data: [{ ...answer.data[0], streamId: 'stream-' + ++offers }] }),
+    end: (values) => values.streamId === 'stream-1' ? ending.promise : { status: 0 },
+  });
+  await flow.transport.open();
+  let peer = flow.peers[0];
+  peer.iceConnectionState = 'failed';
+  peer.iceConnectionStateChange.emit();
+  await setImmediate();
+  assert.equal(peer.closed, 1);
+  assert.equal(flow.failedClosures(), 1);
+  await flow.transport.open();
+  ending.reject(new Error('Retired stream'));
+  await setImmediate();
+  assert.equal(flow.peers[1].closed, 0);
+  assert.equal(flow.failedClosures(), 1);
+  await flow.transport.close();
+  let ended = flow.calls('JoinStream').filter((call) => call.command === 'end');
+  assert.deepEqual(ended.map((call) => call.streamId), ['stream-1', 'stream-2']);
+});
+
+test('WebRTC bounds Google end only on reconnect and waits for peer disposal', async (t) => {
+  let deadlines = [];
+  let flow = setup(t, {
+    end: (values, options) => {
+      deadlines.push(options?.timeout);
+      return { status: options === undefined ? 0 : 4 };
+    },
+  });
+  let logs = [];
+  flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
+  await flow.transport.open();
+  let peer = flow.peers[0];
+  let closing = Promise.withResolvers();
+  peer.close = () => closing.promise;
+  peer.iceConnectionState = 'failed';
+  peer.iceConnectionStateChange.emit();
+  await setImmediate();
+  assert.deepEqual(deadlines, [2000]);
+  t.mock.timers.tick(2400);
+  assert.equal(flow.failedClosures(), 0);
+  closing.resolve();
+  await setImmediate();
+  assert.equal(flow.failedClosures(), 1);
+  assert.ok(logs.includes('WebRTC teardown for "camera" took 2400ms (talkback 0ms, Google end 0ms, peer close 2400ms)'));
+  await flow.transport.open();
+  await flow.transport.close();
+  assert.deepEqual(deadlines, [2000, undefined]);
+});
+
+test('a successful PLI completing after a new picture cannot restart recovery', async (t) => {
+  let flow = await videoFlow(t);
+  let pending = Promise.withResolvers();
+  let send = t.mock.fn(() => pending.promise);
+  flow.peers[0].transceivers.find((entry) => entry.kind === 'video').receiver = pictureReceiver(send);
+  flow.keyframe();
+  flow.emit(Buffer.of(0x7c, 0x81, 1), 3000, false);
+  flow.emit(Buffer.of(0x41, 2), 6000);
+  t.mock.timers.tick(250);
+  assert.equal(send.mock.callCount(), 1);
+  flow.keyframe(9000);
+  pending.resolve(12);
+  await setImmediate();
+  assert.equal(flow.transport.stats.media.keyframeRequests, 1);
+  t.mock.timers.tick(1500);
+  flow.transport.requestKeyframe();
+  assert.equal(send.mock.callCount(), 2);
+});
+
+test('WebRTC coalesces quality changes for the active stream and keeps the original offer', async (t) => {
+  let pending = Promise.withResolvers();
+  let flow = setup(t, { modify: () => pending.promise });
+  await flow.transport.open();
+  flow.transport.setState(WebRTC.STATE.READY);
+  await flow.transport.requestVideoSize(1080);
+  let first = flow.transport.requestVideoSize(360);
+  await flow.transport.requestVideoSize(720);
+  await flow.transport.requestVideoSize(1080);
+  assert.equal(flow.calls('JoinStream').length, 2);
+  pending.resolve({ status: 0, data: [{ streamModificationStatus: 1 }] });
+  await first;
+  await flow.transport.requestVideoSize(720);
+  await flow.transport.requestVideoSize(720);
+  assert.deepEqual(flow.calls('JoinStream').slice(1), ['STANDARD', 'QUAD_HIGH', 'FULL_HIGH'].map((size) => ({
+    command: 'modify', deviceId: 'camera', streamId: 'stream', requestedVideoResolution: 'VIDEO_RESOLUTION_' + size,
+  })));
+});
+
+test('WebRTC ignores a pending quality reply after session replacement', async (t) => {
+  let pending = Promise.withResolvers();
+  let flow = setup(t, { modify: () => pending.promise });
+  await flow.transport.open();
+  flow.transport.setState(WebRTC.STATE.READY);
+  let first = flow.transport.requestVideoSize(360);
+  await flow.transport.requestVideoSize(720);
+  await flow.transport.close();
+  await flow.transport.open();
+  flow.transport.setState(WebRTC.STATE.READY);
+  pending.resolve({ status: 0, data: [{ streamModificationStatus: 1 }] });
+  await first;
+  await flow.transport.requestVideoSize(1080);
+  assert.equal(flow.calls('JoinStream').filter((call) => call.command === 'modify').length, 1);
+});
+
+test('WebRTC leaves streaming active when Google rejects a quality change', async (t) => {
+  let flow = setup(t, { modify: { status: 0, data: [{ streamModificationStatus: 2 }] } });
+  await flow.transport.open();
+  flow.transport.setState(WebRTC.STATE.READY);
+  await flow.transport.requestVideoSize(360);
+  assert.equal(flow.transport.state, WebRTC.STATE.READY);
+  assert.equal(flow.calls('JoinStream').length, 2);
+});
+
+test('video playout learns from clean completions across RTP wrap and counts repairs per picture', async (context) => {
+  let flow = await videoFlow(context);
+  let video = flow.peers[0].transceivers.find((entry) => entry.kind === 'video');
+  let pair = { smoothedRtt: 0.08 };
+  video.receiver = pictureReceiver(() => {});
+  video.receiver.dtlsTransport.iceTransport = { connection: { nominated: pair } };
+  let timestamp = 0xfffff800;
+  flow.keyframe(timestamp);
+  let next = (repair = false) => {
+    timestamp = (timestamp + 3600) >>> 0;
+    context.mock.timers.tick(40);
+    if (repair === true) {
+      for (let part of [0x81, 0x01, 0x41]) {
+        flow.track.onReceiveRtp.emit(
+          flow.packet(Buffer.of(0x7c, part, 1), timestamp, part === 0x41), {}, { type: 'retransmission' },
+        );
+      }
+    } else {
+      flow.emit(Buffer.of(0x61, 1), timestamp);
+    }
+  };
+  next();
+  next();
+  let steady = flow.transport.videoDelayMs;
+  assert.equal(steady, 11);
+  next(true);
+  next(true);
+  assert.equal(flow.transport.videoDelayMs, steady);
+  next(true);
+  assert.equal(flow.transport.videoDelayMs, steady + 72);
+  pair.smoothedRtt = 1;
+  next(true);
+  assert.equal(flow.transport.videoDelayMs, steady + 200);
+  for (let index = 0; index < 1501; index++) {
+    next();
+  }
+  assert.equal(flow.transport.videoDelayMs, steady);
+  await flow.transport.close();
+  assert.equal(flow.transport.videoDelayMs, 0);
+});
+
+test('larger pictures arriving later increase video headroom without counting a source outage', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe();
+  let small = Buffer.of(0x61, 1);
+  let large = Buffer.alloc(1200, 1);
+  large[0] = 0x61;
+  for (let index = 1; index <= 80; index++) {
+    context.mock.timers.tick(index % 2 === 0 ? 50 : 30);
+    flow.emit(index % 2 === 0 ? large : small, index * 3600);
+  }
+  let estimate = flow.transport.videoDelayMs;
+  assert.ok(estimate > 12 && estimate < 25, String(estimate));
+  context.mock.timers.tick(1100);
+  flow.keyframe(80 * 3600 + 99000);
+  assert.equal(flow.transport.videoDelayMs, estimate);
+});
+
+test('a clean picture waiting for an earlier repair keeps its actual completion time', async (context) => {
+  let flow = await videoFlow(context);
+  flow.keyframe();
+  context.mock.timers.tick(40);
+  flow.emit(Buffer.of(0x61, 1), 3600);
+  context.mock.timers.tick(80);
+  let larger = Buffer.alloc(1200, 3);
+  larger[0] = 0x61;
+  flow.emit(larger, 10800, true, { sequenceNumber: 3 });
+  assert.equal(flow.media.length, 2);
+  context.mock.timers.tick(100);
+  flow.track.onReceiveRtp.emit(
+    flow.packet(Buffer.of(0x61, 2), 7200, true, { sequenceNumber: 2 }), {}, { type: 'retransmission' },
+  );
+  assert.equal(flow.media.length, 4);
+  assert.ok(flow.transport.videoDelayMs >= 11 && flow.transport.videoDelayMs < 11.1);
+});
+
+for (let [fps, expected] of [[5, 0], [7.5, 5.5], [10, 11]]) {
+  test('receiver scales video headroom at ' + fps + ' fps', async (context) => {
+    let flow = await videoFlow(context);
+    flow.keyframe();
+    for (let index = 1; index <= 3; index++) {
+      context.mock.timers.tick(Math.round(1000 / fps));
+      flow.emit(Buffer.of(0x61, index), index * 90000 / fps);
+    }
+    assert.ok(Math.abs(flow.transport.videoDelayMs - expected) < 0.001);
+  });
+}

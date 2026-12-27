@@ -546,7 +546,7 @@ for (let key of ['camera_snapshot', 'camera_events']) {
       let flow = setup(context);
       let id = 'DEVICE_TEST';
       flow.connection.cameraAPIHost = 'camera.invalid';
-      flow.connection.cameraAuth = { key: 'Authorization', value: 'Basic ', token: 'fixture' };
+      flow.connection.oauth2 = 'fixture';
       flow.connection.grpcTransport.command = async () => assert.fail('Unavailable camera query reached the transport');
       if (missing === 'device type') {
         id = 'structure.home';
@@ -1390,9 +1390,11 @@ test('Google Observe discoveryOnly subscription identifies all supported protobu
   let subscribed = flow.observations[0][3].traitTypeParams.map((entry) => entry.traitType).sort();
   assert.deepEqual(subscribed, [
     'nest.trait.hvac.HeatLinkTrait',
+    'nest.trait.hvac.HvacEquipmentCapabilitiesTrait',
     'nest.trait.hvac.RemoteComfortSensingSettingsTrait',
     'nest.trait.located.DeviceLocatedSettingsTrait',
     'nest.trait.located.LocatedAnnotationsTrait',
+    'nest.trait.product.camera.StreamingProtocolTrait',
     'nest.trait.resourcedirectory.RelatedResourcesTrait',
     'nest.trait.service.DeviceInfoTrait',
     'nest.trait.structure.StructureInfoTrait',
@@ -1436,6 +1438,7 @@ test('Google Observe discoveryOnly subscription identifies all supported protobu
         makeDeviceMetas('DEVICE_FL', [{ traitLabel: 'related_resources', type: 'nest.trait.resourcedirectory.RelatedResourcesTrait' }]),
         makeDeviceMetas('DEVICE_THERM', [
           { traitLabel: 'heat_link', type: 'nest.trait.hvac.HeatLinkTrait' },
+          { traitLabel: 'hvac_equipment_capabilities', type: 'nest.trait.hvac.HvacEquipmentCapabilitiesTrait' },
           { traitLabel: 'remote_comfort_sensing_settings', type: 'nest.trait.hvac.RemoteComfortSensingSettingsTrait' },
         ]),
         makeDeviceMetas('DEVICE_SENS'),
@@ -1507,6 +1510,9 @@ test('Google Observe discoveryOnly subscription identifies all supported protobu
   await flow.observations[0][4](
     decodeObserveFrame({
       traitStates: [
+        makeTrait('DEVICE_THERM', 'hvac_equipment_capabilities', 'nest.trait.hvac.HvacEquipmentCapabilitiesTrait', {
+          hasHotWaterControl: true,
+        }),
         makeTrait('DEVICE_SENS', 'device_info', 'nest.trait.service.DeviceInfoTrait', {
           typeName: 'nest.resource.NestKryptoniteResource',
           pairerId: { resourceId: 'STRUCTURE_HOME' },
@@ -1569,6 +1575,7 @@ test('Google Observe discoveryOnly subscription identifies all supported protobu
   }
   assert.equal(byType.get(DEVICE_TYPE.TEMPSENSOR).name, 'Bedroom');
   assert.equal(byType.get(DEVICE_TYPE.HEATLINK).serialNumber, 'HL001');
+  assert.deepEqual(byType.get(DEVICE_TYPE.HEATLINK).capabilities, { hotWaterBoost: true, hotWaterTemperature: false });
   assert.equal(byType.get(DEVICE_TYPE.FLOODLIGHT).serialNumber, 'FL001');
 });
 

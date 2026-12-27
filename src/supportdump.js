@@ -11,7 +11,7 @@
 // across full/delta dumps until platform shutdown. Ordinary logs and streaming
 // diagnostics remain outside this writer's redaction boundary.
 //
-// Code version 2026.12.15
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -92,6 +92,7 @@ const REDACTION = {
     'usernfctoken',
     'usernfctokens',
     'topazhushkey',
+    'structurehushkey',
     // Account and contact details.
     'email',
     'guestemail',
@@ -154,9 +155,14 @@ const REDACTION = {
     'nexusapihttpserverurl',
     'directhost',
     'directnexustalkhost',
+    'streamhost',
+    'oculushost',
+    'castinghost',
     // User-chosen names, room labels, and opaque service configuration.
     'name',
     'displayname',
+    'namefromgooglehome',
+    'facename',
     'defaultnames',
     'nicknames',
     'description',
@@ -199,6 +205,7 @@ const REDACTION = {
     'previoususerid',
     'targetuserid',
     'toucheduserid',
+    'faceid',
     // Fabric, geofence, and location references used by related resources.
     'fabricid',
     'primaryfabricid',
@@ -208,6 +215,10 @@ const REDACTION = {
     'fenceid',
     'geofenceid',
     'rtsfenceid',
+    'mobiledeviceid',
+    'rtsmobiledeviceid',
+    'previousmobiledeviceid',
+    'currentmobiledeviceid',
     'whereid',
     'roomid',
     'spokenwhereid',

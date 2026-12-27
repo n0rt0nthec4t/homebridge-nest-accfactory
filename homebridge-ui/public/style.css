@@ -56,6 +56,8 @@ body { margin: 0; }
 .nest-ui .account-enabled, .nest-ui .editor-enabled { display: inline-flex; align-items: center; gap: 8px; margin: 0; color: var(--text); cursor: pointer; font-size: 13px; }
 
 .device-model { font-size: 15px; margin: 6px 0 0; overflow-wrap: anywhere; }
+.device-warning { color: var(--warning); font-size: 14px; margin: 8px 0 0; }
+.device-warning a { color: inherit; text-decoration: underline; }
 .device-meta { font-size: 13px; margin: 4px 0 0; overflow-wrap: anywhere; }
 .nest-ui .account-status { min-height: 1.5em; color: var(--muted); font-size: 13px; margin: 4px 0 0; }
 /* Muting only account information keeps management controls readable and usable. */
@@ -340,6 +342,8 @@ html, body { height: auto !important; min-height: 0 !important; }
 .device-tile-card > .device-tile { width: 100%; padding-right: 36px; }
 .nest-ui .icon-button { display: inline-flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; padding: 0; border: 0; font-size: 24px; line-height: 1; color: var(--muted); }
+.device-tile-warning { position: absolute; top: 8px; left: 8px; width: 32px; text-align: center;
+  color: var(--warning); font: 22px/32px system-ui, sans-serif; }
 .device-tile-card > .remove-action { position: absolute; top: 8px; right: 8px; }
 .nest-ui .remove-action { background: transparent; border-radius: 8px; cursor: pointer; }
 .nest-ui .remove-action::before { content: ''; width: 18px; height: 18px; background: currentColor;

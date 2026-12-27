@@ -321,11 +321,11 @@ import { fileURLToPath } from 'node:url';
         let google = setup(protectGoogle, {
           safety_alarm_smoke: {
             alarmState: smoke === true ? 'ALARM_STATE_ALARM' : 'ALARM_STATE_IDLE',
-            silenceState: smoke === true ? 'SILENCE_STATE_SILENCED' : 'SILENCE_STATE_NOT_SILENCED',
+            silenceState: smoke === true ? 'SILENCE_STATE_SILENCED' : 'SILENCE_STATE_DISALLOWED',
           },
           safety_alarm_co: {
             alarmState: co === true ? 'ALARM_STATE_ALARM' : 'ALARM_STATE_IDLE',
-            silenceState: co === true ? 'SILENCE_STATE_SILENCED' : 'SILENCE_STATE_NOT_SILENCED',
+            silenceState: co === true ? 'SILENCE_STATE_SILENCED' : 'SILENCE_STATE_DISALLOWED',
           },
           temperature: {
             faultInformation: { type: smoke === true ? 'TEMPERATURE_FAULT_TYPE_OUT_OF_NORMAL_RANGE' : 'TEMPERATURE_FAULT_TYPE_NONE' },
@@ -350,6 +350,24 @@ import { fileURLToPath } from 'node:url';
         });
       });
     }
+  }
+  for (let [smoke, co, expected] of [
+    ['SILENCE_STATE_ALLOWED', 'SILENCE_STATE_DISALLOWED', false],
+    ['SILENCE_STATE_UNSPECIFIED', 'SILENCE_STATE_ALLOWED', undefined],
+    ['SILENCE_STATE_DISALLOWED', undefined, undefined],
+    [undefined, 'SILENCE_STATE_SILENCED', true],
+    ['SILENCE_STATE_SILENCED', 'SILENCE_STATE_UNSPECIFIED', true],
+  ]) {
+    test('Protect protobuf hush state with smoke=' + smoke + ', CO=' + co, () => {
+      let google = setup(protectGoogle, {
+        safety_alarm_smoke: { alarmState: 'ALARM_STATE_ALARM', silenceState: smoke },
+        safety_alarm_co: { alarmState: 'ALARM_STATE_ALARM', silenceState: co },
+      });
+      let data = Object.values(google.run())[0].data;
+      assert.equal(data.hushed_state, expected);
+      assert.equal(data.smoke_status, true);
+      assert.equal(data.co_status, true);
+    });
   }
   for (let list of ['criticalDevices', 'warningDevices']) {
     for (let [failure, field] of [
@@ -441,7 +459,7 @@ import { fileURLToPath } from 'node:url';
     'google.resource.GoogleNewmanResource',
   ]) {
     for (let readiness of [undefined, {}, { deviceReady: true }]) {
-      test('legacy Quartz protobuf discovery: ' + typeName + ', readiness=' + JSON.stringify(readiness), () => {
+      test('unmigrated Quartz camera requires transfer: ' + typeName + ', readiness=' + JSON.stringify(readiness), () => {
         let doorbell = typeName === 'nest.resource.NestHelloResource';
         let fixture = fixtures.find((entry) => entry.name === (doorbell === true ? 'doorbell' : 'camera'));
         let flow = setup(fixture, {
@@ -453,18 +471,13 @@ import { fileURLToPath } from 'node:url';
           },
         });
         let before = structuredClone(flow.raw);
-        let result = Object.values(flow.run())[0];
-        assert.equal(result.full, true);
-        assert.equal(result.data.type, doorbell === true ? DEVICE_TYPE.DOORBELL : DEVICE_TYPE.CAMERA);
-        assert.equal(result.data.nexustalk_host, 'camera.invalid');
-        assert.deepEqual(result.data.streaming_protocols, ['PROTOCOL_NEXUSTALK', 'PROTOCOL_RTSP', 'PROTOCOL_HLS']);
-        assert.equal(result.data.nest_google_device_uuid, flow.id);
+        assert.deepEqual(Object.values(flow.run()), []);
         assert.deepEqual(flow.raw, before, 'Discovery must not fabricate deviceReady');
       });
     }
   }
   let legacyCamera = fixtures.find((entry) => entry.name === 'camera');
-  test('camera maps the stream host from connection parameters without selecting auxiliary hosts', () => {
+  test('auxiliary hosts do not make a camera eligible for WebRTC', () => {
     let flow = setup(legacyCamera, {
       configuration_done: { deviceReady: true },
       streaming_protocol: {
@@ -474,11 +487,7 @@ import { fileURLToPath } from 'node:url';
         hlsMasterPlaylistBaseUrl: { streamHost: 'https://camera.invalid/hls' },
       },
     });
-    let data = Object.values(flow.run())[0].data;
-    assert.equal(data.nexustalk_host, 'camera.invalid');
-    assert.equal(data.mpegdash_url, 'https://camera.invalid/dash');
-    assert.equal(data.hls_url, 'https://camera.invalid/hls');
-    assert.deepEqual(data.streaming_protocols, ['PROTOCOL_NEXUSTALK']);
+    assert.deepEqual(Object.values(flow.run()), []);
   });
 
   for (let [label, overrides] of [
@@ -518,12 +527,12 @@ import { fileURLToPath } from 'node:url';
       assert.deepEqual(flow.run(), {});
     });
   }
-  test('legacy Quartz discovery waits for required identity and parent but permits an offline camera', () => {
+  test('migrated Quartz discovery waits for required identity and parent but permits an offline camera', () => {
     let flow = setup(legacyCamera, {
       device_info: { ...legacyCamera.value.device_info, typeName: 'nest.resource.NestCamIndoorResource' },
-      configuration_done: {},
-      streaming_protocol: { supportedProtocols: ['PROTOCOL_NEXUSTALK'], nexustalkConnectionParameters: { streamHost: 'camera.invalid' } },
       liveness: { status: 'LIVENESS_DEVICE_STATUS_OFFLINE' },
+      configuration_done: { deviceReady: true },
+      streaming_protocol: { supportedProtocols: ['PROTOCOL_WEBRTC'] },
     });
     let result = Object.values(flow.run())[0];
     assert.equal(result.full, true);

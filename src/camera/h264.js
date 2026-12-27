@@ -12,14 +12,18 @@
 // timing and transport lifecycle. Each instance holds one source's decoder
 // configuration. Static RTP helpers use the caller's fragment state.
 //
-// Code version 2026.12.23
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
 // Define node.js modules
 import { Buffer } from 'node:buffer';
 
+// Define our modules
+import { parameterSetReader } from '../utils.js';
+
 // Define constants
+const EXTENDED_PROFILES = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]);
 const PREFIX = Buffer.from([0x00, 0x00, 0x01]);
 
 // H264 utility object
@@ -67,10 +71,8 @@ export default class H264 {
   prepareFrame(media, preview = false) {
     let previous = this.#config;
     let config = previous;
-    let sps = media.codecConfig?.sps ?? previous?.sps;
-    let pps = media.codecConfig?.pps ?? previous?.pps;
-    media.hasSPS = false;
-    media.hasPPS = false;
+    let inBandSPS = undefined;
+    let inBandPPS = undefined;
     media.bytes = 0;
     for (let nal of media.nals) {
       let type = H264.getNALType(nal);
@@ -79,14 +81,14 @@ export default class H264 {
       }
       media.bytes += nal.length;
       if (type === H264.NALUS.TYPES.SPS) {
-        sps = nal;
-        media.hasSPS = true;
+        inBandSPS = nal;
       } else if (type === H264.NALUS.TYPES.PPS) {
-        pps = nal;
-        media.hasPPS = true;
+        inBandPPS = nal;
       }
     }
 
+    let sps = inBandSPS ?? media.codecConfig?.sps ?? previous?.sps;
+    let pps = inBandPPS ?? media.codecConfig?.pps ?? previous?.pps;
     if (sps !== previous?.sps || pps !== previous?.pps) {
       if ((sps !== undefined && H264.getNALType(sps) !== H264.NALUS.TYPES.SPS) ||
         (pps !== undefined && H264.getNALType(pps) !== H264.NALUS.TYPES.PPS)) {
@@ -104,12 +106,30 @@ export default class H264 {
         }
       }
     }
+
+    // A delta cannot use the previous picture as a reference at a new size.
+    // Keep the new headers for the next IDR without changing the active decoder.
+    if (media.keyFrame !== true && config !== previous && previous?.width !== undefined && config?.width !== undefined &&
+      (config.width !== previous.width || config.height !== previous.height)) {
+      return false;
+    }
     if (preview === true) {
       this.#candidate = config;
     } else {
       this.#config = config;
       if (config === this.#candidate) {
         this.#candidate = undefined;
+      }
+    }
+    // Prepare one decoder entry for all readers. Keep complete in-band
+    // headers intact and replace a partial pair in SPS/PPS order.
+    if (preview === false && sps !== undefined && pps !== undefined && (media.keyFrame === true || config !== previous)) {
+      if (inBandSPS !== undefined && inBandPPS !== undefined) {
+        media.startNals = media.nals;
+      } else {
+        let payload = inBandSPS === undefined && inBandPPS === undefined
+          ? media.nals : media.nals.filter((nal) => H264.PARAMETER_SETS[nal[0] & 31] === undefined);
+        media.startNals = [config.sps, config.pps, ...payload];
       }
     }
     media.config = config;
@@ -149,230 +169,81 @@ export default class H264 {
     return units;
   }
 
-  // SPS metadata
+  // Read just the SPS prefix needed for display dimensions. Skip emulation
+  // prevention bytes in place, leaving the original escaped NAL for the decoder.
   static getSPSInfo(sps) {
-    let rbsp = undefined;
-    let bitOffset = 0;
-    let bitLength = 0;
-    let profileIdc = 0;
-    let levelIdc = 0;
-    let chromaFormatIdc = 1;
-    let picWidthInMbsMinus1 = 0;
-    let picHeightInMapUnitsMinus1 = 0;
-    let frameMbsOnlyFlag = 1;
-    let frameCropLeftOffset = 0;
-    let frameCropRightOffset = 0;
-    let frameCropTopOffset = 0;
-    let frameCropBottomOffset = 0;
-    let cropUnitX = 1;
-    let cropUnitY = 2;
-    let r = 0;
-    let w = 0;
-    let picOrderCntType = 0;
-    let width = 0;
-    let height = 0;
-    let truncated = false;
-
-    // Decode display size and basic profile metadata from one SPS NAL payload.
-    if (Buffer.isBuffer(sps) !== true || sps.length < 4 || (sps[0] & 0x1f) !== H264.NALUS.TYPES.SPS) {
-      return undefined;
+    if (Buffer.isBuffer(sps) === false || (sps[0] & 31) !== H264.NALUS.TYPES.SPS) {
+      return;
     }
-
+    let { read, readUE } = parameterSetReader(sps, 1, 31);
     try {
-      rbsp = Buffer.allocUnsafe(sps.length);
-
-      while (r < sps.length) {
-        if (r + 2 < sps.length && sps[r] === 0x00 && sps[r + 1] === 0x00 && sps[r + 2] === 0x03) {
-          rbsp[w++] = 0x00;
-          rbsp[w++] = 0x00;
-          r += 3;
-          continue;
-        }
-
-        rbsp[w++] = sps[r++];
-      }
-
-      rbsp = rbsp.subarray(0, w);
-      bitLength = rbsp.length * 8;
-
-      // Minimal SPS bit reader for Exp-Golomb coded fields. Reads fail closed:
-      // a truncated SPS returns undefined instead of inventing zero bits.
-      let readBit = () => {
-        let byteOffset = 0;
-        let value = 0;
-
-        if (bitOffset >= bitLength) {
-          truncated = true;
-          return 0;
-        }
-
-        byteOffset = bitOffset >> 3;
-        value = (rbsp[byteOffset] >> (7 - (bitOffset & 0x07))) & 0x01;
-        bitOffset++;
-
-        return value;
-      };
-
-      let readBits = (count) => {
-        let value = 0;
-
-        if (count < 0 || bitOffset + count > bitLength) {
-          truncated = true;
-          return 0;
-        }
-
-        while (count-- > 0) {
-          value = (value << 1) | readBit();
-        }
-
-        return value >>> 0;
-      };
-
-      let readUE = () => {
-        let zeros = 0;
-        let value = 0;
-
-        while (bitOffset < bitLength && readBit() === 0) {
-          zeros++;
-        }
-
-        if (truncated === true) {
-          return 0;
-        }
-
-        value = Math.pow(2, zeros) - 1;
-
-        if (zeros > 0) {
-          value += readBits(zeros);
-        }
-
-        return value >>> 0;
-      };
-
-      let readSE = () => {
-        let value = readUE();
-
-        return (value & 1) === 0 ? -(value >>> 1) : (value + 1) >>> 1;
-      };
-
-      readBits(8); // nal_unit_type header byte
-      profileIdc = readBits(8); // profile_idc
-      readBits(8); // constraint_set_flags
-      levelIdc = readBits(8); // level_idc
+      let profileIdc = read(8);
+      read(8); // constraint flags
+      let levelIdc = read(8);
       readUE(); // seq_parameter_set_id
-
-      if (
-        profileIdc === 100 ||
-        profileIdc === 110 ||
-        profileIdc === 122 ||
-        profileIdc === 244 ||
-        profileIdc === 44 ||
-        profileIdc === 83 ||
-        profileIdc === 86 ||
-        profileIdc === 118 ||
-        profileIdc === 128 ||
-        profileIdc === 138 ||
-        profileIdc === 139 ||
-        profileIdc === 134 ||
-        profileIdc === 135
-      ) {
+      let chromaFormatIdc = 1;
+      if (EXTENDED_PROFILES.has(profileIdc) === true) {
         chromaFormatIdc = readUE();
-
         if (chromaFormatIdc === 3) {
-          readBit();
+          read(1); // separate_colour_plane_flag
         }
-
-        readUE(); // bit_depth_luma_minus8
-        readUE(); // bit_depth_chroma_minus8
-        readBit(); // qpprime_y_zero_transform_bypass_flag
-
-        if (readBit() === 1) {
-          let count = chromaFormatIdc !== 3 ? 8 : 12;
-          let i = 0;
-
-          while (i < count) {
-            if (readBit() === 1) {
-              let size = i < 6 ? 16 : 64;
-              let last = 8;
-              let next = 8;
-              let j = 0;
-
-              while (j < size) {
-                if (next !== 0) {
-                  next = (last + readSE() + 256) % 256;
-                }
-
-                last = next === 0 ? last : next;
-                j++;
-              }
+        readUE(); // luma bit depth
+        readUE(); // chroma bit depth
+        read(1); // transform bypass
+        if (read(1) === 1) {
+          // A zero nextScale terminates the coded deltas for this list.
+          let lists = chromaFormatIdc === 3 ? 12 : 8;
+          for (let index = 0; index < lists; index++) {
+            if (read(1) === 0) {
+              continue;
             }
-
-            i++;
+            let scale = 8;
+            let size = index < 6 ? 16 : 64;
+            for (let entry = 0; entry < size && scale !== 0; entry++) {
+              let code = readUE();
+              let delta = (code & 1) === 0 ? -(code >>> 1) : (code + 1) >>> 1;
+              scale = (scale + delta) & 255;
+            }
           }
         }
       }
-
       readUE(); // log2_max_frame_num_minus4
-      picOrderCntType = readUE();
-
-      if (picOrderCntType === 0) {
+      let order = readUE();
+      if (order === 0) {
         readUE(); // log2_max_pic_order_cnt_lsb_minus4
-      }
-
-      if (picOrderCntType === 1) {
-        let i = 0;
-        let count = 0;
-
-        readBit(); // delta_pic_order_always_zero_flag
-        readSE(); // offset_for_non_ref_pic
-        readSE(); // offset_for_top_to_bottom_field
-        count = readUE(); // num_ref_frames_in_pic_order_cnt_cycle
-
-        while (i < count) {
-          readSE(); // offset_for_ref_frame[i]
-          i++;
+      } else if (order === 1) {
+        read(1); // delta_pic_order_always_zero_flag
+        // Signed offsets occupy the same number of bits as unsigned codes.
+        readUE();
+        readUE();
+        let cycle = readUE();
+        if (cycle > 255) {
+          return;
+        }
+        for (let index = 0; index < cycle; index++) {
+          readUE();
         }
       }
 
       readUE(); // max_num_ref_frames
-      readBit(); // gaps_in_frame_num_value_allowed_flag
-
-      picWidthInMbsMinus1 = readUE();
-      picHeightInMapUnitsMinus1 = readUE();
-      frameMbsOnlyFlag = readBit();
-
-      if (frameMbsOnlyFlag === 0) {
-        readBit(); // mb_adaptive_frame_field_flag
+      read(1); // gaps_in_frame_num_value_allowed_flag
+      let width = (readUE() + 1) * 16;
+      let height = (readUE() + 1) * 16;
+      let fields = 2 - read(1);
+      height *= fields;
+      if (fields === 2) {
+        read(1); // mb_adaptive_frame_field_flag
       }
-
-      readBit(); // direct_8x8_inference_flag
-
-      if (readBit() === 1) {
-        frameCropLeftOffset = readUE();
-        frameCropRightOffset = readUE();
-        frameCropTopOffset = readUE();
-        frameCropBottomOffset = readUE();
+      read(1); // direct_8x8_inference_flag
+      if (read(1) === 1) {
+        let cropX = chromaFormatIdc === 1 || chromaFormatIdc === 2 ? 2 : 1;
+        let cropY = chromaFormatIdc === 1 ? 2 * fields : fields;
+        width -= (readUE() + readUE()) * cropX;
+        height -= (readUE() + readUE()) * cropY;
       }
-
-      if (chromaFormatIdc === 1 || chromaFormatIdc === 2) {
-        cropUnitX = 2;
+      if (width > 0 && height > 0) {
+        return { width, height, profileIdc, levelIdc, chromaFormatIdc };
       }
-
-      cropUnitY = chromaFormatIdc === 1 ? 2 * (2 - frameMbsOnlyFlag) : 2 - frameMbsOnlyFlag;
-      width = (picWidthInMbsMinus1 + 1) * 16 - (frameCropLeftOffset + frameCropRightOffset) * cropUnitX;
-      height = (2 - frameMbsOnlyFlag) * (picHeightInMapUnitsMinus1 + 1) * 16 - (frameCropTopOffset + frameCropBottomOffset) * cropUnitY;
-
-      if (truncated === true || Number.isInteger(width) !== true || Number.isInteger(height) !== true || width <= 0 || height <= 0) {
-        return undefined;
-      }
-
-      return {
-        width: width,
-        height: height,
-        profileIdc: profileIdc,
-        levelIdc: levelIdc,
-        chromaFormatIdc: chromaFormatIdc,
-      };
     } catch {
       return undefined;
     }
@@ -472,7 +343,6 @@ export default class H264 {
 
     let previousParts = 0;
     let previousNalType = 0;
-    let part = undefined;
     if (start === true) {
       previousParts = Array.isArray(state.fuParts) === true ? state.fuParts.length : 0;
       previousNalType = Number.isInteger(state.fuNalType) === true ? state.fuNalType : 0;
@@ -481,10 +351,8 @@ export default class H264 {
       state.fuNalType = nalType;
       state.fuFirstPacketTime = Number.isFinite(context.receivedAt) === true ? context.receivedAt : Date.now();
 
-      // Replace the FU-A header with the original NAL header.
-      part = Buffer.allocUnsafe(payload.length - 1);
-      part[0] = (payload[0] & 0x60) | nalType;
-      payload.copy(part, 1, 2);
+      // Reserve the original NAL header in the final buffer.
+      state.fuBytes = H264.NALUS.HEADER_BYTES;
     } else {
       if (state.fuRtpTimestamp !== rtpTimestamp || typeof state.fuLastSequence !== 'number' ||
         Array.isArray(state.fuParts) === false || state.fuParts.length === 0) {
@@ -495,19 +363,24 @@ export default class H264 {
       if (sequenceNumber !== expectedSequenceNumber) {
         return { ok: false, reason: 'gap', nalType: state.fuNalType, expectedSequenceNumber, start, end };
       }
-      part = payload.subarray(2);
     }
 
-    state.fuParts.push(part);
-    state.fuBytes += part.length;
+    state.fuParts.push(payload);
+    state.fuBytes += payload.length - 2;
     state.fuLastSequence = sequenceNumber;
     let result = { ok: true, complete: end, nalType, start, end, interrupted: previousParts > 0, previousNalType, previousParts };
     if (end === true) {
-      if (state.fuBytes <= 0) {
+      // Copy each fragment once, skipping the FU indicator and header.
+      result.data = Buffer.allocUnsafe(state.fuBytes);
+      result.data[0] = (state.fuParts[0][0] & 0x60) | state.fuNalType;
+      let offset = H264.NALUS.HEADER_BYTES;
+      for (let fragment of state.fuParts) {
+        offset += fragment.copy(result.data, offset, 2);
+      }
+      if (offset !== state.fuBytes) {
         return { ok: false, reason: 'invalid', nalType, start, end };
       }
-      result.data = Buffer.concat(state.fuParts, state.fuBytes);
-      result.bytes = result.data.length;
+      result.bytes = offset;
       H264.resetFragmentState(state);
     }
     return result;

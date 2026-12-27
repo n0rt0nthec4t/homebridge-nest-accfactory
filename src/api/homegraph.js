@@ -11,7 +11,7 @@
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion
 // and optional persistence of that receiver's enrollment through HAP storage.
 //
-// Code version 2026.12.22
+// Code version 2026.12.27
 // Mark Hulskamp
 
 // Define node.js modules
@@ -557,7 +557,7 @@ export default class HomeGraphAPI {
     options.session?.on('disconnect', (refreshing) => {
       // First login announces credential replacement before any transport exists.
       if (refreshing !== true || this.#connection?.transport !== undefined || this.#cameraLookup !== undefined) {
-        this.#stop(true, refreshing === true);
+        this.#stop(true, refreshing === true || this.#options.session.account?.allowRetry === true);
       }
     });
     // Resume only a client that was already started; authentication alone does not start discovery.
@@ -603,8 +603,8 @@ export default class HomeGraphAPI {
     connection?.snapshots?.clear();
     connection?.transport?.release();
     if (retainEnrollment !== true) {
-      // Logout and explicit shutdown retire credentials; an OAuth refresh keeps
-      // the same account's enrollment without keeping its old socket/callbacks.
+      // Logout and explicit shutdown retire credentials. Refresh and authentication
+      // retries keep the same account's enrollment without its old socket/callbacks.
       this.#pushEnrollment = { uuid: this.#options.uuid };
     }
   }
@@ -615,10 +615,7 @@ export default class HomeGraphAPI {
     if (session !== undefined && session.account.authorised !== true) {
       return;
     }
-    let token =
-      typeof this.#options.getAccessToken === 'function'
-        ? this.#options.getAccessToken()
-        : (session?.account.oauth2 ?? session?.account.cameraAuth?.oauth2);
+    let token = typeof this.#options.getAccessToken === 'function' ? this.#options.getAccessToken() : session?.account.oauth2;
     return typeof token === 'string' && token.trim() !== '' ? token.trim() : undefined;
   }
 
@@ -1379,12 +1376,20 @@ export default class HomeGraphAPI {
                 return;
               }
               try {
+                if (state === undefined) {
+                  this.#options.pushStorage.store.removeItemSync(this.#options.pushStorage.key);
+                  return;
+                }
                 let saved = GoogleHomePush.restoreEnrollment(state);
                 if (saved !== undefined) {
                   this.#options.pushStorage.store.setItemSync(this.#options.pushStorage.key, { version: 1, state: saved });
                 }
               } catch {
-                this.#options.log?.debug?.('Unable to save Google Home push enrollment; continuing in memory');
+                this.#options.log?.debug?.(
+                  state === undefined
+                    ? 'Unable to remove rejected Google Home push enrollment; continuing in memory'
+                    : 'Unable to save Google Home push enrollment; continuing in memory',
+                );
               }
             },
       onStatus: (ready) => {
@@ -2326,14 +2331,14 @@ export default class HomeGraphAPI {
 
   // A graph GET may start discovery. Device queries use this account's discovered
   // resources; location_weather uses the shared virtual weather field names.
-  async get(resourceId = undefined, key = undefined, parameters = undefined) {
+  async get(resourceId = undefined, key = undefined) {
     if (resourceId === undefined) {
       if ((await this.connect()) !== true) {
         return;
       }
       return { source: DATA_SOURCE.HOMEGRAPH, value: structuredClone(this.#connection.graph) };
     }
-    if ((key === 'camera_ids' || key === 'camera_olive_token') && this.#connection?.pending !== undefined) {
+    if (key === 'camera_ids' && this.#connection?.pending !== undefined) {
       await this.#connection.pending;
     }
     if (key === 'location_weather') {
@@ -2374,13 +2379,13 @@ export default class HomeGraphAPI {
       resource.value.googleHome?.id?.thirdPartyId?.idType?.startsWith('nest') === true &&
       this.#connection.transport !== undefined;
     if (
-      (key === 'camera_ids' || key === 'camera_olive_token') &&
+      key === 'camera_ids' &&
       cameraAvailable === true &&
       ['action.devices.types.CAMERA', 'action.devices.types.DOORBELL'].includes(resource.value.googleHome.type) === true
     ) {
       let connection = this.#connection;
       let token = this.#token();
-      let value = key === 'camera_ids' ? await this.getCameraIds(id) : await this.#getOliveToken(connection, token, parameters?.rejectedId);
+      let value = await this.getCameraIds(id);
       return this.#connection === connection && this.#token() === token && this.#isDeviceCurrent(id, resource) === true ? value : undefined;
     }
 
@@ -2617,7 +2622,7 @@ export default class HomeGraphAPI {
       }
       let response = await fetchWrapper(fetchWrapper.GET, url.href, {
         headers: {
-          Authorization: legacy === true ? 'Basic ' + credential.token : 'Bearer ' + token,
+          Authorization: legacy === true ? 'Basic ' + credential : 'Bearer ' + token,
           Referer: GOOGLE_HOME_REFERER + '/',
           Origin: GOOGLE_HOME_REFERER,
           'User-Agent': GOOGLE_HOME_USER_AGENT,
@@ -2646,13 +2651,13 @@ export default class HomeGraphAPI {
 
   // Share the pending request and its result across snapshots and streams. Only
   // invalidate the credential the server rejected, even if another camera renewed it.
-  #getOliveToken(connection, token, rejectedId) {
+  #getOliveToken(connection, token) {
     let cached = connection.oliveToken;
-    if (cached?.oauth === token && cached.id !== rejectedId && cached.expires > Date.now()) {
+    if (cached?.oauth === token && cached.expires > Date.now()) {
       return cached.promise;
     }
 
-    let entry = { oauth: token, id: crypto.randomUUID(), expires: Infinity };
+    let entry = { oauth: token, expires: Infinity };
     connection.oliveToken = entry;
     let current = () => connection.oliveToken === entry && this.#connection === connection && this.#token() === token;
     entry.promise = this.#request(connection, 'ClientOliveTokenService', 'GetOliveToken', {}, current)
@@ -2667,7 +2672,7 @@ export default class HomeGraphAPI {
           throw new Error('Camera credential unavailable');
         }
         entry.expires = Date.now() + Math.min(duration, 3600) * 1000 - 10000;
-        return Object.freeze({ id: entry.id, token: olive });
+        return olive;
       })
       .catch((error) => {
         entry.expires = 0;
@@ -3086,25 +3091,11 @@ export default class HomeGraphAPI {
       }
     };
 
-    // Settings discovery needs one status read only for thermostats with a
-    // paired Heat Link or a separate Heat Link in the same home.
-    let heatLinkParents = new Set();
-    if (this.#options.discoveryOnly === true) {
-      for (let link of resources.values()) {
-        if (link.metadata.type === DEVICE_TYPE.HEATLINK && link.structureId !== undefined) {
-          let parent = resources.get(link.device.parentDevice?.googleUuid);
-          if (parent?.structureId === link.structureId) {
-            heatLinkParents.add(parent.id);
-          }
-        }
-      }
-    }
+    // Wired Heat Links may be identified only by the plugin's serial override.
+    // Read status for identified thermostats without guessing their accessories.
     let readThermostatBaseline = async (resource) => {
       if (
         resource.metadata.type !== DEVICE_TYPE.THERMOSTAT ||
-        (this.#options.discoveryOnly === true &&
-          resource.value.heatLinkInformation === undefined &&
-          heatLinkParents.has(resource.id) === false) ||
         resource.value.technicalInformation === undefined ||
         (refreshStatus !== true &&
           this.#isDeviceCurrent(resource.id, resource) === true &&
@@ -3227,7 +3218,7 @@ function indexCameraIds(graph) {
         }
         keys.add(id);
 
-        // JoinStream keeps the PHX prefix; NexusTalk Hello needs the bare Quartz ID.
+        // Keep the PHX prefix for JoinStream.
         if (idType === 'PHX' && id.startsWith('DEVICE_') === true && id.length > 7) {
           streamingDeviceId ??= id;
         }

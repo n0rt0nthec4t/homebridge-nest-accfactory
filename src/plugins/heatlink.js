@@ -66,7 +66,7 @@ const HEATLINK_MODELS = [
 
 export default class NestHeatlink extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.HEATLINK;
-  static VERSION = '2026.12.22'; // Code version
+  static VERSION = '2026.12.23'; // Code version
 
   thermostatService = undefined; // Hotwater temperature control
   switchService = undefined; // Hotwater heating boost control
@@ -661,6 +661,7 @@ const HEATLINK_FIELD_MAP = {
 
   has_hot_water_temperature: {
     required: true,
+    prefer: 'google',
     google: {
       fields: ['hvac_equipment_capabilities'],
       translate: ({ raw }) => raw?.value?.hvac_equipment_capabilities?.hasHotWaterTemperature === true,

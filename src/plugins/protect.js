@@ -45,7 +45,7 @@ function hasSafetySummaryFailure(raw, failureType) {
 
 export default class NestProtect extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.PROTECT;
-  static VERSION = '2026.12.15'; // Code version
+  static VERSION = '2026.12.23'; // Code version
 
   batteryService = undefined;
   smokeService = undefined;
@@ -265,6 +265,7 @@ export default class NestProtect extends HomeKitDevice {
     this.deviceData.latest_alarm_test = deviceData.latest_alarm_test;
     this.deviceData.self_test_in_progress = deviceData.self_test_in_progress;
     this.deviceData.heat_status = deviceData.heat_status;
+    this.deviceData.hushed_state = deviceData.hushed_state;
     this.deviceData.ntp_green_led_enable = deviceData.ntp_green_led_enable;
     this.deviceData.smoke_test_passed = deviceData.smoke_test_passed;
     this.deviceData.heat_test_passed = deviceData.heat_test_passed;
@@ -555,16 +556,27 @@ const PROTECT_FIELD_MAP = {
   hushed_state: {
     google: {
       fields: ['safety_alarm_smoke', 'safety_alarm_co'],
-      translate: ({ raw }) =>
-        raw?.value?.safety_alarm_smoke?.silenceState === 'SILENCE_STATE_SILENCED' ||
-        raw?.value?.safety_alarm_co?.silenceState === 'SILENCE_STATE_SILENCED',
+      translate: ({ raw }) => {
+        let states = [raw?.value?.safety_alarm_smoke?.silenceState, raw?.value?.safety_alarm_co?.silenceState];
+        if (states.includes('SILENCE_STATE_SILENCED') === true) {
+          return true;
+        }
+        // Clear a previous hush only when both alarms report a known unsilenced state.
+        return states.every((state) => state === 'SILENCE_STATE_ALLOWED' || state === 'SILENCE_STATE_DISALLOWED') === true
+          ? false
+          : undefined;
+      },
     },
     prefer: 'googlehome',
     googlehome: {
       fields: ['sensorState.currentSensorStateData'],
       translate: ({ sensors }) => {
         let states = [sensors.SmokeLevel?.alarmSilenceState?.text, sensors.CarbonMonoxideLevel?.alarmSilenceState?.text];
-        return states.includes('SILENCED') === true ? true : states.every((state) => state === 'DISALLOWED') === true ? false : undefined;
+        if (states.includes('SILENCED') === true) {
+          return true;
+        }
+        // ALLOWED means the alarm can be silenced. Only SILENCED indicates an active hush.
+        return states.every((state) => state === 'ALLOWED' || state === 'DISALLOWED') === true ? false : undefined;
       },
     },
   },

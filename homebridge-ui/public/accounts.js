@@ -8,7 +8,7 @@
 // createAccountSession() coordinates verification and discovery through the
 // host's request callback. The host stages and persists configuration changes.
 //
-// Code version 2026.12.22
+// Code version 2026.12.23
 // Mark Hulskamp
 
 // Define constants
@@ -362,8 +362,17 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
       }
       suppliers.add(key);
       for (let [serial, device] of inventory.devices) {
-        if (devices.has(serial) === false || inventory.priority > devices.get(serial).priority) {
+        let previous = devices.get(serial);
+        if (previous === undefined || inventory.priority > previous.priority) {
           devices.set(serial, { device, priority: inventory.priority });
+        }
+        if (previous?.device.type === device.type && (previous.device.capabilities !== undefined || device.capabilities !== undefined)) {
+          let capabilities = { ...previous.device.capabilities };
+          for (let [key, value] of Object.entries(device.capabilities ?? {})) {
+            capabilities[key] = capabilities[key] === true || value;
+          }
+          let selected = devices.get(serial);
+          selected.device = { ...selected.device, capabilities };
         }
       }
       for (let [name, home] of inventory.homes) {
@@ -375,12 +384,6 @@ export function createAccountSession({ request, accounts, deviceOverrides, onCha
     discoveredHomes = new Map([...homes].sort(([, left], [, right]) => collator.compare(left.name, right.name)));
     discoveredDevices = new Map(
       [...devices.values()]
-        // Filter after merging partial results and selecting the owning account.
-        .filter(({ device }) =>
-          device.type !== DEVICE_TYPE.HEATLINK ||
-          device.capabilities?.hotWaterBoost !== false ||
-          device.capabilities?.hotWaterTemperature !== false,
-        )
         .sort(({ device: left }, { device: right }) => {
           if ((left.homeName === undefined) !== (right.homeName === undefined)) {
             return left.homeName === undefined ? 1 : -1;

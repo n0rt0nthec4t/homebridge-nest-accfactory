@@ -10,7 +10,7 @@
 // accessory identity, routes GET/SET through the selected resource's account/API,
 // refreshes that account's camera credentials and collects opt-in support dumps.
 //
-// Code version 2026.12.22
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
@@ -28,6 +28,8 @@ import { createSupportDump } from './supportdump.js';
 
 // Define constants
 import { MIN_NODE_VERSION, DEVICE_TYPE } from './consts.js';
+
+const CAMERA_TYPES = [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT];
 
 // Data flows from account callbacks through cache commits to accessory reconciliation.
 // HomeKit GET/SET handlers route back to the API owning the selected resource.
@@ -163,36 +165,21 @@ export default class NestAccfactory {
       storage,
       onData: (uuid, batch) => this.#applyData(uuid, batch),
 
-      onAuthorised: async (uuid, account) => {
+      onAuthorised: async (uuid) => {
         // Notify any camera related devices (camera/doorbell/floodlight) of updated auth details.
-        for (let [, trackedDevice] of this.#trackedDevices) {
-          if (typeof trackedDevice !== 'object' || trackedDevice === null || trackedDevice.ready !== true) {
-            continue;
-          }
-
-          if (
-            trackedDevice.type !== DEVICE_TYPE.CAMERA &&
-            trackedDevice.type !== DEVICE_TYPE.DOORBELL &&
-            trackedDevice.type !== DEVICE_TYPE.FLOODLIGHT
-          ) {
-            // Not a camera/doorbell/floodlight device, so skip
+        for (let trackedDevice of this.#trackedDevices.values()) {
+          if (trackedDevice?.ready !== true || CAMERA_TYPES.includes(trackedDevice.type) === false) {
             continue;
           }
 
           // Refresh credentials only for cameras whose selected resource belongs to this account.
-          if (this.#rawData?.[trackedDevice.nest_google_device_uuid]?.connection !== uuid) {
+          let resource = this.#rawData?.[trackedDevice.nest_google_device_uuid];
+          if (resource?.connection !== uuid) {
             continue;
           }
 
           try {
-            // Send an update message onto the device so it can update its api access details if needed.
-            await HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.UPDATE, {
-              apiAccess: {
-                ...account.cameraAuth,
-                accountUUID: uuid,
-                resourceId: this.#rawData[trackedDevice.nest_google_device_uuid].resourceId,
-              },
-            });
+            await HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.UPDATE, { apiAccess: this.#cameraAccess(resource) });
           } catch (error) {
             this?.log?.debug?.(
               'Unable to update camera auth for tracked device "%s": %s',
@@ -203,6 +190,12 @@ export default class NestAccfactory {
         }
       },
     });
+  }
+
+  // Only the selected resource's Google credentials may reach the camera.
+  #cameraAccess({ connection, resourceId }) {
+    let account = this.#accounts.get(connection);
+    return { accountUUID: connection, resourceId, oauth2: account?.oauth2, fieldTest: account?.fieldTest === true };
   }
 
   // Ingestion: commit source changes before acknowledging the API batch.
@@ -406,10 +399,11 @@ export default class NestAccfactory {
       let devices = {};
       for (let [, view] of views) {
         try {
-          // Virtual home plugins use restored context only to retain established identities.
+          // Mappers can recognise their selected resource without receiving the device registry.
           let mapped = deviceModule.processRawData(this.log, view.raw, view.config, deviceType, view.changed, {
             cachedAccessories: this.cachedAccessories,
             api: this.api,
+            isSelected: (serial, id) => this.#trackedDevices.get(serial)?.nest_google_device_uuid === view.keys.get(id),
           });
           if (typeof mapped !== 'object' || mapped === null) {
             continue;
@@ -494,12 +488,9 @@ export default class NestAccfactory {
           continue;
         }
         // Construction and setup retries both need current account credentials.
-        if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(deviceModule.class.TYPE) === true) {
-          deviceData.apiAccess = {
-            ...this.#accounts.get(resourceData.connection)?.cameraAuth,
-            accountUUID: resourceData.connection,
-            resourceId: resourceData.resourceId,
-          };
+        let camera = CAMERA_TYPES.includes(deviceModule.class.TYPE);
+        if (camera === true) {
+          deviceData.apiAccess = this.#cameraAccess(resourceData);
         }
 
         if (creating === true) {
@@ -511,6 +502,7 @@ export default class NestAccfactory {
           // Keep setup and active devices in the same record. Only a successful
           // ADD makes the record ready to accept HomeKit writes.
           trackedDevice = {
+            serialNumber,
             uuid: undefined,
             instance: undefined,
             ready: false,
@@ -546,17 +538,16 @@ export default class NestAccfactory {
             continue;
           }
 
-          trackedDevice.instance = new deviceModule.class(this.cachedAccessories, this.api, deviceData);
+          // Cameras can read through the same route without waiting behind a snapshot.
+          let get = (values, access) => this.#get(trackedDevice, values, access);
+          trackedDevice.instance = new deviceModule.class(this.cachedAccessories, this.api, deviceData, camera === true ? get : undefined);
           trackedDevice.uuid = trackedDevice.instance.uuid;
           this.#trackedDevices.set(serialNumber, trackedDevice);
-          // Setup reads use this record's provisional routes. Writes require its
-          // readiness flag; both handlers resolve the current owner for every call.
+          // Setup may read provisional routes. Writes require a ready device.
           HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.SET, async (values) => {
-            await this.#set(this.#trackedDevices.get(serialNumber), values);
+            await this.#set(trackedDevice, values);
           });
-          HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.GET, async (values) => {
-            return await this.#get(this.#trackedDevices.get(serialNumber), values);
-          });
+          HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.GET, get);
         }
 
         if (trackedDevice.exclude === true) {
@@ -616,12 +607,8 @@ export default class NestAccfactory {
           trackedDevice.ready = true;
           // Authentication can refresh during ADD. Apply its current credentials
           // before the first active UPDATE, without queueing refreshes into setup.
-          if ([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(trackedDevice.type) === true) {
-            deviceData.apiAccess = {
-              ...this.#accounts.get(resourceData.connection)?.cameraAuth,
-              accountUUID: resourceData.connection,
-              resourceId: resourceData.resourceId,
-            };
+          if (camera === true) {
+            deviceData.apiAccess = this.#cameraAccess(resourceData);
           }
         }
         await HomeKitDevice.message(trackedDevice.uuid, HomeKitDevice.UPDATE, deviceData);
@@ -638,27 +625,38 @@ export default class NestAccfactory {
 
   // HomeKit routing: adapt device requests to the selected account/API without
   // interpreting cloud settings here; protocol validation belongs to each client.
-  async #set(device, values) {
-    // Routes express this accessory's permissions, not proof of current ownership.
-    // Recheck both records so removal or a source change cannot reuse an old route.
-    let selected = this.#rawData[device?.nest_google_device_uuid];
-    let account = this.#accounts?.get(selected?.connection);
-    let resource = this.#rawData[device?.routes?.get(values?.uuid)];
+  #route(device, values, access) {
+    if (this.#trackedDevices.get(device.serialNumber) !== device || typeof values !== 'object' || values === null) {
+      return;
+    }
 
-    if (
-      device?.ready !== true ||
-      typeof values !== 'object' ||
-      values === null ||
-      resource === undefined ||
-      resource.connection !== selected?.connection ||
-      resource.source !== selected?.source ||
-      account?.authorised !== true
-    ) {
+    let selected = this.#rawData[device.nest_google_device_uuid];
+    let resource = this.#rawData[device.routes?.get(values.uuid)];
+    if (resource === undefined || resource.connection !== selected?.connection || resource.source !== selected?.source) {
+      return;
+    }
+
+    // A stream may only use the selected camera and its current login.
+    let account = this.#accounts?.get(resource.connection);
+    if (access !== undefined) {
+      if (values.uuid !== device.nest_google_device_uuid || access?.accountUUID !== resource.connection) {
+        return;
+      }
+      if (account?.authorised !== true || account.oauth2 !== access.oauth2) {
+        return;
+      }
+    }
+
+    return { account, resource, api: account?.sources?.get(resource.source)?.api };
+  }
+
+  async #set(device, values) {
+    let route = this.#route(device, values);
+    if (device.ready !== true || route?.account?.authorised !== true) {
       throw new Error('SET requires an available authorised device account');
     }
 
-    // Use the selected resource source; the API client validates and sends each setting.
-    let api = account?.sources?.get(resource.source)?.api;
+    let { api, resource } = route;
     if (typeof api?.set !== 'function') {
       throw new Error('SET is not supported for the selected device data source');
     }
@@ -669,25 +667,13 @@ export default class NestAccfactory {
     return await api.set(resource.resourceId, settings);
   }
 
-  async #get(device, values) {
-    // Reads obey the same selected-owner and relationship boundaries as writes.
-    // An unavailable target returns no data rather than falling back to another source.
-    let selected = this.#rawData[device?.nest_google_device_uuid];
-    let account = this.#accounts?.get(selected?.connection);
-    let resource = this.#rawData[device?.routes?.get(values?.uuid)];
-
-    if (
-      typeof values !== 'object' ||
-      values === null ||
-      resource === undefined ||
-      resource.connection !== selected?.connection ||
-      resource.source !== selected?.source
-    ) {
+  async #get(device, values, access) {
+    let route = this.#route(device, values, access);
+    if (route === undefined) {
       return;
     }
 
-    let api = account?.sources?.get(resource.source)?.api;
-
+    let { account, resource, api } = route;
     // Dispatch each query to the selected source without falling back to another API.
     for (let key of Object.keys(values)) {
       if (key === 'uuid') {
@@ -710,7 +696,15 @@ export default class NestAccfactory {
         if (typeof api?.get !== 'function') {
           throw new Error('GET is not supported for the selected device data source');
         }
-        values[key] = await api.get(resource.resourceId, key, parameters);
+        let result = await api.get(resource.resourceId, key, parameters);
+        // A camera lookup can outlive the device, login or source that requested it.
+        if (access !== undefined) {
+          let current = this.#route(device, values, access);
+          if (current?.account !== account || current.api !== api) {
+            return;
+          }
+        }
+        values[key] = result;
       } catch (error) {
         // Shutdown disconnects accounts and cancels outstanding camera snapshots.
         if (key === 'camera_snapshot' && this.#accounts === undefined) {

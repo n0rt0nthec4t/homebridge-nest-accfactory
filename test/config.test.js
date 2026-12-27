@@ -282,7 +282,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
     assert.deepEqual(schema.schema.properties.options.properties.maxStreams, { type: 'integer', default: 2, minimum: 1, maximum: 4 });
     assert.deepEqual(schema.schema.properties.devices.items.properties.maxStreams, {
       type: 'integer',
-      description: 'How many devices can watch this camera simultaneously.',
+      description: 'Maximum live viewers for this camera in standard HomeKit mode.',
       minimum: 1,
       maximum: 4,
     });
@@ -317,7 +317,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
     ['missing Opus', '8.0', 'libopus', false],
     ['missing H.264 encoder', '8.0', 'libx264', false],
     ['missing H.264 decoder despite Speex support', '8.0', 'h264', false],
-    ...['rtsp', 'sdp', 'tcp', 'pipe', 'udp', 'rtp', 'srtp'].map((name) => ['missing ' + name, '8.0', name, false]),
+    ...['nut', 'sdp', 'pipe', 'udp', 'rtp', 'srtp'].map((name) => ['missing ' + name, '8.0', name, false]),
   ]) {
     test('configuration enforces FFmpeg minimum support: ' + label, (context) => {
       context.mock.method(child_process, 'spawnSync', (binary, args) => ({
@@ -331,13 +331,13 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
               .join('\n'),
             '-decoders': missing === 'h264' ? ' A..... libspeex' : ' VFS..D h264',
             '-muxers': '',
-            '-demuxers': ['rtsp', 'sdp']
+            '-demuxers': ['nut', 'sdp']
               .filter((name) => name !== missing)
               .map((name) => ' D ' + name)
               .join('\n'),
             '-protocols':
               'Input:\n' +
-              ['tcp', 'pipe', 'udp', 'rtp']
+              ['pipe', 'udp', 'rtp']
                 .filter((name) => name !== missing)
                 .map((name) => '  ' + name)
                 .join('\n') +
@@ -363,14 +363,14 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
           true,
         );
       }
-      for (let demuxer of ['rtsp', 'sdp']) {
+      for (let demuxer of ['nut', 'sdp']) {
         assert.equal(
           warnings.some((entry) => entry[0] === 'Missing %s %s in ffmpeg' && entry[1] === demuxer && entry[2] === 'demuxer'),
           missing === demuxer,
         );
       }
       for (let [direction, protocols] of [
-        ['input', ['tcp', 'pipe', 'udp', 'rtp']],
+        ['input', ['pipe', 'udp', 'rtp']],
         ['output', ['pipe', 'udp', 'rtp', 'srtp']],
       ]) {
         for (let protocol of protocols) {
@@ -449,7 +449,7 @@ import { ACCOUNT_TYPE as credentials_ACCOUNT_TYPE } from '../homebridge-ui/publi
           '-version': 'ffmpeg version 8.0 ',
           '-encoders': ' V..... libx264\n A..... libfdk_aac\n A..... libopus\n V..... h264_videotoolbox\n V..... hevc_videotoolbox',
           '-decoders': ' VFS..D h264\n A..... libspeex',
-          '-demuxers': ' D rtsp\n D sdp',
+          '-demuxers': ' D nut\n D sdp',
           '-protocols': 'Input:\n  tcp\n  pipe\n  udp\n  rtp\nOutput:\n  pipe\n  udp\n  rtp\n  srtp',
           '-hide_banner': Buffer.from([0, 0, 0, 1, 0x65, 1]),
         }[args[0]] ?? '',

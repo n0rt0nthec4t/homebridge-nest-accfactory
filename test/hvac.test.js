@@ -1691,6 +1691,26 @@ import hap from './helpers/homebridge-hap.js';
   }
 
   for (let reverse of [false, true]) {
+    test('Heat Link retains Protobuf temperature and HomeGraph boost in either order: ' + reverse, async () => {
+      let { discoverDevices } = await importSource(new URL('../src/devices.js', import.meta.url));
+      let module = await importSource(new URL('../src/plugins/heatlink.js', import.meta.url));
+      let cloud = thermostatPairedHeatlink();
+      let raw = { ...rawData(), ...cloud.raw };
+      raw.DEVICE_THERMOSTAT.value.hvac_equipment_capabilities.hasHotWaterControl = false;
+      raw[cloud.parent].value.thermostatStatus = { deviceId: 'thermostat', hotWater: { hotWaterState: 3 } };
+      if (reverse === true) {
+        raw = Object.fromEntries(Object.entries(raw).reverse());
+      }
+      let mapped = heatlink(undefined, raw, { options: {} }).HEATLINK_SERIAL.data;
+      assert.equal(mapped.has_hot_water_temperature, true);
+      assert.equal(mapped.has_hot_water_control, true);
+      assert.equal(mapped.associated_thermostat, 'DEVICE_THERMOSTAT');
+      let accounts = new Map([['account', { sources: new Map([[DATA_SOURCE.HOMEGRAPH, { priority: 1 }]]) }]]);
+      let devices = discoverDevices(raw, new Map([[DEVICE_TYPE.HEATLINK, module]]), accounts);
+      assert.equal(devices.length, 1);
+      assert.deepEqual(devices[0].capabilities, { hotWaterBoost: true, hotWaterTemperature: true });
+    });
+
     test('paired HomeGraph Heat Link metadata deduplicates against protobuf and retains command routing: reverse=' + reverse, () => {
       let cloud = thermostatPairedHeatlink();
       let raw = { ...rawData(), ...cloud.raw };

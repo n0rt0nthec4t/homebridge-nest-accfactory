@@ -18,7 +18,7 @@ import { DEVICE_TYPE, TIMERS } from '../consts.js';
 
 export default class NestDoorbell extends NestCamera {
   static TYPE = DEVICE_TYPE.DOORBELL;
-  static VERSION = '2026.12.12'; // Code version
+  static VERSION = '2026.12.27'; // Code version
 
   // Internal data only for this class
   #doorbellCooldownActive = false; // Flag to track if doorbell cooldown is active
@@ -132,8 +132,8 @@ const EXTRA_FIELD_MAP = {
   },
 };
 
-export function processRawData(log, rawData, config, deviceType = undefined, changedData = undefined) {
-  return processCameraRawData(log, rawData, config, deviceType, changedData, EXTRA_FIELD_MAP);
+export function processRawData(log, rawData, config, deviceType = undefined, changedData = undefined, context = undefined) {
+  return processCameraRawData(log, rawData, config, deviceType, changedData, context, EXTRA_FIELD_MAP);
 }
 
 // Camera-family identity rules are shared; the registry supplies this plugin's type.

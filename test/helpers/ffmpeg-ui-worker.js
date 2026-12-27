@@ -43,7 +43,7 @@ childProcess.spawnSync = (command, args, options) => {
       ' V..... h264_videotoolbox\n',
     '-decoders': workerData.scenario === 'missing-h264' ? ' A..... libspeex\n' : ' VFS..D h264\n',
     '-muxers': ' E mp4\n',
-    '-demuxers': ' D rtsp\n D sdp\n',
+    '-demuxers': ' D nut\n D sdp\n',
     '-protocols': 'Input:\n tcp\n pipe\n udp\n rtp\nOutput:\n pipe\n udp\n rtp\n srtp\n',
   };
   return { status: 0, stdout: Buffer.from(outputs[args[0]] ?? '') };

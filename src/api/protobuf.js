@@ -14,7 +14,7 @@
 // enriched here before notifying consumers. Camera Foyer signalling
 // belongs to the WebRTC transport, not this account transport.
 //
-// Code version 2026.12.21
+// Code version 2026.12.26
 // Mark Hulskamp
 
 // Define node.js modules
@@ -41,7 +41,7 @@ const API_STREAM_LOOP_INTERVAL = 1000;
 const API_STREAM_RETRY_INITIAL = 5000;
 const API_STREAM_RETRY_MAX = 60000;
 
-// Traits required by settings UI discovery for structure topology, naming and device identity.
+// Traits required by settings UI discovery for structure topology, naming, identity and device capabilities.
 const DISCOVERY_TRAIT_TYPES = new Set([
   'nest.trait.structure.StructureInfoTrait',
   'nest.trait.structure.StructureLocationTrait',
@@ -50,8 +50,10 @@ const DISCOVERY_TRAIT_TYPES = new Set([
   'weave.trait.description.DeviceIdentityTrait',
   'weave.trait.description.LabelSettingsTrait',
   'nest.trait.located.DeviceLocatedSettingsTrait',
+  'nest.trait.product.camera.StreamingProtocolTrait',
   'nest.trait.resourcedirectory.RelatedResourcesTrait',
   'nest.trait.hvac.HeatLinkTrait',
+  'nest.trait.hvac.HvacEquipmentCapabilitiesTrait',
   'nest.trait.hvac.RemoteComfortSensingSettingsTrait',
 ]);
 

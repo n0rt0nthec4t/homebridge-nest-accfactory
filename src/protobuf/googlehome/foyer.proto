@@ -558,6 +558,13 @@ message SendCameraViewIntentRequest {
 
 message SendCameraViewIntentResponse {}
 
+// Video clock references from lms_timing. Camera capture time is not always supplied.
+message LiveViewTiming {
+  optional uint32 rtpTimestamp = 3;
+  int64 cloudTimeUs = 6;
+  int64 sentTimeUs = 7;
+}
+
 // Read-only subset of lms_notifications. Skip camera/session IDs and free-form errors.
 message LiveViewNotification {
   enum StreamState {

@@ -13,7 +13,7 @@ let cameraModule =
   'data:text/javascript,' +
   encodeURIComponent(
     'export default class { constructor(data) { this.deviceData = data; } }' +
-      'export function processRawData(log, raw, config, type, changed, map) { return map; }' +
+      'export function processRawData(log, raw, config, type, changed, context, map) { return map; }' +
       'export function identifyDevice() {}',
   );
 let location = new URL('../src/plugins/doorbell.js', import.meta.url);

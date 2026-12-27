@@ -195,6 +195,9 @@ import { createMappingContext } from '../src/translator.js';
         type: expected.type,
         model: expected.model,
         softwareVersion: expected.softwareVersion,
+        ...([DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(fixture.type)
+          ? { capabilities: { webrtc: true } }
+          : {}),
         ...(fixture.type === DEVICE_TYPE.HEATLINK
           ? { capabilities: { hotWaterBoost: expected.has_hot_water_control, hotWaterTemperature: expected.has_hot_water_temperature } }
           : {}),

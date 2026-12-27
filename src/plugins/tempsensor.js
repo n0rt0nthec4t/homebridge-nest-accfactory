@@ -23,7 +23,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, RESOURCE_KIND, PROTOBUF_RESOURCES, DEVI
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.15'; // Code version
+  static VERSION = '2026.12.23'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -441,10 +441,10 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     );
     let parents = thermostats.filter(
       ([, parent]) =>
-        parent.value['temperatureSetting.knownThermostatTemperatureSensors']?.array?.values?.some(
+        parent.value['temperatureSetting.knownThermostatTemperatureSensors']?.array?.values?.some?.(
           (sensor) =>
-            sensor?.properties?.properties?.some(
-              (property) => property.name === 'sensorId' && property.value?.text === device.id.googleUuid,
+            sensor?.properties?.properties?.some?.(
+              (property) => property?.name === 'sensorId' && property.value?.text === device.id.googleUuid,
             ) === true,
         ) === true,
     );
@@ -456,6 +456,24 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       if (Array.isArray(selected) === true && selected.every((sensor) => typeof sensor?.text === 'string') === true) {
         active_sensor = selected.some((sensor) => sensor.text === device.id.googleUuid);
       }
+    } else if (
+      parents.length === 0 &&
+      thermostats.length > 0 &&
+      thermostats.every(([, parent]) => {
+        let known = parent.value['temperatureSetting.knownThermostatTemperatureSensors']?.array?.values;
+        return Array.isArray(known) === true && known.every((sensor) => {
+          let properties = sensor?.properties?.properties;
+          if (Array.isArray(properties) === false) {
+            return false;
+          }
+          let id = properties.find((property) => property?.name === 'sensorId')?.value?.text;
+          return typeof id === 'string' && id.trim() !== '';
+        });
+      })
+    ) {
+      // Only complete lists confirm an unlink. Undefined preserves the cached relationship on partial updates.
+      parentUUID = null;
+      active_sensor = null;
     }
     addSource(objectKey, raw, identity, 'googlehome', { homeUUID, parentUUID, active_sensor }, [
       homeUUID,

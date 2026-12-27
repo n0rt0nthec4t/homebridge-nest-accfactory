@@ -119,7 +119,8 @@ test('Accounts authenticates Nest and refreshes the same entry while releasing o
   await startAndAuthenticate(manager, uuid);
   assert.equal(connection.authorised, true);
   assert.equal(connection.token, 'session-token');
-  assert.equal(connection.cameraAuth.token, 'camera-cookie');
+  assert.equal(connection.oauth2, undefined);
+  assert.equal(Object.hasOwn(connection, 'cameraAuth'), false);
   assert.equal(connection.refreshDelay, 86400000);
   assert.equal(requests.mock.calls[1].arguments[2].headers.Authorization, 'Basic access-token');
   let released = 0;
@@ -149,7 +150,7 @@ test('Accounts Google auth exchanges OAuth and JWT then applies expiry safety ma
   let requests = t.mock.method(network, 'request', async () => response(results.shift()));
   await startAndAuthenticate(manager, uuid);
   assert.equal(connection.authorised, true);
-  assert.equal(connection.cameraAuth.oauth2, 'oauth-token');
+  assert.equal(connection.oauth2, 'oauth-token');
   assert.equal(connection.refreshDelay, 3300000);
   assert.equal(requests.mock.calls[1].arguments[2].headers.Authorization, 'Bearer oauth-token');
   assert.equal(requests.mock.calls[2].arguments[2].headers.Authorization, 'Basic jwt-token');
@@ -368,8 +369,7 @@ for (let fieldTest of [false, true]) {
     assert.equal(transport.options.uuid, uuid);
     assert.equal(transport.options.endpointHost, fieldTest === true ? 'https://apigw.ft.nest.com' : 'https://apigw.production.nest.com');
     assert.equal(transport.options.getAuthHeader(), 'Basic first-session');
-    assert.equal(connection.cameraAuth.value, fieldTest === true ? 'website_ft=' : 'website_2=');
-    assert.equal(connection.cameraAuth.fieldTest, fieldTest);
+    assert.equal(connection.fieldTest, fieldTest);
     assert.equal(transport.options.protoPath.replaceAll('\\', '/').endsWith('protobuf/root.proto'), true);
     for (let invalid of [undefined, null, '', ' ']) {
       connection.token = invalid;
@@ -499,7 +499,7 @@ test('Google refresh retains field-test endpoints and reports retry success at d
   );
   await startAndAuthenticate(manager, uuid);
   await startAndAuthenticate(manager, uuid);
-  assert.equal(connection.cameraAuth.fieldTest, true);
+  assert.equal(connection.fieldTest, true);
   assert.equal(requests.mock.calls[2].arguments[1], 'https://home.ft.nest.com/session');
   assert.equal(requests.mock.calls[1].arguments[2].headers.Origin, 'https://home.ft.nest.com');
   assert.equal(logs[0][2], 'using field test endpoints');
@@ -923,7 +923,7 @@ for (let [credentials, replies] of [
     let retired = disconnect.mock.calls[0].this;
     assert.equal(retired.account.authorised, false);
     assert.equal(retired.account.token, undefined);
-    assert.equal(retired.account.cameraAuth, undefined);
+    assert.equal(retired.account.oauth2, undefined);
     context.mock.timers.tick(86400000);
     await setImmediate();
     assert.equal(requests.mock.callCount(), replies.length);
@@ -1214,7 +1214,6 @@ test('Google Home accounts start only HomeGraph and renew SSO credentials withou
   assert.equal(protobuf.mock.callCount(), 0);
   assert.equal(await connection.session.connect(), true);
   assert.equal(connection.oauth2, 'fixture-home-oauth');
-  assert.deepEqual(connection.cameraAuth, { oauth2: 'fixture-home-oauth', fieldTest: false });
   assert.equal(connection.refreshDelay, 3299000);
   let [method, url, options, body] = requests.mock.calls[0].arguments;
   assert.equal(method, 'post');
@@ -1229,7 +1228,6 @@ test('Google Home accounts start only HomeGraph and renew SSO credentials withou
   await setImmediate();
   assert.equal(requests.mock.callCount(), 2);
   assert.equal(connection.oauth2, 'fixture-home-renewed');
-  assert.deepEqual(connection.cameraAuth, { oauth2: 'fixture-home-renewed', fieldTest: false });
   assert.equal(connection.refreshToken, homeAccount.refreshToken);
 });
 
@@ -1246,8 +1244,10 @@ test('Google Home camera credentials remain scoped to their account and environm
   );
   let connections = [...manager.entries()].map((entry) => entry[1]);
   await Promise.all(connections.map((connection) => connection.session.connect()));
-  assert.deepEqual(connections[0].cameraAuth, { oauth2: 'fixture-home-oauth', fieldTest: false });
-  assert.deepEqual(connections[1].cameraAuth, { oauth2: 'fixture-field-oauth', fieldTest: true });
+  assert.equal(connections[0].oauth2, 'fixture-home-oauth');
+  assert.equal(connections[0].fieldTest, false);
+  assert.equal(connections[1].oauth2, 'fixture-field-oauth');
+  assert.equal(connections[1].fieldTest, true);
 });
 
 for (let failure of [401, 403, 'invalid_grant', 'PERMISSION_DENIED', 'offline', 'missing']) {
@@ -1284,7 +1284,6 @@ test('Google Home shutdown retires a late token reply and clears the installed O
   finish(response({ token: 'late-secret', expiresIn: 3600 }));
   assert.equal(await pending, false);
   assert.equal(connection.authorised, false);
-  assert.equal(connection.cameraAuth, undefined);
   assert.equal(connection.oauth2, undefined);
   assert.equal(connection.timer, undefined);
 });
@@ -1380,13 +1379,7 @@ for (let useHomeGraph of [undefined, false, 'true']) {
     assert.equal(body.expire_after, '3600s');
     assert.equal(transportFor(connection).options.getAuthHeader(), 'Basic fixture-nest-jwt');
     assert.equal(connection.oauth2, 'fixture-nest-oauth');
-    assert.deepEqual(connection.cameraAuth, {
-      key: 'Authorization',
-      value: 'Basic ',
-      token: 'fixture-nest-jwt',
-      oauth2: 'fixture-nest-oauth',
-      fieldTest: false,
-    });
+    assert.equal(Object.hasOwn(connection, 'cameraAuth'), false);
     assert.equal(connection.refreshDelay, 3300000, 'renew before either credential expires');
     assert.equal(grpcRuntime.observations.length, count + 1);
     let traits = grpcRuntime.observations.at(-1)[3].traitTypeParams;
@@ -1417,8 +1410,8 @@ for (let fieldTest of [false, true]) {
     await startAndAuthenticate(manager, uuid);
     assert.equal(original.released, true);
     assert.equal(transportFor(connection).options.getAuthHeader(), 'Basic fixture-jwt-2');
-    assert.equal(connection.cameraAuth.oauth2, 'fixture-oauth-2');
-    assert.equal(connection.cameraAuth.fieldTest, fieldTest);
+    assert.equal(connection.oauth2, 'fixture-oauth-2');
+    assert.equal(connection.fieldTest, fieldTest);
     for (let call of requests.mock.calls.filter((entry) => entry.arguments[1].endsWith('/issue_jwt'))) {
       assert.equal(call.arguments[2].headers.Origin, fieldTest === true ? 'https://home.ft.nest.com' : 'https://home.nest.com');
     }
@@ -1529,7 +1522,8 @@ test('concurrent Google Home accounts keep Nest JWT and HomeGraph credentials se
   assert.equal(nest.token, 'fixture-nest-jwt');
   assert.equal(nest.oauth2, 'fixture-nest-oauth');
   assert.equal(graph.token, 'fixture-graph-oauth');
-  assert.deepEqual(graph.cameraAuth, { oauth2: 'fixture-graph-oauth', fieldTest: false });
+  assert.equal(graph.oauth2, 'fixture-graph-oauth');
+  assert.equal(graph.fieldTest, false);
 });
 
 test('Protobuf camera ID queries use their owning account HomeGraph client', async (context) => {

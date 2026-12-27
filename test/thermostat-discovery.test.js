@@ -31,7 +31,7 @@ async function inventory(context, useHomeGraph, options = {}) {
   context.mock.timers.enable({ apis: ['setTimeout'] });
   let started = undefined;
   context.mock.method(Session.prototype, 'connect', async function () {
-    Object.assign(this.account, { authorised: true, token: 'private-token', cameraAuth: { oauth2: 'private-oauth' } });
+    Object.assign(this.account, { authorised: true, token: 'private-token', oauth2: 'private-oauth' });
     started.resolve();
     return true;
   });
@@ -79,7 +79,12 @@ async function inventory(context, useHomeGraph, options = {}) {
   let stream = Promise.withResolvers();
   context.mock.method(Transport.prototype, 'observe', (prefix, service, method, request, receive) => {
     calls.push(method);
-    send = (traitStates) => receive({ traitStates });
+    let requested = new Set(request.traitTypeParams.map((entry) => entry.traitType));
+    send = (traitStates) => receive({
+      traitStates: traitStates.filter(({ traitId }) =>
+        traitId.traitLabel !== 'hvac_equipment_capabilities' || requested.has('nest.trait.hvac.HvacEquipmentCapabilitiesTrait') === true,
+      ),
+    });
     return stream.promise;
   });
   let account = { name: 'Fixture', type: 'googlehome', refreshToken: 'private-refresh', useHomeGraph };
@@ -140,15 +145,43 @@ for (let [name, status, boost] of [
     assert.deepEqual(result.preferencePages, hasHotWater === true ? [18, 247] : [18]);
     assert.equal(result.devices.has('THERMO123'), true);
     let link = result.devices.get('HEATLINK123');
-    assert.equal(link !== undefined, boost !== false);
-    assert.equal(link?.capabilities?.hotWaterBoost, boost === true ? true : undefined);
-    assert.equal(link?.capabilities?.hotWaterTemperature, boost === true ? false : undefined);
+    assert.equal(link.type, 'Heatlink');
+    assert.equal(link.capabilities?.hotWaterBoost, boost);
+    assert.equal(link.capabilities?.hotWaterTemperature, boost === undefined ? undefined : false);
     assert.doesNotMatch(JSON.stringify(result.reply), /thermostatStatus|hotWaterState|hotWaterPreferences/);
   });
 }
 
+for (let boost of [true, false]) {
+  test('HomeGraph reads status for a wired Heat Link override: boost=' + boost, async (context) => {
+    let result = await inventory(context, true, {
+      devices: [{ serialNumber: ' thermo123 ', heatLinkSerialNumber: ' link123 ' }],
+      prepare: ({ page }) => page.item.subitems.pop(),
+      status: { deviceId: 'thermostat', ...(boost === true ? { hotWater: { hotWaterState: 3 } } : {}) },
+    });
+    assert.equal(result.calls.filter((method) => method === 'GetThermostatStatus').length, 1);
+    assert.deepEqual(result.devices.get('LINK123').capabilities, {
+      hotWaterBoost: boost,
+      hotWaterTemperature: false,
+    });
+  });
+}
+
+for (let devices of [
+  [{ serialNumber: 'OTHER', heatLinkSerialNumber: 'LINK123' }],
+  [{ serialNumber: 'THERMO123', heatLinkSerialNumber: 'THERMO123' }],
+  [{ serialNumber: 'THERMO123', heatLinkSerialNumber: '../invalid' }],
+  [{ serialNumber: 'THERMO123', heatLinkSerialNumber: 'LINK123' }, { serialNumber: 'OTHER', heatLinkSerialNumber: 'LINK123' }],
+]) {
+  test('HomeGraph ignores an unrelated or invalid wired override: ' + JSON.stringify(devices), async (context) => {
+    let result = await inventory(context, true, { devices, prepare: ({ page }) => page.item.subitems.pop() });
+    assert.equal(result.reply.devices.some((device) => device.type === 'Heatlink'), false);
+    assert.equal(result.devices.has('THERMO123'), true);
+  });
+}
+
 for (let sameHome of [true, false]) {
-  test('HomeGraph checks a separate Heat Link parent only within its home: ' + sameHome, async (context) => {
+  test('HomeGraph associates a separate Heat Link only within its home: ' + sameHome, async (context) => {
     let result = await inventory(context, true, {
       status: { deviceId: 'thermostat', hotWater: { hotWaterState: 3 } },
       prepare: ({ graph, home, page, states }) => {
@@ -168,7 +201,6 @@ for (let sameHome of [true, false]) {
         states.device.push({ uuid: { value: 'link' }, category: [] });
       },
     });
-    assert.equal(result.calls.includes('GetThermostatStatus'), sameHome);
     assert.equal(result.devices.get('LINK456').capabilities?.hotWaterBoost, sameHome === true ? true : undefined);
   });
 }
@@ -188,11 +220,7 @@ for (let [boost, temperature] of [[true, false], [false, true], [true, true], [f
     });
     assert.equal(result.devices.has('THERMO123'), true);
     let link = result.devices.get('HEATLINK123');
-    assert.equal(link !== undefined, boost === true || temperature === true);
-    if (link !== undefined) {
-      assert.equal(link.capabilities.hotWaterBoost, boost);
-      assert.equal(link.capabilities.hotWaterTemperature, temperature);
-    }
+    assert.deepEqual(link.capabilities, { hotWaterBoost: boost, hotWaterTemperature: temperature });
   });
 }
 

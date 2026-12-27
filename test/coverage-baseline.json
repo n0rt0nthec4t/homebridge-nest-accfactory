@@ -69,11 +69,6 @@
     "branches": 95,
     "functions": 95
   },
-  "src/camera/nexustalk.js": {
-    "lines": 87,
-    "branches": 77,
-    "functions": 95
-  },
   "src/plugins/camera.js": {
     "lines": 89,
     "branches": 75,
@@ -149,7 +144,7 @@
     "branches": 86,
     "functions": 95
   },
-  "src/camera/rtpmuxer.js": {
+  "src/camera/mediamuxer.js": {
     "lines": 90,
     "branches": 85,
     "functions": 90
@@ -158,11 +153,6 @@
     "lines": 87,
     "branches": 74,
     "functions": 84
-  },
-  "src/camera/streamtransport.js": {
-    "lines": 92,
-    "branches": 84,
-    "functions": 86
   },
   "src/supportdump.js": {
     "lines": 92,

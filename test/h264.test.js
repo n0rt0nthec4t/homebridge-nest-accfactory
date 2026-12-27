@@ -9,6 +9,28 @@ import { sequenceParameterSet } from './helpers/h264-fixtures.js';
 // Annex-B framing and malformed access units.
 const START_CODE = Buffer.from([0x00, 0x00, 0x00, 0x01]);
 
+test('H264 shares complete decoder entries and fills missing headers without copying payloads', () => {
+  let parser = new H264();
+  let sps = Buffer.of(0x67, 1);
+  let pps = Buffer.of(0x68, 2);
+  let idr = Buffer.of(0x65, 3);
+  let initial = { keyFrame: true, nals: [sps, pps, idr] };
+  assert.equal(parser.prepareFrame(initial, true), true);
+  assert.equal(initial.startNals, undefined);
+  assert.equal(parser.prepareFrame(initial), true);
+  assert.equal(initial.startNals, initial.nals);
+
+  for (let nals of [[sps, idr], [pps, idr], [idr]]) {
+    let picture = { keyFrame: true, nals };
+    assert.equal(parser.prepareFrame(picture), true);
+    assert.equal(picture.nals, nals);
+    assert.equal(picture.startNals.length, 3);
+    assert.equal(picture.startNals[0], sps);
+    assert.equal(picture.startNals[1], pps);
+    assert.equal(picture.startNals[2], idr);
+  }
+});
+
 test('H264 parses mixed three-byte and four-byte Annex-B start codes', () => {
   let data = Buffer.from([0x00, 0x00, 0x01, 0x67, 0xaa, 0x00, 0x00, 0x00, 0x01, 0x68, 0xbb]);
   let units = H264.getNALUnits(data);
@@ -82,7 +104,11 @@ for (let [options, expected] of [
 }
 test('SPS removes emulation-prevention bytes without changing decoded metadata', () => {
   let data = sequenceParameterSet();
-  assert.deepEqual(H264.getSPSInfo(Buffer.concat([data, Buffer.from([0, 0, 3, 1])])), H264.getSPSInfo(data));
+  // Put the escape inside the fields the parser actually reads.
+  data.set([0, 0, 1], 1);
+  let escaped = Buffer.concat([data.subarray(0, 3), Buffer.of(3), data.subarray(3)]);
+  assert.equal(H264.getSPSInfo(data)?.profileIdc, 0);
+  assert.deepEqual(H264.getSPSInfo(escaped), H264.getSPSInfo(data));
 });
 test('truncated and impossible SPS dimensions fail closed', () => {
   let data = sequenceParameterSet({ profile: 100, scaling: true, poc: 1, crop: [1, 2, 3, 4] });
@@ -181,6 +207,36 @@ for (let [first, mask] of [
     assert.equal(state.fuRtpTimestamp, undefined);
   });
 }
+test('FU-A assembles a large NAL across rollover without modifying or retaining packet data in the result', () => {
+  let state = {};
+  let nal = Buffer.alloc(120001);
+  nal[0] = 0x41;
+  for (let index = 1; index < nal.length; index++) {
+    nal[index] = index & 0xff;
+  }
+
+  let packets = [];
+  let result = undefined;
+  for (let offset = 1; offset < nal.length; offset += 1180) {
+    let end = Math.min(offset + 1180, nal.length);
+    let packet = Buffer.alloc(end - offset + 2);
+    H264.writeFragmentHeader(packet, 0, nal, offset, end);
+    nal.copy(packet, 2, offset, end);
+    packets.push(packet);
+    result = H264.acceptFu(state, packet, { sequenceNumber: (65530 + packets.length) & 0xffff, rtpTimestamp: 100 });
+    assert.equal(result.complete, end === nal.length);
+  }
+
+  assert.equal(packets[0][1], 0x81);
+  assert.equal(packets.at(-1)[1], 0x41);
+  for (let packet of packets) {
+    packet.fill(0);
+  }
+  assert.equal(result.bytes, nal.length);
+  assert.deepEqual(result.data, nal);
+  assert.deepEqual(state.fuParts, []);
+});
+
 for (let [label, payload, context, reason] of [
   ['missing payload', undefined, {}, 'invalid'],
   ['empty fragment', Buffer.from([0x7c, 0x85]), {}, 'invalid'],

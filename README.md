@@ -438,28 +438,25 @@ Use one override per device serial number and one per home name. Matching ignore
 
 By default, devices inherit applicable home and global settings. Changing a setting creates an explicit override for that device. A subtle outline marks controls with an explicit device override, even when the value matches the inherited default.
 
-For device inclusion or exclusion, the plugin checks the device first, then its home, then the global setting.
+For devices on enabled accounts, the first explicit `exclude` value wins.
 
 ```mermaid
 flowchart TD
-    A{"Device exclude explicitly set?"}
-    A -->|"Yes"| B["Use device setting"]
-    A -->|"No"| C{"Home exclude explicitly set?"}
-    C -->|"Yes"| D["Use home setting"]
-    C -->|"No"| E{"Global exclude configured?"}
-    E -->|"Yes"| F["Use global setting"]
-    E -->|"No"| G["Use built-in default: false"]
-    B --> H{"Exclude?"}
-    D --> H
-    F --> H
-    G --> H
-    H -->|"Yes"| I["Exclude device"]
-    H -->|"No"| J["Include eligible device"]
+    A{"Device override set?"}
+    A -->|Yes| B["Use device setting"]
+    A -->|No| C{"Home override set?"}
+    C -->|Yes| D["Use home setting"]
+    C -->|No| E["Use global setting<br/>Default: false"]
+    B --> F{"Exclude enabled?"}
+    D --> F
+    E --> F
+    F -->|Yes| G["Exclude device"]
+    F -->|No| H["Include eligible device"]
 ```
 
-An explicit `false` can include an eligible device even if its home or the global setting excludes it. An explicit `true` excludes the device.
+Set `exclude` to `true` to hide a device or `false` to include it even if its home or the global setting excludes it. Weather stations also require **Weather** to be enabled for their home.
 
-This flow applies to inclusion settings for devices from enabled accounts. A weather station also requires Weather to be enabled for its home. Other device settings do not necessarily use every level of inheritance. Motion, thermostat and hot water event logging, for example, use the global default unless overridden for the device.
+Motion, thermostat and hot water event logging inherit the global setting directly unless overridden for the device.
 
 > [!TIP]
 > Hover over a setting to see whether it uses a home setting, a global default, a built-in default or an explicit override.

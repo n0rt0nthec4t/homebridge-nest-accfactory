@@ -104,20 +104,20 @@ import MediaTimeline from '../src/camera/mediatimeline.js';
   }
 
   test('track cursors advance independently and binary seek handles mixed arrival order', () => {
-    let timeline = new MediaTimeline(10, 2, 8);
-    assert.equal(timeline.add(item('video', 300)), 10);
-    assert.equal(timeline.add(item('audio', 100)), 10);
-    assert.equal(timeline.add(item('audio', 200)), 11);
-    assert.equal(timeline.add(item('video', 400)), 11);
-    assert.equal(timeline.get('video', 10).time, 300);
-    assert.equal(timeline.seek('audio', 150), 11);
-    assert.equal(timeline.seek('audio', 50), 10);
-    assert.equal(timeline.seek('video', 500), 12);
-    assert.equal(timeline.empty, false);
+    let timeline = new MediaTimeline(8);
+    assert.equal(timeline.add(item('video', 300)), 0);
+    assert.equal(timeline.add(item('audio', 100)), 0);
+    assert.equal(timeline.add(item('audio', 200)), 1);
+    assert.equal(timeline.add(item('video', 400)), 1);
+    assert.equal(timeline.get('video', 0).time, 300);
+    assert.equal(timeline.seek('audio', 150), 1);
+    assert.equal(timeline.seek('audio', 50), 0);
+    assert.equal(timeline.seek('video', 500), 2);
+    assert.equal(timeline.size, 4);
   });
 
   test('a slow consumer cannot pin retention or prevent new frames entering either track', () => {
-    let timeline = new MediaTimeline(0, 2, 4);
+    let timeline = new MediaTimeline(4);
     for (let index = 0; index < 100; index++) {
       timeline.add(item('video', index * 20));
       timeline.add(item('audio', index * 20 + 10));
@@ -125,47 +125,61 @@ import MediaTimeline from '../src/camera/mediatimeline.js';
     }
     assert.equal(timeline.get('video', 0), undefined);
     assert.equal(timeline.get('video', timeline.end('video') - 1).time, 1980);
-    assert.equal(timeline.stats.droppedItems, 0);
-    assert.equal(timeline.stats.trimmedItems, 196);
+    assert.equal(timeline.end('audio'), 100);
+    assert.equal(timeline.start('video') + timeline.start('audio'), 196);
   });
 
   test('shared byte and item bounds evict the oldest track front and reject oversized units', () => {
-    let timeline = new MediaTimeline(0, 1, 10, 8);
+    let timeline = new MediaTimeline(10, 8);
     timeline.add(item('audio', 10, 3));
     timeline.add(item('video', 20, 4));
     timeline.add(item('video', 30, 4));
-    assert.equal(timeline.stats.retainedBytes, 8);
+    assert.equal(timeline.retainedBytes, 8);
     assert.equal(timeline.start('audio'), 1);
     assert.equal(timeline.add(item('audio', 40, 9)), undefined);
-    assert.equal(timeline.stats.droppedItems, 1);
-    assert.equal(timeline.stats.videoItems, 2);
-    assert.equal(timeline.stats.audioItems, 0);
+    assert.equal(timeline.retainedBytes, 8);
+    assert.equal(timeline.end('video') - timeline.start('video'), 2);
+    assert.equal(timeline.end('audio') - timeline.start('audio'), 0);
   });
 
   test('muting releases retained audio without changing video cursors or reusing audio indexes', () => {
-    let timeline = new MediaTimeline(5, 2, 4);
+    let timeline = new MediaTimeline(4);
     timeline.add(item('video', 100, 2));
     timeline.add(item('audio', 100, 3));
     timeline.add(item('audio', 120, 4));
     timeline.clear('audio');
-    assert.equal(timeline.get('video', 5).time, 100);
-    assert.equal(timeline.stats.retainedBytes, 2);
-    assert.equal(timeline.get('audio', 6), undefined);
-    assert.equal(timeline.add(item('audio', 140)), 7);
+    assert.equal(timeline.get('video', 0).time, 100);
+    assert.equal(timeline.retainedBytes, 2);
+    assert.equal(timeline.get('audio', 1), undefined);
+    assert.equal(timeline.add(item('audio', 140)), 2);
   });
 
   test('time trimming and clearing release payloads without reusing old track indexes', () => {
-    let timeline = new MediaTimeline(5, 2, 4);
+    let timeline = new MediaTimeline(4);
     timeline.add(item('video', 100, 2));
     timeline.add(item('audio', 200, 3));
     assert.equal(timeline.trim(NaN), 0);
     assert.equal(timeline.trim(150), 1);
-    assert.equal(timeline.stats.retainedBytes, 3);
+    assert.equal(timeline.retainedBytes, 3);
     timeline.clear();
-    assert.equal(timeline.empty, true);
-    assert.equal(timeline.stats.retainedBytes, 0);
-    assert.equal(timeline.add(item('audio', 1)), 6);
-    assert.equal(timeline.get('audio', 5), undefined);
+    assert.equal(timeline.size, 0);
+    assert.equal(timeline.retainedBytes, 0);
+    assert.equal(timeline.add(item('audio', 1)), 1);
+    assert.equal(timeline.get('audio', 0), undefined);
+  });
+
+  test('muting a wrapped track frees its byte budget without evicting the retained picture', () => {
+    let timeline = new MediaTimeline(4, 10);
+    for (let index = 0; index < 6; index++) {
+      timeline.add(item('audio', index, 2));
+    }
+    let picture = item('video', 6, 4);
+    timeline.add(picture);
+    timeline.clear('audio');
+    assert.equal(timeline.retainedBytes, 4);
+    assert.equal(timeline.add(item('audio', 7, 6)), 6);
+    assert.equal(timeline.get('video', 0), picture);
+    assert.equal(timeline.retainedBytes, 10);
   });
 
   test('invalid units cannot alter cursors or accounting', () => {
@@ -185,7 +199,7 @@ import MediaTimeline from '../src/camera/mediatimeline.js';
       [4, 0],
       [4, Infinity],
     ]) {
-      assert.throws(() => new MediaTimeline(0, 1, items, bytes), /retention/);
+      assert.throws(() => new MediaTimeline(items, bytes), /retention/);
     }
   });
 
@@ -221,10 +235,10 @@ test('arrival retention keeps both tracks through source drift', () => {
       timeline.add({ type: 'video', time: arrivedAt - 3000, arrivedAt, bytes: 1 });
     }
   }
-  assert.equal(timeline.stats.videoItems, 81);
-  assert.equal(timeline.stats.audioItems, 401);
+  assert.equal(timeline.end('video') - timeline.start('video'), 81);
+  assert.equal(timeline.end('audio') - timeline.start('audio'), 401);
   assert.equal(timeline.get('video', timeline.start('video')).arrivedAt, 4000);
   timeline.trim(21000);
-  assert.equal(timeline.stats.videoItems, 0);
-  assert.equal(timeline.stats.audioItems, 0);
+  assert.equal(timeline.end('video') - timeline.start('video'), 0);
+  assert.equal(timeline.end('audio') - timeline.start('audio'), 0);
 });

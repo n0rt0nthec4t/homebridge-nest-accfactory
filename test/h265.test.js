@@ -1,10 +1,11 @@
+import { importSource } from './helpers/import-source.js';
 // Exercise HEVC framing, parameter sets and RFC 7798 packet loss and recovery.
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import test from 'node:test';
 import { H265Packetizer } from 'werift';
 
-import StreamTransport from '../src/camera/streamtransport.js';
+let { default: WebRTC } = await importSource(new URL('../src/camera/webrtc.js', import.meta.url));
 import H265 from '../src/camera/h265.js';
 
 // Parameter sets from FFmpeg testsrc2 encoded with libx265 at 1152x864 and 15 fps.
@@ -146,7 +147,7 @@ test('HEVC timestamp groups require a marker and continuous fragments', () => {
   let group = { markerSeen: true };
   assert.equal(H265.isTimestampGroupComplete(group), true);
   assert.equal(H265.isTimestampGroupComplete(group, true), false);
-  Object.assign(group, H265.getPayloadInfo(Buffer.of(98, 1, 0x93, 1)));
+  Object.assign(group, H265.getPayloadInfo(Buffer.of(98, 1, 0x93, 0x80)));
   assert.equal(H265.isTimestampGroupComplete(group), false);
   group.hasFragmentEnd = true;
   assert.equal(H265.isTimestampGroupComplete(group), true);
@@ -159,12 +160,16 @@ test('HEVC recovery previews preserve the active chain and the random access gat
   assert.equal(parser.prepareFrame(initial, true), true);
   assert.equal(parser.prepareFrame({ nals: [VPS, SPS, PPS, delta] }), false);
   assert.equal(parser.prepareFrame(initial), true);
+  assert.deepEqual(initial.nals, [IDR]);
+  assert.deepEqual(initial.startNals, [VPS, SPS, PPS, IDR]);
+  assert.equal(initial.startNals[3], IDR);
 
   let invalid = Buffer.of(68, 1, 0xa0);
   assert.equal(parser.prepareFrame({ nals: [invalid, IDR] }, true), false);
   let earlier = { nals: [delta] };
   assert.equal(parser.prepareFrame(earlier), true);
   assert.equal(earlier.config, initial.config);
+  assert.equal(earlier.startNals, undefined);
 
   // A change on ordered delivery invalidates the preview's inherited PPS.
   assert.equal(parser.prepareFrame({ nals: [IDR] }, true), true);
@@ -175,7 +180,7 @@ test('HEVC recovery previews preserve the active chain and the random access gat
 
 test('HEVC transport validates configuration, learns dimensions and recovers only at a fresh random access picture', () => {
   let frames = [];
-  let transport = new StreamTransport({ consumer: { media: (frame) => frames.push(frame) } });
+  let transport = new WebRTC({ consumer: { media: (frame) => frames.push(frame) } });
   transport.video.codec = 'h265';
   let send = (...nals) => transport.emitMedia({ type: 'video', nals, keyFrame: true });
   send(IDR);
@@ -195,7 +200,7 @@ test('HEVC transport validates configuration, learns dimensions and recovers onl
   assert.equal(frames[1].config, frames[0].config);
   send(Buffer.of(2, 1, 0xc0));
   assert.equal(frames[2].keyFrame, false);
-  transport.setState(StreamTransport.STATE.RECONNECTING);
+  transport.setState(WebRTC.STATE.RECONNECTING);
   send(IDR);
   assert.equal(frames.length, 3);
   send(VPS, SPS, PPS, IDR);

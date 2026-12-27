@@ -24,7 +24,7 @@ import { DATA_SOURCE, RESOURCE_KIND, DEVICE_TYPE, PROTOBUF_RESOURCES, LOW_BATTER
 
 export default class NestLock extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.LOCK;
-  static VERSION = '2026.12.15'; // Code version
+  static VERSION = '2026.12.23'; // Code version
 
   // Define lock bolt states
   static STATE = {
@@ -50,6 +50,7 @@ export default class NestLock extends HomeKitDevice {
   onAdd() {
     // Setup lock service if not already present on the accessory and link it to the Eve app if configured to do so
     this.lockService = this.addService(this.hap.Service.LockMechanism, '', 1, { primary: true, history: {} });
+    this.addCharacteristic(this.lockService, this.hap.Characteristic.StatusFault);
 
     // Setup set characteristics
     this.addCharacteristic(this.lockService, this.hap.Characteristic.LockCurrentState, {

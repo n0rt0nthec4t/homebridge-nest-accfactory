@@ -8,7 +8,7 @@
 // Owns receiver credentials, the TLS socket, queued delivery and recovery timers.
 // AccountSession owns OAuth; HomeGraphAPI owns the gRPC transport and device cache.
 //
-// Code version 2026.12.22
+// Code version 2026.12.23
 // Mark Hulskamp
 
 // Define node.js modules
@@ -748,9 +748,24 @@ export default class GoogleHomePush {
           'Content-Type': 'application/json',
           ...(renew === true ? { Authorization: 'FIS_v2 ' + enrollment.fis.refreshToken } : {}),
         };
-        let response = await fetchWrapper(fetchWrapper.POST, url, { ...REGISTRATION_OPTIONS, signal, headers }, body).then((response) =>
-          response.json(),
-        );
+        let result = undefined;
+        try {
+          result = await fetchWrapper(fetchWrapper.POST, url, { ...REGISTRATION_OPTIONS, signal, headers }, body);
+        } catch (error) {
+          // Firebase treats 401/404 on renewal as an invalid installation. Let the
+          // receiver's normal backoff provision a fresh route on the next attempt.
+          if (renew === true && (error?.status === 401 || error?.status === 404)) {
+            current();
+            this.#enrollment = undefined;
+            if (this.#options.enrollmentState !== undefined) {
+              this.#options.enrollmentState.state = undefined;
+            }
+            this.#options.onEnrollment?.(undefined);
+            this.#options.log?.debug?.('Firebase rejected Google Home push enrollment; registering again on retry');
+          }
+          throw error;
+        }
+        let response = await result.json();
         current();
         let auth = renew === true ? response : response.authToken;
         if (

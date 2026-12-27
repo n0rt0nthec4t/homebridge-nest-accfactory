@@ -1,7 +1,7 @@
 // HKSV
 // Part of homebridge-nest-accfactory
 //
-// HomeKit Secure Video delegates for H.264 live streams and recordings.
+// Standard HomeKit delegates for H.264 live streams and HomeKit Secure Video recordings.
 // Manages stream preparation, SRTP sessions and the RTCP watchdog that closes
 // a live stream when HomeKit stops sending feedback.
 //
@@ -9,7 +9,7 @@
 // media and supplies each recording with fragmented MP4 output from FFmpeg.
 // The recording delegate delivers complete fragments to HAP-NodeJS.
 //
-// Code version 2026.12.23
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
@@ -110,14 +110,13 @@ export default class HKSV {
 
     let profiles = [hap.H264Profile.BASELINE, hap.H264Profile.MAIN];
     let levels = [hap.H264Level.LEVEL3_1, hap.H264Level.LEVEL3_2, hap.H264Level.LEVEL4_0];
-    let transport = camera.selectTransport()?.module;
     return {
       ...controller,
       streamingOptions: {
         supportedCryptoSuites: [hap.SRTPCryptoSuites.NONE, hap.SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
         video: { resolutions, codec: { type, profiles: [...profiles, hap.H264Profile.HIGH], levels } },
         audio: {
-          twoWayAudio: camera.supportsTalkback(this.audioCodec, transport?.TALKBACK_CODEC),
+          twoWayAudio: camera.supportsWebRTC() === true && camera.supportsTalkback(this.audioCodec),
           codecs: [{ type: hap.AudioStreamingCodecType.AAC_ELD, samplerate: hap.AudioStreamingSamplerate.KHZ_16, audioChannel: 1 }],
         },
       },
@@ -143,8 +142,12 @@ export default class HKSV {
   }
 
   async onTimer(message) {
-    // Use the normal stop path when HomeKit stops sending RTCP reports.
-    if (message.timer === 'live-rtcp-' + message.sessionID && this.#liveSessions.has(message.sessionID) === true) {
+    // A timeout may already be queued when feedback resets it or the session ID is reused.
+    if (
+      message.timer === 'live-rtcp-' + message.sessionID &&
+      message.watchdog !== undefined &&
+      this.#liveSessions.get(message.sessionID)?.watchdog === message.watchdog
+    ) {
       await this.handleStreamRequest({ type: this.#camera.hap.StreamRequestTypes.STOP, sessionID: message.sessionID });
     }
   }
@@ -232,7 +235,8 @@ export default class HKSV {
         camera.deviceData.description,
       );
 
-      if (camera.streamer === undefined) {
+      let streamer = camera.streamer;
+      if (streamer === undefined) {
         camera.log?.error?.(
           'Received request to start live video for "%s" however we do not have any associated streaming protocol support',
           camera.deviceData.description,
@@ -251,16 +255,14 @@ export default class HKSV {
       }
 
       // A muted microphone can still have a negotiated audio track. Only open
-      // the return path when the camera allows audio and the transport supports it.
-      let codecs = camera.streamer.codecs;
-      let includeAudio =
-        request.audio?.codec !== undefined && camera.deviceData.has_microphone !== false && codecs.audio !== undefined;
+      // the return path when the microphone and speaker are available.
+      let includeAudio = request.audio?.codec !== undefined && camera.deviceData.has_microphone !== false;
 
       let audioCodec = includeAudio === true && request.audio.codec === camera.hap.AudioStreamingCodecType.AAC_ELD ? 'aac-eld' : 'opus';
       let enableTalkback =
         includeAudio === true &&
         camera.deviceData.audio_enabled === true &&
-        camera.supportsTalkback(audioCodec, codecs.talkback);
+        camera.supportsTalkback(audioCodec);
 
       try {
         session.controller = new AbortController();
@@ -290,6 +292,13 @@ export default class HKSV {
           await session.output?.stop();
           return callback?.();
         }
+        if (camera.controller?.streamingAllowed === false) {
+          throw new Error('HomeKit streaming was disabled during startup');
+        }
+        if (session.output === undefined || camera.streamer !== streamer) {
+          throw new Error('Camera streamer unavailable');
+        }
+        // Check the source codec after acquisition, when negotiation may have changed it.
         session.output.start(camera.ffmpeg, {
           video: {
             ...this.#homeKitVideo(request.video),
@@ -312,10 +321,8 @@ export default class HKSV {
                 }
               : undefined,
           target: session.target,
-          sourceAudio: codecs.audio,
-          talkbackCodec: codecs.talkback,
           hardware: camera.deviceData.ffmpeg.hwaccel === true,
-          transcode: camera.deviceData.ffmpeg.transcode === true || codecs.video === Streamer.CODEC_TYPE.H265,
+          transcode: camera.deviceData.ffmpeg.transcode === true || streamer.videoCodec === Streamer.CODEC_TYPE.H265,
           onCommand: camera.logCommand,
         });
 
@@ -323,7 +330,8 @@ export default class HKSV {
         if (this.#liveSessions.get(request.sessionID) === session && session.rtcpSocket === undefined) {
           let timer = 'live-rtcp-' + request.sessionID;
           session.rtcpSocket = dgram.createSocket(session.family);
-          camera.addTimer(timer, { delay: 30000, message: { sessionID: request.sessionID } });
+          session.watchdog = Symbol();
+          camera.addTimer(timer, { delay: 30000, message: { sessionID: request.sessionID, watchdog: session.watchdog } });
           session.rtcpSocket.on('message', (packet) => {
             if (
               this.#liveSessions.get(request.sessionID) !== session ||
@@ -331,10 +339,11 @@ export default class HKSV {
             ) {
               return;
             }
+            session.watchdog = Symbol();
             camera.addTimer(timer, {
               delay: Math.max(10000, (request.video.rtcp_interval ?? 5) * 2000),
               reset: true,
-              message: { sessionID: request.sessionID },
+              message: { sessionID: request.sessionID, watchdog: session.watchdog },
             });
           });
           session.rtcpSocket.on('error', (error) => {
@@ -388,10 +397,13 @@ export default class HKSV {
 
   // Taken and adapted from:
   // https://github.com/hjdhjd/homebridge-unifi-protect/blob/eee6a4e379272b659baa6c19986d51f5bf2cbbbc/src/protect-ffmpeg-record.ts
-  async *handleRecordingStreamRequest(sessionID) {
+  async *handleRecordingStreamRequest(sessionID, signal) {
+    if (this.#closed === true || signal?.aborted === true) {
+      return;
+    }
     let camera = this.#camera;
     this.#declinedRecording = undefined;
-    if (camera.deviceData.streaming_enabled !== true || camera.deviceData.online !== true || camera.deviceData.migrating === true) {
+    if (camera.deviceData.streaming_enabled !== true || camera.deviceData.online !== true) {
       return;
     }
 
@@ -403,7 +415,8 @@ export default class HKSV {
       return;
     }
 
-    if (camera.streamer === undefined) {
+    let streamer = camera.streamer;
+    if (streamer === undefined) {
       camera.log?.error?.(
         'Received request to start recording for "%s" however we do not have any associated streaming protocol support',
         camera.deviceData.description,
@@ -429,13 +442,16 @@ export default class HKSV {
     // HomeKit chooses the MP4 tracks. Streamer supplies silence while muted.
     let includeAudio =
       camera.deviceData.has_microphone !== false &&
-      camera.streamer.codecs.audio !== undefined &&
+      camera.hap.Characteristic.RecordingAudioActive !== undefined &&
       camera.controller?.recordingManagement?.recordingManagementService?.getCharacteristic(camera.hap.Characteristic.RecordingAudioActive)
         ?.value === camera.hap.Characteristic.RecordingAudioActive.ENABLE;
 
     // Keep one owner through RTP preparation and process startup. HomeKit close
     // or shutdown can retire it before either asynchronous stage completes.
     let recording = { controller: new AbortController(), output: undefined };
+    // HAP aborts before closing the iterator. Local shutdown and privacy changes
+    // must also interrupt pending source acquisition and fragment reads.
+    signal = signal === undefined ? recording.controller.signal : AbortSignal.any([signal, recording.controller.signal]);
     this.stopRecording(sessionID);
     this.#recordingSessions.set(sessionID, recording);
 
@@ -445,7 +461,7 @@ export default class HKSV {
         options: {
           includeAudio,
           recordTime: performance.now() - CAMERA_PREBUFFER_LENGTH,
-          signal: recording.controller.signal,
+          signal,
           onClose: (error, cause) => {
             if (error !== undefined) {
               camera.log?.error?.('Recording output for "%s" stopped: %s', camera.deviceData.description, cause ?? 'output closed');
@@ -459,9 +475,12 @@ export default class HKSV {
           },
         },
       });
-      if (this.#recordingSessions.get(sessionID) !== recording) {
-        await recording.output?.stop();
+      if (signal.aborted === true || this.#recordingSessions.get(sessionID) !== recording) {
         return;
+      }
+      if (recording.output === undefined || camera.streamer !== streamer) {
+        this.#declinedRecording = sessionID;
+        throw new camera.hap.HDSProtocolError(camera.hap.HDSProtocolSpecificErrorReason.CANCELLED);
       }
 
       // The hub selects recording bounds and keyframe spacing independently
@@ -477,7 +496,6 @@ export default class HKSV {
           bitRate: config.parameters.bitRate,
         },
         includeAudio,
-        sourceAudio: camera.streamer.codecs.audio,
         hardware: camera.deviceData.ffmpeg.hwaccel === true,
         onCommand: camera.logCommand,
       });
@@ -487,21 +505,23 @@ export default class HKSV {
       // backpressure and drains complete fragments even after FFmpeg exits.
       for await (let data of recording.output.fragments()) {
         // A pending read can finish after audio was disabled or this owner retired.
-        if (recording.controller.signal.aborted === true) {
+        if (signal.aborted === true) {
           break;
         }
         yield { data, isLast: false };
       }
     } finally {
-      this.stopRecording(sessionID, recording);
+      if (this.#recordingSessions.get(sessionID) === recording) {
+        this.#recordingSessions.delete(sessionID);
+        recording.controller.abort();
+      }
       await recording.output?.stop();
     }
   }
 
   async closeRecordingStream(sessionID, closeReason) {
     let camera = this.#camera;
-    // HAP echoes our cancellation when motion has already cleared. That request
-    // never opened a recording, so there is no output to stop or failure to log.
+    // HAP echoes cancellation for declined requests that never started FFmpeg.
     if (
       sessionID !== undefined &&
       this.#declinedRecording === sessionID &&
@@ -526,35 +546,41 @@ export default class HKSV {
     }
   }
 
-  // Legacy HomeKit can already have recording enabled when a source is replaced
-  // or comes back online. HAP owns the recording buffer for modern cameras.
-  async resumeRecordingBuffer() {
-    let camera = this.#camera;
-    let service = camera.controller?.recordingManagement?.recordingManagementService;
-    if (
-      camera.streamer?.isBuffering() === false &&
-      service !== undefined &&
-      service.getCharacteristic(camera.hap.Characteristic.Active).value === camera.hap.Characteristic.Active.ACTIVE
-    ) {
-      await camera.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_BUFFER, { options: {} });
-    }
-  }
-
   async updateRecordingActive(enableRecording) {
     let camera = this.#camera;
-    if (camera.streamer === undefined) {
+    if (this.#closed === true || camera.streamer === undefined) {
+      return;
+    }
+
+    // HAP calls the delegate before committing an Active write. Only read the
+    // combined policy when restoring demand or reacting to a privacy change.
+    let restoring = enableRecording === undefined;
+    let recording = camera.controller.recordingManagement;
+    if (restoring === true) {
+      enableRecording = camera.controller.recordingAllowed ??
+        recording?.recordingManagementService.getCharacteristic(camera.hap.Characteristic.Active).value ===
+          camera.hap.Characteristic.Active.ACTIVE;
+    } else if (
+      enableRecording === true &&
+      recording?.operatingModeService?.getCharacteristic(camera.hap.Characteristic.HomeKitCameraActive).value ===
+        camera.hap.Characteristic.HomeKitCameraActive.OFF
+    ) {
       return;
     }
 
     if (enableRecording === true && camera.streamer.isBuffering() === false) {
       // Retain pre-event video while waiting for cloud motion notifications.
-      camera.log?.info?.('Recording was turned on for "%s"', camera.deviceData.description);
+      if (restoring === false) {
+        camera.log?.info?.('Recording was turned on for "%s"', camera.deviceData.description);
+      }
       await camera.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_BUFFER, { options: {} });
     }
 
     if (enableRecording === false && camera.streamer.isBuffering() === true) {
       await camera.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_BUFFER);
-      camera.log?.warn?.('Recording was turned off for "%s"', camera.deviceData.description);
+      if (restoring === false) {
+        camera.log?.warn?.('Recording was turned off for "%s"', camera.deviceData.description);
+      }
     }
   }
 
@@ -604,10 +630,10 @@ export default class HKSV {
     session?.output?.stop().catch((error) => camera.log?.error?.('Live output cleanup failed: %s', error.message));
   }
 
-  stopRecording(sessionID, owner) {
+  stopRecording(sessionID) {
     let camera = this.#camera;
     for (let [id, recording] of this.#recordingSessions) {
-      if ((sessionID === undefined || id === sessionID) && (owner === undefined || recording === owner)) {
+      if (sessionID === undefined || id === sessionID) {
         // Detach ownership first: stopping a process can notify lifecycle listeners.
         this.#recordingSessions.delete(id);
         recording.controller.abort();

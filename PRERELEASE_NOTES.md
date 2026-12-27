@@ -8,6 +8,49 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+> [!IMPORTANT]
+> **Cameras and doorbells now require Google Home and WebRTC.** NexusTalk support has been removed.
+> If you still manage a camera in the Nest app, [transfer it to Google Home](https://support.google.com/googlehome/answer/13038234?hl=en) before upgrading. Cameras that only support NexusTalk can no longer stream or record.
+>
+> A warning triangle in the **Devices** tab identifies cameras that need transferring. Open the device settings for instructions. You can keep your existing HomeKit pairing.
+
+> [!NOTE]
+> **Using a custom FFmpeg build?** Check that it includes the NUT demuxer. Live video and recordings now use a direct pipe to FFmpeg instead of a local RTSP server.
+
+### Changed
+
+- Live views and recordings share one WebRTC connection per camera. Each viewer and recording has its own playback timing, so a slow viewer can catch up independently.
+- Standard HomeKit adjusts live buffering between 200 and 300 ms. Modern HomeKit leaves playback timing to HAP and requests the highest active tier’s quality without changing your Google Home settings.
+- Modern HomeKit uses HAP’s default session limits per camera (five local and six WebRTC). **Maximum simultaneous viewers** now appears only for standard HomeKit.
+- Camera diagnostics distinguish gaps in incoming media, delivery to FFmpeg and encoded video output. WebRTC logs include Google timing data when available.
+
+### Fixed
+
+#### Cameras and doorbells
+
+- Modern HomeKit starts with the first complete keyframe. A 640×360 preview fills the requested 16:9 HD tier so the stream can show full detail when HD arrives.
+- Reduced video interruptions from late, duplicate or retransmitted packets. After a track or resolution change, playback waits for a keyframe with matching decoder settings.
+- Live views can catch up after a prolonged delay without skipping footage in standard HomeKit recordings. Delayed audio is less likely to stall recording or Modern HomeKit video.
+- Improved audio and video synchronisation at startup and during long streams, including when only one track supplies clock reports.
+- Pending snapshots no longer delay camera startup. Reconnection can proceed while Google acknowledges the previous session’s end. A timeout from an old viewer can no longer stop its replacement.
+- Standard HomeKit respects camera privacy when restoring the recording buffer, cancels withdrawn recording requests and checks both talkback ports before starting live video.
+
+#### Devices and settings
+
+- Heat Links retain supported hot water temperature controls regardless of which API discovers them first. Settings honour heating-only overrides. [#358](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/358) [@no1knows](https://github.com/no1knows)
+- HomeKit clears the active temperature sensor when Google Home confirms it was unlinked from the thermostat.
+- Eve shows when a Nest Protect alarm is silenced and retains the last known state during incomplete updates.
+- Nest × Yale locks report offline status without a Homebridge `StatusFault` warning.
+- Blank duration settings, including spaces, use their defaults.
+
+#### Accounts and privacy
+
+- Google Home push keeps its registration through temporary sign-in failures and registers again if Firebase rejects renewal with HTTP 401 or 404.
+- Camera streaming uses credentials from the selected account only. Nest session tokens and cookies stay out of the video pipeline.
+- Support dumps redact Nest Protect hush keys, Google Home device names, familiar face names and camera hostnames. Stable aliases replace face and mobile device IDs.
+
+Several fixes address [#401](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/401).
+
 ## [1.0.0-beta.27] - 2026-12-23
 
 🎄 **Merry Christmas, everyone!** Beta.27 is our final release of 2026. Thanks to everyone who tested a beta, reported a bug or contributed code this year. See you in 2027!

@@ -31,6 +31,7 @@ For reviews, explain how each finding can occur, which users or callers it affec
 Apply these conventions to the plugin, settings UI, scripts and tests.
 
 - Prefer `let` for local variables, including loop bindings, destructuring and local callbacks, even when assigned only once. Reserve `const` for named constants and fixed module-level bindings.
+- Initialise class fields and local variables explicitly at declaration. Use `undefined` when there is no meaningful initial value. In `for...of` and `for...in` loops, the loop supplies the value.
 - Use explicit string concatenation for dynamic strings. Do not use template literals.
 - For boolean values and boolean-returning calls, use explicit comparisons such as `enabled === true` or `isReady() === false`. Preserve the distinction between an absent value and an explicit `false`.
 - Use predicates such as `queue.length > 0` directly. Return or pass the comparison when a boolean is required instead of branching just to return `true` or `false`.

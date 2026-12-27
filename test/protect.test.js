@@ -87,6 +87,23 @@ for (let [sensor, state, expected] of [
   });
 }
 
+for (let [smoke, co, expected] of [
+  ['ALLOWED', 'DISALLOWED', false],
+  ['DISALLOWED', 'ALLOWED', false],
+  ['ALLOWED', 'ALLOWED', false],
+  ['ALLOWED', 'SILENCED', true],
+  ['SILENCED', 'UNDEFINED', true],
+  ['UNDEFINED', 'ALLOWED', undefined],
+  ['ALLOWED', undefined, undefined],
+]) {
+  test('HomeGraph Protect hush state with smoke=' + smoke + ', CO=' + co, () => {
+    let raw = protectHomeGraphFixture();
+    protectSensorProperty(raw, 0, 'alarmSilenceState', smoke);
+    protectSensorProperty(raw, 1, 'alarmSilenceState', co);
+    assert.equal(map(raw).data.hushed_state, expected);
+  });
+}
+
 for (let [capacity, level, low] of [
   ['full', 100, false],
   ['high', 75, false],

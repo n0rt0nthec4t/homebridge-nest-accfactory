@@ -140,7 +140,7 @@
             "type": "boolean",
             "default": false,
             "title": "Modern HomeKit cameras (experimental)",
-            "description": "Enable iOS 27 camera features, including live viewing at multiple quality levels and HEVC recording. Your home hub and viewing devices must run software version 27 or later. This may increase CPU usage on your Homebridge server. NexusTalk cameras require Speex encoding for two-way audio."
+            "description": "Enable iOS 27 camera features, including live viewing at multiple quality levels and HEVC recording. Your home hub and viewing devices must run software version 27 or later. This may increase CPU usage on your Homebridge server."
           },
           "logMotionEvents": {
             "type": "boolean",
@@ -186,7 +186,7 @@
             },
             "maxStreams": {
               "type": "integer",
-              "description": "How many devices can watch this camera simultaneously.",
+              "description": "Maximum live viewers for this camera in standard HomeKit mode.",
               "minimum": 1,
               "maximum": 4
             },
@@ -523,7 +523,7 @@
         {
           "key": "options.maxStreams",
           "title": "Maximum simultaneous viewers",
-          "description": "How many devices can watch each camera's live video at the same time"
+          "description": "Maximum live viewers per camera in standard HomeKit mode."
         },
         {
           "key": "options.debug",

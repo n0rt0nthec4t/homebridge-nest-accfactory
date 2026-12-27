@@ -318,11 +318,7 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
         assert.equal(value(service, C.StatusTampered), C.StatusTampered.NOT_TAMPERED);
         assert.equal(value(service, C.StatusFault), C.StatusFault.NO_FAULT);
         assert.deepEqual(flow.writes, []);
-        // HAP does not list StatusFault on LockMechanism; retain visibility of this existing extension warning.
-        assert.deepEqual(
-          flow.warnings.map((warning) => warning.message),
-          ['Characteristic not in required or optional characteristic section for service LockMechanism. Adding anyway.'],
-        );
+        assert.deepEqual(flow.warnings, []);
       });
     }
   }
@@ -1769,6 +1765,9 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     let identities = flow.device.accessory.services.map((service) => [service.UUID, service.subtype]);
     flow.device.accessory = hap.Accessory.deserialize(hap.Accessory.serialize(flow.device.accessory));
     let cached = flow.device.accessory.getService(hap.Service.LockMechanism);
+    flow.device.accessory.on('characteristic-warning', (warning) => flow.warnings.push(warning));
+    assert.equal(cached.testCharacteristic(C.StatusFault), true);
+    let fault = cached.getCharacteristic(C.StatusFault);
     assert.equal(cached.testCharacteristic(C.StatusTampered), true);
     assert.equal(cached.testCharacteristic(C.LockManagementAutoSecurityTimeout), true);
     flow.device.deviceData.tampered = null;
@@ -1777,6 +1776,12 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     await flow.device.onAdd();
     await flow.device.onUpdate(flow.device.deviceData);
     assert.equal(flow.device.lockService, cached);
+    await flow.device.update({ online: false });
+    assert.equal(fault.value, C.StatusFault.GENERAL_FAULT);
+    await flow.device.update({ online: true });
+    assert.equal(fault.value, C.StatusFault.NO_FAULT);
+    assert.equal(cached.getCharacteristic(C.StatusFault), fault);
+    assert.deepEqual(flow.warnings, []);
     assert.equal(cached.testCharacteristic(C.StatusTampered), false);
     assert.equal(cached.testCharacteristic(C.LockManagementAutoSecurityTimeout), false);
     assert.equal(flow.device.accessory.UUID, uuid);
@@ -2267,6 +2272,41 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     assert.deepEqual(selection.props.perms, [hap.Perms.PAIRED_READ, hap.Perms.PAIRED_WRITE, hap.Perms.NOTIFY]);
     await selection.handleSetRequest(true);
     assert.deepEqual(flow.writes, [{ uuid: getResourceKey('account', 'HomeGraph', 'sensor'), active_sensor: true }]);
+
+    let parentId = getResourceKey('account', 'HomeGraph', 'parent');
+    let field = 'temperatureSetting.knownThermostatTemperatureSensors';
+    let known = raw[parentId].value[field];
+    let changed = new Map([[parentId, { fields: new Set([field]) }]]);
+    let updateList = async (list) => {
+      raw[parentId].value[field] = list;
+      let result = processRawData(undefined, raw, { options: {} }, undefined, changed);
+      await flow.device.update(result['22AA_NATIVE_FIXTURE'].data);
+    };
+    for (let incomplete of [undefined, { array: { values: {} } }, { array: { values: [{}] } }]) {
+      await updateList(incomplete);
+      assert.equal(flow.device.deviceData.associated_thermostat, parentId);
+      assert.equal(await selection.handleGetRequest(), true);
+    }
+    let other = structuredClone(known);
+    other.array.values[0].properties.properties[0].value.text = 'other';
+    await updateList(other);
+    assert.equal(selection.value, false);
+    await updateList(known);
+    assert.equal(selection.value, true);
+    await updateList({ array: { values: [] } });
+    assert.equal(flow.device.deviceData.associated_thermostat, null);
+    assert.equal(flow.device.deviceData.active_sensor, null);
+    assert.equal(selection.value, false);
+    await assert.rejects(
+      selection.handleSetRequest(true),
+      (error) => (error.hapStatus ?? error) === hap.HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+    );
+    assert.equal(flow.writes.length, 1);
+    await updateList(known);
+    assert.equal(await selection.handleGetRequest(), true);
+    await selection.handleSetRequest(true);
+    assert.deepEqual(flow.writes[1], flow.writes[0]);
+
     raw[getResourceKey('account', 'HomeGraph', 'sensor')].value['temperatureSetting.ambientAirTemperatureC'].number = 23.5;
     raw[getResourceKey('account', 'HomeGraph', 'sensor')].value['charging.descriptiveCapacityRemaining'].text = 'low';
     raw[getResourceKey('account', 'HomeGraph', 'sensor')].value['deviceStatus.online'].boolean = false;
@@ -2407,7 +2447,7 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       { version: 2.5, hap: { ...hap, HAPStorage: { storage: () => ({ getItem: () => undefined, setItemSync() {} }) } } },
       { warn: (...args) => warnings.push(args) },
     );
-    await history.linkToEveHome(flow.device.smokeService, { messages: (type, message) => flow.device.onMessage(type, message) });
+    await history.linkToEveHome(flow.device.smokeService, { messages: flow.device.message.bind(flow.device) });
     let configuration = flow.device.smokeService.getCharacteristic(C.EveGetConfiguration);
     let identities = flow.device.accessory.services.map((service) => [service.UUID, service.subtype]);
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -2427,6 +2467,31 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
         flow.device.accessory.services.map((service) => [service.UUID, service.subtype]),
         identities,
       );
+    }
+    flow.device.historyService = history;
+    let refresh = context.mock.method(history, 'updateEveHome');
+    let status = flow.device.smokeService.getCharacteristic(C.EveDeviceStatus);
+    protectSensorProperty(raw, 0, 'currentSensorState', 'smoke detected');
+    protectSensorProperty(raw, 1, 'currentSensorState', 'carbon monoxide detected');
+    for (let [state, muted] of [
+      ['SILENCED', true],
+      ['ALLOWED', false],
+      ['SILENCED', true],
+      ['UNDEFINED', true],
+      [undefined, true],
+      ['DISALLOWED', false],
+    ]) {
+      protectSensorProperty(raw, 0, 'alarmSilenceState', state);
+      let update = processRawData(undefined, raw, { options: {} })['06TESTPROTECT'].data;
+      // Exercise the refresh even when missing silence data leaves the merged state unchanged.
+      await flow.device.update(update, { force: true });
+      await refresh.mock.calls.at(-1).result;
+      refresh.mock.resetCalls();
+      // Read the pushed value directly. A HomeKit GET would refresh it again after the update.
+      assert.equal((status.value & (1 << 25)) !== 0, muted);
+      assert.equal(history.EveSmokePersist.hushedstate, muted);
+      assert.equal(value(flow.device.smokeService, C.SmokeDetected), C.SmokeDetected.SMOKE_DETECTED);
+      assert.equal(value(flow.device.carbonMonoxideService, C.CarbonMonoxideDetected), C.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL);
     }
     assert.deepEqual(warnings, []);
     assert.deepEqual(flow.writes, []);

@@ -86,8 +86,9 @@ test('duration parsing applies lower bounds and preserves missing-value defaults
   assert.equal(parseDurationToSeconds('1 second', { min: 30 }), 30);
   assert.equal(parseDurationToSeconds('2 hours 3 minutes 4 seconds'), 7384);
   assert.equal(parseDurationToSeconds('bad'), null);
-  for (let input of [undefined, null, '']) {
-    assert.equal(parseDurationToSeconds(input, { defaultValue: 15 }), 15);
+  assert.equal(parseDurationToSeconds(' 0 ', { defaultValue: 15 }), 0);
+  for (let input of [undefined, null, '', '   ', '\t\n']) {
+    assert.equal(parseDurationToSeconds(input, { defaultValue: 15, min: 30 }), 15);
   }
 });
 test('software versions pad short versions and fail closed on strings without numbers', () => {
@@ -128,6 +129,62 @@ test('UDP allocations share reservations across concurrent callers and release f
   UDPPorts.release(25000);
   UDPPorts.release(undefined);
   assert.equal(await UDPPorts.allocate(), 25000);
+});
+
+test('UDP pairs skip overflow, occupied neighbours and reservations, then release both ports', async (context) => {
+  let candidates = [65535, 25100, 25102, 25101, 25103, 25104, 25102, 25103];
+  let checked = [];
+  let closed = 0;
+  context.mock.method(dgram, 'createSocket', (family) => {
+    assert.equal(family, 'udp6');
+    let socket = new EventEmitter();
+    socket.bind = ({ port }, ready) => {
+      let selected = port === 0 ? candidates.shift() : port;
+      assert.ok(selected <= 65535);
+      checked.push(selected);
+      socket.address = () => ({ port: selected });
+      if (port === 25101) {
+        socket.emit('error', Object.assign(new Error('Busy'), { code: 'EADDRINUSE' }));
+      } else {
+        ready();
+      }
+    };
+    socket.close = (done) => {
+      closed++;
+      done();
+    };
+    return socket;
+  });
+  context.after(() => {
+    for (let port of checked) {
+      UDPPorts.release(port);
+    }
+  });
+  let pair = await UDPPorts.allocate('udp6', 2);
+  assert.equal(pair, 25102);
+  assert.deepEqual(checked, [65535, 25100, 25101, 25102, 25103]);
+  assert.equal(await UDPPorts.allocate('udp6', 2), 25104);
+  UDPPorts.release(pair, 2);
+  assert.equal(await UDPPorts.allocate('udp6'), 25102);
+  assert.equal(await UDPPorts.allocate('udp6'), 25103);
+  assert.equal(closed, checked.length);
+});
+
+test('UDP allocation limits retries when no pair is available', async (context) => {
+  await assert.rejects(UDPPorts.allocate('udp4', 3), RangeError);
+  let attempts = 0;
+  context.mock.method(dgram, 'createSocket', () => {
+    let socket = new EventEmitter();
+    socket.bind = (options, ready) => {
+      assert.ok(++attempts <= 32);
+      ready();
+    };
+    socket.address = () => ({ port: 65535 });
+    socket.close = (done) => done();
+    return socket;
+  });
+  await assert.rejects(UDPPorts.allocate('udp4', 2), /Could not reserve/);
+  assert.equal(attempts, 32);
 });
 
 for (let failure of ['bind-event', 'bind-throw', 'close']) {

@@ -2597,6 +2597,61 @@ test('empty and failed discovery retain manual home and device entry', async () 
   assert.equal(flow.get('add-device').hidden, true, 'retained discovered devices still use tiles');
 });
 
+for (let reverse of [false, true]) {
+  test('Heat Link settings retain temperature support across accounts, reverse=' + reverse, async () => {
+    let accounts = [
+      { name: 'Protobuf', type: 'nest', access_token: 'fabricated-first' },
+      { name: 'HomeGraph', type: 'googlehome', refreshToken: 'fabricated-other', useHomeGraph: true },
+    ];
+    let read = async ({ accounts }) => {
+      let graph = accounts[0].useHomeGraph === true;
+      let capabilities = { hotWaterBoost: false, hotWaterTemperature: graph === false };
+      return {
+        status: 'success',
+        priority: graph === true ? 1 : 0,
+        devices: [{ serialNumber: 'LINK', name: accounts[0].name, type: 'Heatlink', capabilities }],
+      };
+    };
+    let flow = await deviceSettings(read, [], undefined, { accounts: reverse === true ? accounts.reverse() : accounts, discover: read });
+    assert.equal(flow.get('device-gallery').querySelector('.device-tile-name')?.textContent, 'HomeGraph');
+    let keys = (await openDevice(flow)).querySelectorAll('.setting-row').map((field) => field['data-option']);
+    assert.equal(keys.includes('hotwaterMinTemp'), true);
+    assert.equal(keys.includes('hotwaterBoostTime'), false);
+    let index = reverse === true ? 1 : 0;
+    await accountTile(flow.get, index).emit();
+    let enabled = flow.get('accounts-list').querySelectorAll('input').find((input) => input.id === 'enabled-account-' + index);
+    enabled.checked = false;
+    await enabled.emit('change');
+    assert.equal(flow.get('device-gallery').querySelectorAll('.device-tile').length, 0);
+  });
+}
+
+test('camera transfer warning follows discovery without creating an override', async () => {
+  let device = { serialNumber: 'CAM', name: 'Entry', type: 'Camera' };
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [device] }), []);
+  await flow.get('discover-devices').emit();
+  let row = await openDevice(flow);
+  let gallery = flow.get('device-gallery');
+  assert.equal(gallery.querySelectorAll('.device-tile-warning').length, 0);
+  assert.equal(row.querySelectorAll('.device-warning').length, 0);
+  device.capabilities = { webrtc: false };
+  await flow.get('discover-devices').emit();
+  let editor = flow.get('devices-list');
+  let badge = gallery.querySelector('.device-tile-warning');
+  assert.match(badge.textContent, /⚠/);
+  assert.equal(badge.title, 'Transfer this camera to Google Home');
+  assert.equal(badge['aria-label'], 'Warning. ' + badge.title);
+  let warning = editor.querySelector('.device-warning');
+  assert.doesNotMatch(warning.textContent, /⚠/);
+  assert.equal(warning.querySelector('a').textContent, badge.title);
+  assert.equal(warning.querySelector('a').href, 'https://support.google.com/googlehome/answer/13038234?hl=en');
+  device.capabilities = { webrtc: true };
+  await flow.get('discover-devices').emit();
+  assert.equal(gallery.querySelectorAll('.device-tile-warning').length, 0);
+  assert.equal(editor.querySelectorAll('.device-warning').length, 0);
+  assert.deepEqual(flow.config.devices, []);
+});
+
 test('Heat Link editors follow refreshed capabilities without changing saved settings', async () => {
   let original = { serialNumber: 'LINK', hotwaterBoostTime: '60m', hotwaterMinTemp: '35', eveHistory: false, custom: 'keep' };
   let device = { serialNumber: 'LINK', name: 'Water', type: 'Heatlink' };
@@ -2616,7 +2671,59 @@ test('Heat Link editors follow refreshed capabilities without changing saved set
   device.capabilities = { hotWaterBoost: false, hotWaterTemperature: false };
   await flow.get('discover-devices').emit();
   assert.equal(flow.get('device-gallery').querySelectorAll('.device-tile').length, 0);
+  assert.equal(flow.get('devices-list').querySelectorAll('.selected-device').length, 0);
+  assert.equal(flow.get('unmatched-overrides').hidden, true);
   assert.deepEqual(flow.config.devices, [original]);
+});
+
+test('Refreshing a Heat Link clears invalid temperature input only when temperature control is unsupported', async () => {
+  let original = { serialNumber: 'LINK', hotwaterMinTemp: '35', hotwaterMaxTemp: '60' };
+  let device = { serialNumber: 'LINK', name: 'Water', type: 'Heatlink' };
+  let flow = await deviceSettings(async () => ({ status: 'success', devices: [device] }), [original]);
+  await flow.get('discover-devices').emit();
+  let editor = await openDevice(flow);
+  for (let input of editor.querySelectorAll('input').filter((input) => input.type === 'number')) {
+    input.value = '35.2';
+    input.validity = { valid: false };
+    await input.emit('input');
+  }
+  await flow.get('discover-devices').emit();
+  assert.match(flow.get('save-status').textContent, /Minimum hot water temperature/);
+  device.capabilities = { hotWaterBoost: false, hotWaterTemperature: false };
+  await flow.get('discover-devices').emit();
+  assert.equal(flow.get('save-status').textContent, '');
+  assert.equal(flow.get('discard-invalid-settings').hidden, true);
+  assert.deepEqual(flow.config.devices, [original]);
+});
+
+test('A hidden heating-only Heat Link stays matched and its saved limits do not block saving', async () => {
+  let original = { serialNumber: 'LINK', exclude: true, hotwaterMinTemp: '70', hotwaterMaxTemp: '40' };
+  let device = {
+    serialNumber: 'LINK',
+    name: 'Upstairs',
+    type: 'Heatlink',
+    capabilities: { hotWaterBoost: false, hotWaterTemperature: false },
+  };
+  let discover = async () => ({ status: 'success', devices: [device] });
+  let flow = await deviceSettings(discover, [original]);
+  await flow.get('discover-devices').emit();
+  assert.equal(flow.get('unmatched-overrides').hidden, true);
+  assert.equal(flow.get('save-status').textContent, '');
+  assert.equal(flow.get('device-gallery').querySelectorAll('.device-tile').length, 0);
+  let rows = flow.get('options-fields').querySelectorAll('.setting-row');
+  let debug = rows.find((row) => row['data-option'] === 'debug').querySelector('input');
+  debug.checked = true;
+  await debug.emit('change');
+  await setImmediate();
+  await flow.get('native-save').emit();
+  assert.deepEqual(flow.persisted.devices, [original]);
+  flow = await deviceSettings(discover, flow.persisted.devices);
+  await flow.get('discover-devices').emit();
+  assert.equal(flow.get('unmatched-overrides').hidden, true);
+  device.capabilities.hotWaterTemperature = true;
+  await flow.get('discover-devices').emit();
+  assert.match(flow.get('save-status').textContent, /lower than the maximum/);
+  assert.equal((await openDevice(flow)).querySelector('.editor-inclusion').querySelector('input').checked, false);
 });
 
 test('Saving a boost duration preserves hidden Heat Link temperature limits', async () => {
@@ -3215,10 +3322,11 @@ test('HKSV3 settings stay hidden without a positive capability check and preserv
 test('a camera inherits the global HKSV3 switch until explicitly disabled, including after reopening settings', async () => {
   let discover = async () => ({ status: 'success', devices: [{ serialNumber: 'CAMERA', name: 'Entry', type: 'Camera' }] });
   let cameraSupport = async () => true;
-  let flow = await deviceSettings(discover, [{ serialNumber: 'CAMERA', ffmpegTranscode: false }], undefined, {
+  let flow = await deviceSettings(discover, [{ serialNumber: 'CAMERA', ffmpegTranscode: false, maxStreams: 1 }], undefined, {
     cameraSupport,
-    options: { ffmpegTranscode: true },
+    options: { ffmpegTranscode: true, maxStreams: 4 },
   });
+  let viewers = (id) => flow.get(id).querySelectorAll('.setting-row').find((row) => row['data-option'] === 'maxStreams');
   let transcode = (id) => flow.get(id).querySelectorAll('.setting-row').find((row) => row['data-option'] === 'ffmpegTranscode');
   let control = (id) =>
     flow.get(id).querySelectorAll('.setting-row').find((row) => row['data-option'] === 'modernCamera').querySelector('input');
@@ -3236,6 +3344,8 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   assert.equal(Object.hasOwn(flow.config.devices[0], 'modernCamera'), false);
   await openDevice(flow);
   let device = control('devices-list');
+  assert.equal(viewers('options-fields').hidden, true);
+  assert.equal(viewers('devices-list').hidden, true);
   assert.equal(device.checked, true);
   device.checked = false;
   await device.emit('change');
@@ -3250,6 +3360,10 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   await openDevice(flow);
   assert.equal(control('options-fields').checked, true);
   assert.equal(control('devices-list').checked, false);
+  assert.equal(viewers('options-fields').hidden, true);
+  assert.equal(viewers('devices-list').hidden, false);
+  assert.equal(Number(viewers('devices-list').querySelector('input').value), 1);
+  assert.equal(flow.config.options.maxStreams, 4);
   assert.equal(ffmpegFields(flow).hardware.checked, true);
   let rows = flow.get('devices-list').querySelectorAll('.setting-row');
   assert.equal(rows.find((row) => row['data-option'] === 'ffmpegHWAccel').querySelector('input').checked, false);
@@ -3262,6 +3376,7 @@ test('a camera inherits the global HKSV3 switch until explicitly disabled, inclu
   assert.equal(transcode('devices-list'), undefined);
   assert.equal(flow.config.options.ffmpegTranscode, true);
   assert.equal(flow.config.devices[0].ffmpegTranscode, false);
+  assert.equal(viewers('options-fields').hidden, false);
 });
 
 test('doorbell settings group video before logging and keep device help and overrides scoped', async () => {
@@ -3284,7 +3399,7 @@ test('doorbell settings group video before logging and keep device help and over
     'ffmpegHWAccel', 'logMotionEvents', 'ffmpegDebug',
   ]);
   let deviceHelp = {
-    maxStreams: 'How many devices can watch this camera simultaneously.',
+    maxStreams: 'Maximum live viewers for this camera in standard HomeKit mode.',
     ffmpegHWAccel: 'Use a supported hardware video encoder when available.',
     logMotionEvents: 'Write detected motion events to the Homebridge log',
     modernCamera: 'Enable iOS 27 camera features, including multi-quality live viewing and HEVC recording.',

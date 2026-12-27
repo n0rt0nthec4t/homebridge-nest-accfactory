@@ -1,19 +1,14 @@
 // WebRTC
 // Part of homebridge-nest-accfactory
 //
-// StreamTransport implementation for Google Nest WebRTC streams. Owns its Werift
-// peer, Foyer signalling, ICE/DTLS-SRTP lifecycle, RTP frame assembly and recovery,
-// plus Opus talkback. Account Observe traffic has a separate transport.
+// Google Home camera receiver for live viewing, recording and snapshots.
+// Manages Foyer signalling, the Werift peer connection, media recovery and Opus talkback.
 //
-// Emits complete video groups with matching decoder configuration and compressed Opus frames.
-// Jitter queues and synchronous recovery work stay bounded. Streamer owns retained
-// media and output pacing; source timestamps are not delivery deadlines.
+// Reassembles H.264 and H.265 pictures and aligns their presentation times with Opus
+// using RTCP sender reports. Streamer owns media retention, delivery to consumers
+// and reconnect scheduling.
 //
-// ICE connectivity does not establish media readiness: a decodable keyframe does.
-// Paired RTCP sender reports establish A/V timing; arrival time is an estimate until
-// both reports exist, and synchronisation must never rewind either track.
-//
-// Code version 2026.12.23
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
@@ -23,13 +18,13 @@ import * as werift from 'werift';
 // Define node.js modules
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
-import { setInterval, clearInterval, setTimeout, clearTimeout } from 'node:timers';
+import { setTimeout, clearTimeout, setInterval, clearInterval } from 'node:timers';
 
 // Define our modules
-import StreamTransport from './streamtransport.js';
-import { getProtoType } from '../protobuf.js';
+import H264 from './h264.js';
+import H265 from './h265.js';
 import { createFoyerTransport } from '../api/homegraph.js';
-import { getOpusPacketSamples } from 'werift/nonstandard';
+import { getProtoType } from '../protobuf.js';
 
 // Define constants
 import { __dirname, GOOGLE_HOME_FOYER_PREFIX } from '../consts.js';
@@ -62,501 +57,618 @@ const JOIN_STREAM_REASONS = {
   104: 'scheduled down',
 };
 
-const EXTEND_INTERVAL = 30000; // Send extend command to Google Home Foyer every this period for active streams
-const RTP_SEQUENCE_WRAP = 0x10000; // For wrapping sequence calculations
-const RTP_SEQUENCE_MASK = 0xffff; // 16-bit RTP sequence number mask
-const RTP_TIMESTAMP_MASK = 0x100000000; // 32-bit RTP timestamp wrap mask
-const RTP_TIMESTAMP_MAX_DELTA = 0x7fffffff; // Max positive delta for timestamp comparison
-const RTP_PACKET_HEADER_SIZE = 12; // RTP packet header size in bytes
-const RTP_H265_VIDEO_PAYLOAD_TYPE = 96; // HEVC primary payload
-const RTP_H265_VIDEO_RTX_PAYLOAD_TYPE = 97;
-const RTP_H264_VIDEO_PAYLOAD_TYPE = 98; // H.264 video payload type
-const RTP_H264_VIDEO_RTX_PAYLOAD_TYPE = 99; // H.264 RTX payload type for retransmissions
-const RTP_OPUS_AUDIO_PAYLOAD_TYPE = 111; // Opus audio payload type
-const KEYFRAME_PLAYBACK_BASE_MS = 2500; // Initial incomplete keyframe deadline during playback
-const VIDEO_MAX_ASSEMBLY_MS = 4000; // Startup allowance and absolute assembly limit per picture
-const VIDEO_FRAGMENT_WAIT_MS = 900; // Inactivity limit for a progressing picture
-const KEYFRAME_DEFAULT_BYTES = 2 * 1024 * 1024; // Startup allowance before source resolution/bitrate is known
-const KEYFRAME_MAX_BYTES = 4 * 1024 * 1024; // Absolute bound for unusually large high-resolution keyframes
-const KEYFRAME_BYTES_PER_PIXEL = 0.5; // Conservative compressed-keyframe allowance derived from learned resolution
-const KEYFRAME_BITRATE_SECONDS = 4; // Allow a keyframe burst up to four seconds of the learned average bitrate
-const VIDEO_SILENCE_MS = 1000; // Ask for a picture before the HomeKit two-second stall warning.
-const STALLED_TIMEOUT = 10000; // Time with no playback packets before we consider stream stalled and attempt restart
-const CLOCK_RATE_WINDOW_MS = 30000; // Average sender clock error across multiple reports.
-const CLOCK_RATE_TOLERANCE = 0.002; // Larger changes indicate a discontinuity, not oscillator drift.
-const CLOCK_SYNC_MAX_ADJUSTMENT_MS = 10000; // Allow startup skew, but never apply a correction beyond the source stall allowance.
-// Allow delayed Opus packets to arrive within the existing 300 ms playout headroom.
+// Foyer session and stream health
+const EXTEND_INTERVAL = 30000; // Renew remote streams every 30 seconds
+const WATCH_INTERVAL_MS = 250;
+const STARTUP_TIMEOUT_MS = 16000;
+const STARTUP_KEYFRAME_REQUEST_MAX_MS = 12000;
+const STALLED_TIMEOUT = 10000; // Reconnect after ten seconds without accepted video
+const SLOW_CLOSE_MS = 2000;
+const RECONNECT_END_TIMEOUT_MS = 2000;
+const VIDEO_SILENCE_MS = 1000; // Request a picture while audio still flows
+const KEYFRAME_REQUEST_INTERVAL_MS = 1500;
+const PLAYBACK_REQUEST_LIMIT = 3; // Initial request plus two retries
+
+// RTP sequence arithmetic and packet layout
+const RTP_SEQUENCE_WRAP = 0x10000;
+const RTP_SEQUENCE_MASK = RTP_SEQUENCE_WRAP - 1;
+const OPEN_TIMEOUT = 30000; // Bound Google signalling and peer setup.
+const VIDEO_FPS_INTERVALS = 20; // Source frame intervals per cadence estimate
+const VIDEO_FPS_LOG_CHANGE_THRESHOLD = 5; // Minimum rounded FPS change before logging updated stream media
+const MEDIA_BITRATE_WINDOW_MS = 5000; // Rolling window used to estimate emitted media bitrate
+const MEDIA_BITRATE_MIN_WINDOW_MS = 1000; // Minimum sample duration before reporting estimated bitrate
+const CODEC = { H264: 'h264', H265: 'h265', OPUS: 'opus' };
+
+// RTP payload types advertised in the Google WebRTC offer.
+const VIDEO_FORMATS = [
+  { codec: CODEC.H265, mimeType: 'video/H265', id: 96, rtx: 97 },
+  {
+    codec: CODEC.H264, mimeType: 'video/H264', id: 98, rtx: 99,
+    parameters: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
+  },
+];
+const OPUS_SILK_SAMPLES = [480, 960, 1920, 2880]; // 10, 20, 40 and 60 ms at 48 kHz
+const RTP_OPUS_AUDIO_PAYLOAD_TYPE = 111;
+const VIDEO_STARTUP_REMB_BPS = 4_000_000; // Initial hint while waiting for the first picture
+
+const GOOGLE_TIMING_WINDOW_MS = 30000; // Google player limits the RTP reference to 30 seconds
+
+// Sender clock estimation
+const CLOCK_RATE_WINDOW_MS = 30000;
+const CLOCK_RATE_TOLERANCE = 0.002; // Limit estimated clock drift to 0.2%
+const CLOCK_SYNC_MAX_ADJUSTMENT_MS = 10000;
+
+// Reordering and per-callback work limits
 const AUDIO_RTP_REORDER_DELAY_MS = 150;
-const AUDIO_RTP_REORDER_MAX_PACKETS = 64; // Bound audio RTP reorder queue
-const VIDEO_RTP_REORDER_DELAY_MS = 250; // Hold video RTP briefly so reordered fragments/RTX can arrive before fragment assembly
-const VIDEO_RTP_REORDER_MAX_PACKETS = 4096; // Bound video RTP queue while allowing a fragmented 4MiB keyframe plus packet overhead
-const VIDEO_RTP_DRAIN_MAX_GROUPS = 8; // Bound synchronous video jitter release work per callback
-const VIDEO_RTP_DRAIN_MAX_PACKETS = 128; // Bound synchronous video assembly work per callback
-const KEYFRAME_REQUEST_INTERVAL_MS = 1500; // Normal interval between keyframe requests
-const PLAYBACK_REQUEST_LIMIT = 3; // Include the initial request and allow two follow-ups per interruption
-const KEYFRAME_IDLE_MS = 2 * VIDEO_RTP_REORDER_DELAY_MS; // Give reordered fragments two jitter windows before requesting another picture
-const STARTUP_KEYFRAME_REQUEST_MAX_MS = 12000; // Bound startup retries so slow sources do not spam RTCP forever
-const VIDEO_REMB_BITRATE = 4_000_000; // Raise the sender's conservative startup estimate while keyframes are requested
+const AUDIO_RTP_REORDER_MAX_PACKETS = 64;
+const VIDEO_RTP_REORDER_MAX_MS = 250;
+const VIDEO_MAX_PENDING_REPAIRS = 128;
+const VIDEO_REORDER_MIN_MS = 160; // Leave room for two 80 ms repair attempts.
+const VIDEO_RTP_REORDER_MAX_PACKETS = 4096;
+const VIDEO_RTP_REORDER_MAX_GROUPS = 256;
+const VIDEO_RTP_DRAIN_MAX_GROUPS = 8;
+const VIDEO_RTP_DRAIN_MAX_PACKETS = 128;
+
+// Picture assembly and decoder recovery
+const VIDEO_MAX_ASSEMBLY_MS = 4000;
+const KEYFRAME_PLAYBACK_BASE_MS = 2500;
+const VIDEO_FRAGMENT_WAIT_MS = 900;
+const KEYFRAME_IDLE_MS = 2 * VIDEO_RTP_REORDER_MAX_MS;
+const MAX_FRAME_BYTES = 4 * 1024 * 1024; // Hard limit for a compressed media unit
+const KEYFRAME_DEFAULT_BYTES = 2 * 1024 * 1024;
+const KEYFRAME_BYTES_PER_PIXEL = 0.5;
+const KEYFRAME_BITRATE_SECONDS = 4; // Allow a burst of four seconds of average video bitrate
 
 // WebRTC object
-export default class WebRTC extends StreamTransport {
-  static TALKBACK_CODEC = StreamTransport.CODEC_TYPE.OPUS;
+export default class WebRTC {
+  static CODEC_TYPE = CODEC;
+  static AUDIO_INTERRUPTION_MS = 300; // Allow bursty packet delivery before treating audio as interrupted
 
-  token = undefined; // oauth2 token
-  fieldTest = undefined;
+  static STATE = {
+    CONNECTING: 'transport-connecting',
+    CONNECTED: 'transport-connected',
+    READY: 'transport-ready',
+    RECONNECTING: 'transport-reconnecting',
+    CLOSING: 'transport-closing',
+    CLOSED: 'transport-closed',
+  };
+
+  static MEDIA_TYPE = {
+    VIDEO: 'video',
+    AUDIO: 'audio',
+  };
+
+  static VIDEO_CODECS = new Map([[CODEC.H264, H264], [CODEC.H265, H265]]);
+
+  // Read the Opus TOC (RFC 6716 section 3) without decoding the payload.
+  // Return 48 kHz samples per packet, or undefined for missing or invalid duration data.
+  static opusPacketSamples(packet) {
+    if (Buffer.isBuffer(packet) === false || packet.length === 0) {
+      return;
+    }
+
+    // SILK, hybrid and CELT use different frame duration tables.
+    let config = packet[0] >> 3;
+    let frameSamples = config < 12 ? OPUS_SILK_SAMPLES[config & 3] : config < 16 ? 480 << (config & 1) : 120 << (config & 3);
+    let code = packet[0] & 3;
+    if (code === 3 && packet.length < 2) {
+      return;
+    }
+    let frames = code === 0 ? 1 : code === 3 ? packet[1] & 63 : 2;
+    let samples = frameSamples * frames;
+    return samples > 0 && samples <= 5760 ? samples : undefined; // 120 ms maximum
+  }
+
+  video = { codec: CODEC.H264, clockRate: 90000 };
+  audio = { codec: CODEC.OPUS, sampleRate: 48000, channels: 2 };
+
+  stats = {
+    lifecycle: {
+      connectingAt: undefined,
+      connectedAt: undefined,
+      readyAt: undefined,
+      closedAt: undefined,
+      reconnects: 0,
+      reconnectReasons: {},
+    },
+
+    media: undefined,
+  };
+
+  #state = WebRTC.STATE.CLOSED; // Current transport lifecycle state
+  #decoderReady = undefined; // Live tracks start blocked until the consumer accepts a keyframe.
+  #reportedVideoMetadata = {}; // Last video metadata reported to debug logs
+  #videoIntervals = new Float64Array(VIDEO_FPS_INTERVALS);
+  #videoIntervalCount = 0;
+  #lastVideoMetadataTimestamp = undefined; // Last source video timestamp used for FPS learning
+  #videoParser = undefined; // Parameter sets belong to a single source generation
+  #bitrateWindows = {}; // Per-media rolling byte counters for bitrate estimation
 
   // Internal data only for this class
-  #grpcTransport = undefined; // Shared protobuf/gRPC client for Google Home Foyer APIs
-  #streamId = undefined; // Stream ID
-  #streamingDeviceId = undefined; // PHX resource ID used by JoinStream
-  #googleHomeDeviceUUID = undefined; // Normal Nest/Google protobuf device ID translated to a Google Foyer device ID
-  #accountUUID = undefined; // Stable account scope for pooled signalling connections.
-  #peerConnection = undefined;
-  #allowHEVC = false;
-  #videoTransceiver = undefined;
-  #audioTransceiver = undefined;
-  #extendTimer = undefined; // Stream extend timer
-  #stalledTimer = undefined; // One watchdog for startup, recovery and stalled playback
-  #lastPacketAt = undefined; // Last playback packet receipt time in ms
-  #lastVideoFrameAt = undefined; // Watchdog start or last accepted video frame, independent of audio activity.
-  #closeTask = undefined; // Concurrent teardown requests wait for the same peer.
-  #clockSync = undefined; // Last paired report times and any unconfirmed change in A/V alignment.
-  #clockSyncRejected = false; // Log an unusable sender-report relationship only once per source pair.
-  #tracks = { audio: {}, video: {}, talkback: {} }; // Track state for audio and video
+  #session = undefined; // Current peer and its signalling, media queues and timers
+  #closing = undefined; // Concurrent close requests share the same teardown promise
+  #client = undefined; // Foyer client retained across source reconnects
+  #account = undefined; // Account UUID used to scope the Foyer client and camera IDs
+  #ids = undefined; // Google device ID for view intent and talkback, streaming device ID for JoinStream
+  #hevc = false; // Allow an H.265 offer alongside H.264
 
   constructor(options = {}) {
-    super(options);
+    this.#resetMediaStats();
 
-    // Setup WebRTC-specific codec defaults; StreamTransport owns the shared media shape.
-    this.#allowHEVC = options.allowHEVC === true;
-    this.video.codecPending = this.#allowHEVC;
-    this.video.codec = StreamTransport.CODEC_TYPE.H264;
-    this.video.clockRate = 90000;
-    this.audio.codec = StreamTransport.CODEC_TYPE.OPUS;
-    this.audio.sampleRate = 48000;
-    this.audio.channels = 2;
-    this.audio.frameDuration = 20;
-    // FFmpeg still expects the advertised audio track during local fallback
-    // video. A valid 20 ms Opus silence packet lets it start without a source.
-    this.audio.blank = Buffer.from([0xf8, 0xff, 0xfe]);
-    this.talkback.codec = WebRTC.TALKBACK_CODEC;
-    this.talkback.sampleRate = 48000;
-    this.talkback.channels = 2;
+    // Optional consumer callback interface.
+    this.consumer = typeof options?.consumer === 'object' && options.consumer !== null ? options.consumer : {};
 
+    // Optional logger passed through by the owning device.
+    this.log = options?.log;
+    this.description = options?.description;
+    this.ffmpegDebug = options?.ffmpegDebug === true;
+
+    this.#hevc = options.allowHEVC === true;
+    this.video.codecPending = this.#hevc;
     this.update(options);
   }
 
-  // Class functions
-  async doOpen() {
-    if (this.connecting === true || this.#closeTask !== undefined || this.#peerConnection !== undefined) {
-      return;
-    }
+  // Extra playout time for direct live receivers, independent of packet reordering.
+  get videoDelayMs() {
+    let delay = this.#session?.video.delay;
+    // Fade in between 5 and 10 fps. A sparse stream does not need another frame of delay.
+    let scale = delay?.period > 0 ? Math.min(1, Math.max(0, (1000 / delay.period - 5) / 5)) : 1;
+    return delay === undefined ? 0 : (delay.jitter + delay.repair) * scale;
+  }
 
-    this.video.codecPending = this.#allowHEVC;
-    this.stats.webrtc = undefined;
-    this.#streamId = undefined;
-    this.#tracks = { audio: {}, video: {}, talkback: {} };
-
-    // Both the Google UUID and stream signalling ID must resolve to this camera.
-    // Without this mapping we cannot start streaming or recording.
-    if (typeof this.#googleHomeDeviceUUID !== 'string' || this.#googleHomeDeviceUUID === '' || this.#streamingDeviceId === undefined) {
-      this?.log?.debug?.('Google Home camera IDs not resolved for uuid "%s"', this.uuid);
-      this.setState(StreamTransport.STATE.CLOSED, { reason: 'google-device-id-missing' });
-      return;
-    }
-
-    // Keep the original H264 offer when the consumer cannot receive HEVC.
-    let videoFeedback = [{ type: 'ccm', parameter: 'fir' }, { type: 'nack' }, { type: 'nack', parameter: 'pli' }, { type: 'goog-remb' }];
-    let peerConnection = new werift.RTCPeerConnection({
-      iceUseIpv4: true,
-      iceUseIpv6: false,
-      bundlePolicy: 'max-bundle',
-      // Added in Werift 0.27 (default false): remove padding and compact media sequences
-      // so padding cannot look like lost video fragments.
-      filterProbePaddingOnReceiveRtp: true,
-      codecs: {
-        audio: [
-          new werift.RTCRtpCodecParameters({
-            mimeType: 'audio/opus',
-            clockRate: 48000,
-            channels: 2,
-            rtcpFeedback: [{ type: 'nack' }],
-            parameters: 'minptime=10;useinbandfec=1',
-            payloadType: RTP_OPUS_AUDIO_PAYLOAD_TYPE,
-          }),
-        ],
-        video: [
-          ...(this.#allowHEVC === true ? [
-            new werift.RTCRtpCodecParameters({
-              mimeType: 'video/H265',
-              clockRate: 90000,
-              rtcpFeedback: videoFeedback,
-              payloadType: RTP_H265_VIDEO_PAYLOAD_TYPE,
-            }),
-            new werift.RTCRtpCodecParameters({
-              mimeType: 'video/rtx',
-              clockRate: 90000,
-              parameters: 'apt=' + RTP_H265_VIDEO_PAYLOAD_TYPE,
-              payloadType: RTP_H265_VIDEO_RTX_PAYLOAD_TYPE,
-            }),
-          ] : []),
-          new werift.RTCRtpCodecParameters({
-            mimeType: 'video/H264',
-            clockRate: 90000,
-            rtcpFeedback: videoFeedback,
-            parameters: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
-            payloadType: RTP_H264_VIDEO_PAYLOAD_TYPE,
-          }),
-          new werift.RTCRtpCodecParameters({
-            mimeType: 'video/rtx',
-            clockRate: 90000,
-            parameters: 'apt=' + RTP_H264_VIDEO_PAYLOAD_TYPE,
-            payloadType: RTP_H264_VIDEO_RTX_PAYLOAD_TYPE,
-          }),
-        ],
-      },
-      headerExtensions: {
-        audio: [werift.useAudioLevelIndication()],
-      },
-    });
-
-    this.#peerConnection = peerConnection;
-    this.setState(StreamTransport.STATE.CONNECTING);
-
-    peerConnection.onDataChannel.subscribe((channel) => {
-      if (this.#peerConnection === peerConnection && channel.label === 'lms_notifications') {
-        this.#watchNotifications(channel);
+  // Recovery previews and ordered delivery share one parser per source generation.
+  get videoParser() {
+    let Codec = WebRTC.VIDEO_CODECS.get(this.video.codec ?? CODEC.H264);
+    if (Codec !== undefined) {
+      this.#videoParser ??= new Codec();
+      if (this.#videoParser.constructor === Codec) {
+        return this.#videoParser;
       }
-    });
-    peerConnection.createDataChannel('webrtc-datachannel');
+    }
+  }
 
-    this.#audioTransceiver = peerConnection.addTransceiver('audio', {
-      direction: 'sendrecv',
-    });
+  get state() {
+    return this.#state;
+  }
 
-    this.#videoTransceiver = peerConnection.addTransceiver('video', {
-      direction: 'recvonly',
-    });
+  get decoderReady() {
+    return this.#decoderReady === true;
+  }
 
-    // Create our SDP offer and send it to Google Home Foyer.
-    // If accepted, we will get an SDP answer back plus a streamId for later extend/end/talkback calls.
-    let [homeFoyerResponse, webRTCOffer] = await Promise.all([
-      this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'SendCameraViewIntent', {
-        request: [{ googleDeviceId: { googleUuid: this.#googleHomeDeviceUUID }, command: 'VIEW_INTENT_START' }],
-      }),
-      peerConnection.createOffer().then(async (offer) => {
-        await peerConnection.setLocalDescription(offer);
-        return peerConnection.localDescription ?? offer;
-      }),
-    ]);
-
-    if (this.#peerConnection !== peerConnection) {
+  // A token refresh can reuse the current peer. Changing the account, endpoint
+  // or device invalidates the camera IDs resolved for the previous identity.
+  update(options = {}) {
+    if (options === null || typeof options !== 'object') {
       return;
     }
 
-    if (homeFoyerResponse?.status !== 0) {
-      this?.log?.debug?.('Request to start camera viewing was not accepted for uuid "%s"', this.uuid);
-      await this.close('view-intent-failed');
-      return;
-    }
+    let account = options.apiAccess?.accountUUID ?? this.#account;
+    let fieldTest = options.apiAccess?.fieldTest ?? this.fieldTest ?? false;
+    let uuid = options.apiAccess?.resourceId ?? options.uuid ?? this.uuid;
+    let replaceClient = this.#account !== account || fieldTest !== this.fieldTest;
 
-    homeFoyerResponse = await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'JoinStream', {
-      command: 'offer',
-      deviceId: this.#streamingDeviceId,
-      local: false, // Keep local requests disabled while their A/V clock alignment is investigated.
-      streamContext: 'STREAM_CONTEXT_DEFAULT',
-      initialPlaybackState: 'INITIAL_PLAYBACK_STATE_PLAYING',
-      // Learn the actual source dimensions from the received stream.
-      requestedVideoResolution: 'VIDEO_RESOLUTION_QUAD_HIGH',
-      //requestedVideoResolution: 'VIDEO_RESOLUTION_FULL_HIGH',
-      // setLocalDescription() gathers ICE candidates and updates the peer's SDP.
-      // The earlier createOffer() value does not contain those candidates.
-      sdp: webRTCOffer.sdp,
-    });
-
-    if (this.#peerConnection !== peerConnection) {
-      return;
-    }
-
-    // Foyer can report an action rejection inside a successful gRPC answer.
-    let joinStatus = homeFoyerResponse?.data?.[0]?.joinStreamStatus ?? 0;
-    if (
-      homeFoyerResponse?.status !== 0 ||
-      joinStatus !== 0 ||
-      homeFoyerResponse?.data?.[0]?.responseType !== 'answer' ||
-      homeFoyerResponse?.data?.[0]?.streamId === undefined ||
-      homeFoyerResponse?.data?.[0]?.sdp === undefined
-    ) {
-      this?.log?.debug?.(
-        'WebRTC offer was not agreed with remote for uuid "%s". gRPC status: %s, join status: %s',
-        this.uuid,
-        homeFoyerResponse?.status,
-        JOIN_STREAM_REASONS[joinStatus] === undefined ? joinStatus : joinStatus + ' (' + JOIN_STREAM_REASONS[joinStatus] + ')',
-      );
-
-      await this.close('offer-rejected');
-      return;
-    }
-
-    // Use the answer's private candidates as the existing signal for local access.
-    // Requesting local access alone does not mean Google offered a LAN endpoint.
-    let localAccessGranted =
-      /a=candidate:.* (10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|fd[0-9a-f]{2}:[0-9a-f:]+)/i.test(
-        homeFoyerResponse.data[0].sdp || '',
-      ) === true;
-
-    // Track subscription callbacks feed the media-specific assembly paths.
-    // Audio remains native Opus; video is assembled into complete access units.
-    // Track and RTP callbacks retain their peer owner across asynchronous teardown.
-    this.#audioTransceiver?.onTrack?.subscribe?.((track) => {
-      if (this.#peerConnection !== peerConnection) {
-        return;
+    if (replaceClient === true || this.uuid !== uuid) {
+      this.#ids = undefined;
+      if (this.#session !== undefined) {
+        this.log?.debug?.('Google Home camera identity changed during an active WebRTC session for uuid "%s"', this.uuid);
+        this.close('identity-changed');
       }
-      this.#handlePlaybackBegin(StreamTransport.MEDIA_TYPE.AUDIO);
-      let clock = this.#tracks.audio.clock;
-      track.onReceiveRtcp?.subscribe?.((packet) => {
-        if (this.#peerConnection === peerConnection && this.#tracks.audio.clock === clock) {
-          this.#handleSenderReport('audio', packet);
-        }
+    }
+
+    this.uuid = uuid;
+    if (options.cameraIds !== undefined) {
+      this.#ids = options.cameraIds;
+    }
+
+    if (this.#account !== account) {
+      this.token = undefined;
+    }
+    if (typeof options.apiAccess?.oauth2 === 'string' && options.apiAccess.oauth2.trim() !== '') {
+      this.token = options.apiAccess.oauth2;
+    }
+
+    // Read the current token on each call so a refresh also applies to an open stream.
+    if (replaceClient === true || this.#client === undefined) {
+      this.#client?.release();
+      this.#account = account;
+      this.fieldTest = fieldTest;
+      this.#client = createFoyerTransport({
+        uuid: account,
+        log: this.log,
+        fieldTest,
+        getAuthHeader: () =>
+          this.#account === account && this.fieldTest === fieldTest && this.token !== undefined ? 'Bearer ' + this.token : '',
       });
-
-      track.onReceiveRtp.subscribe((rtpPacket) => {
-        if (
-          this.#peerConnection !== peerConnection ||
-          this.#tracks.audio.clock !== clock ||
-          track.codec.payloadType !== RTP_OPUS_AUDIO_PAYLOAD_TYPE
-        ) {
-          // Ignore retired peers and unsupported audio payload types.
-          return;
-        }
-
-        this.#handlePlaybackAudioPacket(rtpPacket);
-      });
-    });
-
-    // An answer can retain both codecs. Report each primary payload once per
-    // peer, using the packet header even when the track defaults to another codec.
-    let accepted = new Map();
-    // Bind once per peer, whether the choice is fixed, negotiated in SDP or
-    // deferred until the first primary packet. onTrack can run before the answer.
-    let selectVideo = (codec) => {
-      let video = this.#tracks.video;
-      let hevc = codec === StreamTransport.CODEC_TYPE.H265;
-      video.Codec = StreamTransport.VIDEO_CODECS.get(codec);
-      video.headers = Object.values(video.Codec.PARAMETER_SETS);
-      video.id = hevc === true ? RTP_H265_VIDEO_PAYLOAD_TYPE : RTP_H264_VIDEO_PAYLOAD_TYPE;
-      video.rtxId = hevc === true ? RTP_H265_VIDEO_RTX_PAYLOAD_TYPE : RTP_H264_VIDEO_RTX_PAYLOAD_TYPE;
-      if (this.video.codecPending === true) {
-        this.video.codec = codec;
-        this.video.codecPending = false;
-        this.consumer?.videoCodec?.(codec);
-      }
-    };
-    if (this.video.codecPending === false) {
-      selectVideo(this.video.codec);
     }
-    let reportedH265 = false;
-    let reportedH264 = false;
-    this.#videoTransceiver?.onTrack?.subscribe?.((track) => {
-      if (this.#peerConnection !== peerConnection) {
-        return;
-      }
-      this.#handlePlaybackBegin(StreamTransport.MEDIA_TYPE.VIDEO);
-      let clock = this.#tracks.video.clock;
-      track.onReceiveRtcp?.subscribe?.((packet) => {
-        if (this.#peerConnection === peerConnection && this.#tracks.video.clock === clock) {
-          this.#handleSenderReport('video', packet);
-        }
-      });
+  }
 
-      track.onReceiveRtp.subscribe((rtpPacket, extensions, info) => {
-        if (this.#peerConnection !== peerConnection || this.#tracks.video.clock !== clock) {
-          return;
-        }
-
-        let payloadType = rtpPacket?.header?.payloadType;
-        if (this.video.codecPending === true) {
-          // A dual-codec answer leaves the sender's choice open. RTX and empty
-          // probe packets cannot select a decoder for the entire connection.
-          let codec = accepted.get(payloadType);
-          if (codec === undefined || Buffer.isBuffer(rtpPacket.payload) === false || rtpPacket.payload.length === 0) {
-            return;
-          }
-          selectVideo(codec);
-        }
-        if (payloadType === RTP_H265_VIDEO_PAYLOAD_TYPE && reportedH265 === false) {
-          reportedH265 = true;
-          this.log?.debug?.('WebRTC received H265 (PT %d) for "%s"', payloadType, this.uuid);
-        } else if (payloadType === RTP_H264_VIDEO_PAYLOAD_TYPE && reportedH264 === false) {
-          reportedH264 = true;
-          this.log?.debug?.('WebRTC received H264 (PT %d) for "%s"', payloadType, this.uuid);
-        }
-        // Only the codec bound to this source can enter its jitter buffer.
-        let video = this.#tracks.video;
-        if (payloadType !== video.id && payloadType !== video.rtxId) {
-          return;
-        }
-        // Werift normally restores RTX to the original media payload before delivery.
-        let retransmission = info?.type === 'retransmission' || payloadType === video.rtxId;
-        if (retransmission === true) {
-          this.recordVideoReorder('retransmissions');
-        }
-        this.#handlePlaybackVideoPacket(rtpPacket, retransmission);
-      });
-    });
-
-    this.#streamId = homeFoyerResponse.data[0].streamId;
-
-    await peerConnection?.setRemoteDescription?.({
-      type: 'answer',
-      sdp: homeFoyerResponse.data[0].sdp,
-    });
-
-    // SDP setup can finish after close or replacement. Only the current peer
-    // may subscribe to ICE changes and own the stream-extension timer.
-    if (this.#peerConnection !== peerConnection) {
-      return;
-    }
-
-    // Use Werift's negotiated codecs and log only known labels, never the SDP.
-    for (let codec of this.#videoTransceiver.codecs) {
-      if (this.#allowHEVC === true && codec.payloadType === RTP_H265_VIDEO_PAYLOAD_TYPE && codec.mimeType.toLowerCase() === 'video/h265') {
-        accepted.set(codec.payloadType, StreamTransport.CODEC_TYPE.H265);
-      } else if (codec.payloadType === RTP_H264_VIDEO_PAYLOAD_TYPE && codec.mimeType.toLowerCase() === 'video/h264') {
-        accepted.set(codec.payloadType, StreamTransport.CODEC_TYPE.H264);
-      }
-    }
-    this.log?.debug?.(
-      'WebRTC offered %s for "%s". Answer accepted %s',
-      this.#allowHEVC === true ? 'H265, H264' : 'H264',
-      this.uuid,
-      [...accepted.values()].join(', ').toUpperCase() || 'neither',
-    );
-    if (accepted.size === 0) {
-      await this.close();
+  // A resolved identity belongs to this attempt only. Direct callers can configure their own default.
+  async open(signal, cameraIds = this.#ids) {
+    if (signal?.aborted === true) {
       return false;
     }
-    if (accepted.size === 1 && this.video.codecPending === true) {
-      selectVideo(accepted.values().next().value);
+    if (this.#session?.opening !== undefined) {
+      return this.#session.opening.promise;
+    }
+    if (this.#session !== undefined || this.#closing !== undefined) {
+      return false;
     }
 
-    // Werift handles video NACKs internally. Use the answered Opus feedback,
-    // never the local offer or a parameterised video request such as nack pli.
-    let { currentDirection, codecs, receiver } = this.#audioTransceiver;
-    let opus = codecs.find((codec) =>
-      codec.payloadType === RTP_OPUS_AUDIO_PAYLOAD_TYPE && codec.mimeType.toLowerCase() === 'audio/opus',
-    );
-    let audioNack =
-      (currentDirection === 'sendrecv' || currentDirection === 'recvonly') &&
-      opus?.rtcpFeedback.some((feedback) => feedback.type.toLowerCase() === 'nack' && feedback.parameter === undefined) === true;
-    if (audioNack === true) {
-      // The track removes probe padding and renumbers packets. Feedback must
-      // use the original sequence on the authenticated, bundled RTP transport.
-      let audio = this.#tracks.audio;
-      let dtls = receiver.dtlsTransport;
-      audio.feedback = dtls.onRtp.subscribe(({ header }) => {
-        if (header.payloadType !== RTP_OPUS_AUDIO_PAYLOAD_TYPE || header.ssrc !== audio.ssrc || this.#peerConnection !== peerConnection) {
-          return;
-        }
+    // View intent and talkback use the Google device ID. JoinStream uses the streaming ID from the same account.
+    let { googleDeviceId, streamingDeviceId } = cameraIds ?? {};
+    if ([googleDeviceId, streamingDeviceId].some((id) => typeof id !== 'string' || id.trim().length === 0) === true) {
+      this.log?.debug?.('Google Home camera IDs not resolved for uuid "%s"', this.uuid);
+      this.setState(WebRTC.STATE.CLOSED, { reason: 'google-device-id-missing' });
+      return false;
+    }
 
-        let previous = audio.jitter.wireSequence;
-        let delta = previous === undefined ? 1 : (header.sequenceNumber - previous) & RTP_SEQUENCE_MASK;
-        if (delta === 0 || delta >= RTP_SEQUENCE_WRAP / 2) {
-          return;
-        }
-        audio.jitter.wireSequence = header.sequenceNumber;
+    this.stats.webrtc = undefined;
+    this.video.codecPending = this.#hevc;
 
-        // Ask once per gap. One RTCP NACK entry covers a packet ID and 16 following bits.
-        let missing = delta - 1;
-        if (missing === 0 || missing > 17) {
-          return;
-        }
-        let lost = Array.from({ length: missing }, (_, index) => (previous + index + 1) & RTP_SEQUENCE_MASK);
-        let feedback = new werift.GenericNack({ senderSsrc: receiver.rtcpSsrc, mediaSourceSsrc: header.ssrc, lost });
-        dtls.sendRtcp([new werift.RtcpTransportLayerFeedback({ feedback })]).catch(() => {
-          this.log?.debug?.('Unable to send WebRTC Opus NACK for "%s"', this.uuid);
-        });
+    // Keep wall clock steps out of queue expiry, drift estimation and recovery.
+    let origin = Date.now() - performance.now();
+    let client = this.#client;
+    let session = {
+      opening: Promise.withResolvers(),
+      now: () => Math.floor(origin + performance.now()),
+      googleDeviceId,
+      streamingDeviceId,
+      resolution: 'VIDEO_RESOLUTION_QUAD_HIGH',
+      rpc: (method, data, options) => client.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', method, data, options),
+      talk: {},
+      audio: { hz: this.audio.sampleRate, nacks: 0 },
+      video: { hz: this.video.clockRate, formats: new Map(), payloadBytes: 0, repairedFrames: 0 },
+    };
+    // The peer owns the negotiation. Close can release every caller even
+    // when Werift is still applying the answer or Foyer has yet to reply.
+    this.#session = session;
+    let cancel = () => {
+      if (this.#session === session) {
+        void this.close(signal?.aborted === true ? undefined : 'open-timeout');
+      }
+    };
+    let deadline = setTimeout(cancel, OPEN_TIMEOUT);
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      this.setState(WebRTC.STATE.CONNECTING);
+      if (this.#session === session) {
+        void this.#connect(session);
+      }
+      return await session.opening.promise;
+    } finally {
+      clearTimeout(deadline);
+      signal?.removeEventListener('abort', cancel);
+      session.opening = undefined;
+    }
+  }
+
+  async #connect(session) {
+    let { audio, video, googleDeviceId, streamingDeviceId } = session;
+    let failure = 'peer-setup-failed';
+    try {
+      // Both bundled tracks share a transport sequence space for congestion feedback.
+      let transportSequence = werift.useTransportWideCC();
+      let videoFeedback = [
+        { type: 'ccm', parameter: 'fir' },
+        { type: 'nack' },
+        { type: 'nack', parameter: 'pli' },
+        { type: 'goog-remb' },
+        werift.useTWCC(),
+      ];
+      // Offer and answer share one ordered list of primary/repair pairs.
+      let offered = VIDEO_FORMATS.filter((format) => this.#hevc === true || format.codec === CODEC.H264);
+      let peer = new werift.RTCPeerConnection({
+        iceUseIpv4: true,
+        iceUseIpv6: false,
+        bundlePolicy: 'max-bundle',
+        // Keep wire sequences. Late probe padding can still close a gap in a queued picture.
+        filterProbePaddingOnReceiveRtp: false,
+        codecs: {
+          audio: [
+            new werift.RTCRtpCodecParameters({
+              mimeType: 'audio/opus',
+              clockRate: 48000,
+              channels: 2,
+              rtcpFeedback: [{ type: 'nack' }, werift.useTWCC()],
+              parameters: 'minptime=10;useinbandfec=1',
+              payloadType: RTP_OPUS_AUDIO_PAYLOAD_TYPE,
+            }),
+          ],
+          video: offered.flatMap(({ mimeType, id, rtx, parameters }) => [
+            new werift.RTCRtpCodecParameters({ mimeType, clockRate: video.hz, rtcpFeedback: videoFeedback, payloadType: id, parameters }),
+            new werift.RTCRtpCodecParameters({ mimeType: 'video/rtx', clockRate: video.hz, parameters: 'apt=' + id, payloadType: rtx }),
+          ]),
+        },
+        headerExtensions: {
+          audio: [werift.useAudioLevelIndication(), transportSequence],
+          video: [transportSequence],
+        },
       });
-    }
+      session.peer = peer;
+      session.extension = transportSequence.uri;
 
-    // A negotiated peer can remain silent indefinitely, even with connected ICE.
-    this.#startStallTimer(peerConnection);
+      // Google opens the notification channel. The local channel includes data transport in the initial offer.
+      peer.onDataChannel.subscribe((channel) => {
+        if (session !== this.#session) {
+          return;
+        }
+        if (channel.label === 'lms_notifications') {
+          this.#watchNotifications(session, channel);
+        } else if (channel.label === 'lms_timing' && this.ffmpegDebug === true) {
+          this.#watchTiming(session, channel);
+        }
+      });
+      peer.createDataChannel('webrtc-datachannel');
+      audio.transceiver = peer.addTransceiver('audio', { direction: 'sendrecv' });
+      video.transceiver = peer.addTransceiver('video', { direction: 'recvonly' });
+      audio.transceiver.onTrack.subscribe((track) => this.#attach(session, audio, track));
+      video.transceiver.onTrack.subscribe((track) => this.#attach(session, video, track));
 
-    // Monitor connection status. ICE "connected" means transport is ready,
-    // not that media has actually started. Actual source readiness is promoted
-    // later on the first decodable keyframe. Subsequent ICE events must not
-    // downgrade an already media-ready source and stop downstream playout.
-    // ICE checking is still negotiation and must not stamp connectedAt.
-    peerConnection.iceConnectionStateChange.subscribe(() => {
-      if (this.#peerConnection !== peerConnection) {
+      // Wake the camera while Werift gathers candidates for a single Foyer offer.
+      failure = 'view-intent-failed';
+      let [intent, offer] = await Promise.all([
+        session.rpc('SendCameraViewIntent', {
+          request: [{ googleDeviceId: { googleUuid: googleDeviceId }, command: 'VIEW_INTENT_START' }],
+        }),
+        peer.createOffer().then(async (description) => {
+          if (session === this.#session) {
+            // Candidate gathering updates the local SDP that Foyer needs to reach this peer.
+            await peer.setLocalDescription(description);
+            return peer.localDescription ?? description;
+          }
+        }),
+      ]);
+      if (session !== this.#session) {
         return;
       }
+      if (intent?.status !== 0 || !offer?.sdp) {
+        return this.close(failure);
+      }
 
-      let state = peerConnection?.iceConnectionState;
+      failure = 'offer-rejected';
+      session.offer = session.rpc('JoinStream', {
+        command: 'offer',
+        deviceId: streamingDeviceId,
+        local: false,
+        streamContext: 'STREAM_CONTEXT_DEFAULT',
+        initialPlaybackState: 'INITIAL_PLAYBACK_STATE_PLAYING',
+        requestedVideoResolution: session.resolution,
+        sdp: offer.sdp,
+      });
+      let reply = await session.offer;
 
-      if (state === 'connected' || state === 'completed') {
-        if (this.connected !== true && this.ready !== true) {
-          this.setState(StreamTransport.STATE.CONNECTED);
+      // The RPC can succeed even when the camera refuses playback, for example when its privacy switch is on.
+      let answer = reply?.data?.[0];
+      let status = answer?.joinStreamStatus ?? 0;
+      if (
+        reply?.status !== 0 ||
+        status !== 0 ||
+        answer?.responseType !== 'answer' ||
+        typeof answer.streamId !== 'string' ||
+        answer.streamId.length === 0 ||
+        typeof answer.sdp !== 'string' ||
+        answer.sdp.length === 0
+      ) {
+        if (session !== this.#session) {
+          return;
+        }
+        this.log?.debug?.(
+          'WebRTC offer rejected for "%s" gRPC status: %s, join status: %s',
+          this.uuid,
+          reply?.status,
+          JOIN_STREAM_REASONS[status] === undefined ? status : status + ' (' + JOIN_STREAM_REASONS[status] + ')',
+        );
+        return this.close(failure);
+      }
+      session.id = answer.streamId;
+      if (session !== this.#session) {
+        // A delayed answer may name a stream already reused by a replacement.
+        if (this.#session?.offer !== undefined) {
+          await Promise.allSettled([this.#session.offer]);
+        }
+        if (this.#session?.id !== session.id) {
+          await this.#endStream(session);
         }
         return;
       }
-
-      if (
-        (state === 'failed' || state === 'disconnected' || (state === 'closed' && this.hasConsumers() === true)) &&
-        this.closing !== true &&
-        this.closed !== true &&
-        this.reconnecting !== true
-      ) {
-        this?.log?.debug?.('WebRTC ICE state "%s" for uuid "%s", requesting reconnect', state, this.uuid);
-        this.#requestReconnect('ice-' + state);
+      failure = 'set-remote-description-failed';
+      await peer.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+      if (session !== this.#session) {
+        return;
       }
-    });
 
-    // Periodically extend the active stream only when we do not have local access.
-    // Local streams are expected to remain valid without needing explicit extend requests.
-    if (localAccessGranted !== true) {
-      this.#extendTimer = setInterval(async () => {
-        if (
-          this.#grpcTransport !== undefined &&
-          this.ready === true &&
-          this.#streamId !== undefined &&
-          this.#googleHomeDeviceUUID !== undefined
-        ) {
-          let extendResponse = await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'JoinStream', {
-            command: 'extend',
-            deviceId: this.#streamingDeviceId,
-            streamId: this.#streamId,
-          }).catch(() => undefined);
+      // Only negotiated primary payloads can select the decoder. If both
+      // survive the answer, defer binding until the first media packet.
+      for (let codec of video.transceiver.codecs) {
+        let format = offered.find(
+          (entry) => entry.id === codec.payloadType && entry.mimeType.toLowerCase() === codec.mimeType.toLowerCase(),
+        );
+        if (format !== undefined) {
+          video.formats.set(format.id, { ...format, negotiated: codec, Codec: WebRTC.VIDEO_CODECS.get(format.codec) });
+        }
+      }
+      this.log?.debug?.(
+        'WebRTC offered %s for "%s". Answer accepted %s',
+        offered.map((format) => format.codec.toUpperCase()).join(', '),
+        this.uuid,
+        [...video.formats.values()].map((format) => format.codec.toUpperCase()).join(', ') || 'neither',
+      );
+      if (video.formats.size === 0) {
+        await this.close();
+        return;
+      }
+      if (video.formats.size === 1) {
+        this.#bind(video, video.formats.values().next().value);
+      }
 
-          // A delayed reply belongs to the peer that issued it, never its replacement.
-          if (this.#peerConnection !== peerConnection) {
+      // Werift handles video NACKs internally. Use the answered Opus feedback,
+      // never the local offer or a parameterised video request such as nack pli.
+      let { currentDirection, codecs } = audio.transceiver;
+      let opus = codecs.find((codec) => codec.payloadType === RTP_OPUS_AUDIO_PAYLOAD_TYPE && codec.mimeType.toLowerCase() === 'audio/opus');
+      audio.nackNegotiated =
+        (currentDirection === 'sendrecv' || currentDirection === 'recvonly') &&
+        opus?.rtcpFeedback.some((feedback) => feedback.type.toLowerCase() === 'nack' && feedback.parameter === undefined) === true;
+
+      session.started = session.now();
+      session.watch = setInterval(() => this.#watch(session), WATCH_INTERVAL_MS);
+
+      // ICE establishes connectivity. The first accepted keyframe makes the source ready for playback.
+      let iceChanged = () => {
+        if (session !== this.#session) {
+          return;
+        }
+        let state = peer.iceConnectionState;
+        if (state === 'connected' || state === 'completed') {
+          if (this.#state === WebRTC.STATE.CONNECTING) {
+            this.setState(WebRTC.STATE.CONNECTED);
+          }
+        } else if (state === 'failed' || state === 'disconnected' || (state === 'closed' && this.consumer.active?.() === true)) {
+          this.#reconnect('ice-' + state);
+        }
+      };
+
+      // Check the current state in case ICE connected while the remote description was being applied.
+      peer.iceConnectionStateChange.subscribe(iceChanged);
+      iceChanged();
+      if (session !== this.#session) {
+        return;
+      }
+      // Use the answer's private candidates as the existing signal for local access.
+      // Requesting local access alone does not mean Google offered a LAN endpoint.
+      let localAccessGranted =
+        /a=candidate:.* (10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|fd[0-9a-f]{2}:[0-9a-f:]+)/i.test(
+          answer.sdp || '',
+        ) === true;
+
+      if (localAccessGranted === false) {
+        session.extend = setInterval(async () => {
+          // Allow one renewal at a time. A late failure belongs to the peer that requested the extension.
+          if (session !== this.#session || this.#state !== WebRTC.STATE.READY || session.extending === true) {
             return;
           }
-
-          if (extendResponse?.data?.[0]?.streamExtensionStatus !== 'STATUS_STREAM_EXTENDED') {
-            this?.log?.debug?.('Error occurred while requesting stream extension for uuid "%s"', this.uuid);
-            this.#requestReconnect('extend-failed');
+          session.extending = true;
+          let result = await session
+            .rpc('JoinStream', { command: 'extend', deviceId: streamingDeviceId, streamId: session.id })
+            .catch(() => undefined);
+          session.extending = false;
+          if (session === this.#session && result?.data?.[0]?.streamExtensionStatus !== 'STATUS_STREAM_EXTENDED') {
+            this.#reconnect('extend-failed');
           }
-        }
-      }, EXTEND_INTERVAL);
+        }, EXTEND_INTERVAL);
+      }
+      session.opening.resolve();
+    } catch {
+      // A rejected SDP can include private candidates or credentials.
+      if (session === this.#session) {
+        await this.close(failure);
+      }
     }
+  }
+
+  // Only the current Foyer session changes quality. Coalesce tier changes
+  // while a request is in flight and leave the camera's saved setting alone.
+  async requestVideoSize(shortEdge) {
+    let session = this.#session;
+    if (session?.id === undefined || this.#state !== WebRTC.STATE.READY) {
+      return;
+    }
+    let target = shortEdge <= 360 ? 'VIDEO_RESOLUTION_STANDARD'
+      : shortEdge <= 720 ? 'VIDEO_RESOLUTION_FULL_HIGH' : 'VIDEO_RESOLUTION_QUAD_HIGH';
+    if (session.pendingResolution !== undefined) {
+      session.pendingResolution = target;
+      return;
+    }
+    while (this.#state === WebRTC.STATE.READY && target !== session.resolution) {
+      session.pendingResolution = target;
+      let reply = await session.rpc('JoinStream', {
+        command: 'modify',
+        deviceId: session.streamingDeviceId,
+        streamId: session.id,
+        requestedVideoResolution: target,
+      }).catch(() => undefined);
+      if (session !== this.#session) {
+        return;
+      }
+      let result = reply?.data?.[0];
+      let accepted = reply?.status === 0 && (result?.joinStreamStatus ?? 0) === 0 && result?.streamModificationStatus === 1;
+      session.resolution = accepted === true ? target : undefined;
+      if (accepted === false) {
+        this.log?.debug?.('WebRTC quality change unconfirmed for "%s"', this.description ?? this.uuid);
+      }
+      // Only a different demand arriving during the RPC needs another request.
+      if (session.pendingResolution === target) {
+        break;
+      }
+      target = session.pendingResolution;
+    }
+    session.pendingResolution = undefined;
+  }
+
+  #bind(video, format) {
+    video.format = format;
+
+    // Resolve the pending codec before handing the first picture to Streamer.
+    if (this.video.codecPending === true) {
+      this.video.codec = format.codec;
+      this.video.codecPending = false;
+      this.consumer?.videoCodec?.(format.codec);
+    }
+  }
+
+  // Estimate the clock offset from the fastest of the last eight timing messages.
+  // This is a relative baseline, independent of RTCP synchronisation and playout.
+  #watchTiming(session, channel) {
+    let type = getProtoType(path.join(__dirname, 'protobuf/googlehome/foyer.proto'), GOOGLE_HOME_FOYER_PREFIX + 'LiveViewTiming');
+    let video = session.video;
+    video.timing?.unSubscribe();
+    video.reference = undefined;
+    if (type === undefined) {
+      return;
+    }
+    let offsets = [];
+    let subscription = channel.onMessage.subscribe((data) => {
+      if (session !== this.#session || video.timing !== subscription || Buffer.isBuffer(data) === false || data.length > 65536) {
+        return;
+      }
+      try {
+        let message = type.decode(data);
+        let cloud = Number(message.cloudTimeUs);
+        let sent = Number(message.sentTimeUs);
+        if (
+          Object.hasOwn(message, 'rtpTimestamp') === false ||
+          Number.isSafeInteger(cloud) === false || Number.isSafeInteger(sent) === false ||
+          cloud <= 0 || sent < cloud
+        ) {
+          return;
+        }
+        let now = session.now();
+        offsets.push(now - sent / 1000);
+        if (offsets.length > 8) {
+          offsets.shift();
+        }
+        video.reference = { timestamp: message.rtpTimestamp, time: cloud / 1000 + Math.min(...offsets), receivedAt: now };
+      } catch {
+        // A malformed sample cannot replace the last valid reference.
+      }
+    });
+    video.timing = subscription;
   }
 
   // Google reports camera ingress separately from delivery to this peer.
   // Only a failed stream retires the peer. A stalled ingress can resume on its own.
-  #watchNotifications(channel) {
+  #watchNotifications(session, channel) {
     let type = getProtoType(path.join(__dirname, 'protobuf/googlehome/foyer.proto'), GOOGLE_HOME_FOYER_PREFIX + 'LiveViewNotification');
     if (type === undefined) {
       return;
     }
 
     let failed = type.nested.StreamState.values.STREAM_FAILED;
-    let video = this.#tracks.video;
+    let video = session.video;
     video.notifications?.unSubscribe();
     video.google = undefined;
     let sequence = 0n;
     let subscription = channel.onMessage.subscribe((data) => {
-      if (video.notifications !== subscription || Buffer.isBuffer(data) === false || data.length > 65536) {
+      if (this.#session !== session || video.notifications !== subscription || Buffer.isBuffer(data) === false || data.length > 65536) {
         return;
       }
 
@@ -564,6 +676,8 @@ export default class WebRTC extends StreamTransport {
       let status = undefined;
       try {
         let message = type.decode(data);
+
+        // Sequence numbers belong to this channel. Ignore older failures after a more recent status update.
         let next = BigInt(message.sequence.toString());
         if (next <= sequence || message.viewports.length !== 1) {
           return;
@@ -583,166 +697,167 @@ export default class WebRTC extends StreamTransport {
 
       if (status !== undefined) {
         let previous = video.google?.status;
-        video.google = { status, receivedAt: Date.now() };
-        if (
-          previous?.streamState !== status.streamState ||
-          previous?.ingressState !== status.ingressState ||
-          previous?.failureReason !== status.failureReason ||
-          previous?.keyframe?.ingressPending !== status.keyframe?.ingressPending ||
-          previous?.keyframe?.egressPending !== status.keyframe?.egressPending
-        ) {
-          this.log?.debug?.('WebRTC Google stream status for uuid "%s": %j', this.uuid, status);
+        video.google = { status, receivedAt: session.now() };
+        let { streamState, ingressState, failureReason } = status;
+        if (previous?.streamState !== streamState || previous?.ingressState !== ingressState || previous?.failureReason !== failureReason) {
+          this.log?.debug?.('WebRTC Google stream status for uuid "%s": %j', this.uuid, { streamState, ingressState, failureReason });
         }
       }
       if (viewport.streamState === failed) {
-        this.#requestReconnect('google-stream-failed');
+        this.#reconnect('google-stream-failed');
       }
     });
     video.notifications = subscription;
   }
 
-  async doClose(reason = undefined) {
-    // Only the first close owns teardown. A subsequent stop cancels the retry
-    // even when a replacement account still has active consumers.
-    if (this.#closeTask !== undefined && this.reconnecting === true) {
-      this.setState(StreamTransport.STATE.CLOSING);
-    }
-    this.#closeTask ??= this.#closePeer(reason);
-    return this.#closeTask;
+  #endStream(session, options) {
+    let end = {
+      command: 'end',
+      deviceId: session.streamingDeviceId,
+      streamId: session.id,
+      endStreamReason: 'REASON_USER_EXITED_SESSION',
+    };
+    return session.rpc('JoinStream', end, options);
   }
 
-  async #closePeer(reason) {
-    let closingPeerConnection = this.#peerConnection;
-    let closingStreamId = this.#streamId;
-    let closingDeviceId = this.#streamingDeviceId;
-    let closingGoogleDeviceId = this.#googleHomeDeviceUUID;
-    let closingTalk = this.#tracks.talkback;
+  #reconnect(reason) {
+    this.setState(WebRTC.STATE.RECONNECTING, { reason });
+    this.close(reason);
+  }
 
+  // Detach first so queued callbacks cannot reach another connection.
+  async close(reason) {
+    if (this.#state === WebRTC.STATE.CLOSED) {
+      return;
+    }
+    if (this.#closing !== undefined) {
+      // A stop during recovery cancels the pending reconnect while the original close finishes.
+      if (this.#state === WebRTC.STATE.RECONNECTING) {
+        this.setState(WebRTC.STATE.CLOSING);
+      }
+      return this.#closing;
+    }
+    let session = this.#session;
+    if (session === undefined) {
+      this.setState(WebRTC.STATE.CLOSED, { reason });
+      return;
+    }
+    let started = session.now();
+    let closing = Promise.withResolvers();
+    this.#closing = closing.promise;
+    // Start the final sample while the peer is attached. A slow stats
+    // provider must never hold up speaker release, peer close or reconnect.
+    void this.refreshDiagnostics();
+    this.#session = undefined;
+    clearInterval(session.watch);
+    clearInterval(session.extend);
+    clearTimeout(session.video.timer);
+    clearTimeout(session.audio.timer);
+    if (this.#state !== WebRTC.STATE.RECONNECTING) {
+      this.setState(WebRTC.STATE.CLOSING);
+    }
+    session.video.notifications?.unSubscribe();
+    session.video.timing?.unSubscribe();
+    let endStarted = undefined;
     try {
-      // Capture final counters before detaching the peer. Callbacks from the
-      // old session fail the ownership check as soon as teardown starts.
-      let diagnostics = this.refreshDiagnostics();
-      this.#peerConnection = undefined;
-      this.#tracks.audio.feedback?.unSubscribe();
-      this.#tracks.video.notifications?.unSubscribe();
-      this.#tracks.video.notifications = undefined;
-      if (this.reconnecting !== true) {
-        this.setState(StreamTransport.STATE.CLOSING);
-      }
-
-      clearInterval(this.#extendTimer);
-      clearInterval(this.#stalledTimer);
-      clearTimeout(this.#tracks.audio.drainTimer);
-      this.#tracks.audio.drainTimer = undefined;
-      clearTimeout(this.#tracks.video.drainTimer);
-      this.#extendTimer = undefined;
-      this.#stalledTimer = undefined;
-      this.#lastPacketAt = undefined;
-
-      await diagnostics;
-      // Streamer has already retired the previous timeline on reconnect.
-      if (this.reconnecting !== true) {
-        this.#drainPlaybackVideoJitterBuffer(undefined, true);
-      }
-      this.#lastVideoFrameAt = undefined;
-
-      // Clear media/talkback track state before closing remote transport.
-      // This lets any in-flight callbacks naturally no-op while shutdown continues.
-      this.#tracks = { audio: {}, video: {}, talkback: {} };
-      this.#clockSync = undefined;
-      this.#clockSyncRejected = false;
-
-      if (closingTalk.stopping !== undefined) {
-        await closingTalk.stopping;
-      } else if (closingStreamId !== undefined && closingTalk.rtp !== undefined) {
-        await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'SendTalkback', {
-          googleDeviceId: {
-            value: closingGoogleDeviceId,
-          },
-          streamId: closingStreamId,
-          command: 'COMMAND_STOP',
-        });
-      }
-
-      if (closingStreamId !== undefined) {
-        // Tell remote to end the stream session
-        await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'JoinStream', {
-          command: 'end',
-          deviceId: closingDeviceId,
-          streamId: closingStreamId,
-          endStreamReason: 'REASON_USER_EXITED_SESSION',
-        });
-      }
-    } finally {
-      // Always retire the local peer, even if the remote session could not be ended.
-      try {
-        await closingPeerConnection?.close?.();
-      } catch {
-        // An already disconnected peer may reject close.
-      }
-
-      if (this.#streamId === closingStreamId) {
-        this.#streamId = undefined;
-      }
-
-      this.#videoTransceiver = undefined;
-      this.#audioTransceiver = undefined;
-      this.video.codecPending = this.#allowHEVC;
-      this.#closeTask = undefined;
-      if (
-        closingPeerConnection !== undefined &&
-        this.reconnecting === true &&
-        this.hasConsumers() === true &&
-        typeof this.consumer.reconnect === 'function'
-      ) {
-        this.consumer.reconnect();
+      // Release the speaker before ending the stream. An outstanding STOP already owns that command.
+      if (session.talk.rtp !== undefined || session.talk.starting === true) {
+        await this.#talk(session, false);
       } else {
-        this.setState(StreamTransport.STATE.CLOSED, { reason });
+        await session.talk.stopping;
       }
+      endStarted = session.now();
+      if (session.id !== undefined) {
+        if (this.#state === WebRTC.STATE.RECONNECTING) {
+          // Send once against the detached stream ID. Only local peer disposal
+          // gates recovery. The old RPC owns its timeout and cannot close a new peer.
+          let uuid = this.uuid;
+          void this.#endStream(session, { timeout: RECONNECT_END_TIMEOUT_MS }).catch(() => {
+            this.log?.debug?.('WebRTC stream end failed for "%s"', uuid);
+          });
+        } else {
+          await this.#endStream(session);
+        }
+      }
+    } catch {
+      this.log?.debug?.('WebRTC stream end failed for "%s"', this.uuid);
+    } finally {
+      let peerStarted = session.now();
+      endStarted ??= peerStarted;
+      try {
+        await session.peer?.close();
+      } catch {
+        this.log?.debug?.('WebRTC peer close failed for "%s"', this.uuid);
+      }
+      this.video.codecPending = this.#hevc;
+      this.#closing = undefined;
+      closing.resolve();
+      session.opening?.resolve(false);
+      let finished = session.now();
+      let elapsed = finished - started;
+      if (elapsed >= SLOW_CLOSE_MS) {
+        this.log?.debug?.(
+          'WebRTC teardown for "%s" took %dms (talkback %dms, Google end %dms, peer close %dms)',
+          this.description ?? this.uuid,
+          elapsed,
+          endStarted - started,
+          peerStarted - endStarted,
+          finished - peerStarted,
+        );
+      }
+
+      // Streamer decides whether a failed peer still has demand after teardown.
+      this.setState(WebRTC.STATE.CLOSED, { reason });
     }
   }
 
-  // Release the retained gRPC connection after Streamer has closed the media transport.
-  // Ordinary stream stops and reconnects keep this connection attached.
+  // Ordinary stops retain the account client. Final shutdown releases it.
   async shutdown() {
-    this.#grpcTransport?.release();
+    await this.close();
+    this.#client?.release();
+    this.#client = undefined;
   }
 
   async refreshDiagnostics() {
-    let peerConnection = this.#peerConnection;
-    let report = undefined;
-    let stats = [];
-    let transport = undefined;
-    let candidatePair = undefined;
-    let localCandidate = undefined;
-    let remoteCandidate = undefined;
+    let tracks = this.#session;
+    let closing = this.#closing;
+    let peerConnection = tracks?.peer;
     let inbound = {};
     let now = Date.now();
-    let tracks = this.#tracks;
 
-    if (peerConnection === undefined || typeof peerConnection?.getStats !== 'function') {
+    if (typeof peerConnection?.getStats !== 'function') {
       return this.stats.webrtc;
     }
 
-    if (Number.isFinite(this.stats?.webrtc?.capturedAt) === true && now - this.stats.webrtc.capturedAt < 1000) {
+    // Several viewers can observe the same gap. Reuse recent counters to limit calls into the peer.
+    if (closing === undefined && Number.isFinite(this.stats.webrtc?.capturedAt) && now - this.stats.webrtc.capturedAt < 1000) {
       return this.stats.webrtc;
     }
 
     try {
-      report = await peerConnection.getStats();
-      if (this.#tracks !== tracks) {
+      let report = await peerConnection.getStats();
+      // Only the final sample may finish after detachment, and only while
+      // that same close is in progress. Discard any older live read.
+      if (closing === undefined ? this.#session !== tracks : this.#closing !== closing) {
         return;
       }
-      stats = Array.from(report?.values?.() ?? []);
-      transport = stats.find((entry) => entry?.type === 'transport');
-      candidatePair =
+
+      // Keep connection type and timing for diagnostics. Candidate addresses stay in the peer report.
+      let stats = Array.from(report?.values?.() ?? []);
+      let transport = stats.find((entry) => entry?.type === 'transport');
+      let candidatePair =
         (typeof transport?.selectedCandidatePairId === 'string' ? report.get(transport.selectedCandidatePairId) : undefined) ??
         stats.find((entry) => entry?.type === 'candidate-pair' && (entry?.nominated === true || entry?.state === 'succeeded'));
-      localCandidate = report.get(candidatePair?.localCandidateId);
-      remoteCandidate = report.get(candidatePair?.remoteCandidateId);
+      let localCandidate = report.get(candidatePair?.localCandidateId);
+      let remoteCandidate = report.get(candidatePair?.remoteCandidateId);
 
       for (let entry of stats) {
         if (entry?.type === 'inbound-rtp' && (entry?.kind === 'video' || entry?.kind === 'audio')) {
+          // A peer report may still include the old track after replacement.
+          let active = tracks[entry.kind].ssrc;
+          if (active !== undefined && entry.ssrc !== undefined && active !== entry.ssrc) {
+            continue;
+          }
           inbound[entry.kind] = {
             packets: entry.packetsReceived ?? 0,
             bytes: entry.bytesReceived ?? 0,
@@ -754,8 +869,41 @@ export default class WebRTC extends StreamTransport {
         }
       }
 
+      let { audio, video } = tracks;
+      if (inbound.video !== undefined && video.ssrc !== undefined) {
+        let feedback = video.format?.negotiated.rtcpFeedback;
+        inbound.video.plis += video.feedback.plis;
+        let sampled = tracks.now();
+        let elapsed = sampled - video.sampleAt;
+        Object.assign(inbound.video, {
+          payloadBps: elapsed > 0 ? Math.round(((video.payloadBytes - video.sampleBytes) * 8000) / elapsed) : undefined,
+          reorderMs: Math.round(video.reorderMs),
+          rembNegotiated: feedback?.some((entry) => entry.type === 'goog-remb') === true,
+          nackNegotiated: feedback?.some((entry) => entry.type === 'nack' && entry.parameter === undefined) === true,
+          retransmissions: this.stats.media.videoReorder.retransmissions,
+          repairedFrames: video.repairedFrames,
+          transportFeedback: video.twcc,
+          // The library exposes an eight-bit sequence, not a cumulative count.
+          feedbackSequence: video.twcc === true ? video.transceiver.receiver?.receiverTWCC?.fbPktCount : undefined,
+        });
+        video.sampleAt = sampled;
+        video.sampleBytes = video.payloadBytes;
+      }
+      if (inbound.audio !== undefined && audio.ssrc !== undefined) {
+        inbound.audio.nackNegotiated = audio.nackNegotiated;
+        inbound.audio.nacks += audio.nacks;
+      }
+
       this.stats.webrtc = {
         capturedAt: now,
+        bytesReceived: transport?.bytesReceived,
+        bytesSent: transport?.bytesSent,
+        packetsReceived: transport?.packetsReceived,
+        packetsSent: transport?.packetsSent,
+        transportFeedback: {
+          active: video.twcc === true,
+          sequence: inbound.video?.feedbackSequence,
+        },
         iceConnectionState: peerConnection.iceConnectionState,
         dtlsState: transport?.dtlsState,
         candidatePair: {
@@ -769,103 +917,45 @@ export default class WebRTC extends StreamTransport {
               : undefined,
           consentExpiredAt: candidatePair?.consentExpiredTimestamp,
         },
-        inbound: inbound,
+        inbound,
       };
-    } catch (error) {
-      this?.log?.debug?.('Unable to collect WebRTC stats for uuid "%s": %s', this.uuid, error?.message || String(error));
+    } catch {
+      if (this.#session === tracks) {
+        this.log?.debug?.('WebRTC diagnostics unavailable for "%s"', this.uuid);
+      }
     }
 
     return this.stats.webrtc;
   }
 
-  doUpdate(options = {}) {
-    let oldAccount = this.#accountUUID;
-    let oldFieldTest = this.fieldTest;
-    let newToken = undefined;
-    let newUuid = undefined;
-    let hadToken = typeof this.token === 'string' && this.token !== '';
-    let hadUuid = typeof this.uuid === 'string' && this.uuid !== '';
-
-    // Validate options object.
-    if (typeof options !== 'object' || options === null) {
-      return;
-    }
-
-    // Streamer supplies account credentials and resolved IDs; omitted options retain their values.
-    newUuid = typeof options?.uuid === 'string' && options.uuid !== '' ? options.uuid : undefined;
-    newToken = typeof options?.apiAccess?.oauth2 === 'string' && options.apiAccess.oauth2 !== '' ? options.apiAccess.oauth2 : undefined;
-
-    // Update device UUID used for logging/signalling.
-    // Avoid logging on initial assignment since this may be the first update()
-    // call used to populate transport state from the parent device.
-    if (typeof newUuid === 'string' && newUuid !== this.uuid) {
-      if (hadUuid === true && this.hasConsumers() === true) {
-        this?.log?.debug?.('Google Home device UUID has changed for uuid "%s" to "%s" while WebRTC session is active.', this.uuid, newUuid);
-      }
-
-      this.uuid = newUuid;
-
-      // UUID changed, so cached Google Foyer mapping is no longer valid.
-      this.#streamingDeviceId = undefined;
-      this.#googleHomeDeviceUUID = undefined;
-    }
-
-    // Update OAuth2 access token.
-    // Avoid logging on initial assignment since token refreshes are normal when
-    // there are no active consumers.
-    if (typeof newToken === 'string' && newToken !== this.token) {
-      if (hadToken === true && this.hasConsumers() === true) {
-        this?.log?.debug?.('OAuth2 token has changed for uuid "%s" while WebRTC session is active. Updating stored token.', this.uuid);
-      }
-
-      this.token = newToken;
-    }
-
-    // Only update field test mode when explicitly supplied.
-    // This allows partial update() calls without accidentally changing behaviour.
-    if (typeof options?.fieldTest === 'boolean') {
-      this.fieldTest = options.fieldTest === true;
-    }
-    if (typeof options.apiAccess?.accountUUID === 'string') {
-      this.#accountUUID = options.apiAccess.accountUUID;
-    }
-    if (oldAccount !== this.#accountUUID || oldFieldTest !== this.fieldTest) {
-      this.#googleHomeDeviceUUID = undefined;
-      this.#streamingDeviceId = undefined;
-    }
-    if (options.cameraIds !== undefined) {
-      this.#googleHomeDeviceUUID = options.cameraIds?.googleDeviceId;
-      this.#streamingDeviceId = options.cameraIds?.streamingDeviceId;
-    }
-    // Keep this camera's own client reference; GrpcTransport shares the account's
-    // HTTP/2 session. Changing account/endpoint releases only the previous reference.
-    if (this.#grpcTransport === undefined || oldAccount !== this.#accountUUID || oldFieldTest !== this.fieldTest) {
-      this.#grpcTransport?.release();
-      this.#grpcTransport = createFoyerTransport({
-        log: this.log,
-        uuid: this.#accountUUID,
-        fieldTest: this.fieldTest,
-        getAuthHeader: () => (typeof this.token === 'string' && this.token.trim() !== '' ? 'Bearer ' + this.token : ''),
+  async #talk(session, enable) {
+    try {
+      let result = await session.rpc('SendTalkback', {
+        googleDeviceId: { value: session.googleDeviceId },
+        streamId: session.id,
+        command: enable === true ? 'COMMAND_START' : 'COMMAND_STOP',
       });
+      return result?.status === 0;
+    } catch {
+      return false;
     }
   }
 
-  async doSendAudio(talkingBuffer) {
+  async sendAudio(talkingBuffer, samples) {
     if (
       Buffer.isBuffer(talkingBuffer) !== true ||
-      this.#closeTask !== undefined ||
-      this.#googleHomeDeviceUUID === undefined ||
-      this.#streamId === undefined ||
-      typeof this.#audioTransceiver?.sender?.sendRtp !== 'function'
+      this.#closing !== undefined ||
+      this.#session?.id === undefined ||
+      typeof this.#session.audio.transceiver?.sender?.sendRtp !== 'function'
     ) {
       return;
     }
 
-    let talk = this.#tracks.talkback;
+    let talk = this.#session?.talk;
     // A STOP belongs to the previous speaker. Keep only the newest packet from
     // its successor, and discard even that if the successor releases the speaker.
     if (talk.stopping !== undefined || talk.stopPending === true) {
-      talk.nextPacket = talkingBuffer.length > 0 ? talkingBuffer : undefined;
+      talk.nextPacket = talkingBuffer.length > 0 ? { data: talkingBuffer, samples } : undefined;
       return;
     }
     if (talk.starting === true) {
@@ -879,11 +969,12 @@ export default class WebRTC extends StreamTransport {
       return;
     }
 
+    // Wait for Google to grant the speaker. The viewer can release it while START is in flight.
     if (talk.rtp === undefined) {
       talk.starting = true;
-      let started = await this.#talkbackCommand('COMMAND_START');
+      let started = await this.#talk(this.#session, true);
       talk.starting = false;
-      if (this.#tracks.talkback !== talk || this.#closeTask !== undefined) {
+      if (this.#session?.talk !== talk || this.#closing !== undefined) {
         return;
       }
       if (started === false) {
@@ -900,1036 +991,1136 @@ export default class WebRTC extends StreamTransport {
     }
 
     let header = new werift.RtpHeader();
-    header.ssrc = this.#audioTransceiver.sender.ssrc;
+    header.ssrc = this.#session.audio.transceiver.sender.ssrc;
     header.payloadType = RTP_OPUS_AUDIO_PAYLOAD_TYPE;
     header.sequenceNumber = talk.rtp.sequenceNumber++ & RTP_SEQUENCE_MASK;
     header.timestamp = talk.rtp.timestamp;
     header.marker = true;
-    header.payloadOffset = RTP_PACKET_HEADER_SIZE;
     // Advance the 48 kHz clock before sending, even if a 20 or 40 ms packet is delayed or lost.
-    talk.rtp.timestamp = (talk.rtp.timestamp + (getOpusPacketSamples(talkingBuffer) ?? 960)) >>> 0;
-    await this.#audioTransceiver.sender.sendRtp(new werift.RtpPacket(header, talkingBuffer).serialize());
+    talk.rtp.timestamp = (talk.rtp.timestamp + (samples ?? WebRTC.opusPacketSamples(talkingBuffer) ?? 960)) >>> 0;
+    try {
+      await this.#session.audio.transceiver.sender.sendRtp(new werift.RtpPacket(header, talkingBuffer));
+    } catch (error) {
+      this.log?.debug?.('WebRTC talkback send failed for uuid "%s": %s', this.uuid, error.message);
+    }
   }
 
   async #stopTalkback(talk) {
     talk.stopPending = false;
     talk.rtp = undefined;
-    talk.stopping = this.#talkbackCommand('COMMAND_STOP');
+    talk.stopping = this.#talk(this.#session, false);
     let stopped = await talk.stopping;
     talk.stopping = undefined;
-    if (this.#tracks.talkback !== talk || this.#closeTask !== undefined) {
+    if (this.#session?.talk !== talk || this.#closing !== undefined) {
       return;
     }
     if (stopped === true) {
       this.log?.debug?.('Talking ended on uuid "%s"', this.uuid);
     }
+
+    // Resume with the newest packet so a slow STOP cannot build up a backlog of speech.
     let next = talk.nextPacket;
     talk.nextPacket = undefined;
     if (next !== undefined) {
-      await this.sendAudio(next);
+      await this.sendAudio(next.data, next.samples);
     }
   }
 
-  async #talkbackCommand(command) {
-    try {
-      let response = await this.#grpcTransport.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', 'SendTalkback', {
-        googleDeviceId: { value: this.#googleHomeDeviceUUID },
-        streamId: this.#streamId,
-        command,
-      });
-      if (response?.status === 0) {
-        return true;
-      }
-    } catch {
-      // A rejected command must release the same pending state as an unsuccessful reply.
+  // Keep a single queue per track and discard callbacks from superseded senders.
+  #attach(session, media, track) {
+    if (this.#session !== session || media.track === track) {
+      return;
     }
-    this.log?.debug?.('Error %s talkback for uuid "%s"', command === 'COMMAND_START' ? 'starting' : 'stopping', this.uuid);
-    return false;
-  }
+    let video = session.video;
 
-  #handlePlaybackBegin(mediaType) {
-    if (this.closing === true || this.closed === true) {
-      return;
-    }
-
-    let track = this.#tracks[mediaType];
-    clearTimeout(track.drainTimer);
-    track.drainTimer = undefined;
-    track.clock = {};
-    track.ssrc = undefined;
-    this.#clockSync = undefined;
-    this.#clockSyncRejected = false;
-
-    if (mediaType === StreamTransport.MEDIA_TYPE.VIDEO) {
-      track.drainAt = undefined;
-      track.sampleRate = this.video.clockRate;
-      track.health = { hasAcceptedKeyframe: false, recoveryRequests: 0 };
-      this.videoState = track.health;
-      track.rtxSsrc = undefined;
-      track.config = {};
-      track.jitter = this.createJitterBuffer({
-        groupByTimestamp: true,
-        delayMs: VIDEO_RTP_REORDER_DELAY_MS,
-        maxPackets: VIDEO_RTP_REORDER_MAX_PACKETS,
-        onOverflow: (group) => {
-          this.recordVideoReorder('overflowDrops');
-          if (group === track.jitter.recoveryGroup) {
-            track.jitter.recoveryGroup = undefined;
-          }
-          this.#loseVideoReference(group.hasKeyFrame === true ? 'jitter-keyframe-incomplete' : 'jitter-frame-incomplete', group);
-        },
-      });
-      this.#requestVideoKeyframe();
-    } else {
-      track.sampleRate = this.audio.sampleRate;
-      track.jitter = this.createJitterBuffer({
-        delayMs: AUDIO_RTP_REORDER_DELAY_MS,
-        gapMs: StreamTransport.AUDIO_INTERRUPTION_MS,
-        maxPackets: AUDIO_RTP_REORDER_MAX_PACKETS,
-      });
-    }
-    this.#markPlayback();
-  }
-
-  #handleSenderReport(mediaType, packet) {
-    let track = this.#tracks[mediaType];
-    // Receiver callbacks also carry RR and feedback packets. Only an SR from
-    // this track's sender describes the relationship between RTP and NTP time.
-    if (
-      packet?.type !== 200 ||
-      Number.isInteger(packet.ssrc) !== true ||
-      (track.ssrc !== undefined && packet.ssrc !== track.ssrc) ||
-      typeof packet.senderInfo?.ntpTimestamp !== 'bigint' ||
-      packet.senderInfo.ntpTimestamp <= 0n ||
-      Number.isInteger(packet.senderInfo.rtpTimestamp) !== true
-    ) {
-      return;
-    }
-    if (mediaType === 'video' && this.ffmpegDebug === true) {
-      track.clock.lastReportAt = Date.now();
-    }
-    let clock = track.clock;
-    // Reject stale RTP references before they can influence either track.
-    if (clock.lastTimestamp !== undefined &&
-      Math.abs((packet.senderInfo.rtpTimestamp - clock.rtpTimestamp) | 0) > track.sampleRate * CLOCK_SYNC_MAX_ADJUSTMENT_MS / 1000) {
-      return;
-    }
-    if (this.#clockSync !== undefined && packet.senderInfo.ntpTimestamp <= this.#clockSync[mediaType]) {
-      return;
-    }
-    clock.report = { ssrc: packet.ssrc, ntpTimestamp: packet.senderInfo.ntpTimestamp, rtpTimestamp: packet.senderInfo.rtpTimestamp };
-    this.#synchronisePlaybackClocks();
-  }
-
-  #synchronisePlaybackClocks() {
-    let tracks = [this.#tracks.video, this.#tracks.audio];
-    if (
-      tracks.some((track) => track.clock?.report === undefined || (track.ssrc !== undefined && track.clock.report.ssrc !== track.ssrc))
-    ) {
-      return;
-    }
-    let video = tracks[0].clock.report.ntpTimestamp;
-    let audio = tracks[1].clock.report.ntpTimestamp;
-    if (this.#clockSync !== undefined && (video <= this.#clockSync.video || audio <= this.#clockSync.audio)) {
-      return;
-    }
-    if (tracks.every((track) => track.clock.timestamp === undefined)) {
-      return;
-    }
-
-    // Subtract NTP values before converting to Number to retain fractional
-    // precision. Reports can refer to different instants and random RTP origins.
-    let sourceTimes = tracks.map((track) => {
-      let clock = track.clock;
-      return (
-        (Number(clock.report.ntpTimestamp - video) * 1000) / 0x100000000 +
-        ((((clock.rtpTimestamp ?? clock.report.rtpTimestamp) - clock.report.rtpTimestamp) | 0) * 1000) / (clock.rate ?? track.sampleRate)
-      );
+    // A replacement track can have a different SSRC and unrelated RTP timestamps. Reset its clock and repair state.
+    clearTimeout(media.timer);
+    Object.assign(media, {
+      track,
+      timer: undefined,
+      ssrc: undefined,
+      ts: undefined,
+      time: undefined,
+      arrival: undefined,
+      rate: undefined,
+      base: undefined,
+      sr: undefined,
+      pendingReport: undefined,
+      resume: undefined,
+      lastReceivedAt: undefined,
+      arrivalOffset: undefined,
     });
-    let origins = tracks.map((track, index) =>
-      track.clock.timestamp === undefined ? Number.NEGATIVE_INFINITY : track.clock.timestamp - sourceTimes[index],
-    );
-    let localOrigin = Math.max(...origins);
-
-    // Reject implausible jumps. For unseen media, compare the proposed anchor
-    // with now. Keep the RTP estimates and retry later reports instead of clamping.
-    let now = Date.now();
-    let correctionMs = Math.max(
-      ...tracks.map((track, index) => Math.abs(localOrigin + sourceTimes[index] - (track.clock.timestamp ?? now))),
-    );
-    if (Number.isFinite(correctionMs) !== true || correctionMs > CLOCK_SYNC_MAX_ADJUSTMENT_MS) {
-      if (this.#clockSync !== undefined) {
-        this.#clockSync.shift = undefined;
-      }
-      if (this.#clockSyncRejected === false) {
-        this?.log?.debug?.(
-          'Ignoring implausible WebRTC source clock correction for uuid "%s": %s ms; retaining RTP timeline and waiting for later reports',
-          this.uuid,
-          correctionMs,
-        );
-        this.#clockSyncRejected = true;
-      }
-      return;
+    session.pair = undefined;
+    session.rejected = false;
+    if (media === video) {
+      Object.assign(video, {
+        reference: undefined,
+        delay: {
+          jitter: 0, repair: 0, repairs: 0, period: 0,
+          mean: 0, variance: 4, samples: 1,
+          slope: 1 / 64000, bias: 0, slopeVariance: 0.0001, covariance: 0, biasVariance: 100,
+        },
+        frameSpan: undefined,
+        frameWait: undefined,
+        primaryAt: undefined,
+        gapPending: false,
+        suppressed: false,
+        frames: [],
+        headers: {},
+        count: 0,
+        bytes: 0,
+        // Replacing the track retires its in-flight feedback and retry budget together.
+        feedback: { plis: 0, firSequence: 0 },
+        reorderMs: VIDEO_RTP_REORDER_MAX_MS,
+        missing: new Map(),
+        padding: new Set(),
+        highest: undefined,
+        jitterMs: 0,
+        jitterAt: undefined,
+        last: undefined,
+        released: undefined,
+        replacement: undefined,
+        rtxSsrc: undefined,
+        twcc: false,
+      });
+      this.#decoderReady = false;
+    } else {
+      media.queue = [];
+      media.lastReleasedSequence = undefined;
     }
 
-    // Measure each sender's actual rate against NTP. Change only the slope
-    // for future packets, keeping the last emitted presentation time anchored.
-    for (let { clock, sampleRate } of tracks) {
-      clock.rateBase ??= clock.report;
-      let base = clock.rateBase;
-      let elapsed = Number(clock.report.ntpTimestamp - base.ntpTimestamp) * 1000 / 0x100000000;
-      if (elapsed >= CLOCK_RATE_WINDOW_MS) {
-        let ticks = (clock.report.rtpTimestamp - base.rtpTimestamp) | 0;
-        let rate = ticks * 1000 / elapsed;
-        clock.rate = Math.abs(rate - sampleRate) <= sampleRate * CLOCK_RATE_TOLERANCE ? rate : sampleRate;
-        clock.rateBase = clock.report;
-      }
-    }
+    track.onReceiveRtcp?.subscribe?.((packet) => {
+      let sender = packet?.senderInfo;
 
-    // After startup, require two fresh report pairs to agree on which clock
-    // fell behind and by how much. Arrival delays alone never move either clock.
-    if (this.#clockSync !== undefined) {
-      let previous = this.#clockSync.shift;
-      this.#clockSync = { video, audio };
-      let shift = origins[1] - origins[0];
-      let behind = shift > 0 ? tracks[0].clock : tracks[1].clock;
-      let receivedAt = shift > 0 ? this.#lastVideoFrameAt : behind.lastReceivedAt;
+      // Reports can precede media. Once packets arrive, check the sender and RTP clock against this track.
       if (
-        correctionMs <= StreamTransport.AUDIO_INTERRUPTION_MS ||
-        behind.lastTimestamp === undefined ||
-        receivedAt === undefined ||
-        behind.timestamp + correctionMs > receivedAt + StreamTransport.AUDIO_INTERRUPTION_MS
+        session !== this.#session ||
+        track !== media.track ||
+        packet?.type !== 200 ||
+        !Number.isInteger(packet.ssrc) ||
+        (media.ssrc !== undefined && media.ssrc !== packet.ssrc) ||
+        typeof sender?.ntpTimestamp !== 'bigint' ||
+        !Number.isInteger(sender.rtpTimestamp) ||
+        (media.ts !== undefined && Math.abs((sender.rtpTimestamp - media.ts) | 0) > (media.hz * CLOCK_SYNC_MAX_ADJUSTMENT_MS) / 1000)
       ) {
         return;
       }
-      if (previous === undefined || Math.abs(previous - shift) > StreamTransport.AUDIO_INTERRUPTION_MS) {
-        this.#clockSync.shift = shift;
+      let report = { id: packet.ssrc, ts: sender.rtpTimestamp, ntp: sender.ntpTimestamp, at: session.now() };
+      let previous = media.sr?.id === report.id ? media.sr : undefined;
+      if (report.ntp <= (previous?.ntp ?? 0n)) {
         return;
       }
-    }
-    // Late reports replace arrival-based estimates for both tracks together.
-    // Choose one translation that never rewinds either emitted track. A one-time
-    // forward gap is preferable to rewriting retained media or shifting tracks independently.
-    for (let index = 0; index < tracks.length; index++) {
-      // Early paired reports can seed an unseen track directly at its reported
-      // RTP position, avoiding an arrival-based offset on its first media frame.
-      tracks[index].clock.rtpTimestamp ??= tracks[index].clock.report.rtpTimestamp;
-      tracks[index].clock.timestamp = localOrigin + sourceTimes[index];
-    }
-    this.#clockSync = { video, audio };
-  }
 
-  #mapPlaybackTimestamp(mediaType, rtpTimestamp, receivedAt) {
-    let track = this.#tracks[mediaType];
-    let clock = track.clock;
-    if (clock.rtpTimestamp === undefined) {
-      // Until both sender reports are available, retain arrival anchoring as an
-      // estimate. Subsequent timing always follows RTP ticks, including rollover.
-      clock.rtpTimestamp = rtpTimestamp;
-      clock.timestamp = receivedAt;
-      this.#synchronisePlaybackClocks();
-    }
-    let deltaTicks = (rtpTimestamp - clock.rtpTimestamp) | 0;
-    if (deltaTicks === 0 && clock.lastTimestamp !== undefined) {
-      return undefined;
-    }
-    let timestamp = clock.timestamp + (deltaTicks * 1000) / (clock.rate ?? track.sampleRate);
-    if (timestamp <= clock.lastTimestamp) {
-      return undefined;
-    }
-    clock.rtpTimestamp = rtpTimestamp;
-    clock.timestamp = timestamp;
-    clock.lastTimestamp = timestamp;
-    return timestamp;
-  }
-
-  #keyframeByteLimit(config) {
-    let width = config?.width ?? this.video.width;
-    let height = config?.height ?? this.video.height;
-    let bitrate = Number.isFinite(this.video?.bitrate) === true ? this.video.bitrate : 0;
-    return Math.min(
-      KEYFRAME_MAX_BYTES,
-      Math.max(KEYFRAME_DEFAULT_BYTES, (width ?? 0) * (height ?? 0) * KEYFRAME_BYTES_PER_PIXEL, (bitrate * KEYFRAME_BITRATE_SECONDS) / 8),
-    );
-  }
-
-  #drainPlaybackVideoJitterBuffer(updated, force = false) {
-    let video = this.#tracks?.video;
-    let jitter = video?.jitter;
-    let now = Date.now();
-    let nextDrain = Infinity;
-    if (jitter === undefined || this.closed === true || (this.closing === true && force !== true)) {
-      return;
-    }
-
-    // More packets invalidate a prepared candidate still waiting behind a drain budget.
-    if (updated?.frame !== undefined) {
-      updated.frame = undefined;
-      if (jitter.recoveryGroup === updated) {
-        jitter.recoveryGroup = undefined;
+      // A delayed report can look like a sender clock jump. Compare the next
+      // interval before allowing that offset to affect either presentation clock.
+      if (media.pendingReport?.id === report.id && media.pendingReport.ntp <= report.ntp) {
+        previous = media.pendingReport;
       }
-    }
-    if (
-      updated?.hasKeyFrame === true &&
-      jitter.queue.getByOffset(0) !== updated &&
-      video.Codec.isTimestampGroupComplete(updated, updated.hasSequenceGap) === true
-    ) {
-      updated.frame = this.#assemblePlaybackVideoGroup(updated);
-      // Preview only complete recovery pictures. An earlier queued frame may
-      // still need the active configuration before this group reaches delivery.
-      let frame = updated.frame;
-      if (frame?.keyFrame === true && frame.failure === undefined && frame.bytes <= KEYFRAME_MAX_BYTES) {
-        let preview = { nals: frame.parts, codecConfig: video.config };
-        if (
-          video.headers.every((name) => (frame[name] ?? video.config[name]) !== undefined) &&
-          this.videoParser?.prepareFrame(preview, true) === true &&
-          frame.bytes <= this.#keyframeByteLimit(preview.config)
-        ) {
-          frame.preview = preview.config;
-          jitter.recoveryGroup = updated;
+      if (previous !== undefined) {
+        let elapsed = Number(report.ntp - previous.ntp) / 4294967.296;
+        let duration = (((report.ts - previous.ts) | 0) * 1000) / media.hz;
+        if (elapsed === 0) {
+          return;
+        }
+        if (elapsed > Math.max(report.at - previous.at, duration) + WebRTC.AUDIO_INTERRUPTION_MS) {
+          media.pendingReport = report;
+          return;
         }
       }
-    }
+      media.pendingReport = undefined;
+      media.sr = report;
 
-    // A whole missing picture leaves no timestamp group. Check adjacent
-    // groups within the same drain as well as the last delivered packet.
-    let previous = video.health.hasAcceptedKeyframe === true ? jitter.lastReleasedSequence : undefined;
-    for (let group of this.releaseJitterGroups(jitter, {
-      force,
-      maxGroups: VIDEO_RTP_DRAIN_MAX_GROUPS,
-      maxPackets: VIDEO_RTP_DRAIN_MAX_PACKETS,
-      isComplete: (entry) => {
-        let gap = entry.hasSequenceGap;
-        if (previous !== undefined && entry.hasKeyFrame !== true) {
-          let step = (entry.firstSequence - previous) & RTP_SEQUENCE_MASK;
-          gap ||= step > 1 && step < RTP_SEQUENCE_WRAP / 2;
+      // A single sender can establish its rate. Only relative A/V alignment needs both reports.
+      if (media.base?.id !== report.id) {
+        media.base = report;
+      }
+      let elapsed = Number(report.ntp - media.base.ntp) / 4294967.296;
+      if (media.ssrc !== undefined && elapsed >= CLOCK_RATE_WINDOW_MS) {
+        let rate = (((report.ts - media.base.ts) >>> 0) * 1000) / elapsed;
+        if (Math.abs(rate - media.hz) <= media.hz * CLOCK_RATE_TOLERANCE) {
+          media.rate = rate;
         }
-        entry.complete = video.Codec.isTimestampGroupComplete(entry, gap);
-        previous = entry.complete === true ? entry.lastSequence : undefined;
-        return entry.complete;
-      },
-      canWait: (entry) => {
-        // A validated newer keyframe can replace an incomplete predecessor immediately.
-        // Keep the normal drain budgets; remember the candidate across bounded drains.
+        media.base = report;
+      }
+      this.#align(session);
+    });
+
+    track.onReceiveRtp.subscribe((packet, extensions, info) => {
+      let header = packet?.header;
+      let payload = packet?.payload;
+      if (
+        session !== this.#session ||
+        track !== media.track ||
+        !Buffer.isBuffer(payload) ||
+        !Number.isInteger(header?.sequenceNumber) ||
+        !Number.isInteger(header.timestamp)
+      ) {
+        return;
+      }
+      let { payloadType, sequenceNumber, ssrc } = header;
+      let padding = payload.length === 0;
+      if (
+        padding === true &&
+        (header.padding !== true || media.ssrc === undefined || media.ssrc !== ssrc || info?.type === 'retransmission')
+      ) {
+        return;
+      }
+      let rtpTimestamp = header.timestamp >>> 0;
+      let now = session.now();
+      if (media !== video) {
+        if (payloadType !== undefined && payloadType !== RTP_OPUS_AUDIO_PAYLOAD_TYPE) {
+          return;
+        }
+        media.ssrc ??= ssrc;
+        if (ssrc !== media.ssrc) {
+          return;
+        }
+        if (padding === false) {
+          session.lastPacket = now;
+        }
+        this.#queueAudio(session, sequenceNumber & RTP_SEQUENCE_MASK, rtpTimestamp, payload, now);
+        return;
+      }
+
+      // Padding occupies a sequence number but its timestamp need not match the picture.
+      if (padding === true) {
         if (
-          jitter.recoveryGroup !== undefined &&
-          jitter.groupIndex.has(jitter.recoveryGroup.rtpTimestamp) === true &&
-          (jitter.recoveryGroup.rtpTimestamp - entry.rtpTimestamp + RTP_TIMESTAMP_MASK) % RTP_TIMESTAMP_MASK <
-            RTP_TIMESTAMP_MAX_DELTA
+          payloadType === video.format?.id &&
+          video.padding.size < VIDEO_RTP_REORDER_MAX_PACKETS &&
+          video.padding.has(sequenceNumber) === false &&
+          (video.last === undefined || ((sequenceNumber - video.last - 1) & RTP_SEQUENCE_MASK) < RTP_SEQUENCE_WRAP / 2)
         ) {
-          entry.expiresAt = undefined;
-          return false;
-        }
-
-        let blocking = jitter.queue.size > 1;
-        let limit = entry.firstReceivedAt + VIDEO_MAX_ASSEMBLY_MS;
-        // The first successor starts the repair window but cannot revive an idle picture.
-        if (blocking === true) {
-          entry.blockedAt ??= now - entry.lastReceivedAt < VIDEO_FRAGMENT_WAIT_MS ? now : entry.lastReceivedAt;
-        }
-        if (entry.hasKeyFrame !== true) {
-          // Once a delta blocks playback, later fragments cannot extend its reorder window.
-          let assembling =
-            blocking === false && entry.hasFragmentStart === true && entry.markerSeen === false && entry.hasSequenceGap === false;
-          let progress = Math.min(entry.lastReceivedAt, entry.blockedAt ?? Infinity);
-          nextDrain = Math.min(limit, progress + (assembling === true ? VIDEO_FRAGMENT_WAIT_MS : jitter.delayMs));
-          return now < nextDrain && jitter.packetCount < jitter.maxPackets;
-        }
-
-        // Only a complete picture can win a race with its previous deadline.
-        let base = this.ready === true ? entry.firstReceivedAt + KEYFRAME_PLAYBACK_BASE_MS : limit;
-        entry.expiresAt ??= base;
-        if (now >= entry.expiresAt) {
-          return false;
-        }
-        let deadline = entry.hasFragmentStart === true ? Math.max(base, entry.lastReceivedAt + VIDEO_FRAGMENT_WAIT_MS) : base;
-        if (blocking === true) {
-          // Only new fragments of this keyframe can extend its repair window.
-          let progress = Math.max(entry.blockedAt, entry.lastReceivedAt);
-          deadline = Math.min(deadline, progress + VIDEO_FRAGMENT_WAIT_MS);
-        }
-        entry.expiresAt = Math.min(deadline, limit);
-        nextDrain = entry.expiresAt;
-        return now < nextDrain;
-      },
-    })) {
-      // Forced teardown bypasses the normal release predicate.
-      let complete = force === true
-        ? video.Codec.isTimestampGroupComplete(group, group.hasSequenceGap)
-        : group.complete;
-      if (complete !== true) {
-        let reason = group.hasKeyFrame === true ? 'jitter-keyframe-incomplete' : 'jitter-frame-incomplete';
-        if (group?.hasKeyFrame === true) {
-          if (typeof jitter.lastDropLogTime !== 'number' || now - jitter.lastDropLogTime >= 10000) {
-            jitter.lastDropLogTime = now;
-            this?.log?.debug?.(
-              'Dropping incomplete jittered WebRTC keyframe for uuid "%s": rtpTs="%s" packets="%s" ageMs="%s" ' +
-                'idleMs="%s" spanMs="%s" limitMs="%s" forced="%s" marker="%s" fuStart="%s" fuEnd="%s" ' +
-                'sequenceGap="%s" latePackets="%d" retransmissions="%d"',
-              this.uuid,
-              group.rtpTimestamp,
-              Array.isArray(group.packets) === true ? group.packets.length : 0,
-              Math.round(now - group.firstReceivedAt),
-              Math.round(now - group.lastReceivedAt),
-              Math.round(group.lastReceivedAt - group.firstReceivedAt),
-              force === true || group.expiresAt === undefined ? 'n/a' : group.expiresAt - group.firstReceivedAt,
-              force,
-              group.markerSeen === true ? 'true' : 'false',
-              group.hasFragmentStart === true ? 'true' : 'false',
-              group.hasFragmentEnd === true ? 'true' : 'false',
-              group.hasSequenceGap === true ? 'true' : 'false',
-              this.stats.media.videoReorder.latePackets ?? 0,
-              this.stats.media.videoReorder.retransmissions ?? 0,
-            );
+          video.padding.add(sequenceNumber);
+          video.missing.delete(sequenceNumber);
+          if (video.frames.length > 0) {
+            this.#drain(session, now);
           }
         }
-
-        this.#loseVideoReference(reason, group);
-        continue;
+        return;
       }
 
-      let frame = group.frame ?? this.#assemblePlaybackVideoGroup(group);
-      if (jitter.recoveryGroup === group) {
-        jitter.recoveryGroup = undefined;
-      }
-      if (frame !== undefined) {
-        this.#emitPlaybackVideoFrame(group, frame);
-      }
-    }
-
-    // One wake-up covers both bounded work and expiry during packet silence.
-    // Keep an earlier wake-up instead of replacing a timer on every fragment.
-    if (force === true || jitter.queue.size === 0) {
-      clearTimeout(video.drainTimer);
-      video.drainTimer = undefined;
-      video.drainAt = undefined;
-      return;
-    }
-    this.recordVideoReorder('defers');
-    if (jitter.budgetReached === true) {
-      nextDrain = now;
-    }
-    if (video.drainTimer === undefined || nextDrain < video.drainAt) {
-      clearTimeout(video.drainTimer);
-      video.drainAt = nextDrain;
-      video.drainTimer = setTimeout(() => {
-        if (this.#tracks.video.jitter === jitter && this.#closeTask === undefined) {
-          video.drainTimer = undefined;
-          let head = jitter.queue.getByOffset(0);
-          // A lone picture can still complete with the next fragment. Request
-          // feedback now, but only discard it once it actually blocks delivery
-          // or the next fragment still leaves it incomplete.
-          if (jitter.queue.size === 1 && head.hasKeyFrame === true && head.complete === false &&
-            Date.now() >= head.expiresAt) {
-            this.#loseVideoReference();
-            return;
-          }
-          this.#drainPlaybackVideoJitterBuffer();
+      // Report the primary codec Google sent even if it differs from the negotiated codec.
+      if (video.reported !== payloadType) {
+        let primary = VIDEO_FORMATS.find((entry) => entry.id === payloadType);
+        if (primary !== undefined) {
+          video.reported = payloadType;
+          this.log?.debug?.('WebRTC received %s (PT %d) for "%s"', primary.codec.toUpperCase(), payloadType, this.uuid);
         }
-      }, Math.max(0, nextDrain - now));
-    }
-  }
-
-  #appendVideoNal(frame, nal, type) {
-    let Codec = this.#tracks.video.Codec;
-    // Detach small parameter sets from packet storage once. Share them
-    // with the parser and reuse identical headers across successive IDRs.
-    let header = Codec.PARAMETER_SETS[type];
-    if (header !== undefined) {
-      let current = this.#tracks.video.config[header];
-      nal = current?.equals(nal) === true ? current : Buffer.from(nal);
-      frame[header] = nal;
-    }
-    frame.parts.push(nal);
-    frame.bytes += nal.length;
-    frame.keyFrame = frame.keyFrame === true || Codec.isKeyFrame(type) === true;
-    frame.hasVcl = frame.hasVcl === true || Codec.isVcl(type) === true;
-  }
-
-  #handlePlaybackVideoPacket(rtpPacket, retransmission) {
-    if (this.closing === true || this.closed === true) {
-      return;
-    }
-
-    // Validate the source once before filtering and retaining its packet. The
-    // assembler receives only ordered, complete groups of primary video packets.
-    if (
-      typeof rtpPacket?.header !== 'object' ||
-      rtpPacket.header === null ||
-      Buffer.isBuffer(rtpPacket?.payload) !== true ||
-      rtpPacket.payload.length === 0
-    ) {
-      return;
-    }
-
-    let header = rtpPacket.header;
-    let payload = rtpPacket.payload;
-    let marker = header.marker === true;
-    let sequenceNumber = Number.isInteger(header.sequenceNumber) === true ? header.sequenceNumber : 0;
-    let rtpTimestamp = Number.isInteger(header.timestamp) === true ? header.timestamp >>> 0 : 0;
-    let payloadType = header.payloadType;
-    let ssrc = Number.isInteger(header.ssrc) === true ? header.ssrc >>> 0 : undefined;
-    let packetReceivedAt = Number.isFinite(rtpPacket.receivedAt) === true ? rtpPacket.receivedAt : Date.now();
-    let video = this.#tracks.video;
-    let jitter = video.jitter;
-    let learnedPrimarySsrc = false;
-    if (typeof payloadType === 'number' && payloadType === video.rtxId) {
-      // Raw RTX carries the original sequence number before the media payload.
-      // A premature or truncated repair cannot establish the repair SSRC.
-      if (payload.length < 3 || typeof video.ssrc !== 'number') {
-        return;
-      }
-      video.rtxSsrc ??= ssrc;
-      if (ssrc !== undefined && ssrc !== video.rtxSsrc) {
-        return;
       }
 
-      sequenceNumber = payload.readUInt16BE(0);
-      payload = payload.subarray(2);
-      ssrc = video.ssrc;
-    }
+      let format = video.format ?? video.formats.get(payloadType);
+      if (format === undefined) {
+        return;
+      }
+      let repaired = info?.type === 'retransmission';
 
-    // Learn the primary video SSRC before jitter release so startup PLI can
-    // request a fresh keyframe even while the first timestamp group is still queued.
-    if (typeof video.ssrc !== 'number' && typeof ssrc === 'number') {
-      video.ssrc = ssrc;
-      learnedPrimarySsrc = true;
-    }
+      // Werift normally restores repairs. Raw RTX carries the original sequence number in its first two bytes.
+      if (payloadType === format.rtx) {
+        if (payload.length < 3 || video.ssrc === undefined) {
+          return;
+        }
+        video.rtxSsrc ??= ssrc;
+        if (video.rtxSsrc !== ssrc) {
+          return;
+        }
+        sequenceNumber = payload.readUInt16BE(0);
+        payload = payload.subarray(2);
+        repaired = true;
+      } else {
+        if (payloadType !== format.id) {
+          return;
+        }
+        if (video.format === undefined) {
+          this.#bind(video, format);
+        }
+        video.ssrc ??= ssrc;
+        if (video.ssrc !== ssrc) {
+          return;
+        }
+      }
 
-    if (typeof video.ssrc === 'number' && typeof ssrc === 'number' && ssrc !== video.ssrc) {
-      return;
-    }
-
-    if (this.ffmpegDebug === true) {
-      // Werift restores RTX sequence numbers and compacts padding. Compare
-      // primary arrivals only. A skipped number may still arrive out of order.
-      if (retransmission === false) {
-        let clock = video.clock;
-        let gapMs = packetReceivedAt - clock.primaryAt;
-        if (gapMs >= VIDEO_SILENCE_MS && clock.gapPending !== true) {
+      // Keep the bitrate hint until Werift sees a transport sequence and has a feedback receiver for it.
+      if (Number.isInteger(extensions?.[session.extension])) {
+        let feedback = video.transceiver.receiver?.receiverTWCC;
+        video.twcc = feedback !== undefined && feedback.twccRunning !== false;
+      }
+      // Restored RTX numbers cannot measure a gap between primary arrivals.
+      if (this.ffmpegDebug === true && repaired === false) {
+        let gapMs = now - video.primaryAt;
+        if (gapMs >= VIDEO_SILENCE_MS && video.gapPending !== true) {
           let gap = {
             gapMs,
-            sequenceStep: ((sequenceNumber - clock.primarySequence) << 16) >> 16,
-            rtpStepMs: Math.round((((rtpTimestamp - clock.primaryTimestamp) | 0) * 1000) / video.sampleRate),
-            senderReportAgeMs: clock.lastReportAt === undefined ? null : packetReceivedAt - clock.lastReportAt,
-            audioAgeMs: this.stats.media.lastAudioAt === undefined ? null : packetReceivedAt - this.stats.media.lastAudioAt,
-            requestedPicture: video.health.lastKeyframeRequestTime >= clock.primaryAt,
+            sequenceStep: ((sequenceNumber - video.primarySequence) << 16) >> 16,
+            rtpStepMs: Math.round((((rtpTimestamp - video.primaryTimestamp) | 0) * 1000) / video.hz),
+            senderReportAgeMs: video.sr?.at === undefined ? null : now - video.sr?.at,
+            audioAgeMs: this.stats.media.lastAudioAt === undefined ? null : now - this.stats.media.lastAudioAt,
+            requestedPicture: video.feedback.requestAt >= video.primaryAt,
           };
           if (video.google !== undefined) {
-            gap.google = { ...video.google.status, ageMs: packetReceivedAt - video.google.receivedAt };
+            gap.google = { ...video.google.status, ageMs: now - video.google.receivedAt };
+          }
+          // Compare the resumed packet with Google's video clock, before local assembly.
+          // Like the Google player, accept only forward RTP offsets within 30 seconds.
+          let reference = video.reference;
+          if (reference !== undefined && now - reference.receivedAt < GOOGLE_TIMING_WINDOW_MS) {
+            let elapsed = (((rtpTimestamp - reference.timestamp) >>> 0) * 1000) / video.hz;
+            let delay = now - reference.time - elapsed;
+            if (elapsed < GOOGLE_TIMING_WINDOW_MS && delay >= 0 && delay < GOOGLE_TIMING_WINDOW_MS) {
+              gap.timing = {
+                referenceAgeMs: now - reference.receivedAt,
+                relativeArrivalMs: Math.round(delay),
+                previousFrameSpanMs: video.frameSpan,
+                previousFrameWaitMs: video.frameWait,
+              };
+            }
           }
           // Limit cumulative receiver stats to one outstanding read per track.
-          clock.gapPending = true;
+          video.gapPending = true;
           this.refreshDiagnostics()
             .then((stats) => {
-              if (this.#tracks.video.clock === clock && this.#closeTask === undefined) {
+              if (session === this.#session && media.track === track) {
                 this.log?.debug?.('WebRTC video gap for uuid "%s": %j', this.uuid, { ...gap, inbound: stats?.inbound?.video });
               }
             })
             .finally(() => {
-              clock.gapPending = false;
+              if (video.track === track) {
+                video.gapPending = false;
+              }
             });
         }
-        clock.primaryAt = packetReceivedAt;
-        clock.primarySequence = sequenceNumber;
-        clock.primaryTimestamp = rtpTimestamp;
+        video.primaryAt = now;
+        video.primarySequence = sequenceNumber;
+        video.primaryTimestamp = rtpTimestamp;
       }
-    }
-    let payloadInfo = video.Codec.getPayloadInfo(payload);
-
-    if (learnedPrimarySsrc === true && video.health.hasAcceptedKeyframe !== true && payloadInfo.hasKeyFrame !== true) {
-      this.#requestVideoKeyframe();
-    }
-
-    if (
-      this.pushJitterPacket(jitter, {
-        rtpTimestamp: rtpTimestamp,
-        sequenceNumber,
-        receivedAt: packetReceivedAt,
-        marker: marker,
-        group: {
-          hasKeyFrame: payloadInfo.hasKeyFrame === true,
-          hasKeyFrameStart: payloadInfo.hasKeyFrameStart,
-          hasFragmentedNal: payloadInfo.hasFragmentedNal === true,
-          hasFragmentStart: payloadInfo.hasFragmentStart === true,
-          hasFragmentEnd: payloadInfo.hasFragmentEnd === true,
-        },
-        // The jitter entry already owns the restored sequence, timestamp and
-        // arrival time. Only the payload and parsed aggregation are needed later.
-        packet: { payload, units: payloadInfo.units, failure: payloadInfo.failure },
-      }) !== true
-    ) {
-      if (typeof jitter.lastReleasedTimestamp === 'number') {
-        let delta = (rtpTimestamp - jitter.lastReleasedTimestamp + jitter.timestampWrap) % jitter.timestampWrap;
-        if (delta === 0 || delta > jitter.timestampMaxDelta) {
-          this.recordVideoReorder('latePackets');
-        }
-      }
-      return;
-    }
-
-    this.#drainPlaybackVideoJitterBuffer(jitter.groupIndex.get(rtpTimestamp));
-  }
-
-  #assemblePlaybackVideoGroup(group) {
-    let video = this.#tracks.video;
-    this.sortJitterGroupPackets(video.jitter, group);
-    let frame = { parts: [], bytes: 0, keyFrame: false, hasVcl: false, vps: undefined, sps: undefined, pps: undefined };
-    let fragments = {};
-    let failure = undefined;
-    let sequenceDelta = 0;
-
-    // Jitter already sorts and deduplicates packets within each group. Retain
-    // the cross-group sequence check so old retransmissions cannot move playback backwards.
-    if (typeof video.jitter.lastReleasedSequence === 'number') {
-      sequenceDelta = (group.packets[0].sequenceNumber - video.jitter.lastReleasedSequence + RTP_SEQUENCE_WRAP) % RTP_SEQUENCE_WRAP;
-      if (sequenceDelta === 0 || sequenceDelta > RTP_SEQUENCE_WRAP / 2) {
-        return;
-      }
-    }
-    let Codec = video.Codec;
-    Codec.resetFragmentState(fragments);
-
-    // All reconstruction state belongs to this timestamp. A failed group can
-    // never leave partial NALs attached to its successor or a replacement source.
-    for (let item of group.packets) {
-      let { payload, units } = item.packet;
-      if (fragments.fuParts.length > 0 && item.group.hasFragmentedNal !== true) {
-        failure = 'fu-incomplete';
-        break;
+      if (repaired === true) {
+        this.stats.media.videoReorder.retransmissions++;
       }
 
-      if (item.packet.failure !== undefined) {
-        failure = item.packet.failure;
-        break;
-      }
-      if (units !== undefined) {
-        for (let unit of units) {
-          this.#appendVideoNal(frame, unit.data, unit.type);
-        }
-      } else if (item.group.hasFragmentedNal === true) {
-        let result = Codec.acceptFu(fragments, payload, {
-          sequenceNumber: item.sequenceNumber,
-          rtpTimestamp: group.rtpTimestamp,
-          receivedAt: item.receivedAt,
-          sequenceMask: RTP_SEQUENCE_MASK,
-        });
-        // Aggregate group flags cannot validate every NAL when a frame contains
-        // multiple fragment chains. Keep the byte-level sequence and boundary checks.
-        if (result.ok !== true || result.interrupted === true) {
-          failure = 'fu-incomplete';
-          break;
-        }
-        if (result.complete === true) {
-          let type = Codec.getNALType(result.data);
-          if (type === undefined || type !== result.nalType) {
-            failure = 'fu-incomplete';
-            break;
-          }
-          this.#appendVideoNal(frame, result.data, type);
-        }
-      } else {
-        let type = Codec.getNALType(payload);
-        if (type === undefined) {
-          failure = 'unsupported-nal';
-          break;
-        }
-        this.#appendVideoNal(frame, payload, type);
-      }
-    }
-
-    if (fragments.fuParts.length > 0) {
-      failure ??= 'fu-incomplete';
-    }
-    frame.failure = failure;
-
-    return frame;
-  }
-
-  #emitPlaybackVideoFrame(group, frame) {
-    let video = this.#tracks.video;
-    let { health, clock } = video;
-    let { rtpTimestamp, packets } = group;
-    let { keyFrame } = frame;
-    let now = Date.now();
-
-    if (frame.failure !== undefined) {
-      this?.log?.debug?.(
-        'Dropping invalid WebRTC timestamp group for uuid "%s": rtpTs="%s" reason="%s"',
-        this.uuid,
-        group.rtpTimestamp,
-        frame.failure,
-      );
-      this.#loseVideoReference(frame.failure, group);
-      return;
-    }
-
-    video.jitter.lastReleasedSequence = packets.at(-1).sequenceNumber;
-    this.#markPlayback();
-    for (let name of video.headers) {
-      video.config[name] = frame[name] ?? video.config[name];
-    }
-
-    if (frame.hasVcl !== true) {
-      return;
-    }
-
-    if (keyFrame !== true && health.hasAcceptedKeyframe !== true) {
-      this.recordVideoDrop('pre-keyframe-delta');
-      if (health.loggedSkippedDelta !== true) {
-        health.loggedSkippedDelta = true;
-        this.log?.debug?.(
-          'Dropping pre-keyframe WebRTC video frame for uuid "%s": bytes="%s" rtpTs="%s"',
-          this.uuid,
-          frame.bytes,
-          rtpTimestamp,
-        );
-      }
-      return;
-    }
-    if (keyFrame === true) {
-      // Larger startup pictures need dimensions before delivery. Preview through
-      // the same parser so final validation can reuse the parameter sets.
-      let config = frame.preview?.sps.equals(video.config.sps) === true ? frame.preview : undefined;
+      // Check both counters across rollover. A late repair cannot reopen a picture that has left the queue.
       if (
-        frame.bytes > KEYFRAME_DEFAULT_BYTES && frame.bytes <= KEYFRAME_MAX_BYTES &&
-        config === undefined && this.video.width === undefined
+        (video.last !== undefined && ((sequenceNumber - video.last - 1) & RTP_SEQUENCE_MASK) >= RTP_SEQUENCE_WRAP / 2) ||
+        (video.released !== undefined && ((rtpTimestamp - video.released) | 0) <= 0)
       ) {
-        let preview = { nals: frame.parts, codecConfig: video.config };
-        if (this.videoParser.prepareFrame(preview, true) === true) {
-          config = preview.config;
-        }
-      }
-      let keyframeByteLimit = this.#keyframeByteLimit(config);
-      if (frame.bytes > keyframeByteLimit) {
-        this.#loseVideoReference('oversized-keyframe');
+        this.stats.media.videoReorder.latePackets++;
         return;
       }
-
-      let keyframeHasParameterSets = video.headers.every((name) => video.config[name] !== undefined);
-      if (keyframeHasParameterSets !== true) {
-        this?.log?.debug?.(
-          'Dropping invalid keyframe for uuid "%s": rtpTs=%s bytes=%s hasParameterSets=%s limitBytes=%s',
-          this.uuid,
-          rtpTimestamp,
-          frame.bytes,
-          keyframeHasParameterSets === true ? 'true' : 'false',
-          keyframeByteLimit,
-        );
-
-        this.#loseVideoReference('invalid-keyframe');
-        return;
-      }
-    }
-
-    // Map RTP video time onto source media time without output pacing policy.
-    // Source clock validation stays here; Streamer owns retention and delivery pacing.
-    if (typeof clock.lastTimestamp === 'number') {
-      let deltaTicks = (rtpTimestamp - clock.rtpTimestamp + RTP_TIMESTAMP_MASK) % RTP_TIMESTAMP_MASK;
-
-      if (deltaTicks > RTP_TIMESTAMP_MAX_DELTA) {
-        this.recordVideoDrop('backwards-timestamp');
-
-        this?.log?.debug?.(
-          'Dropping reordered/backwards WebRTC video frame for uuid "%s": pendingTs="%s" lastTs="%s" deltaTicks="%s"',
-          this.uuid,
-          rtpTimestamp,
-          clock.rtpTimestamp,
-          deltaTicks,
-        );
-
-        return;
-      }
-    }
-
-    let timestamp = this.#mapPlaybackTimestamp('video', rtpTimestamp, packets[0].receivedAt ?? now);
-    if (timestamp === undefined) {
-      this.#loseVideoReference('non-increasing-timestamp');
-      return;
-    }
-
-    // Parameter-set IDs and slice references must match before stopping startup
-    // feedback or renewing the watchdog. StreamTransport owns that validation.
-    let accepted = this.emitMedia({
-      type: StreamTransport.MEDIA_TYPE.VIDEO,
-      codec: this.video.codec,
-      timestamp,
-      keyFrame,
-      codecConfig: video.config,
-      nals: frame.parts,
+      session.lastPacket = now;
+      this.#picture(session, payload, sequenceNumber, rtpTimestamp, header.marker === true, now, repaired);
     });
-    if (accepted !== true) {
-      // Streamer accounts for retention drops. Only parser failures count as invalid video.
-      this.#loseVideoReference(accepted === false ? undefined : 'invalid-frame');
-      return;
-    }
-
-    // A preview alone cannot end recovery. Wait for the consumer to accept it.
-    if (keyFrame === true) {
-      health.loggedSkippedDelta = false;
-      if (this.ready !== true && this.closed !== true && this.#closeTask === undefined) {
-        this.setState(StreamTransport.STATE.READY);
-      }
-    }
-
-    if (health.recoveryRequests > 0) {
-      this.log?.debug?.('WebRTC video recovered for "%s" after %dms (%d keyframe request%s)',
-        this.description ?? this.uuid, now - health.recoveryStartedAt, health.recoveryRequests, health.recoveryRequests === 1 ? '' : 's');
-      health.recoveryStartedAt = undefined;
-      health.recoveryRequests = 0;
-    }
-    this.#lastVideoFrameAt = now;
   }
 
-  #markPlayback() {
-    // Teardown can drain queued frames. They must not renew the playback deadline.
-    if (this.#closeTask !== undefined || this.closing === true || this.closed === true) {
-      return;
-    }
-    this.#lastPacketAt = Date.now();
-    this.#lastVideoFrameAt ??= this.#lastPacketAt;
-  }
-
-  #startStallTimer(peerConnection) {
-    let started = Date.now();
-    this.#stalledTimer = setInterval(() => {
-      if (this.#peerConnection !== peerConnection || this.closed === true) {
-        return;
-      }
-
-      let now = Date.now();
-      if (this.ready !== true) {
-        let elapsed = now - started;
-        if (elapsed >= STARTUP_KEYFRAME_REQUEST_MAX_MS + VIDEO_MAX_ASSEMBLY_MS) {
-          this.#requestReconnect('startup-stall');
-        } else if (elapsed >= KEYFRAME_REQUEST_INTERVAL_MS && elapsed <= STARTUP_KEYFRAME_REQUEST_MAX_MS && this.hasConsumers() === true) {
-          this.#requestVideoKeyframe();
-        }
-        return;
-      }
-
-      let silence = now - this.#lastVideoFrameAt;
-      if (silence >= STALLED_TIMEOUT) {
-        let packetStalled = now - this.#lastPacketAt >= STALLED_TIMEOUT;
-        this.log?.debug?.(
-          packetStalled === true
-            ? 'No WebRTC playback packets received for uuid "%s" in the past %s seconds. Closing connection'
-            : 'No decodable WebRTC video received for uuid "%s" in the past %s seconds. Closing connection',
-          this.uuid,
-          STALLED_TIMEOUT / 1000,
-        );
-        this.#requestReconnect(packetStalled === true ? 'stall' : 'video-stall');
-        return;
-      }
-      this.#checkVideoRecovery(now, true);
-    }, VIDEO_RTP_REORDER_DELAY_MS);
-  }
-
-  #handlePlaybackAudioPacket(packet) {
-    let header = packet?.header;
-    if (
-      this.closing === true || this.closed === true ||
-      Buffer.isBuffer(packet?.payload) !== true || packet.payload.length === 0 ||
-      Number.isInteger(header?.sequenceNumber) !== true || Number.isInteger(header.timestamp) !== true ||
-      (header.payloadType !== undefined && header.payloadType !== RTP_OPUS_AUDIO_PAYLOAD_TYPE)
-    ) {
-      return;
-    }
-
-    let audio = this.#tracks.audio;
-    if (Number.isInteger(header.ssrc) === true) {
-      audio.ssrc ??= header.ssrc >>> 0;
-      if ((header.ssrc >>> 0) !== audio.ssrc) {
+  // Only Opus reorders individual packets. Video repair operates on complete pictures.
+  #queueAudio(session, sequenceNumber, rtpTimestamp, payload, receivedAt) {
+    let audio = session.audio;
+    let { queue, lastReleasedSequence } = audio;
+    // Walk back only for a late packet. A late insertion inherits the
+    // original gap deadline so it cannot delay packets already waiting.
+    if (lastReleasedSequence !== undefined) {
+      let distance = (sequenceNumber - lastReleasedSequence) & RTP_SEQUENCE_MASK;
+      if (distance === 0 || distance > RTP_SEQUENCE_WRAP / 2) {
         return;
       }
     }
-
-    // Capture timing once at receipt. Playout must not renew the packet watchdog.
-    this.#markPlayback();
-    let queued = this.pushJitterPacket(audio.jitter, {
-      sequenceNumber: header.sequenceNumber,
-      rtpTimestamp: header.timestamp >>> 0,
-      payload: packet.payload,
-    });
-    if (queued === true) {
-      this.#drainPlaybackAudioJitterBuffer();
-    }
-  }
-
-  #drainPlaybackAudioJitterBuffer() {
-    let { jitter, clock } = this.#tracks.audio;
-    if (this.closing === true || this.closed === true || jitter === undefined) {
-      return;
-    }
-
-    for (let packet of this.releaseJitterPackets(jitter)) {
-      if (this.#tracks.audio.jitter !== jitter || this.#closeTask !== undefined) {
+    let index = queue.length;
+    while (index > 0) {
+      let distance = (sequenceNumber - queue[index - 1].sequenceNumber) & RTP_SEQUENCE_MASK;
+      if (distance === 0) {
         return;
       }
-      let { rtpTimestamp, receivedAt, payload } = packet;
-      // A sender report can move the anchor ahead of the last emitted timestamp.
-      if (clock.lastTimestamp !== undefined && ((rtpTimestamp - clock.rtpTimestamp) | 0) < 0) {
-        continue;
+      if (distance < RTP_SEQUENCE_WRAP / 2) {
+        break;
       }
-      let timestamp = this.#mapPlaybackTimestamp('audio', rtpTimestamp, receivedAt);
-      if (timestamp === undefined) {
-        continue;
-      }
-      let videoTime = receivedAt - this.#lastVideoFrameAt < STALLED_TIMEOUT ? this.#tracks.video.clock?.lastTimestamp : undefined;
-      let adjustment = this.audioClockAdjustment(clock, timestamp, videoTime, receivedAt);
-      if (adjustment > 0) {
-        timestamp += adjustment;
-        clock.timestamp = timestamp;
-        clock.lastTimestamp = timestamp;
-      }
-
-      this.emitMedia({
-        type: StreamTransport.MEDIA_TYPE.AUDIO,
-        codec: this.audio.codec,
-        timestamp,
-        keyFrame: false,
-        data: payload,
-      });
+      index--;
     }
-
-    // Release the oldest sequence during packet silence, only for its owning track.
-    let audio = this.#tracks.audio;
-    if (audio.jitter === jitter && this.#closeTask === undefined && audio.drainTimer === undefined && jitter.releaseAt !== undefined) {
-      audio.drainTimer = setTimeout(() => {
-        if (this.#tracks.audio.jitter === jitter && this.#closeTask === undefined) {
-          audio.drainTimer = undefined;
-          this.#drainPlaybackAudioJitterBuffer();
-        }
-      }, Math.max(1, jitter.releaseAt - Date.now()));
-    }
-  }
-
-  // A new live viewer can ask for a decodable frame on the existing session.
-  // Share the transport's rate limit with startup and packet-loss recovery.
-  requestKeyframe() {
-    if (this.ready === true && this.#tracks.video.health?.recoveryRequests === 0) {
-      this.#requestVideoKeyframe();
-    }
-  }
-
-  #loseVideoReference(reason, group) {
-    let { health, jitter } = this.#tracks.video;
-    if (reason !== undefined) {
-      this.recordVideoDrop(reason);
-    }
-    // Count dependent losses once each, but only the first breaks continuity.
-    if (group !== undefined && group.hasKeyFrame !== true && health.hasAcceptedKeyframe !== true) {
-      return;
-    }
-    health.hasAcceptedKeyframe = false;
-    if (this.closing === true || this.closed === true || this.#closeTask !== undefined || jitter.recoveryGroup !== undefined) {
-      return;
-    }
-    this.#checkVideoRecovery(Date.now());
-  }
-
-  #checkVideoRecovery(now, watchdog = false) {
-    let { health, jitter } = this.#tracks.video;
-    let head = jitter?.queue.getByOffset(0);
-    // Allow a queued replacement or a progressing keyframe to finish.
-    if (health === undefined || jitter.recoveryGroup !== undefined ||
-      (head?.hasKeyFrame === true && now - head.lastReceivedAt < KEYFRAME_IDLE_MS) || this.hasConsumers() !== true) {
-      return;
-    }
-    if (health.recoveryRequests >= PLAYBACK_REQUEST_LIMIT) {
-      // Only the watchdog can retire the peer, after the last response interval.
-      if (watchdog === true && now - health.lastKeyframeRequestTime >= KEYFRAME_REQUEST_INTERVAL_MS) {
-        this.log?.warn?.('WebRTC video stalled for "%s" after %d keyframe requests. Reconnecting',
-          this.description ?? this.uuid, health.recoveryRequests);
-        this.#requestReconnect('video-stall');
-      }
-      return;
-    }
-    if (health.hasAcceptedKeyframe === false || head?.hasKeyFrame === true ||
-      (now - this.#lastVideoFrameAt >= VIDEO_SILENCE_MS && now - this.stats.media.lastAudioAt < VIDEO_SILENCE_MS)) {
-      this.#requestVideoKeyframe({ recovery: this.ready === true });
-    }
-  }
-
-  #requestVideoKeyframe({ recovery = false } = {}) {
-    let video = this.#tracks?.video;
-    let now = Date.now();
-    let pliSendResult = undefined;
-    let receiver = this.#videoTransceiver?.receiver;
-
-    if (receiver === undefined || video === undefined || typeof video?.ssrc !== 'number') {
-      return;
-    }
-
-    let health = video.health;
-    if (health.keyframeRequestInFlight === true) {
-      return;
-    }
-    let interval = recovery === true && health.recoveryRequests === 0 ? KEYFRAME_IDLE_MS : KEYFRAME_REQUEST_INTERVAL_MS;
-    if (now - health.lastKeyframeRequestTime < interval) {
-      return;
-    }
-
-    if (recovery === true) {
-      health.recoveryStartedAt ??= now;
-      health.recoveryRequests++;
-    }
-    health.lastKeyframeRequestTime = now;
-    health.keyframeRequestInFlight = true;
-    this.recordKeyframeRequest();
-
-    try {
-      pliSendResult = receiver.sendRtcpPLI?.(video.ssrc);
-
-      if (pliSendResult instanceof Promise) {
-        pliSendResult
-          .catch((error) => {
-            this?.log?.debug?.('Error sending WebRTC PLI for uuid "%s": %s', this.uuid, String(error));
+    let gapDeadline = queue[index]?.gapDeadline ?? receivedAt + WebRTC.AUDIO_INTERRUPTION_MS;
+    let packet = { sequenceNumber, rtpTimestamp, payload, receivedAt, gapDeadline };
+    if (index === queue.length) {
+      // Werift delivers wire sequence numbers with probe filtering disabled.
+      // Only an append exposes a new hole. One NACK covers at most 17 packets.
+      let previous = queue.at(-1)?.sequenceNumber ?? lastReleasedSequence;
+      let missing = previous === undefined ? 0 : ((sequenceNumber - previous) & RTP_SEQUENCE_MASK) - 1;
+      if (audio.nackNegotiated === true && missing > 0 && missing <= 17) {
+        let { rtcpSsrc, dtlsTransport } = audio.transceiver.receiver;
+        let lost = Array.from({ length: missing }, (_, offset) => (previous + offset + 1) & RTP_SEQUENCE_MASK);
+        let feedback = new werift.GenericNack({ senderSsrc: rtcpSsrc, mediaSourceSsrc: audio.ssrc, lost });
+        dtlsTransport.sendRtcp([new werift.RtcpTransportLayerFeedback({ feedback })])
+          .then(() => {
+            audio.nacks++;
           })
-          .finally(() => {
-            health.keyframeRequestInFlight = false;
+          .catch(() => {
+            this.log?.debug?.('Unable to send WebRTC Opus NACK for "%s"', this.uuid);
           });
       }
-    } catch (error) {
-      this?.log?.debug?.('Error sending WebRTC PLI for uuid "%s": %s', this.uuid, String(error));
+      queue.push(packet);
+    } else {
+      queue.splice(index, 0, packet);
+    }
+    this.#audio(session);
+  }
+
+  #audio(session) {
+    let audio = session.audio;
+    let { queue } = audio;
+    let now = session.now();
+    let count = 0;
+    let deadline = undefined;
+
+    // Release contiguous packets immediately after startup. A full queue
+    // releases its head even when the missing predecessor has not arrived.
+    for (let packet of queue) {
+      deadline = packet.receivedAt + AUDIO_RTP_REORDER_DELAY_MS;
+      if (audio.lastReleasedSequence !== undefined) {
+        let distance = (packet.sequenceNumber - audio.lastReleasedSequence) & RTP_SEQUENCE_MASK;
+        if (distance === 0 || distance > RTP_SEQUENCE_WRAP / 2) {
+          count++;
+          continue;
+        }
+        deadline = distance === 1 ? now : packet.gapDeadline;
+      }
+
+      if (now < deadline && queue.length - count < AUDIO_RTP_REORDER_MAX_PACKETS) {
+        break;
+      }
+
+      audio.lastReleasedSequence = packet.sequenceNumber;
+      count++;
+      if (packet.payload.length === 0) {
+        continue;
+      }
+      // Use the original arrival time so a wait in the reorder queue cannot look like an audio interruption.
+      let time = this.#time(session, audio, packet.rtpTimestamp, packet.receivedAt);
+      if (time !== undefined) {
+        audio.time += this.audioClockAdjustment(audio, time, session.video.time, packet.receivedAt);
+        this.emitMedia({ type: WebRTC.MEDIA_TYPE.AUDIO, timestamp: audio.time, data: packet.payload });
+        if (session !== this.#session || audio.queue !== queue) {
+          return;
+        }
+      }
     }
 
-    if (pliSendResult instanceof Promise === false) {
-      health.keyframeRequestInFlight = false;
+    if (count > 0) {
+      queue.copyWithin(0, count);
+      queue.length -= count;
     }
 
-    // While decoder references are usable, send only a picture loss indication.
-    let pliOnly = recovery === true && health.hasAcceptedKeyframe === true;
-    if (pliOnly === true || typeof receiver.rtcpSsrc !== 'number' || typeof receiver.dtlsTransport?.sendRtcp !== 'function') {
+    // A timer releases queued audio if no further packet arrives to trigger delivery.
+    if (audio.timer === undefined && queue.length > 0 && session === this.#session) {
+      audio.timer = setTimeout(
+        () => {
+          audio.timer = undefined;
+          if (session === this.#session) {
+            this.#audio(session);
+          }
+        },
+        Math.max(1, deadline - session.now()),
+      );
+    }
+  }
+
+  // A report pair describes relative media time even when RTP origins differ.
+  // Apply the same translation to both clocks without rewinding either track.
+  #align(session) {
+    let { video, audio, pair } = session;
+    if (
+      !video.sr ||
+      !audio.sr ||
+      (video.time === undefined && audio.time === undefined) ||
+      (video.ssrc !== undefined && video.sr.id !== video.ssrc) ||
+      (audio.ssrc !== undefined && audio.sr.id !== audio.ssrc) ||
+      (pair !== undefined && (video.sr.ntp <= pair.video || audio.sr.ntp <= pair.audio))
+    ) {
+      return;
+    }
+    let tracks = [video, audio];
+
+    // Subtract the 64-bit NTP values before converting to milliseconds to preserve fractional precision.
+    let times = tracks.map(
+      (track) =>
+        Number(track.sr.ntp - video.sr.ntp) / 4294967.296 +
+        ((((track.ts ?? track.sr.ts) - track.sr.ts) | 0) * 1000) / (track.rate ?? track.hz),
+    );
+
+    // The later origin keeps both tracks moving forward. An unseen track can inherit that origin from its sender report.
+    let origins = tracks.map((track, index) => (track.time ?? -Infinity) - times[index]);
+    let origin = Math.max(...origins);
+    let now = session.now();
+    let adjustment = Math.max(...tracks.map((track, index) => Math.abs(origin + times[index] - (track.time ?? now))));
+    if (adjustment > CLOCK_SYNC_MAX_ADJUSTMENT_MS) {
+      if (pair !== undefined) {
+        pair.shift = undefined;
+      }
+      if (session.rejected !== true) {
+        this.log?.debug?.('Ignoring implausible WebRTC clock correction for "%s"', this.uuid);
+      }
+      session.rejected = true;
+      return;
+    }
+    session.pair = {
+      video: video.sr.ntp,
+      audio: audio.sr.ntp,
+      lead: pair?.lead ?? Math.max(0, origin + times[0] - (video.arrival ?? now), origin + times[1] - (audio.arrival ?? now)),
+    };
+    // Require two independent reports to confirm a pause after initial alignment.
+    if (pair !== undefined) {
+      let shift = origins[1] - origins[0];
+      let behind = shift > 0 ? video : audio;
+      let tolerance = WebRTC.AUDIO_INTERRUPTION_MS;
+      if (adjustment <= tolerance || behind.arrival === undefined || behind.time + adjustment > behind.arrival + pair.lead + tolerance) {
+        return;
+      }
+      if (pair.shift === undefined || Math.abs(pair.shift - shift) > tolerance) {
+        session.pair.shift = shift;
+        return;
+      }
+    }
+    for (let [index, track] of tracks.entries()) {
+      track.ts ??= track.sr.ts;
+      track.time = origin + times[index];
+    }
+  }
+
+  #time(session, track, timestamp, arrival) {
+    if (track.ts === undefined) {
+      track.ts = timestamp;
+      track.time = arrival;
+      this.#align(session);
+    }
+
+    // Signed subtraction turns a forward step across the 32-bit RTP rollover into a small positive interval.
+    let delta = (timestamp - track.ts) | 0;
+    if (track.arrival !== undefined && delta <= 0) {
+      return;
+    }
+    track.time += (delta * 1000) / (track.rate ?? track.hz);
+    track.arrival = arrival;
+    track.ts = timestamp;
+    return track.time;
+  }
+
+  #picture(session, payload, sequenceNumber, rtpTimestamp, marker, now, repaired) {
+    let video = session.video;
+    let queue = video.frames;
+
+    // A repair consumes a packet slot, not another picture. A duplicate
+    // consumes neither, even when the queue is at its limit.
+    let index = queue.length - 1;
+    while (index >= 0 && ((rtpTimestamp - queue[index].ts) | 0) < 0) {
+      index--;
+    }
+    let frame = queue[index]?.ts === rtpTimestamp ? queue[index] : undefined;
+    if (frame?.parts.has(sequenceNumber) === true) {
+      return;
+    }
+
+    // Drop a burst as one discontinuity. Never keep a partial tail as the
+    // beginning of a new picture after the packet budget is exhausted.
+    if (
+      video.count >= VIDEO_RTP_REORDER_MAX_PACKETS ||
+      video.bytes + payload.length > MAX_FRAME_BYTES * 2 ||
+      (frame === undefined && queue.length >= VIDEO_RTP_REORDER_MAX_GROUPS)
+    ) {
+      this.stats.media.videoReorder.overflowDrops++;
+      this.#recordVideoDrop(queue[0]?.hasKeyFrame === true ? 'jitter-keyframe-incomplete' : 'jitter-frame-incomplete');
+      video.released = queue.at(-1)?.ts;
+      video.last = undefined;
+      video.missing.clear();
+      video.padding.clear();
+      video.highest = undefined;
+      video.reorderMs = VIDEO_RTP_REORDER_MAX_MS;
+      queue.length = 0;
+      index = -1;
+      video.count = 0;
+      video.bytes = 0;
+      video.replacement = undefined;
+      this.#decoderReady = false;
+      if (payload.length > MAX_FRAME_BYTES || (video.released !== undefined && ((rtpTimestamp - video.released) | 0) <= 0)) {
+        this.#watch(session);
+        return;
+      }
+    }
+
+    if (frame === undefined) {
+      index++;
+      frame = {
+        ts: rtpTimestamp, first: sequenceNumber, last: sequenceNumber, start: now,
+        parts: new Map(), bytes: 0, hasKeyFrameStart: false,
+      };
+      queue.splice(index, 0, frame);
+    } else if (((sequenceNumber - frame.first) & RTP_SEQUENCE_MASK) >= RTP_SEQUENCE_WRAP / 2) {
+      // Use the earliest sequence for the source clock, but keep the first arrival for expiry.
+      frame.first = sequenceNumber;
+      frame.anchor = now;
+    } else if (((sequenceNumber - frame.last) & RTP_SEQUENCE_MASK) < RTP_SEQUENCE_WRAP / 2) {
+      frame.last = sequenceNumber;
+    }
+    let info = video.format.Codec.getPayloadInfo(payload);
+    if (this.#state !== WebRTC.STATE.READY && video.last === undefined && video.count === 0 && info.hasKeyFrame !== true) {
+      this.#request(session);
+    }
+    info.payload = payload;
+    // Werift owns NACK scheduling. Measure repair delays without sending duplicate feedback.
+    let step = video.highest === undefined ? 1 : (sequenceNumber - video.highest) & RTP_SEQUENCE_MASK;
+    if (repaired === false) {
+      video.payloadBytes += payload.length;
+    }
+    if (step > 0 && step < RTP_SEQUENCE_WRAP / 2) {
+      if (step - 1 + video.missing.size > VIDEO_MAX_PENDING_REPAIRS) {
+        video.missing.clear();
+      } else {
+        for (let offset = 1; offset < step; offset++) {
+          let missing = (video.highest + offset) & RTP_SEQUENCE_MASK;
+          if (video.padding.has(missing) === false) {
+            video.missing.set(missing, now);
+          }
+        }
+      }
+      video.highest = sequenceNumber;
+      if (repaired === false) {
+        if (video.jitterAt !== undefined) {
+          let variation = now - video.jitterAt - (((rtpTimestamp - video.jitterTimestamp) | 0) * 1000) / video.hz;
+          video.jitterMs += (Math.abs(variation) - video.jitterMs) / 16;
+        }
+        video.jitterAt = now;
+        video.jitterTimestamp = rtpTimestamp;
+      }
+    } else if (video.missing.has(sequenceNumber) === true) {
+      let delay = now - video.missing.get(sequenceNumber);
+      video.missing.delete(sequenceNumber);
+      if (repaired === true) {
+        // One picture can contain many repairs. Keep the slowest and widen
+        // immediately, but never shorten the wait for an unfinished picture.
+        frame.repairWindow = Math.max(frame.repairWindow ?? VIDEO_REORDER_MIN_MS, 2 * delay + video.jitterMs);
+        video.reorderMs = Math.min(VIDEO_RTP_REORDER_MAX_MS, Math.max(video.reorderMs, frame.repairWindow));
+      }
+    }
+    frame.repaired ||= repaired;
+    frame.parts.set(sequenceNumber, info);
+    frame.end = now;
+    frame.bytes += payload.length;
+    frame.markerSeen ||= marker;
+    frame.hasKeyFrame ||= info.hasKeyFrame;
+    frame.hasKeyFrameStart ||= info.hasKeyFrameStart;
+    frame.hasFragmentedNal ||= info.hasFragmentedNal;
+    frame.hasFragmentStart ||= info.hasFragmentStart;
+    frame.hasFragmentEnd ||= info.hasFragmentEnd;
+    video.bytes += payload.length;
+    video.count++;
+
+    // Only a decoder-validated independent frame can supersede pending loss.
+    frame.media = undefined;
+    if (frame === video.replacement) {
+      video.replacement = undefined;
+    }
+    if (frame !== queue[0] && frame.hasKeyFrame === true && frame.markerSeen === true) {
+      let media = this.#preparePicture(video, frame, queue[index - 1].last);
+      if (media?.keyFrame === true) {
+        video.replacement = frame;
+      }
+    }
+    // Revisit the head only when it can complete, needs repair or may extend its wait.
+    if (frame !== queue[0] && queue[0].blocked !== undefined && video.replacement === undefined && now < video.wake) {
+      return;
+    }
+    if (queue.length > 1 || step !== 1 || frame.markerSeen === true || frame.deadline === undefined ||
+      now + (frame.hasKeyFrame === true ? VIDEO_FRAGMENT_WAIT_MS : 0) >= frame.deadline) {
+      this.#drain(session, now);
+    }
+  }
+
+  // Preview and delivery share one decision. Undefined waits for more packets,
+  // null retires a malformed picture, and a valid picture can be reused on delivery.
+  #preparePicture(video, frame, previous) {
+    // A keyframe needs its marker before either preview or delivery.
+    if (frame.hasKeyFrame === true && frame.markerSeen !== true) {
+      return;
+    }
+
+    // Sequence continuity is independent of NACK negotiation and repair bookkeeping.
+    let span = (frame.last - frame.first) & RTP_SEQUENCE_MASK;
+    let missing = span + 1 - frame.parts.size;
+    let expected = previous === undefined ? frame.first : (previous + 1) & RTP_SEQUENCE_MASK;
+    if (video.padding.size > 0) {
+      // Probes may fall between pictures or between fragments of the same picture.
+      while (expected !== frame.first && video.padding.has(expected) === true) {
+        expected = (expected + 1) & RTP_SEQUENCE_MASK;
+      }
+      if (missing > 0 && missing <= video.padding.size) {
+        for (let sequence of video.padding) {
+          if (((sequence - frame.first) & RTP_SEQUENCE_MASK) <= span && frame.parts.has(sequence) === false) {
+            missing--;
+          }
+        }
+      }
+    }
+    let gap = frame.first !== expected;
+    if (video.format.Codec.isTimestampGroupComplete(frame) === false) {
+      frame.contiguous = missing === 0 && gap === false;
+      return;
+    }
+    if (missing !== 0 || (gap === true && frame.hasKeyFrame !== true && this.#decoderReady === true)) {
+      return;
+    }
+    // A gap before a keyframe can hide a resolution change. Don't let a
+    // replacement borrow the old headers while that gap is awaiting repair.
+    let head = video.frames[0];
+    let needsHeaders = frame.hasKeyFrame === true && (gap === true || (frame !== head && head.media === null));
+    let headers = needsHeaders === true ? undefined : video.headers;
+    // An earlier picture may have replaced or invalidated the preview's headers.
+    if (frame.media === undefined || frame.previewHeaders !== headers) {
+      if (frame.hasKeyFrame === true) {
+        frame.previewHeaders = headers;
+      }
+      frame.media = this.#assemble(video, frame, headers ?? {}) ?? null;
+    }
+    return needsHeaders === true && frame.media === null ? undefined : frame.media;
+  }
+
+  // Fragment state belongs to one RTP timestamp. Stage changed parameter sets
+  // separately so previewing a recovery picture cannot alter the active decoder.
+  #assemble(video, frame, headers) {
+    if (frame.bytes > MAX_FRAME_BYTES) {
+      return;
+    }
+
+    let { Codec } = video.format;
+    let nals = [];
+    let state = undefined;
+    let picture = false;
+
+    // Walk the RTP sequence once. Padding occupies wire sequence numbers
+    // but is not part of the contiguous fragment sequence passed to the codec.
+    let sequence = frame.first;
+    for (let partIndex = 0; partIndex < frame.parts.size; partIndex++) {
+      let part = frame.parts.get(sequence);
+      while (part === undefined && video.padding.has(sequence) === true) {
+        sequence = (sequence + 1) & RTP_SEQUENCE_MASK;
+        part = frame.parts.get(sequence);
+      }
+      sequence = (sequence + 1) & RTP_SEQUENCE_MASK;
+      if (part === undefined || part.failure !== undefined) {
+        return;
+      }
+
+      if (part.hasFragmentedNal === true) {
+        state ??= { fuParts: [], fuBytes: 0 };
+        let result = Codec.acceptFu(state, part.payload, {
+          sequenceNumber: partIndex,
+          rtpTimestamp: frame.ts,
+          receivedAt: frame.end,
+          sequenceMask: RTP_SEQUENCE_MASK,
+        });
+        if (result.ok !== true || result.interrupted === true) {
+          return;
+        }
+        if (result.complete === true) {
+          nals.push(result.data);
+        }
+      } else if (state?.fuParts.length > 0) {
+        return;
+      } else if (part.units !== undefined) {
+        for (let unit of part.units) {
+          nals.push(unit.data);
+        }
+      } else {
+        nals.push(part.payload);
+      }
+    }
+    if (state?.fuParts.length > 0) {
+      return;
+    }
+
+    // Copy changed parameter sets so retained headers do not keep entire RTP packets alive.
+    for (let nal of nals) {
+      let type = Codec.getNALType(nal);
+      if (type === undefined) {
+        return;
+      }
+      picture ||= Codec.isVcl(type);
+      let key = Codec.PARAMETER_SETS[type];
+      if (key !== undefined && headers[key]?.equals(nal) !== true) {
+        if (headers === video.headers) {
+          headers = { ...headers };
+        }
+        headers[key] = Buffer.from(nal);
+      }
+    }
+
+    if (
+      frame.hasKeyFrame === true &&
+      (headers.sps === undefined ||
+        headers.pps === undefined ||
+        (this.video.codec === CODEC.H265 && headers.vps === undefined))
+    ) {
+      return;
+    }
+
+    let media = {
+      type: WebRTC.MEDIA_TYPE.VIDEO,
+      codec: this.video.codec,
+      keyFrame: frame.hasKeyFrame,
+      codecConfig: headers,
+      nals,
+      picture,
+    };
+
+    // A queued IDR may displace a repairable picture only if it can be delivered.
+    if (frame.hasKeyFrame === true && (frame !== video.frames[0] || frame.bytes > KEYFRAME_DEFAULT_BYTES)) {
+      if (this.videoParser.prepareFrame(media, true) !== true) {
+        return;
+      }
+      frame.oversized = frame.bytes > Math.max(
+        KEYFRAME_DEFAULT_BYTES,
+        media.config?.width * media.config?.height * KEYFRAME_BYTES_PER_PIXEL || 0,
+        ((this.video.bitrate ?? 0) * KEYFRAME_BITRATE_SECONDS) / 8,
+      );
+      if (frame.oversized === true) {
+        return;
+      }
+    }
+    return media;
+  }
+
+  // Bound each drain so a backlog cannot monopolise the event loop. A missing
+  // reference suppresses dependent pictures until a valid keyframe takes over.
+  #drain(session, now) {
+    let video = session.video;
+    let queue = video.frames;
+    let wakeAt = Infinity;
+    let packetBudget = VIDEO_RTP_DRAIN_MAX_PACKETS;
+
+    for (let count = 0; queue.length > 0 && this.#session === session; count++) {
+      let frame = queue[0];
+      if (count >= VIDEO_RTP_DRAIN_MAX_GROUPS || packetBudget <= 0) {
+        wakeAt = now;
+        break;
+      }
+
+      let isKeyframe = frame.hasKeyFrame === true;
+      let media = this.#preparePicture(video, frame, video.last);
+      if (media === undefined && video.replacement === undefined) {
+        // A successor starts repair once. Only progress on this picture can
+        // extend the wait, and never beyond the assembly limit.
+        let limit = frame.start + VIDEO_MAX_ASSEMBLY_MS;
+        if (queue.length > 1) {
+          frame.blocked ??= now - frame.end < VIDEO_FRAGMENT_WAIT_MS ? now : frame.end;
+        }
+        if (isKeyframe === true) {
+          // A lone picture can resume during the grace period. Once another
+          // picture is waiting, keep the existing repair deadline authoritative.
+          if (queue.length === 1 || frame.deadline === undefined || now < frame.deadline) {
+            let base = this.#state === WebRTC.STATE.READY ? frame.start + KEYFRAME_PLAYBACK_BASE_MS : limit;
+            let progress = frame.end + VIDEO_FRAGMENT_WAIT_MS;
+            let blocked = Math.max(frame.end, frame.blocked ?? Infinity) + VIDEO_FRAGMENT_WAIT_MS;
+            frame.deadline = Math.min(limit, Math.max(base, progress), blocked);
+          }
+        } else if (queue.length === 1 && frame.hasFragmentStart === true && frame.markerSeen !== true && frame.contiguous === true) {
+          frame.deadline = limit;
+        } else {
+          frame.reorderMs ??= Math.round(video.reorderMs);
+          frame.deadline = Math.min(limit, Math.min(frame.end, frame.blocked ?? Infinity) + frame.reorderMs);
+        }
+        // A pause between fragments is not evidence of loss. Once a later
+        // picture exposes a missing tail, allow reordering from the first gap report.
+        if (queue.length > 1 && frame.markerSeen !== true) {
+          let missingAt = video.missing.get((frame.last + 1) & RTP_SEQUENCE_MASK);
+          if (missingAt !== undefined) {
+            frame.reorderMs ??= Math.round(video.reorderMs);
+            frame.deadline = Math.min(limit, Math.max(frame.deadline, missingAt + frame.reorderMs));
+          }
+        }
+        if (now < frame.deadline) {
+          wakeAt = frame.deadline;
+          break;
+        }
+        // Give a silent IDR one chance to finish. During playback retire it
+        // at the assembly limit. Startup has its own source timeout.
+        if (
+          isKeyframe === true && queue.length === 1 && frame.end < frame.deadline &&
+          (this.#state !== WebRTC.STATE.READY || now < limit)
+        ) {
+          this.#decoderReady = false;
+          wakeAt = this.#state === WebRTC.STATE.READY ? limit : Infinity;
+          break;
+        }
+        if (isKeyframe === true && (video.dropAt === undefined || now - video.dropAt >= 10000)) {
+          video.dropAt = now;
+          this.log?.debug?.(
+            'Dropping incomplete jittered WebRTC keyframe for uuid "%s": rtpTs="%s" packets="%d" ageMs="%d" ' +
+              'idleMs="%d" spanMs="%d" limitMs="%d" forced="false"',
+            this.uuid,
+            frame.ts,
+            frame.parts.size,
+            now - frame.start,
+            now - frame.end,
+            frame.end - frame.start,
+            frame.deadline - frame.start,
+          );
+        }
+      }
+
+      // Retire this timestamp even if assembly fails so late fragments cannot reopen it.
+      queue.shift();
+      video.bytes -= frame.bytes;
+      video.count -= frame.parts.size;
+      packetBudget -= frame.parts.size;
+      video.released = frame.ts;
+      video.last = frame.last;
+      if (video.padding.size > 0) {
+        for (let sequence of video.padding) {
+          if (((frame.last - sequence) & RTP_SEQUENCE_MASK) < RTP_SEQUENCE_WRAP / 2) {
+            video.padding.delete(sequence);
+          }
+        }
+      }
+      if (frame === video.replacement) {
+        video.replacement = undefined;
+      }
+
+      if (media === undefined || media === null) {
+        // A missing header may have signalled a resolution change.
+        if (media === undefined && frame.media === null && isKeyframe === true) {
+          video.headers = {};
+        }
+        video.reorderMs = VIDEO_RTP_REORDER_MAX_MS;
+        video.missing.clear();
+        let reason = media === null ? 'invalid-keyframe' : 'jitter-keyframe-incomplete';
+        if (frame.bytes > MAX_FRAME_BYTES || frame.oversized === true) {
+          reason = 'oversized-keyframe';
+        }
+        this.#recordVideoDrop(isKeyframe === true ? reason : 'jitter-frame-incomplete');
+        this.#decoderReady = false;
+      } else if (media.picture === false) {
+        video.headers = media.codecConfig;
+      } else {
+        let delivered = this.#deliverPicture(session, frame, media, now);
+        if (session !== this.#session || video.frames !== queue) {
+          return;
+        }
+        if (delivered === false) {
+          this.#decoderReady = false;
+        }
+      }
+    }
+
+    // Decide once after draining. A valid replacement in the same batch
+    // has already restored continuity and needs no extra feedback.
+    if (this.#decoderReady === false && this.#state === WebRTC.STATE.READY) {
+      this.#watch(session);
+    }
+    if (session !== this.#session) {
+      return;
+    }
+    if (queue.length === 0) {
+      video.missing.clear();
+    }
+    if (video.timer !== undefined && video.wake <= wakeAt && queue.length > 0) {
+      return;
+    }
+    clearTimeout(video.timer);
+    video.timer = undefined;
+    if (Number.isFinite(wakeAt) === true) {
+      video.wake = wakeAt;
+      video.timer = setTimeout(() => {
+        video.timer = undefined;
+        if (session === this.#session) {
+          this.#drain(session, session.now());
+        }
+      }, Math.max(0, wakeAt - now));
+    }
+  }
+
+  // Based on libwebrtc video/timing JitterEstimator and FrameDelayVariationKalmanFilter.
+  // Use the last unique fragment's arrival, even when an earlier picture held up delivery.
+  #updateVideoDelay(video, frame) {
+    let delay = video.delay;
+    if (delay.repairs > 0 && frame.end - delay.lastRepair > 60000) {
+      delay.repairs = 0;
+      delay.repair = 0;
+    }
+    if (frame.repaired === true) {
+      // Count repaired pictures once. Leave the previous clean sample intact.
+      delay.lastRepair = frame.end;
+      delay.repairs = Math.min(3, delay.repairs + 1);
+      if (delay.repairs === 3) {
+        let pair = video.transceiver.receiver?.dtlsTransport?.iceTransport?.connection?.nominated;
+        let seconds = pair?.smoothedRtt;
+        delay.repair = Number.isFinite(seconds) && seconds > 0 ? Math.min(200, seconds * 900) : 0;
+      }
+      return;
+    }
+
+    let period = delay.ts === undefined ? 0 : (((frame.ts - delay.ts) | 0) * 1000) / video.hz;
+    if (delay.ts !== undefined && (period <= 0 || frame.end < delay.end)) {
+      return;
+    }
+    let elapsed = frame.end - (delay.end ?? frame.end);
+    let change = frame.bytes - (delay.bytes ?? frame.bytes);
+    delay.end = frame.end;
+    delay.ts = frame.ts;
+    delay.bytes = frame.bytes;
+    if (period === 0 || period >= VIDEO_SILENCE_MS || elapsed >= VIDEO_SILENCE_MS) {
+      return;
+    }
+
+    // Track the typical size and a slowly decaying peak. A small picture
+    // queued behind a large one is a poor sample of available bandwidth.
+    delay.period = delay.period === 0 ? period : delay.period + (period - delay.period) / 30;
+    delay.average ??= frame.bytes;
+    delay.average += (frame.bytes - delay.average) * 0.03;
+    delay.peak = Math.max(frame.bytes, (delay.peak ?? 0) * 0.9999);
+    if (change < -delay.peak / 4) {
+      return;
+    }
+
+    // Fit arrival variation to the change in bytes plus a size-independent bias.
+    // Bound outliers and age the residual noise in real time at variable FPS.
+    let deviation = Math.sqrt(delay.variance);
+    let limit = 3.5 * deviation + 0.5;
+    let variation = Math.max(-limit, Math.min(limit, elapsed - period));
+    let residual = variation - delay.slope * change - delay.bias;
+    delay.samples = Math.min(400, delay.samples + 1);
+    let weight = 1 - (1 - 1 / delay.samples) ** (delay.period * 0.03);
+    // A sudden size jump can invalidate the slope. Refit it without allowing
+    // that single prediction error to dominate the next several seconds.
+    let sample = Math.max(-15 * deviation, Math.min(15 * deviation, residual));
+    delay.variance = Math.max(1, delay.variance + weight * ((sample - delay.mean) ** 2 - delay.variance));
+    delay.mean += weight * (sample - delay.mean);
+
+    // The two-state covariance is symmetric. Update its three entries in place.
+    delay.slopeVariance += 2.5e-10;
+    delay.biasVariance += 1e-10;
+    let sizeGain = change * delay.slopeVariance + delay.covariance;
+    let biasGain = change * delay.covariance + delay.biasVariance;
+    let noise = Math.sqrt(delay.variance);
+    let uncertainty = change * sizeGain + biasGain + (300 * Math.exp(-Math.abs(change) / delay.peak) + 1) * noise;
+    delay.slope = Math.max(0.000001, delay.slope + sizeGain * residual / uncertainty);
+    delay.bias += biasGain * residual / uncertainty;
+    delay.slopeVariance -= sizeGain * sizeGain / uncertainty;
+    delay.covariance -= sizeGain * biasGain / uncertainty;
+    delay.biasVariance -= biasGain * biasGain / uncertainty;
+    delay.jitter = 10 + Math.max(1, 2.33 * noise - 30) + delay.slope * (delay.peak - delay.average);
+  }
+
+  // Only an accepted picture advances stream health or ends recovery.
+  #deliverPicture(session, frame, media, now) {
+    let video = session.video;
+    let headers = media.codecConfig;
+
+    // Treat headers carried by an H.264 delta like a separate parameter packet.
+    // A size change may suppress the picture while the next IDR still needs them.
+    if (media.codec === CODEC.H264 && frame.hasKeyFrame !== true && headers !== video.headers) {
+      video.headers = headers;
+    }
+    if (this.emitMedia(media, frame) !== true) {
+      return false;
+    }
+    this.#updateVideoDelay(video, frame);
+    if (frame.repaired === true) {
+      video.repairedFrames++;
+      if (frame.repairWindow !== undefined) {
+        // Decay once per delivered picture. A burst of fast RTX packets
+        // should not erase the margin needed for the next slower repair.
+        video.reorderMs -= Math.max(0, video.reorderMs - frame.repairWindow) / 128;
+      }
+    }
+    video.headers = headers;
+    if (this.ffmpegDebug === true) {
+      video.frameSpan = frame.end - frame.start;
+      video.frameWait = now - frame.end;
+    }
+    video.suppressed = false;
+    let recovery = video.feedback.recovery;
+    if (recovery?.requests > 1 || (recovery?.requests === 1 && now - recovery.started >= VIDEO_SILENCE_MS)) {
+      this.log?.debug?.(
+        'WebRTC video recovered for "%s" after %dms (%d keyframe request%s)',
+        this.description ?? this.uuid,
+        now - recovery.started,
+        recovery.requests,
+        recovery.requests === 1 ? '' : 's',
+      );
+    }
+    video.feedback.recovery = undefined;
+    if (frame.hasKeyFrame === true && this.#state !== WebRTC.STATE.READY) {
+      this.setState(WebRTC.STATE.READY);
+    }
+    return true;
+  }
+
+  requestKeyframe() {
+    if (this.#state === WebRTC.STATE.READY && this.#session !== undefined && this.#session.video.feedback?.recovery === undefined) {
+      this.#request(this.#session);
+    }
+  }
+
+  async #request(session, recovering = false) {
+    let { video } = session;
+    let { feedback, ssrc, transceiver } = video;
+    let receiver = transceiver.receiver;
+    if (
+      session !== this.#session || ssrc === undefined || receiver === undefined ||
+      receiver.stopped === true || this.consumer.active?.() !== true
+    ) {
+      return;
+    }
+
+    // Throttle failed writes too. Only a successful PLI counts against recovery.
+    let now = session.now();
+    let delay = recovering === true && feedback.recovery === undefined ? KEYFRAME_IDLE_MS : KEYFRAME_REQUEST_INTERVAL_MS;
+    if (feedback.pending !== undefined || now - feedback.attemptAt < delay) {
+      return;
+    }
+    feedback.attemptAt = now;
+    if (recovering === true) {
+      feedback.recovery ??= { started: now, requests: 0 };
+    }
+
+    // Werift's sendRtcpPLI resolves even on failure. Count protected RTCP
+    // writes against the track and recovery that actually requested them.
+    let recovery = feedback.recovery;
+    try {
+      if (receiver.pliNegotiation(ssrc).allowed === true) {
+        let pli = new werift.PictureLossIndication({ senderSsrc: receiver.rtcpSsrc, mediaSsrc: ssrc });
+        feedback.pending = receiver.dtlsTransport.sendRtcp([new werift.RtcpPayloadSpecificFeedback({ feedback: pli })]);
+        let bytes = await feedback.pending;
+        if (bytes > 0 && session === this.#session && feedback === video.feedback) {
+          feedback.requestAt = now;
+          feedback.plis++;
+          this.stats.media.keyframeRequests++;
+          if (recovery !== undefined) {
+            recovery.requests++;
+          }
+        }
+      }
+    } catch {
+      this.log?.debug?.('WebRTC PLI failed for "%s"', this.uuid);
+    } finally {
+      feedback.pending = undefined;
+    }
+
+    // FIR and REMB are startup feedback only.
+    if (session !== this.#session || feedback !== video.feedback || this.#state === WebRTC.STATE.READY) {
       return;
     }
 
     try {
-      let firBuffer = Buffer.alloc(16);
-      let rembExponent = 0;
-      let rembMantissa = VIDEO_REMB_BITRATE;
+      // FIR identifies the camera in its FCI, with a zero common media SSRC.
+      let fir = new werift.FullIntraRequest({
+        senderSsrc: receiver.rtcpSsrc,
+        mediaSsrc: 0,
+        fir: [{ ssrc, sequenceNumber: ++feedback.firSequence & 0xff }],
+      });
+      let packets = [new werift.RtcpPayloadSpecificFeedback({ feedback: fir })];
 
-      firBuffer.writeUInt32BE(receiver.rtcpSsrc >>> 0, 0);
-      // FIR identifies the camera in its FCI; the common media-source SSRC is zero.
-      firBuffer.writeUInt32BE(0, 4);
-      firBuffer.writeUInt32BE(video.ssrc >>> 0, 8);
-      firBuffer[12] = this.stats.media.keyframeRequests & 0xff;
-
-      while (rembMantissa > 0x3ffff) {
-        rembMantissa = Math.floor(rembMantissa / 2);
-        rembExponent++;
-      }
-
-      receiver.dtlsTransport
-        .sendRtcp([
-          new werift.RtcpPayloadSpecificFeedback({
-            feedback: {
-              count: 4,
-              // Include the RTCP header before subtracting one 32-bit word.
-              length: firBuffer.length / 4,
-              serialize: () => firBuffer,
-            },
-          }),
+      // Limit REMB to startup without active transport feedback. Its bitrate uses an 18-bit mantissa and a
+      // power-of-two exponent.
+      if (video.twcc !== true && video.format.negotiated.rtcpFeedback.some((entry) => entry.type === 'goog-remb') === true) {
+        let rembExponent = 0;
+        let rembMantissa = VIDEO_STARTUP_REMB_BPS;
+        while (rembMantissa > 0x3ffff) {
+          rembMantissa = Math.floor(rembMantissa / 2);
+          rembExponent++;
+        }
+        packets.push(
           new werift.RtcpPayloadSpecificFeedback({
             feedback: new werift.ReceiverEstimatedMaxBitrate({
               senderSsrc: receiver.rtcpSsrc,
@@ -1940,20 +2131,356 @@ export default class WebRTC extends StreamTransport {
               ssrcFeedbacks: [video.ssrc],
             }),
           }),
-        ])
-        .catch((error) => {
-          this?.log?.debug?.('Error sending WebRTC FIR/REMB for uuid "%s": %s', this.uuid, String(error));
-        });
+        );
+      }
+      receiver.dtlsTransport.sendRtcp(packets).catch((error) => {
+        this?.log?.debug?.('Error sending WebRTC FIR/REMB for uuid "%s": %s', this.uuid, String(error));
+      });
     } catch (error) {
       this?.log?.debug?.('Error building WebRTC FIR/REMB for uuid "%s": %s', this.uuid, String(error));
     }
   }
 
-  #requestReconnect(reason) {
-    if (this.#closeTask !== undefined || this.closed === true || this.reconnecting === true) {
+  // Track accepted video separately from packet activity. Opus may continue
+  // arriving while the decoder is waiting for a new reference picture.
+  #watch(session) {
+    if (session !== this.#session) {
       return;
     }
-    this.setState(StreamTransport.STATE.RECONNECTING, { reason });
-    this.close();
+
+    let now = session.now();
+    let video = session.video;
+
+    // Leave time after the last startup request for a large first keyframe to finish arriving.
+    if (this.#state !== WebRTC.STATE.READY) {
+      let elapsed = now - session.started;
+      if (elapsed >= STARTUP_TIMEOUT_MS) {
+        this.#reconnect('startup-stall');
+      } else if (elapsed >= KEYFRAME_REQUEST_INTERVAL_MS && elapsed <= STARTUP_KEYFRAME_REQUEST_MAX_MS) {
+        this.#request(session);
+      }
+      return;
+    }
+
+    // Time out on accepted video. Recent packets distinguish a video stall from a silent peer.
+    let videoSilenceMs = now - this.stats.media.lastVideoAt;
+    if (videoSilenceMs >= STALLED_TIMEOUT) {
+      this.#reconnect(now - session.lastPacket >= STALLED_TIMEOUT ? 'stall' : 'video-stall');
+      return;
+    }
+
+    // A quiet keyframe may justify feedback. Only assembly expiry permits
+    // abandoning it after the last request.
+    let head = video.frames?.[0];
+    let assembling = head?.hasKeyFrame === true;
+    if (video.replacement !== undefined || (assembling === true && now - head.end < KEYFRAME_IDLE_MS)) {
+      return;
+    }
+    if (video.feedback?.recovery?.requests === PLAYBACK_REQUEST_LIMIT) {
+      if (now - video.feedback.requestAt < KEYFRAME_REQUEST_INTERVAL_MS || (assembling === true && now < head.deadline)) {
+        return;
+      }
+      this.log?.warn?.(
+        'WebRTC video stalled for "%s" after %d keyframe requests. Reconnecting',
+        this.description ?? this.uuid,
+        video.feedback.recovery.requests,
+      );
+      this.#reconnect('video-stall');
+    } else if (
+      this.#decoderReady === false ||
+      assembling === true ||
+      (videoSilenceMs >= VIDEO_SILENCE_MS && now - session.audio.arrival < VIDEO_SILENCE_MS)
+    ) {
+      this.#request(session, true);
+    }
+  }
+
+  #learnVideoMetadata(media, now) {
+    // Estimate cadence from source timestamps. A few missed frames or a slow
+    // startup interval should not lower the nominal rate supplied to new viewers.
+    let previous = this.#lastVideoMetadataTimestamp;
+    if (previous !== undefined) {
+      let interval = media.timestamp - previous;
+      if (Math.abs(interval) > 1000) {
+        this.#videoIntervalCount = 0;
+      } else if (interval > 0) {
+        this.#videoIntervals[this.#videoIntervalCount++] = interval;
+      }
+    }
+    this.#lastVideoMetadataTimestamp = media.timestamp;
+
+    // Sort once per batch. The next batch overwrites every slot before reuse.
+    let sample = this.#videoIntervalCount === VIDEO_FPS_INTERVALS;
+    if (sample === true) {
+      let intervals = this.#videoIntervals.sort();
+      this.#videoIntervalCount = 0;
+      let middle = intervals.length / 2;
+      let median = (intervals[middle - 1] + intervals[middle]) / 2;
+      // Fractional millisecond timestamps can put an exact 60 fps just above the limit.
+      let fps = Math.round(1000000 / median) / 1000;
+      if (fps >= 1 && fps <= 60) {
+        this.video.fps = fps;
+      }
+    }
+
+    // Report one consistent shape when cadence and resolution change together.
+    if (media.config?.width > 0 && media.config.height > 0 &&
+      (this.video.width !== media.config.width || this.video.height !== media.config.height)) {
+      this.video.width = media.config.width;
+      this.video.height = media.config.height;
+    } else if (sample === false) {
+      return;
+    }
+
+    let { width, height, fps } = this.video;
+    if (Number.isFinite(width) === false || Number.isFinite(height) === false || Number.isFinite(fps) === false || fps <= 0) {
+      return;
+    }
+
+    let reported = this.#reportedVideoMetadata;
+    let rounded = Math.round(fps);
+    if (width === reported.width && height === reported.height &&
+      (Math.abs(rounded - reported.fps) < VIDEO_FPS_LOG_CHANGE_THRESHOLD || now - reported.at < 30000)) {
+      return;
+    }
+    let action = reported.width === undefined ? 'is' : 'changed to';
+    let description = width + 'x' + height + ' @ ' + rounded + 'fps';
+    this.log?.debug?.('Camera source %s %s for "%s"', action, description, this.description ?? this.uuid);
+    this.#reportedVideoMetadata = { width, height, fps: rounded, at: now };
+  }
+
+  #updateMediaBitrate(mediaType, byteLength, now, explicitBitrate = undefined) {
+    let track = this[mediaType];
+    if (Number.isFinite(explicitBitrate) === true && explicitBitrate > 0) {
+      track.bitrate = Math.round(explicitBitrate);
+      return;
+    }
+
+    this.#bitrateWindows[mediaType] ??= { startedAt: now, bytes: 0 };
+    let window = this.#bitrateWindows[mediaType];
+    window.bytes += byteLength;
+    let elapsed = now - window.startedAt;
+    if (elapsed >= MEDIA_BITRATE_MIN_WINDOW_MS) {
+      track.bitrate = Math.round(window.bytes * 8000 / elapsed);
+    }
+    if (elapsed >= MEDIA_BITRATE_WINDOW_MS) {
+      window.startedAt = now;
+      window.bytes = 0;
+    }
+  }
+
+  // Advance the audio anchor only when it trails both arrival and video after a gap.
+  // Keep this state on the playback clock so replacements start cleanly.
+  audioClockAdjustment(clock, timestamp, videoTime, now) {
+    if (now - clock.lastReceivedAt > WebRTC.AUDIO_INTERRUPTION_MS) {
+      // A second gap restarts confirmation but keeps the last uninterrupted baseline.
+      clock.resume = { at: now, offset: clock.resume?.offset ?? clock.arrivalOffset };
+    }
+    clock.lastReceivedAt = now;
+    clock.arrivalOffset = now - timestamp;
+
+    // Let a late packet or queued burst catch up before changing the anchor.
+    if (clock.resume === undefined || now - clock.resume.at < WebRTC.AUDIO_INTERRUPTION_MS / 2) {
+      return 0;
+    }
+    let missing = Math.min(now - clock.resume.offset, videoTime) - timestamp;
+    clock.resume = undefined;
+    if (missing > WebRTC.AUDIO_INTERRUPTION_MS) {
+      clock.arrivalOffset -= missing;
+      this.log?.debug?.('Advancing %s audio for uuid "%s" by %s ms after a gap', this.constructor.name, this.uuid, Math.round(missing));
+      return missing;
+    }
+    return 0;
+  }
+
+  // Return true only for accepted media so a rejected keyframe cannot signal readiness.
+  emitMedia(media, frame = undefined) {
+    let session = this.#session;
+    let now = session?.now() ?? Date.now();
+    let mediaType = typeof media?.type === 'string' ? media.type.toLowerCase() : undefined;
+    if (mediaType !== 'video' && mediaType !== 'audio') {
+      return;
+    }
+
+    let codec = (typeof media.codec === 'string' && media.codec.trim()) || this[mediaType].codec;
+    if (typeof codec !== 'string') {
+      return;
+    }
+    media.codec = codec.trim().toLowerCase();
+    media.type = mediaType;
+    media.keyFrame = media.keyFrame === true;
+
+    if (mediaType === 'video') {
+      if (media.codec !== (this.video.codec ?? CODEC.H264)) {
+        return;
+      }
+      let parser = this.videoParser;
+      if (parser === undefined) {
+        return;
+      }
+
+      // Accept raw NAL views or split Annex-B once for all viewers.
+      if (media.nals === undefined && Buffer.isBuffer(media.data) === true) {
+        media.nals = parser.constructor.getNALUnits(media.data).map((nal) => nal.data);
+      }
+      if (Array.isArray(media.nals) === false || media.nals.length === 0) {
+        return;
+      }
+
+      // Direct input needs the parser to identify HEVC keyframes. RTP pictures
+      // are already classified, so reject blocked deltas before touching either clock or parser.
+      if (frame === undefined && parser.prepareFrame(media) === false) {
+        return;
+      }
+      if (this.#decoderReady === false && media.keyFrame === false) {
+        if (frame !== undefined && session.video.suppressed !== true) {
+          this.log?.debug?.('Dropping pre-keyframe WebRTC delta for "%s"', this.uuid);
+          session.video.suppressed = true;
+        }
+        this.#recordVideoDrop(frame === undefined ? 'timestamp-recovery' : 'pre-keyframe-delta');
+        return false;
+      }
+      if (frame !== undefined) {
+        media.timestamp = this.#time(session, session.video, frame.ts, frame.anchor ?? frame.start);
+        if (media.timestamp === undefined || parser.prepareFrame(media) === false) {
+          return false;
+        }
+      }
+      delete media.data;
+      delete media.codecConfig;
+    } else {
+      if (
+        media.codec !== CODEC.OPUS ||
+        Buffer.isBuffer(media.data) === false ||
+        media.data.length === 0 ||
+        media.data.length > MAX_FRAME_BYTES
+      ) {
+        return false;
+      }
+      // Retain the 48 kHz duration alongside the original payload for every reader.
+      media.bytes = media.data.length;
+      media.samples = WebRTC.opusPacketSamples(media.data);
+    }
+
+    // Preserve fractional milliseconds until MediaMuxer converts them to clock ticks.
+    media.timestamp = Number.isFinite(media.timestamp) === true ? media.timestamp : now;
+    let track = session?.[mediaType]?.track;
+    let stats = this.stats.media;
+    let accepted = false;
+    try {
+      accepted = this.consumer?.media?.(media) !== false;
+    } catch (error) {
+      this.log?.debug?.('Stream transport media consumer failed for uuid "%s": %s', this.uuid, error?.message || String(error));
+    }
+    // A consumer may synchronously replace a track within the same session.
+    if (session !== this.#session || track !== session?.[mediaType]?.track || stats !== this.stats.media) {
+      return false;
+    }
+    if (mediaType === 'video' && (accepted === false || media.keyFrame === true)) {
+      this.#decoderReady = accepted;
+    }
+    if (accepted === false) {
+      return false;
+    }
+
+    this.#updateMediaBitrate(mediaType, media.bytes, now, media.bitrate ?? this[mediaType].bitrate);
+    if (mediaType === 'video') {
+      this.#learnVideoMetadata(media, now);
+      stats.firstVideoAt ??= now;
+      stats.maxVideoGapMs = Math.max(stats.maxVideoGapMs, now - (stats.lastVideoAt ?? now));
+      stats.lastVideoAt = now;
+      stats.videoFrames++;
+      if (media.keyFrame === true) {
+        stats.firstKeyframeAt ??= now;
+        stats.lastKeyframeAt = now;
+        stats.keyframes++;
+      }
+    } else {
+      let gapMs = now - (stats.lastAudioAt ?? now);
+      stats.firstAudioAt ??= now;
+      stats.maxAudioGapMs = Math.max(stats.maxAudioGapMs, gapMs);
+      stats.lastAudioAt = now;
+      stats.audioFrames++;
+      if (gapMs > 100) {
+        stats.largeAudioGaps++;
+      }
+    }
+
+    return true;
+  }
+
+  setState(type, options = {}) {
+    let now = Date.now();
+    let reason = typeof options?.reason === 'string' && options.reason !== '' ? options.reason : undefined;
+
+    // Ignore invalid state values.
+    if (Object.values(WebRTC.STATE).includes(type) !== true) {
+      this?.log?.warn?.('Invalid stream transport state "%s" for uuid "%s"', type, this.uuid);
+      return false;
+    }
+
+    // Avoid duplicate state notifications.
+    if (this.#state === type) {
+      return false;
+    }
+
+    let lifecycle = this.stats.lifecycle;
+    // Each acquisition learns its own clock and decoder configuration.
+    if (type === WebRTC.STATE.CONNECTING || type === WebRTC.STATE.RECONNECTING) {
+      this.#videoParser = undefined;
+      this.video.width = undefined;
+      this.video.height = undefined;
+      this.video.fps = undefined;
+      this.#lastVideoMetadataTimestamp = undefined;
+      this.#videoIntervalCount = 0;
+      this.#reportedVideoMetadata = {};
+      this.#resetMediaStats();
+      this.#decoderReady = type === WebRTC.STATE.CONNECTING ? false : undefined;
+    }
+
+    if (type === WebRTC.STATE.CONNECTING) {
+      lifecycle.connectingAt = now;
+    } else if (type === WebRTC.STATE.CONNECTED) {
+      lifecycle.connectedAt = now;
+    } else if (type === WebRTC.STATE.READY) {
+      lifecycle.readyAt = now;
+    } else if (type === WebRTC.STATE.CLOSED) {
+      lifecycle.closedAt = now;
+    } else if (type === WebRTC.STATE.RECONNECTING) {
+      lifecycle.reconnects++;
+      if (reason !== undefined) {
+        lifecycle.reconnectReasons[reason] = (lifecycle.reconnectReasons[reason] ?? 0) + 1;
+      }
+    }
+
+    let previous = this.#state;
+    this.#state = type;
+
+    // Keep routine transitions in video diagnostics. A reconnect or failure
+    // reason is useful even without the full protocol trace.
+    if (this.ffmpegDebug === true || type === WebRTC.STATE.RECONNECTING || reason !== undefined) {
+      let detail = reason !== undefined ? ' (' + reason + ')' : '';
+      this.log?.debug?.('Camera source %s for "%s"%s', type.replace('transport-', ''), this.description ?? this.uuid, detail);
+    }
+
+    // Forward transport state changes to the consumer.
+    this.consumer.state?.(type, reason, previous);
+
+    return true;
+  }
+
+  #resetMediaStats() {
+    this.stats.media = {
+      firstVideoAt: undefined, lastVideoAt: undefined, videoFrames: 0, maxVideoGapMs: 0,
+      firstAudioAt: undefined, lastAudioAt: undefined, audioFrames: 0, maxAudioGapMs: 0, largeAudioGaps: 0,
+      firstKeyframeAt: undefined, lastKeyframeAt: undefined, keyframes: 0, keyframeRequests: 0,
+      videoDrops: {},
+      videoReorder: { overflowDrops: 0, latePackets: 0, retransmissions: 0 },
+    };
+    this.#bitrateWindows = {};
+  }
+
+  #recordVideoDrop(reason) {
+    this.stats.media.videoDrops[reason] = (this.stats.media.videoDrops[reason] ?? 0) + 1;
   }
 }

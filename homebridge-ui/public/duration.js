@@ -2,11 +2,11 @@
 export function parseDurationToSeconds(inputDuration, { defaultValue = null, min = 0, max = Infinity } = {}) {
   let normalisedSeconds = defaultValue;
 
-  if (inputDuration !== undefined && inputDuration !== null && inputDuration !== '') {
+  if (inputDuration !== undefined && inputDuration !== null) {
     inputDuration = String(inputDuration).trim().toLowerCase();
 
-    // Negative durations are not supported
-    if (inputDuration.startsWith('-') === true) {
+    // All unit groups are optional, so an empty string would otherwise match as zero.
+    if (inputDuration === '' || inputDuration.startsWith('-') === true) {
       return defaultValue;
     }
 

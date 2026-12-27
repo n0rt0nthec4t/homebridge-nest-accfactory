@@ -3,9 +3,13 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import test from 'node:test';
-import { Event, RTCPeerConnection, RTCRtpCodecParameters, RtpHeader, RtpPacket, useAudioLevelIndication } from 'werift';
+import {
+  Event, PictureLossIndication, RtcpPayloadSpecificFeedback, RTCPeerConnection, RTCRtpCodecParameters, RtpHeader, RtpPacket,
+  TransportWideCC, useAudioLevelIndication, useTransportWideCC, useTWCC,
+} from 'werift';
 
 function peer() {
+  let transportSequence = useTransportWideCC();
   return new RTCPeerConnection({
     iceUseIpv4: true,
     iceUseIpv6: false,
@@ -21,7 +25,7 @@ function peer() {
           clockRate: 48000,
           channels: 2,
           payloadType: 111,
-          rtcpFeedback: [{ type: 'nack' }],
+          rtcpFeedback: [{ type: 'nack' }, useTWCC()],
           parameters: 'minptime=10;useinbandfec=1',
         }),
       ],
@@ -30,13 +34,15 @@ function peer() {
           mimeType: 'video/H264',
           clockRate: 90000,
           payloadType: 98,
-          rtcpFeedback: [{ type: 'ccm', parameter: 'fir' }, { type: 'nack' }, { type: 'nack', parameter: 'pli' }, { type: 'goog-remb' }],
+          rtcpFeedback: [
+            { type: 'ccm', parameter: 'fir' }, { type: 'nack' }, { type: 'nack', parameter: 'pli' }, { type: 'goog-remb' }, useTWCC(),
+          ],
           parameters: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
         }),
         new RTCRtpCodecParameters({ mimeType: 'video/rtx', clockRate: 90000, payloadType: 99, parameters: 'apt=98' }),
       ],
     },
-    headerExtensions: { audio: [useAudioLevelIndication()] },
+    headerExtensions: { audio: [useAudioLevelIndication(), transportSequence], video: [transportSequence] },
   });
 }
 
@@ -54,7 +60,7 @@ test('installed Werift negotiates camera codecs and closes its loopback transpor
   // Werift 0.29.3 corrects this ordering without changing the core API defaults.
   local.onTrack.subscribe((track) => {
     trackStates.push({ kind: track.kind, sdp: local.remoteDescription?.sdp, state: local.signalingState });
-    track.onReceiveRtp.subscribe((packet) => received.execute(track.kind, packet));
+    track.onReceiveRtp.subscribe((packet, extensions) => received.execute(track.kind, packet, extensions));
   });
   remote.onTrack.subscribe((track) => {
     trackStates.push({ kind: track.kind, sdp: remote.remoteDescription?.sdp, state: remote.signalingState });
@@ -100,23 +106,25 @@ test('installed Werift negotiates camera codecs and closes its loopback transpor
   let incomingVideo = received.watch((kind) => kind === 'video', 3000);
   let videoPayload = Buffer.from([0x65, 1, 2, 3]);
   let video = remote.getTransceivers().find((transceiver) => transceiver.kind === 'video');
+  let feedback = video.sender.onRtcp.watch((packet) => packet.feedback instanceof TransportWideCC, 3000);
   await video.sender.sendRtp(
     new RtpPacket(new RtpHeader({ payloadType: 98, sequenceNumber: 10, timestamp: 90000, marker: true }), videoPayload),
   );
-  assert.deepEqual(
-    (
-      await incomingVideo.catch((error) => {
-        throw new Error('H264 RTP delivery failed', { cause: error });
-      })
-    )[1].payload,
-    videoPayload,
-  );
+  let [, picture, extensions] = await incomingVideo;
+  assert.deepEqual(picture.payload, videoPayload);
+  let sequence = extensions[useTransportWideCC().uri];
+  assert.equal(Number.isInteger(sequence), true);
+  let [report] = await feedback;
+  assert.equal(report.feedback.baseSequenceNumber, sequence);
+  assert.equal(report.feedback.packetResults[0].received, true);
 
   // Exercise the receiver's actual SRTCP feedback path, which camera startup
   // and decoder recovery use rather than the data channel.
   let keyframeRequest = video.sender.onPictureLossIndication.asPromise(3000);
   let receiver = local.getTransceivers().find((transceiver) => transceiver.kind === 'video').receiver;
-  await receiver.sendRtcpPLI(video.sender.ssrc);
+  assert.equal(receiver.pliNegotiation(video.sender.ssrc).allowed, true);
+  let pli = new PictureLossIndication({ senderSsrc: receiver.rtcpSsrc, mediaSsrc: video.sender.ssrc });
+  assert.ok((await receiver.dtlsTransport.sendRtcp([new RtcpPayloadSpecificFeedback({ feedback: pli })])) > 0);
   await keyframeRequest;
 
   // Camera audio is received independently of the outbound talkback sender.
@@ -126,13 +134,43 @@ test('installed Werift negotiates camera codecs and closes its loopback transpor
   await remoteAudio.sender.sendRtp(
     new RtpPacket(new RtpHeader({ payloadType: 111, sequenceNumber: 30, timestamp: 48000, marker: true }), audioPayload),
   );
-  assert.deepEqual((await cameraAudio)[1].payload, audioPayload);
+  let [, sound, audioExtensions] = await cameraAudio;
+  assert.deepEqual(sound.payload, audioPayload);
+  assert.equal(audioExtensions[useTransportWideCC().uri], (sequence + 1) & 0xffff);
+  assert.ok(receiver.receiverTWCC);
+  assert.equal(audio.receiver.receiverTWCC, receiver.receiverTWCC);
+
+  // Leave a hole in the shared transport sequence, then send a fragmented
+  // picture. Confirm feedback crosses the gap and reaches the end of the burst.
+  let missing = video.sender.dtlsTransport.allocateTransportWideSequence().wire;
+  let last = (missing + 24) & 0xffff;
+  let results = new Map();
+  let complete = video.sender.onRtcp.watch((packet) => {
+    if (packet.feedback instanceof TransportWideCC) {
+      for (let result of packet.feedback.packetResults) {
+        results.set(result.sequenceNumber, result.received);
+      }
+    }
+    return results.has(last);
+  }, 3000);
+  for (let index = 1; index <= 24; index++) {
+    let header = new RtpHeader({ payloadType: 98, sequenceNumber: 10 + index, timestamp: 93000, marker: index === 24 });
+    let fragment = Buffer.alloc(1100);
+    fragment[0] = 0x7c;
+    fragment[1] = index === 1 ? 0x85 : index === 24 ? 0x45 : 0x05;
+    await video.sender.sendRtp(new RtpPacket(header, fragment));
+  }
+  await complete;
+  assert.equal(results.get(missing), false);
+  for (let index = 1; index <= 24; index++) {
+    assert.equal(results.get((missing + index) & 0xffff), true);
+  }
 
   let incomingAudio = talkback.watch((kind) => kind === 'audio', 3000);
 
-  // The plugin supplies serialised packets for talkback, not RtpPacket objects.
+  // Pass the Opus packet directly, as the plugin does for talkback.
   await audio.sender.sendRtp(
-    new RtpPacket(new RtpHeader({ payloadType: 111, sequenceNumber: 20, timestamp: 48000, marker: true }), audioPayload).serialize(),
+    new RtpPacket(new RtpHeader({ payloadType: 111, sequenceNumber: 20, timestamp: 48000, marker: true }), audioPayload),
   );
   assert.deepEqual(
     (

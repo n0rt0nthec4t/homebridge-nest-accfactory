@@ -12,7 +12,7 @@
 // buildDeviceIdentity() selects and validates identity fields from their maps.
 // getDeviceHKCategory() maps supported device types to HomeKit categories.
 //
-// Code version 2026.12.22
+// Code version 2026.12.23
 // Mark Hulskamp
 'use strict';
 
@@ -163,16 +163,14 @@ function discoverDevices(rawData, deviceModules, accounts = undefined, log = und
           }
           let previous = identities.get(identity.serialNumber);
           if (previous === undefined || view.priority > previous.priority) {
-            let flags = identity.capabilities?.constructor === Object
-              ? Object.entries(identity.capabilities).filter(([, value]) => typeof value === 'boolean')
-              : [];
+            let capabilities = previous?.data.type === type ? previous.data.capabilities : undefined;
             identities.set(identity.serialNumber, {
               priority: view.priority,
               data: {
                 serialNumber: identity.serialNumber,
                 name: identity.name,
                 type: identity.type,
-                ...(flags.length > 0 ? { capabilities: Object.fromEntries(flags) } : {}),
+                ...(capabilities !== undefined ? { capabilities } : {}),
                 ...(typeof identity.model === 'string' && identity.model.trim() !== '' ? { model: identity.model.trim() } : {}),
                 ...(typeof identity.softwareVersion === 'string' && identity.softwareVersion.trim() !== ''
                   ? { softwareVersion: identity.softwareVersion.trim() }
@@ -180,6 +178,16 @@ function discoverDevices(rawData, deviceModules, accounts = undefined, log = und
                 ...(typeof identity.homeName === 'string' && identity.homeName.trim() !== '' ? { homeName: identity.homeName.trim() } : {}),
               },
             });
+          }
+          // Source priority selects metadata. Either API can confirm a capability.
+          let selected = identities.get(identity.serialNumber).data;
+          if (selected.type === type && identity.capabilities?.constructor === Object) {
+            for (let [key, value] of Object.entries(identity.capabilities)) {
+              if (typeof value === 'boolean') {
+                selected.capabilities ??= {};
+                selected.capabilities[key] = selected.capabilities[key] === true || value;
+              }
+            }
           }
         } catch {
           // A malformed device must not discard identities from another plugin.

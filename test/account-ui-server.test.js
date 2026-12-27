@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { importSource } from './helpers/import-source.js';
-import HKSV3 from '../src/camera/hksv3.js';
+let { default: HKSV3 } = await importSource(new URL('../src/camera/hksv3.js', import.meta.url));
 import hap from './helpers/homebridge-hap.js';
 import { Worker } from 'node:worker_threads';
 

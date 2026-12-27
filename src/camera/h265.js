@@ -13,12 +13,15 @@
 // timing and transport lifecycle. Each instance holds one source's decoder
 // configuration. Static RTP helpers use the caller's fragment state.
 //
-// Code version 2026.12.21
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
 // Define node.js modules
 import { Buffer } from 'node:buffer';
+
+// Define our modules
+import { parameterSetReader } from '../utils.js';
 
 // Define constants
 // Match the WebRTC keyframe and reorder bounds, including runs of tiny fragments.
@@ -143,9 +146,12 @@ export default class H265 {
     }
     this.#waitingForIRAP = false;
     media.rasl = picture === types.RASL_N || picture === types.RASL_R;
-    // Each consumer adds the matching chain at its own start or recovery point.
+    // Share one matching VPS/SPS/PPS prefix across all readers joining this picture.
     if (headers === true) {
       media.nals = media.nals.filter((nal) => (nal[0] >> 1) < types.VPS || (nal[0] >> 1) > types.PPS);
+    }
+    if (media.keyFrame === true) {
+      media.startNals = [config.vps, config.sps, config.pps, ...media.nals];
     }
     media.config = this.#config;
     return true;
@@ -235,36 +241,7 @@ export default class H265 {
       return undefined;
     }
 
-    let offset = 2;
-    let bits = 0;
-    let byte = 0;
-    let read = (count) => {
-      let value = 0;
-      while (count-- > 0) {
-        if (bits === 0) {
-          if (nal[offset] === 3 && nal[offset - 1] === 0 && nal[offset - 2] === 0) {
-            offset++;
-          }
-          if (offset >= nal.length) {
-            throw new RangeError('Truncated HEVC parameter set');
-          }
-          byte = nal[offset++];
-          bits = 8;
-        }
-        value = (value << 1) | ((byte >> --bits) & 1);
-      }
-      return value;
-    };
-    let readUE = () => {
-      let zeros = 0;
-      while (read(1) === 0) {
-        if (++zeros > 16) {
-          throw new RangeError('HEVC parameter exceeds supported range');
-        }
-      }
-      return 2 ** zeros - 1 + read(zeros);
-    };
-
+    let { read, readUE } = parameterSetReader(nal, 2, 16);
     try {
       if (type === H265.NALUS.TYPES.PPS) {
         let ppsId = readUE();
@@ -364,28 +341,37 @@ export default class H265 {
 
   static getPayloadInfo(payload) {
     let type = H265.#type(payload);
-    let info = { hasKeyFrame: false, hasFragmentedNal: false, hasFragmentStart: false, hasFragmentEnd: false };
+    let info = { hasKeyFrame: false, hasKeyFrameStart: false, hasFragmentedNal: false, hasFragmentStart: false, hasFragmentEnd: false };
+    // The first slice flag follows the two-byte NAL header, or the FU header in a start fragment.
     if (type === H265.NALUS.TYPES.AP) {
       info.units = H265.getAggregationUnits(payload);
       if (info.units.length === 0) {
         info.failure = 'ap-invalid';
       }
-      info.hasKeyFrame = info.units.some((unit) => H265.isKeyFrame(unit.type));
+      for (let unit of info.units) {
+        if (H265.isKeyFrame(unit.type) === true) {
+          info.hasKeyFrame = true;
+          info.hasKeyFrameStart ||= (unit.data[2] & 0x80) !== 0;
+        }
+      }
     } else if (type === H265.NALUS.TYPES.FU) {
       if (H265.#validFu(payload) === true) {
         info.hasFragmentedNal = true;
         info.hasFragmentStart = (payload[2] & 0x80) !== 0;
         info.hasFragmentEnd = (payload[2] & 0x40) !== 0;
         info.hasKeyFrame = H265.isKeyFrame(payload[2] & 63);
+        info.hasKeyFrameStart = info.hasKeyFrame === true && info.hasFragmentStart === true && (payload[3] & 0x80) !== 0;
       }
     } else {
       info.hasKeyFrame = H265.isKeyFrame(type);
+      info.hasKeyFrameStart = info.hasKeyFrame === true && (payload[2] & 0x80) !== 0;
     }
     return info;
   }
 
   static isTimestampGroupComplete(group, hasSequenceGap = false) {
     return group?.markerSeen === true && hasSequenceGap === false &&
+      (group.hasKeyFrame !== true || group.hasKeyFrameStart === true) &&
       (group.hasFragmentedNal !== true || (group.hasFragmentStart === true && group.hasFragmentEnd === true));
   }
 

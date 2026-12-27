@@ -9,7 +9,7 @@
 // persistence, window chrome and dismissal through its native settings dialog.
 // The branded title is scoped to this iframe's dialog; native controls stay with Homebridge.
 //
-// Code version 2026.12.22
+// Code version 2026.12.27
 // Mark Hulskamp
 
 // Define our modules
@@ -25,6 +25,13 @@ import { createAccountSession, fingerprint, overrideKey } from './accounts.js';
 import { CONNECTION_CLASSES, PROVIDER_NAMES, startSetup, setConnectionButtonState } from './main.js';
 import { accountCredentials, hasRequiredCredentials } from './credentials.js';
 import { parseDurationToSeconds } from './duration.js';
+
+const CAMERA_TYPES = [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT];
+const CAMERA_TRANSFER = {
+  action: 'Transfer this camera to Google Home',
+  href: 'https://support.google.com/googlehome/answer/13038234?hl=en',
+  detail: ' to enable live video and recording.',
+};
 
 // Homebridge exposes no header-content API. Limit this optional integration to
 // the modal containing our iframe; inaccessible or changed hosts keep the inline banner.
@@ -841,8 +848,8 @@ export async function startSettings(homebridge, document) {
               : input.value;
 
       set(next);
-      if (key === 'modernCamera') {
-        updateHardwareAcceleration(parent, next === true);
+      if (key === 'modernCamera' || key === 'maxStreams') {
+        updateCameraOptions(parent, next === true);
       }
       showSource?.(next === undefined);
     };
@@ -854,7 +861,7 @@ export async function startSettings(homebridge, document) {
 
     parent.append(wrapper);
     if (key === 'ffmpegHWAccel') {
-      updateHardwareAcceleration(parent);
+      updateCameraOptions(parent);
     }
 
     return input;
@@ -898,10 +905,15 @@ export async function startSettings(homebridge, document) {
   }
 
   // The Modern HomeKit switch already reflects inheritance.
-  function updateHardwareAcceleration(parent, enablingHKSV3 = false) {
+  function updateCameraOptions(parent, enablingHKSV3 = false) {
     let rows = [...parent.querySelectorAll('.setting-row')];
     let modern = rows.find((row) => row.getAttribute('data-option') === 'modernCamera');
     let hevc = modern?.querySelector('input').checked === true;
+    let viewers = rows.find((entry) => entry.getAttribute('data-option') === 'maxStreams');
+    if (viewers !== undefined) {
+      // Keep an unfinished edit reachable while it blocks Save.
+      viewers.hidden = hevc === true && viewers.querySelector('input').validity?.valid !== false;
+    }
     let row = rows.find((entry) => entry.getAttribute('data-option') === 'ffmpegHWAccel');
     if (row === undefined) {
       return;
@@ -964,7 +976,7 @@ export async function startSettings(homebridge, document) {
     for (let host of [get('options-fields'), get('devices-list')]) {
       for (let row of host.querySelectorAll('.setting-row')) {
         if (row.getAttribute('data-option') === 'ffmpegHWAccel') {
-          updateHardwareAcceleration(row.parentElement);
+          updateCameraOptions(row.parentElement);
         }
       }
     }
@@ -1124,6 +1136,12 @@ export async function startSettings(homebridge, document) {
     [DEVICE_TYPE.FLOODLIGHT]: 'floodlight',
     [DEVICE_TYPE.TEMPSENSOR]: 'sensor',
   };
+
+  function deviceWarning(identity) {
+    if (CAMERA_TYPES.includes(identity.type) === true && identity.capabilities?.webrtc === false) {
+      return CAMERA_TRANSFER;
+    }
+  }
 
   function selectTile(tab, key) {
     selection[tab] = selection[tab] === key ? undefined : key;
@@ -1344,6 +1362,14 @@ export async function startSettings(homebridge, document) {
       let groups = new Map();
       let tiles = new Map();
       for (let [serial, identity] of accountState.devices) {
+        // Keep heating-only links in discovery so saved overrides still match.
+        if (
+          identity.type === DEVICE_TYPE.HEATLINK &&
+          identity.capabilities?.hotWaterBoost === false &&
+          identity.capabilities?.hotWaterTemperature === false
+        ) {
+          continue;
+        }
         let home = identity.homeName ?? 'Other devices';
         let group = groups.get(home);
         if (group === undefined) {
@@ -1365,13 +1391,26 @@ export async function startSettings(homebridge, document) {
           group.cards = [];
           groups.set(home, group);
         }
-        // The tile binds its label, artwork and removal action. Changes to
+        // The tile binds its label, artwork, warning and removal action. Changes to
         // model or software affect only the editor, and a move reuses the card.
         let previous = snapshot.devices.get(serial);
         let record = galleryTiles.get(serial);
-        if (record === undefined || previous.name !== identity.name || previous.type !== identity.type) {
+        let warning = deviceWarning(identity);
+        if (
+          record === undefined ||
+          previous.name !== identity.name ||
+          previous.type !== identity.type ||
+          deviceWarning(previous) !== warning
+        ) {
           let artwork = deviceArtwork[identity.type] ?? identity.type.toLowerCase();
           record = overrideTile(group.grid, 'devices', identity, artwork);
+          if (warning !== undefined) {
+            let badge = node('span', 'device-tile-warning', '⚠︎');
+            badge.title = warning.action;
+            badge.setAttribute('role', 'img');
+            badge.setAttribute('aria-label', 'Warning. ' + warning.action);
+            record.tile.append(badge);
+          }
         }
         record.grid = group.grid;
         record.index = group.cards.length;
@@ -1556,6 +1595,17 @@ export async function startSettings(homebridge, document) {
   }
 
   function renderDevices(snapshot) {
+    for (let [entry, fields] of invalidFields) {
+      let device = accountState.devices.get(overrideKey(entry.serialNumber));
+      if (device?.type === DEVICE_TYPE.HEATLINK && device.capabilities?.hotWaterTemperature === false) {
+        fields.delete('hotwaterMinTemp');
+        fields.delete('hotwaterMaxTemp');
+        if (fields.size === 0) {
+          invalidFields.delete(entry);
+        }
+      }
+    }
+
     let key = selection.devices;
     let previous = snapshot?.devices.get(key);
     if (typeof key === 'object') {
@@ -1565,12 +1615,13 @@ export async function startSettings(homebridge, document) {
       } else if (accountState.devices.has(serial) === true) {
         selection.devices = serial;
       }
-    } else if (accountState.devices.has(key) === false) {
-      selection.devices = undefined;
     }
-    get('add-device').hidden = accountState.devices.size > 0;
     let homes = firstOverrides(block().homes, 'name');
     let overrides = renderGallery(homes, snapshot);
+    get('add-device').hidden = galleryTiles.size > 0;
+    if (typeof selection.devices === 'string' && galleryTiles.has(selection.devices) === false) {
+      selection.devices = undefined;
+    }
     renderUnmatchedGallery(snapshot);
 
     // An unrelated preview must not interrupt an edit. Rebuild when the
@@ -1582,6 +1633,7 @@ export async function startSettings(homebridge, document) {
       previous.name === current.name &&
       previous.type === current.type &&
       previous.model === current.model &&
+      deviceWarning(previous) === deviceWarning(current) &&
       previous.capabilities?.hotWaterBoost === current.capabilities?.hotWaterBoost &&
       previous.capabilities?.hotWaterTemperature === current.capabilities?.hotWaterTemperature &&
       previous.homeName === current.homeName
@@ -1641,6 +1693,16 @@ export async function startSettings(homebridge, document) {
           node('p', 'device-model', identity.model ?? identity.type),
           node('p', 'device-meta', 'Serial ' + identity.serialNumber),
         );
+        let warning = deviceWarning(identity);
+        if (warning !== undefined) {
+          let message = node('p', 'device-warning');
+          let link = node('a', undefined, warning.action);
+          link.href = warning.href;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          message.append(link, node('span', undefined, warning.detail));
+          title.append(message);
+        }
       }
       heading.append(title, inclusion.control);
       row.append(heading, inclusion.help);
@@ -1674,9 +1736,8 @@ export async function startSettings(homebridge, document) {
       }
       // Only expose options implemented by the identified plugin. Undiscovered
       // serials retain the common controls and all existing unknown overrides.
-      let camera = [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL, DEVICE_TYPE.FLOODLIGHT].includes(identity?.type);
       let keys =
-        camera === true
+        CAMERA_TYPES.includes(identity?.type) === true
           ? ['motionCooldown', 'maxStreams', ...modernCameraKeys, 'ffmpegHWAccel', 'logMotionEvents', 'ffmpegDebug']
           : identity?.type === DEVICE_TYPE.THERMOSTAT
             ? ['humiditySensor', 'temperatureSensor', 'fanDuration', 'logThermostatEvents']

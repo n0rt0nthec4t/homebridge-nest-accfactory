@@ -137,6 +137,67 @@ test('HomeGraph names, third-party IDs and compound room IDs stay private in ful
   assert.deepEqual(raw, before);
 });
 
+test('full and delta dumps hide hush keys, names and camera hosts and alias face and mobile IDs', () => {
+  let output = capture();
+  let raw = {
+    DEVICE_PROTO: {
+      connection: 'account',
+      source: DATA_SOURCE.PROTOBUF,
+      value: {
+        safety_structure_settings: { structureHushKey: 'private-hush-key' },
+        human_view: { familiarFaces: [{ faceId: 'private-face-id', faceInfo: { faceName: { value: 'private-person' } } }] },
+        streaming_protocol: {
+          nexustalkConnectionParameters: {
+            streamHost: 'private-stream.invalid',
+            oculusHost: 'private-oculus.invalid',
+            castingHost: 'private-casting.invalid',
+          },
+        },
+        structure_geofencing: { geofenceEnrolledUsers: [{ mobileDeviceId: 'private-mobile' }] },
+        event: {
+          rtsMobileDeviceId: { value: 'private-rts' },
+          previousMobileDeviceId: 'private-previous',
+          currentMobileDeviceId: 'private-current',
+        },
+      },
+    },
+    DEVICE_GRAPH: {
+      connection: 'account',
+      source: DATA_SOURCE.HOMEGRAPH,
+      value: {
+        googleHome: { names: { nameFromGoogleHome: 'private-camera' } },
+        'cameraStream.streamHost': { text: 'private-graph.invalid' },
+        properties: [{ name: 'streamHost', value: { text: 'private-wrapped.invalid' } }],
+        online: true,
+      },
+    },
+  };
+  let before = structuredClone(raw);
+  let changes = new Map(Object.entries(raw).map(([key, entry]) => [key, { fields: new Set(Object.keys(entry.value)) }]));
+  let aliases = undefined;
+  let removed = [
+    'structureHushKey', 'faceName', 'nameFromGoogleHome',
+    'streamHost', 'oculusHost', 'castingHost', 'cameraStream.streamHost',
+  ];
+  let identifier = /"(?:faceId|mobileDeviceId|previousMobileDeviceId|currentMobileDeviceId|value)": "(\*\*REDACTED_\d+\*\*)"/g;
+  for (let delta of [undefined, changes]) {
+    output.lines.length = 0;
+    output.dump(raw, 'account', delta);
+    let text = output.lines.join('\n');
+    assert.doesNotMatch(text, /private-/);
+    for (let field of removed) {
+      assert.equal(text.includes('"' + field + '": "**REDACTED**"'), true, field);
+    }
+    let ids = [...text.matchAll(identifier)].map((match) => match[1]);
+    assert.equal(new Set(ids).size, 5);
+    aliases ??= ids;
+    assert.deepEqual(ids, aliases);
+    assert.match(text, /"online": true/);
+    assert.deepEqual(output.warnings, []);
+  }
+  assert.deepEqual(raw, before);
+});
+
 test('Weave node identifiers are removed from full and delta dumps for both sources', () => {
   for (let source of [DATA_SOURCE.PROTOBUF, DATA_SOURCE.HOMEGRAPH]) {
     for (let value of ['1234567890123456789', 123456789012345, 1234567890123456789n, { value: '1234567890123456789' }]) {

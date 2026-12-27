@@ -153,7 +153,7 @@ function setup(context, options = {}) {
     return push;
   };
   let session = new EventEmitter();
-  session.account = { authorised: true, fieldTest: options.fieldTest === true, cameraAuth: { oauth2: 'oauth-fixture' } };
+  session.account = { authorised: true, fieldTest: options.fieldTest === true, oauth2: 'oauth-fixture' };
   session.connect = context.mock.fn(async () => true);
   flow.session = session;
   flow.client = new HomeGraphAPI({ session, uuid: 'account', poll: false, ...options });
@@ -218,10 +218,10 @@ for (let reason of ['missing session', 'denied login', 'unauthorised', 'missing 
       flow.session.account.authorised = false;
     }
     if (reason === 'missing OAuth') {
-      delete flow.session.account.cameraAuth;
+      delete flow.session.account.oauth2;
     }
     if (reason === 'empty OAuth') {
-      flow.session.account.cameraAuth.oauth2 = ' ';
+      flow.session.account.oauth2 = ' ';
     }
     await assert.rejects(flow.client.connect(), /authenticate|Google OAuth/);
     assert.equal(flow.transports.length, 0);
@@ -349,7 +349,7 @@ test('session refresh resumes an active client but explicit disconnect prevents 
   let flow = setup(context);
   await flow.client.connect();
   flow.session.emit('disconnect', true);
-  flow.session.account.cameraAuth.oauth2 = 'replacement';
+  flow.session.account.oauth2 = 'replacement';
   flow.session.emit('authorised');
   await setImmediate();
   assert.equal(flow.transports.length, 2);
@@ -484,7 +484,7 @@ for (let retired of ['removed', 'moved', 'token', 'connection']) {
     } else if (retired === 'moved') {
       flow.client.homes.get('home').address.coordinates.latitude = 3;
     } else if (retired === 'token') {
-      flow.session.account.cameraAuth.oauth2 = 'replacement-fixture';
+      flow.session.account.oauth2 = 'replacement-fixture';
     } else {
       flow.client.disconnect();
     }
@@ -683,7 +683,7 @@ for (let reason of ['token', 'identity', 'disconnect']) {
     let pending = flow.client.set('thermostat', { eco_mode: 'off' });
     // Request building yields before dispatch; retirement must still prevent the write.
     if (reason === 'token') {
-      flow.session.account.cameraAuth.oauth2 = 'replacement-fixture';
+      flow.session.account.oauth2 = 'replacement-fixture';
     } else if (reason === 'identity') {
       let replacement = structuredClone(flow.client.resources.get('thermostat'));
       replacement.device.id.thirdPartyId.id = 'replacement-device';
@@ -739,7 +739,7 @@ for (let failure of ['read', 'write', 'device', 'unknown mode', 'unknown target'
         return { status: 7, data: [] };
       }
       if (failure === 'token') {
-        flow.session.account.cameraAuth.oauth2 = 'replacement-fixture';
+        flow.session.account.oauth2 = 'replacement-fixture';
       } else if (failure === 'identity') {
         let replacement = structuredClone(flow.client.resources.get('thermostat'));
         replacement.device.id.thirdPartyId.id = 'replacement-device';
@@ -1178,7 +1178,7 @@ for (let reason of ['token', 'identity', 'throw']) {
     // Retire the target while its RPC is pending, after asynchronous request building.
     await setImmediate();
     if (reason === 'token') {
-      flow.session.account.cameraAuth.oauth2 = 'replacement-token';
+      flow.session.account.oauth2 = 'replacement-token';
     }
     if (reason === 'identity') {
       let replacement = structuredClone(flow.client.resources.get('thermostat'));
@@ -1376,7 +1376,7 @@ for (let reason of ['token', 'identity', 'home', 'removed', 'connection']) {
     transport.command = context.mock.fn(() => reply.promise);
     let pending = flow.client.set('thermostat', { humidifier_enabled: false });
     if (reason === 'token') {
-      flow.session.account.cameraAuth.oauth2 = 'replacement-fixture';
+      flow.session.account.oauth2 = 'replacement-fixture';
     }
     if (reason === 'identity' || reason === 'home') {
       let replacement = structuredClone(flow.client.resources.get('thermostat'));
@@ -1577,7 +1577,7 @@ test('legacy snapshot requests use cached Foyer Olive credentials and renew expi
   assert.equal(rpc[2], 'GetOliveToken');
   assert.equal(flow.fetch.mock.calls[0].arguments[1].headers.Authorization, 'Basic private-olive-fixture');
   // Replacing OAuth retires the cached secondary credential even within the same connection.
-  flow.session.account.cameraAuth.oauth2 = 'new-oauth';
+  flow.session.account.oauth2 = 'new-oauth';
   flow.olive.response.validity.seconds = 1;
   await flow.client.get('camera', 'camera_snapshot');
   await flow.client.get('camera', 'camera_snapshot');
@@ -1716,7 +1716,7 @@ for (let reason of ['oauth', 'removed', 'alias', 'connection']) {
     let pending = flow.client.get('camera', 'camera_snapshot');
     await setImmediate();
     if (reason === 'oauth') {
-      flow.session.account.cameraAuth.oauth2 = 'replacement';
+      flow.session.account.oauth2 = 'replacement';
     }
     if (reason === 'removed') {
       flow.client.resources.delete('camera');
@@ -1748,7 +1748,7 @@ test('retired Olive replies do not start image downloads or cache credentials', 
   );
   let pending = flow.client.get('camera', 'camera_snapshot');
   await setImmediate();
-  flow.session.account.cameraAuth.oauth2 = 'replacement';
+  flow.session.account.oauth2 = 'replacement';
   finish({ status: 0, data: [flow.olive] });
   assert.equal(await pending, undefined);
   assert.equal(flow.fetch.mock.callCount(), 0);
@@ -1914,7 +1914,7 @@ for (let scenario of ['denied', 'foreign', 'retired', 'oversized']) {
         return { status: 7, message: 'SECRET' };
       }
       if (scenario === 'retired') {
-        flow.session.account.cameraAuth.oauth2 = 'replacement';
+        flow.session.account.oauth2 = 'replacement';
       }
       let owner = scenario === 'foreign' ? 'other' : 'thermostat';
       let subitems = Array.from({ length: 129 }, () => ({ itemRef: { id: 2359 }, selected: { number: 77 } }));
@@ -2265,12 +2265,11 @@ for (let invalid of ['other device', 'other type', 'too many modes', 'bad modes'
   });
 }
 
-test('identity-only discovery does not request a typed thermostat baseline', async (context) => {
+test('settings discovery reads thermostat status once and skips hot water preferences without hot water', async (context) => {
   let flow = await typedThermostat(context, { discoveryOnly: true });
-  assert.equal(
-    flow.transports[0].command.mock.calls.some((call) => call.arguments[2] === 'GetThermostatStatus'),
-    false,
-  );
+  let calls = flow.transports[0].command.mock.calls;
+  assert.equal(calls.filter((call) => call.arguments[2] === 'GetThermostatStatus').length, 1);
+  assert.equal(calls.some((call) => call.arguments[3]?.pageCode?.includes(247)), false);
 });
 const pushed = (id, name, values) => ({ uuid: { value: id }, category: [category(name, values)] });
 const traitValue = (client, id, name, key) =>
@@ -2557,7 +2556,7 @@ test('token replacement retires the old push source and registers the current ac
   let flow = setup(context, { registerPush: pushRegistration });
   await flow.client.connect();
   let old = flow.pushes[0];
-  flow.session.account.cameraAuth.oauth2 = 'replacement';
+  flow.session.account.oauth2 = 'replacement';
   assert.equal(await old.options.onData(pushed('thermostat', 'temperatureSetting', { mode: { text: 'heat' } }), () => true), false);
   await flow.client.refresh();
   assert.equal(flow.pushes.length, 2);
@@ -2572,7 +2571,7 @@ test('session refresh retains enrollment while explicit disconnect and logout re
   let enrollment = first.options.enrollmentState;
   assert.equal(enrollment.uuid, 'account');
   flow.session.emit('disconnect', true);
-  flow.session.account.cameraAuth.oauth2 = 'replacement';
+  flow.session.account.oauth2 = 'replacement';
   flow.session.emit('authorised');
   await flushPush();
   assert.equal(flow.pushes.length, 2);
@@ -4087,7 +4086,7 @@ for (let retirement of ['disconnect', 'token', 'move', 'identity', 'remove']) {
       flow.client.disconnect();
     }
     if (retirement === 'token') {
-      flow.session.account.cameraAuth.oauth2 = 'replacement';
+      flow.session.account.oauth2 = 'replacement';
     }
     if (retirement === 'move') {
       flow.client.resources.get('camera').structureId = 'another-home';
@@ -4832,7 +4831,7 @@ for (let invalid of ['malformed', 'foreign page', 'foreign item', 'duplicate', '
         return { status: 14, data: [], message: 'fixture-secret' };
       }
       if (invalid === 'stale token') {
-        flow.session.account.cameraAuth.oauth2 = 'replacement';
+        flow.session.account.oauth2 = 'replacement';
       }
       return { status: 0, data: [{ item }] };
     });
@@ -4949,7 +4948,7 @@ test('superseded OAuth cannot apply a late Protect preference response', async (
   let rejected = assert.rejects(pending);
   await setImmediate();
   assert.equal(typeof resolve, 'function');
-  flow.session.account.cameraAuth.oauth2 = 'replacement-oauth-fixture';
+  flow.session.account.oauth2 = 'replacement-oauth-fixture';
   resolve({ status: 0, data: [{ item: { itemRef: { id: 2101 }, selected: { state: 2 } } }] });
   await rejected;
   assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
@@ -5283,7 +5282,7 @@ for (let retired of ['disconnect', 'token', 'receiver']) {
       flow.client.disconnect();
     }
     if (retired === 'token') {
-      flow.session.account.cameraAuth.oauth2 = 'replacement-token';
+      flow.session.account.oauth2 = 'replacement-token';
     }
     if (retired === 'receiver') {
       live = false;
@@ -5343,7 +5342,7 @@ for (let result of ['rejected', 'retired']) {
     await flow.client.connect();
     flow.transports[0].command = context.mock.fn(async () => {
       if (result === 'retired') {
-        flow.session.account.cameraAuth.oauth2 = 'replacement';
+        flow.session.account.oauth2 = 'replacement';
       }
       return { status: result === 'rejected' ? 3 : 0, data: [{}], message: 'FABRICATED_SECRET' };
     });
@@ -5447,7 +5446,7 @@ for (let retire of ['refresh', 'disconnect', 'field-test']) {
     let transport = flow.transports[0];
     if (retire === 'refresh') {
       flow.session.emit('disconnect', true);
-      flow.session.account.cameraAuth.oauth2 = 'replacement-token';
+      flow.session.account.oauth2 = 'replacement-token';
     } else if (retire === 'disconnect') {
       flow.client.disconnect();
     } else {
@@ -5513,7 +5512,7 @@ test('lightweight camera lookup is isolated across configured accounts', async (
   };
   assert.equal((await flow.client.getCameraIds('DEVICE_CAMERA')).googleDeviceId, 'first');
   let session = new EventEmitter();
-  session.account = { authorised: true, cameraAuth: { oauth2: 'other-account-oauth' } };
+  session.account = { authorised: true, oauth2: 'other-account-oauth' };
   let second = new HomeGraphAPI({ session, uuid: 'second-account' });
   context.after(() => second.disconnect());
   flow.graph.homes[0].devices[0].id.googleUuid = 'second';
@@ -5995,7 +5994,7 @@ for (let phase of ['identity', 'protect', 'status']) {
       if (retire === 'disconnect') {
         flow.client.disconnect();
       } else if (retire === 'token') {
-        flow.session.account.cameraAuth.oauth2 = 'replacement-fixture';
+        flow.session.account.oauth2 = 'replacement-fixture';
       }
       // Complete out of order; each completed read may admit only one more device.
       while (waiting.length > 0) {
@@ -6226,57 +6225,9 @@ for (let change of ['home', 'provider identity', 'type']) {
   });
 }
 
-test('snapshots and cameras share one Olive refresh and a late rejection cannot evict its replacement', async (context) => {
+test('camera API does not expose snapshot credentials as streaming tokens', async (context) => {
   let flow = await cameraSetup(context, { legacy: true });
-  let camera = structuredClone(flow.client.resources.get('camera'));
-  camera.value.googleHome = device('second', 'CAMERA');
-  camera.device = camera.value.googleHome;
-  flow.client.resources.set('second', camera);
-  let initial = await flow.client.get('camera', 'camera_olive_token');
-  let gate = Promise.withResolvers();
-  let requests = 0;
-  flow.transports[0].command.mock.mockImplementation(async (_prefix, _service, method) => {
-    if (method !== 'GetOliveToken') {
-      return { status: 12, data: [] };
-    }
-    requests++;
-    await gate.promise;
-    return { status: 0, data: [{ response: { token: 'replacement', validity: { seconds: 300 } } }] };
-  });
-  let rejected = { rejectedId: initial.id };
-  let first = flow.client.get('camera', 'camera_olive_token', rejected);
-  let second = flow.client.get('second', 'camera_olive_token', rejected);
-  let snapshot = flow.client.get('camera', 'camera_snapshot');
-  await setImmediate();
-  gate.resolve();
-  let [fresh, other] = await Promise.all([first, second, snapshot]);
-  assert.equal(fresh.token, 'replacement');
-  assert.notEqual(fresh.id, initial.id);
-  assert.deepEqual(other, fresh);
-  assert.equal(flow.fetch.mock.calls[0].arguments[1].headers.Authorization, 'Basic replacement');
-  assert.deepEqual(await flow.client.get('second', 'camera_olive_token', rejected), fresh);
-  assert.equal(requests, 1);
-});
-
-test('Olive lookup rejects unrelated devices, retries failures and discards removed camera replies', async (context) => {
-  let flow = await cameraSetup(context, { legacy: true });
-  let gate = Promise.withResolvers();
-  let calls = 0;
-  flow.transports[0].command.mock.mockImplementation(async () => {
-    if (++calls === 1) {
-      throw new Error('private-fixture');
-    }
-    await gate.promise;
-    return { status: 0, data: [flow.olive] };
-  });
-  assert.equal(await flow.client.get('thermostat', 'camera_olive_token'), undefined);
-  assert.equal(calls, 0);
-  await assert.rejects(flow.client.get('camera', 'camera_olive_token'), /^Error: HomeGraph GetOliveToken request failed$/);
-  let pending = flow.client.get('camera', 'camera_olive_token');
-  flow.client.resources.delete('camera');
-  gate.resolve();
-  assert.equal(await pending, undefined);
-  assert.equal(calls, 2);
+  assert.equal(await flow.client.get('camera', 'camera_olive_token'), undefined);
 });
 
 function cameraVideoPreferences(context, kind = 'CAMERA', options) {
@@ -6609,11 +6560,45 @@ const STORED_PUSH_ENROLLMENT = {
   gcmToken: 'fabricated-gcm-route',
 };
 
+test('retryable authentication failures retain restored push enrollment until logout', async (context) => {
+  let store = {
+    getItem: context.mock.fn(() => ({ version: 1, state: STORED_PUSH_ENROLLMENT })),
+    setItemSync: context.mock.fn(),
+    removeItemSync: context.mock.fn(),
+  };
+  let flow = setup(context, { pushStorage: { store, key: 'fixture' }, registerPush: pushRegistration });
+  let retry = () => {
+    flow.session.account.authorised = false;
+    flow.session.account.allowRetry = true;
+    flow.session.emit('disconnect', false);
+    flow.session.emit('disconnect', true);
+    flow.session.account.authorised = true;
+  };
+  retry();
+  await flow.client.connect();
+  let first = flow.pushes[0];
+  assert.deepEqual(first.options.enrollmentState.state, STORED_PUSH_ENROLLMENT);
+  retry();
+  flow.session.emit('authorised');
+  await flushPush();
+  assert.equal(first.disconnect.mock.callCount(), 1);
+  assert.equal(flow.pushes[1].options.enrollmentState, first.options.enrollmentState);
+  flow.session.account.allowRetry = false;
+  flow.session.emit('disconnect', false);
+  flow.session.emit('authorised');
+  await flushPush();
+  assert.equal(flow.pushes[2].options.enrollmentState.state, undefined);
+  assert.equal(store.getItem.mock.callCount(), 1);
+  assert.equal(store.setItemSync.mock.callCount(), 0);
+  assert.equal(store.removeItemSync.mock.callCount(), 0);
+});
+
 test('push enrollment survives API restart without persisting runtime identity or account OAuth', async (context) => {
   let records = new Map();
   let store = {
     getItem: context.mock.fn((key) => structuredClone(records.get(key))),
     setItemSync: context.mock.fn((key, value) => records.set(key, structuredClone(value))),
+    removeItemSync: context.mock.fn((key) => records.delete(key)),
   };
   let pushStorage = { store, key: 'fixture-push-enrollment' };
   let flow = setup(context, { pushStorage, registerPush: pushRegistration });
@@ -6643,13 +6628,19 @@ test('push enrollment survives API restart without persisting runtime identity o
   await flushPush();
   let current = flow.pushes.at(-1);
   next.options.onEnrollment(state);
+  next.options.onEnrollment(undefined);
+  assert.equal(store.removeItemSync.mock.callCount(), 0, 'superseded receiver cannot remove enrollment');
   assert.equal(store.setItemSync.mock.callCount(), 1, 'superseded receiver cannot save');
+  current.options.onEnrollment(undefined);
+  assert.equal(records.has(pushStorage.key), false);
+  assert.equal(store.removeItemSync.mock.callCount(), 1);
   current.options.onEnrollment(STORED_PUSH_ENROLLMENT);
+  assert.deepEqual(records.get(pushStorage.key), { version: 1, state: STORED_PUSH_ENROLLMENT });
   assert.equal(store.setItemSync.mock.callCount(), 2);
   assert.equal(store.getItem.mock.callCount(), 2, 'refresh retains memory without rereading disk');
 });
 
-for (let mode of ['read-error', 'version', 'invalid-state', 'write-error']) {
+for (let mode of ['read-error', 'version', 'invalid-state', 'write-error', 'remove-error']) {
   test('push enrollment storage failures preserve the receiver and keep errors private: ' + mode, async (context) => {
     let logs = [];
     let saved = undefined;
@@ -6660,6 +6651,9 @@ for (let mode of ['read-error', 'version', 'invalid-state', 'write-error']) {
           throw new Error('fabricated-private-storage-error');
         }
         return { version: mode === 'version' ? 99 : 1, state: mode === 'invalid-state' ? {} : STORED_PUSH_ENROLLMENT };
+      },
+      removeItemSync() {
+        throw new Error('fabricated-private-storage-error');
       },
       setItemSync(_key, value) {
         if (failWrite === true) {
@@ -6675,7 +6669,9 @@ for (let mode of ['read-error', 'version', 'invalid-state', 'write-error']) {
     });
     await flow.client.connect();
     assert.equal(flow.pushes.length, 1);
-    if (mode !== 'write-error') {
+    if (mode === 'remove-error') {
+      assert.doesNotThrow(() => flow.pushes[0].options.onEnrollment(undefined));
+    } else if (mode !== 'write-error') {
       assert.equal(flow.pushes[0].options.enrollmentState.state, undefined);
     }
     assert.doesNotThrow(() => flow.pushes[0].options.onEnrollment(STORED_PUSH_ENROLLMENT));

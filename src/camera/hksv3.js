@@ -1,7 +1,7 @@
 // HKSV3
 // Part of homebridge-nest-accfactory
 //
-// HomeKit Secure Video 3 support for HEVC video and Opus audio.
+// Modern HomeKit camera support for HEVC video and Opus audio.
 // HAP-NodeJS manages live sessions and recordings. The camera advertises
 // three video quality tiers and supplies each tier on demand.
 //
@@ -9,7 +9,7 @@
 // while another continues streaming. Local and remote sessions can overlap
 // during a single live view.
 //
-// Code version 2026.12.23
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
@@ -71,23 +71,16 @@ export default class HKSV3 {
     );
   }
 
-  // Check the same speaker requirements at setup and after transport changes.
-  supportsTransport(transport, deviceData = this.#camera.deviceData) {
-    return transport !== undefined && (deviceData.has_speaker !== true ||
-      this.#camera.ffmpeg?.supportsTalkback(this.audioCodec, transport.TALKBACK_CODEC) === true);
-  }
-
   // HAP-NodeJS manages sessions through cameraCapabilities and expects no H.264 delegates.
   get controllerOptions() {
     let camera = this.#camera;
     let hap = camera.hap;
-    // Returning no options lets the camera fall back to H.264. Check talkback
-    // only on models with a speaker so a switch to HEVC preserves two-way audio.
+    // Returning no options lets the camera fall back to H.264.
     if (
       camera.deviceData.has_microphone !== true ||
       HKSV3.isSupported(hap) === false ||
       camera.ffmpeg?.supportsEncoder('libopus') !== true ||
-      this.supportsTransport(camera.selectTransport()?.module) === false
+      camera.supportsWebRTC() === false
     ) {
       return;
     }
@@ -144,7 +137,7 @@ export default class HKSV3 {
         if (this.#closed === true) {
           return;
         }
-        let sink = camera.streamer?.startOpusTalkback(camera.ffmpeg);
+        let sink = camera.streamer?.startOpusTalkback();
         if (sink !== undefined) {
           // The talker can disconnect while other viewers still use the camera.
           talker.defer(sink.close);
@@ -158,16 +151,13 @@ export default class HKSV3 {
         videoSensors: [sensor],
         recording: { prebuffer: CAMERA_PREBUFFER_LENGTH },
         snapshot: (request, signal) => camera.handleSnapshotRequest(request, undefined, signal),
-        streaming: {
-          maxSessions: camera.deviceData.maxStreams,
-          delegate,
-        },
-        webrtc: { maxSessions: camera.deviceData.maxStreams },
+        // HAP manages local and remote session limits independently of the shared tiers.
+        streaming: { delegate },
       },
     };
   }
 
-  configureController(restoreOperatingMode) {
+  configureController() {
     let camera = this.#camera;
     // HAP restores the optional list saved by the older service. Declare missing
     // HKSV3 types before configuration so HAP can initialise their values itself.
@@ -277,16 +267,6 @@ export default class HKSV3 {
     listen('snapshot-refused', ({ cause }) => {
       camera.log?.debug?.('HomeKit refused a snapshot for "%s" (%s)', camera.deviceData.description, cause);
     });
-    listen('operating-mode-change', ({ field, reason }) => {
-      // Restore device settings only. HomeKit owns the user's privacy switches.
-      if (
-        (reason === 'restore' || reason === 'reset') &&
-        (field === 'nightVision' || field === 'operatingModeIndicator') &&
-        this.#closed === false
-      ) {
-        restoreOperatingMode(field);
-      }
-    });
   }
 
   async #startTier(stream, signal, hardware, codec) {
@@ -305,6 +285,7 @@ export default class HKSV3 {
     let output = await source.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
       sessionID,
       options: {
+        tier,
         includeAudio: tier.sound === true,
         signal,
         waitForReady: 2000,
@@ -316,7 +297,7 @@ export default class HKSV3 {
           if (error !== undefined && signal.aborted === false) {
             camera.log?.debug?.('HomeKit %s for "%s" failed (%s)', label, camera.deviceData.description, cause ?? 'output closed');
             stream.fail('Camera tier ended unexpectedly');
-          } else if (started === true) {
+          } else if (started === true && camera.deviceData.ffmpeg?.debug === true) {
             camera.log?.debug?.('Stopped HomeKit %s for "%s"', label, camera.deviceData.description);
           }
         },
@@ -337,12 +318,13 @@ export default class HKSV3 {
     output.start(camera.ffmpeg, {
       tier,
       hardware,
-      sourceAudio: source.codecs.audio,
       onCommand: camera.logCommand,
       onData: (chunk) => stream.write(chunk),
     });
     started = true;
-    camera.log?.debug?.('Started HomeKit %s for "%s" (%s, %s)', label, camera.deviceData.description, stream.reason, codec);
+    if (camera.deviceData.ffmpeg?.debug === true) {
+      camera.log?.debug?.('Started HomeKit %s for "%s" (%s, %s)', label, camera.deviceData.description, stream.reason, codec);
+    }
   }
 
   shutdown() {

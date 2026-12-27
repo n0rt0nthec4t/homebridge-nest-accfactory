@@ -5,7 +5,7 @@
 // minimum runtime/FFmpeg versions and fallback camera media. Values are created
 // once at module load; custom HomeKit UUIDs use the permanent project namespace.
 //
-// Code version 2026.12.20
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
@@ -186,7 +186,6 @@ export const RESOURCE_IMAGES = {
 export const RESOURCE_FRAMES = {
   CAMERA_OFFLINE: 'Nest_camera_offline.h264',
   CAMERA_OFF: 'Nest_camera_off.h264',
-  CAMERA_TRANSFER: 'Nest_camera_transfer.h264',
 };
 
 export const LOG_LEVELS = {

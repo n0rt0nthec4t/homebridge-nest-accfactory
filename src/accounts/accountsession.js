@@ -10,7 +10,7 @@
 // events; credential refresh notifies cameras before ingestion resumes. This class
 // owns no resource cache or accessories, and retired replies cannot restore a session.
 //
-// Code version 2026.12.21
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
@@ -317,8 +317,7 @@ export default class AccountSession extends EventEmitter {
       throw error;
     }
 
-    // WebRTC Foyer signalling needs the OAuth token as well as the Nest session
-    // credentials used by device queries and legacy camera endpoints.
+    // Foyer uses Google OAuth. Protobuf uses the Nest session token.
     let googleOAuth2Token = tokenData.access_token.trim();
     this.#log?.debug?.(
       'Google OAuth token lifetime for account "%s": %s seconds; requesting a Nest JWT lasting 3600 seconds',
@@ -332,13 +331,7 @@ export default class AccountSession extends EventEmitter {
 
     return {
       sessionData,
-      cameraAuth: {
-        key: 'Authorization',
-        value: 'Basic ',
-        token: sessionData.access_token,
-        oauth2: googleOAuth2Token,
-        fieldTest: account.fieldTest === true,
-      },
+      oauth2: googleOAuth2Token,
       refreshSeconds: tokenData.expires_in - 300,
     };
   }
@@ -460,7 +453,6 @@ export default class AccountSession extends EventEmitter {
       let lifetime = Number(data.expiresIn ?? data.expires_in);
       return {
         sessionData: { access_token: jwt },
-        cameraAuth: { key: 'Authorization', value: 'Basic ', token: jwt, oauth2: token.trim(), fieldTest: account.fieldTest === true },
         oauth2: token.trim(),
         // The Nest JWT lasts at most an hour even if Google grants a longer OAuth lifetime.
         refreshSeconds: Math.min(Number.isFinite(lifetime) === true && lifetime > 0 ? lifetime : 3600, 3600) - 300,
@@ -469,15 +461,13 @@ export default class AccountSession extends EventEmitter {
 
     return {
       sessionData: { access_token: token.trim() },
-      cameraAuth: { oauth2: token.trim(), fieldTest: account.fieldTest === true },
       oauth2: token.trim(),
       refreshSeconds: Number(data.expiresIn ?? data.expires_in) - 300,
     };
   }
 
   async #connectNest(account, signal) {
-    // Legacy camera endpoints require a website session cookie. Obtain that
-    // separately; Protobuf uses the token returned by the Nest session endpoint.
+    // Validate the legacy Nest login without retaining its website cookie.
     let loginResponse = await fetchWrapper(
       'post',
       new URL('/api/v1/login.login_nest', 'https://webapi.' + account.cameraAPIHost).href,
@@ -510,12 +500,6 @@ export default class AccountSession extends EventEmitter {
 
     return {
       sessionData,
-      cameraAuth: {
-        key: 'cookie',
-        value: account.fieldTest === true ? 'website_ft=' : 'website_2=',
-        token: loginData.items[0].session_token,
-        fieldTest: account.fieldTest === true,
-      },
       refreshSeconds: 3600 * 24,
     };
   }
@@ -547,7 +531,7 @@ export default class AccountSession extends EventEmitter {
     return data;
   }
 
-  async #applyAuthorisedSession(uuid, { sessionData, cameraAuth, oauth2, refreshSeconds }, isRetry) {
+  async #applyAuthorisedSession(uuid, { sessionData, oauth2, refreshSeconds }, isRetry) {
     let account = this.#account;
 
     // Google already subtracts its expiry safety margin. Clamp short/expired
@@ -576,7 +560,6 @@ export default class AccountSession extends EventEmitter {
       allowRetry: true,
       userID: sessionData.userid,
       token: sessionData.access_token,
-      cameraAuth,
       oauth2,
       refreshDelay: refreshSecondsSafe * 1000,
       retryDelay: AUTH_RETRY_INITIAL,
@@ -668,7 +651,6 @@ export default class AccountSession extends EventEmitter {
     account.allowRetry = false;
     this.emit('disconnect', false);
     account.token = undefined;
-    account.cameraAuth = undefined;
     account.oauth2 = undefined;
     this.removeAllListeners();
   }

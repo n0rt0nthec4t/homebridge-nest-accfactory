@@ -21,8 +21,9 @@ export async function loadDeviceModules() {
   class Device extends HomeKitDevice {
     static TYPE = runtime.type ?? 'Fixture';
     static VERSION = 'test';
-    constructor(...args) {
-      super(...args);
+    constructor(accessory, api, deviceData, read) {
+      super(accessory, api, deviceData);
+      this.read = read;
       runtime.devices.push(this);
     }
 

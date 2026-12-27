@@ -8,7 +8,7 @@
 // Camera UDP allocation rejects socket failures. Endpoint owners must release
 // port reservations during teardown.
 //
-// Code version 2026.12.21
+// Code version 2026.12.27
 // Mark Hulskamp
 'use strict';
 
@@ -19,7 +19,7 @@ import dgram from 'node:dgram';
 // Define constants
 import { RESOURCE_KIND } from './consts.js';
 
-const RESERVED_UDP_PORTS = new Set(); // Shared across Camera and RTPMuxer instances
+const RESERVED_UDP_PORTS = new Set(); // Shared across Camera and MediaMuxer instances
 const CRC24_HASH_TABLE = [
   0x000000, 0x864cfb, 0x8ad50d, 0x0c99f6, 0x93e6e1, 0x15aa1a, 0x1933ec, 0x9f7f17, 0xa18139, 0x27cdc2, 0x2b5434, 0xad18cf, 0x3267d8,
   0xb42b23, 0xb8b2d5, 0x3efe2e, 0xc54e89, 0x430272, 0x4f9b84, 0xc9d77f, 0x56a868, 0xd0e493, 0xdc7d65, 0x5a319e, 0x64cfb0, 0xe2834b,
@@ -128,11 +128,11 @@ function scaleValue(value, sourceMin, sourceMax, targetMin, targetMax) {
 function parseDurationToSeconds(inputDuration, { defaultValue = null, min = 0, max = Infinity } = {}) {
   let normalisedSeconds = defaultValue;
 
-  if (inputDuration !== undefined && inputDuration !== null && inputDuration !== '') {
+  if (inputDuration !== undefined && inputDuration !== null) {
     inputDuration = String(inputDuration).trim().toLowerCase();
 
-    // Negative durations are not supported
-    if (inputDuration.startsWith('-') === true) {
+    // All unit groups are optional, so an empty string would otherwise match as zero.
+    if (inputDuration === '' || inputDuration.startsWith('-') === true) {
       return defaultValue;
     }
 
@@ -308,48 +308,100 @@ function buildDeviceDescription(rawData, raw) {
   return [description, location].filter((name) => name !== '').join(' - ') || 'unknown description';
 }
 
-const UDPPorts = {
-  async allocate(family = 'udp4') {
-    // Probe the same address family as the eventual listener.
-    while (true) {
-      let socket = dgram.createSocket(family);
-      let port = undefined;
-      try {
-        await new Promise((resolve, reject) => {
-          socket.once('error', reject);
-          socket.bind({ port: 0, exclusive: true }, resolve);
-        });
-        port = socket.address().port;
-      } finally {
-        // The eventual listener needs to bind this port itself. Always close the
-        // probe, including failed binds; the reservation below holds only its number.
-        await new Promise((resolve, reject) => {
-          try {
-            socket.close(resolve);
-          } catch (error) {
-            // A bind failure may leave no running socket to close.
-            if (error.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING') {
-              resolve();
-            } else {
-              reject(error);
-            }
-          }
-        });
+// Read escaped parameter-set bits after the NAL header. Both codecs use
+// unsigned Exp-Golomb codes but limit their prefix lengths independently.
+// An incomplete field throws so the codec can reject the entire parameter set.
+function parameterSetReader(nal, offset, maxZeros) {
+  let byte = 0;
+  let bits = 0;
+  let read = (count) => {
+    let value = 0;
+    while (count-- > 0) {
+      if (bits === 0) {
+        if (nal[offset] === 3 && nal[offset - 1] === 0 && nal[offset - 2] === 0) {
+          offset++;
+        }
+        if (offset >= nal.length) {
+          throw new RangeError('Truncated NAL parameter set');
+        }
+        byte = nal[offset++];
+        bits = 8;
       }
-      // Camera and RTPMuxer share these reservations. Retry if the OS selected
-      // a number another session chose but has not yet bound. This does not
-      // reserve the port against other processes while the real socket is unbound.
-      if (RESERVED_UDP_PORTS.has(port) !== true) {
-        RESERVED_UDP_PORTS.add(port);
-        return port;
+      value = (value << 1) | ((byte >> --bits) & 1);
+    }
+    return value;
+  };
+  let readUE = () => {
+    let zeros = 0;
+    while (read(1) === 0) {
+      if (++zeros > maxZeros) {
+        throw new RangeError('NAL parameter exceeds supported range');
       }
     }
+    return 2 ** zeros - 1 + read(zeros);
+  };
+  return { read, readUE };
+}
+
+const UDPPorts = {
+  // FFmpeg's SDP receiver binds RTP and the following RTCP port.
+  async allocate(family = 'udp4', count = 1) {
+    if (count !== 1 && count !== 2) {
+      throw new RangeError('Expected a single UDP port or a pair');
+    }
+
+    for (let attempt = 0; attempt < 32; attempt++) {
+      let ports = [];
+      for (let index = 0; index < count; index++) {
+        let requested = index === 0 ? 0 : ports[0] + 1;
+        if (requested > 65535) {
+          break;
+        }
+        let socket = dgram.createSocket(family);
+        try {
+          await new Promise((resolve, reject) => {
+            socket.once('error', reject);
+            socket.bind({ port: requested, exclusive: true }, resolve);
+          });
+          ports.push(socket.address().port);
+        } catch (error) {
+          if (requested !== 0 && error.code === 'EADDRINUSE') {
+            break;
+          }
+          throw error;
+        } finally {
+          // An unsuccessful bind can leave the probe already closed.
+          await new Promise((resolve, reject) => {
+            try {
+              socket.close(resolve);
+            } catch (error) {
+              if (error.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING') {
+                resolve();
+              } else {
+                reject(error);
+              }
+            }
+          });
+        }
+      }
+
+      // Check and reserve the whole range without yielding to another session.
+      // Other processes can still bind between the probes and FFmpeg startup.
+      if (ports.length === count && ports.some((port) => RESERVED_UDP_PORTS.has(port)) === false) {
+        for (let port of ports) {
+          RESERVED_UDP_PORTS.add(port);
+        }
+        return ports[0];
+      }
+    }
+    throw new Error('Could not reserve available UDP ports');
   },
 
-  release(port) {
-    // The session owner closes its socket/process separately; release only the
-    // number so later allocations can select it again.
+  release(port, count = 1) {
     RESERVED_UDP_PORTS.delete(port);
+    if (count === 2 && port !== undefined) {
+      RESERVED_UDP_PORTS.delete(port + 1);
+    }
   },
 };
 
@@ -379,6 +431,7 @@ function getResourceKey(connection, source, resourceId, kind = RESOURCE_KIND.DEV
 
 // Define exports
 export {
+  parameterSetReader,
   getResourceKey,
   isNumeric,
   UDPPorts,

@@ -51,7 +51,7 @@ export async function platformHarness(context, options = {}) {
     cameraAPIHost: 'camera.invalid',
     token: 'fixture-token',
     userID: 'fixture-user',
-    cameraAuth: { key: 'Authorization', value: 'Basic ', token: 'fixture-token' },
+    oauth2: 'fixture-oauth',
     grpcTransport: {
       observe: (...args) => {
         observations.push(args);
