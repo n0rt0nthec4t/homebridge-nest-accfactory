@@ -144,6 +144,8 @@ test('HEVC limits both fragment count and retained bytes', () => {
 
 test('HEVC timestamp groups require a marker and continuous fragments', () => {
   assert.equal(H265.isTimestampGroupComplete(null), false);
+  let laterSlice = H265.getPayloadInfo(Buffer.of(98, 1, 0x93, 0x40));
+  assert.equal(H265.isTimestampGroupComplete({ ...laterSlice, markerSeen: true, hasFragmentEnd: true }), false);
   let group = { markerSeen: true };
   assert.equal(H265.isTimestampGroupComplete(group), true);
   assert.equal(H265.isTimestampGroupComplete(group, true), false);

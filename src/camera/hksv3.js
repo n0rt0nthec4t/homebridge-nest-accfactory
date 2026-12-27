@@ -9,7 +9,7 @@
 // while another continues streaming. Local and remote sessions can overlap
 // during a single live view.
 //
-// Code version 2026.12.27
+// Code version 2026.12.28
 // Mark Hulskamp
 'use strict';
 
@@ -236,6 +236,7 @@ export default class HKSV3 {
           return;
         }
         try {
+          camera.log?.info?.('Recording uploaded for "%s"', camera.deviceData.description);
           camera.log?.debug?.(
             'HKSV3 clip upload completed for "%s" (%s seconds, %s segments)',
             camera.deviceData.description, event.seconds.toFixed(1), event.segments,
@@ -257,11 +258,10 @@ export default class HKSV3 {
           outcome === 'gap' ? 'Recording interrupted for "%s" due to a gap in the video' : 'Recording failed for "%s"',
           camera.deviceData.description,
         );
+      } else if (outcome === 'ended') {
+        camera.log?.debug?.('Recording session ended for "%s"', camera.deviceData.description);
       } else {
-        camera.log?.info?.(
-          outcome === 'ended' ? 'Recording session ended for "%s"' : 'Recording stopped for "%s"',
-          camera.deviceData.description,
-        );
+        camera.log?.info?.('Recording stopped for "%s"', camera.deviceData.description);
       }
     });
     listen('snapshot-refused', ({ cause }) => {

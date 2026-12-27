@@ -8,7 +8,7 @@
 // using RTCP sender reports. Streamer owns media retention, delivery to consumers
 // and reconnect scheduling.
 //
-// Code version 2026.12.27
+// Code version 2026.12.28
 // Mark Hulskamp
 'use strict';
 
@@ -101,9 +101,10 @@ const CLOCK_SYNC_MAX_ADJUSTMENT_MS = 10000;
 // Reordering and per-callback work limits
 const AUDIO_RTP_REORDER_DELAY_MS = 150;
 const AUDIO_RTP_REORDER_MAX_PACKETS = 64;
-const VIDEO_RTP_REORDER_MAX_MS = 250;
+const VIDEO_REORDER_INITIAL_MS = 250;
+const VIDEO_RTP_REORDER_MAX_MS = 500;
 const VIDEO_MAX_PENDING_REPAIRS = 128;
-const VIDEO_REORDER_MIN_MS = 160; // Leave room for two 80 ms repair attempts.
+const VIDEO_REORDER_MIN_MS = 160;
 const VIDEO_RTP_REORDER_MAX_PACKETS = 4096;
 const VIDEO_RTP_REORDER_MAX_GROUPS = 256;
 const VIDEO_RTP_DRAIN_MAX_GROUPS = 8;
@@ -113,7 +114,7 @@ const VIDEO_RTP_DRAIN_MAX_PACKETS = 128;
 const VIDEO_MAX_ASSEMBLY_MS = 4000;
 const KEYFRAME_PLAYBACK_BASE_MS = 2500;
 const VIDEO_FRAGMENT_WAIT_MS = 900;
-const KEYFRAME_IDLE_MS = 2 * VIDEO_RTP_REORDER_MAX_MS;
+const KEYFRAME_REQUEST_MIN_MS = 500;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024; // Hard limit for a compressed media unit
 const KEYFRAME_DEFAULT_BYTES = 2 * 1024 * 1024;
 const KEYFRAME_BYTES_PER_PIXEL = 0.5;
@@ -315,7 +316,7 @@ export default class WebRTC {
       streamingDeviceId,
       resolution: 'VIDEO_RESOLUTION_QUAD_HIGH',
       rpc: (method, data, options) => client.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', method, data, options),
-      talk: {},
+      talk: { active: false, sequenceNumber: 0, timestamp: Math.floor(Math.random() * 0xffffffff) },
       audio: { hz: this.audio.sampleRate, nacks: 0 },
       video: { hz: this.video.clockRate, formats: new Map(), payloadBytes: 0, repairedFrames: 0 },
     };
@@ -499,6 +500,11 @@ export default class WebRTC {
       }
       if (video.formats.size === 1) {
         this.#bind(video, video.formats.values().next().value);
+      }
+
+      // A codec notification can synchronously retire this session.
+      if (session !== this.#session) {
+        return;
       }
 
       // Werift handles video NACKs internally. Use the answered Opus feedback,
@@ -761,7 +767,7 @@ export default class WebRTC {
     let endStarted = undefined;
     try {
       // Release the speaker before ending the stream. An outstanding STOP already owns that command.
-      if (session.talk.rtp !== undefined || session.talk.starting === true) {
+      if (session.talk.active === true || session.talk.starting === true) {
         await this.#talk(session, false);
       } else {
         await session.talk.stopping;
@@ -963,14 +969,14 @@ export default class WebRTC {
       return;
     }
     if (talkingBuffer.length === 0) {
-      if (talk.rtp !== undefined) {
+      if (talk.active === true) {
         await this.#stopTalkback(talk);
       }
       return;
     }
 
     // Wait for Google to grant the speaker. The viewer can release it while START is in flight.
-    if (talk.rtp === undefined) {
+    if (talk.active === false) {
       talk.starting = true;
       let started = await this.#talk(this.#session, true);
       talk.starting = false;
@@ -987,17 +993,17 @@ export default class WebRTC {
         await this.#stopTalkback(talk);
         return;
       }
-      talk.rtp = { sequenceNumber: 0, timestamp: Math.floor(Math.random() * 0xffffffff) };
+      talk.active = true;
     }
 
     let header = new werift.RtpHeader();
     header.ssrc = this.#session.audio.transceiver.sender.ssrc;
     header.payloadType = RTP_OPUS_AUDIO_PAYLOAD_TYPE;
-    header.sequenceNumber = talk.rtp.sequenceNumber++ & RTP_SEQUENCE_MASK;
-    header.timestamp = talk.rtp.timestamp;
+    header.sequenceNumber = talk.sequenceNumber++ & RTP_SEQUENCE_MASK;
+    header.timestamp = talk.timestamp;
     header.marker = true;
     // Advance the 48 kHz clock before sending, even if a 20 or 40 ms packet is delayed or lost.
-    talk.rtp.timestamp = (talk.rtp.timestamp + (samples ?? WebRTC.opusPacketSamples(talkingBuffer) ?? 960)) >>> 0;
+    talk.timestamp = (talk.timestamp + (samples ?? WebRTC.opusPacketSamples(talkingBuffer) ?? 960)) >>> 0;
     try {
       await this.#session.audio.transceiver.sender.sendRtp(new werift.RtpPacket(header, talkingBuffer));
     } catch (error) {
@@ -1007,7 +1013,8 @@ export default class WebRTC {
 
   async #stopTalkback(talk) {
     talk.stopPending = false;
-    talk.rtp = undefined;
+    // Releasing the speaker leaves the same RTP sender and clock in service.
+    talk.active = false;
     talk.stopping = this.#talk(this.#session, false);
     let stopped = await talk.stopping;
     talk.stopping = undefined;
@@ -1071,7 +1078,7 @@ export default class WebRTC {
         bytes: 0,
         // Replacing the track retires its in-flight feedback and retry budget together.
         feedback: { plis: 0, firSequence: 0 },
-        reorderMs: VIDEO_RTP_REORDER_MAX_MS,
+        reorderMs: VIDEO_REORDER_INITIAL_MS,
         missing: new Map(),
         padding: new Set(),
         highest: undefined,
@@ -1526,7 +1533,7 @@ export default class WebRTC {
       video.missing.clear();
       video.padding.clear();
       video.highest = undefined;
-      video.reorderMs = VIDEO_RTP_REORDER_MAX_MS;
+      video.reorderMs = VIDEO_REORDER_INITIAL_MS;
       queue.length = 0;
       index = -1;
       video.count = 0;
@@ -1804,6 +1811,11 @@ export default class WebRTC {
         if (queue.length > 1) {
           frame.blocked ??= now - frame.end < VIDEO_FRAGMENT_WAIT_MS ? now : frame.end;
         }
+        // A successor may expose a missing tail long after the last fragment.
+        // Allow repair from the first report of that gap, including on keyframes.
+        let repairAt = queue.length > 1 && frame.markerSeen !== true
+          ? video.missing.get((frame.last + 1) & RTP_SEQUENCE_MASK)
+          : undefined;
         if (isKeyframe === true) {
           // A lone picture can resume during the grace period. Once another
           // picture is waiting, keep the existing repair deadline authoritative.
@@ -1816,17 +1828,19 @@ export default class WebRTC {
         } else if (queue.length === 1 && frame.hasFragmentStart === true && frame.markerSeen !== true && frame.contiguous === true) {
           frame.deadline = limit;
         } else {
-          frame.reorderMs ??= Math.round(video.reorderMs);
-          frame.deadline = Math.min(limit, Math.min(frame.end, frame.blocked ?? Infinity) + frame.reorderMs);
+          let blockedAt = Math.min(frame.end, frame.blocked ?? Infinity);
+          repairAt = Math.max(repairAt ?? blockedAt, blockedAt);
         }
-        // A pause between fragments is not evidence of loss. Once a later
-        // picture exposes a missing tail, allow reordering from the first gap report.
-        if (queue.length > 1 && frame.markerSeen !== true) {
-          let missingAt = video.missing.get((frame.last + 1) & RTP_SEQUENCE_MASK);
-          if (missingAt !== undefined) {
-            frame.reorderMs ??= Math.round(video.reorderMs);
-            frame.deadline = Math.min(limit, Math.max(frame.deadline, missingAt + frame.reorderMs));
+
+        if (repairAt !== undefined) {
+          if (frame.reorderMs === undefined) {
+            // Sample RTT once per damaged picture. Later packets cannot keep moving its repair deadline.
+            let rtt = video.transceiver.receiver?.dtlsTransport?.iceTransport?.connection?.nominated?.smoothedRtt * 1000;
+            let budget = Number.isFinite(rtt) && rtt > 0 ? 2 * rtt : 0;
+            frame.reorderMs = Math.min(VIDEO_RTP_REORDER_MAX_MS, Math.round(Math.max(video.reorderMs, budget)));
           }
+          let repairDeadline = repairAt + frame.reorderMs;
+          frame.deadline = Math.min(limit, isKeyframe === true ? Math.max(frame.deadline, repairDeadline) : repairDeadline);
         }
         if (now < frame.deadline) {
           wakeAt = frame.deadline;
@@ -1881,7 +1895,7 @@ export default class WebRTC {
         if (media === undefined && frame.media === null && isKeyframe === true) {
           video.headers = {};
         }
-        video.reorderMs = VIDEO_RTP_REORDER_MAX_MS;
+        video.reorderMs = VIDEO_REORDER_INITIAL_MS;
         video.missing.clear();
         let reason = media === null ? 'invalid-keyframe' : 'jitter-keyframe-incomplete';
         if (frame.bytes > MAX_FRAME_BYTES || frame.oversized === true) {
@@ -2065,7 +2079,7 @@ export default class WebRTC {
 
     // Throttle failed writes too. Only a successful PLI counts against recovery.
     let now = session.now();
-    let delay = recovering === true && feedback.recovery === undefined ? KEYFRAME_IDLE_MS : KEYFRAME_REQUEST_INTERVAL_MS;
+    let delay = recovering === true && feedback.recovery === undefined ? KEYFRAME_REQUEST_MIN_MS : KEYFRAME_REQUEST_INTERVAL_MS;
     if (feedback.pending !== undefined || now - feedback.attemptAt < delay) {
       return;
     }
@@ -2169,15 +2183,18 @@ export default class WebRTC {
       return;
     }
 
-    // A quiet keyframe may justify feedback. Only assembly expiry permits
-    // abandoning it after the last request.
+    // Let assembly finish before requesting a replacement. A missing reference
+    // still needs a keyframe even if dependent deltas keep arriving.
     let head = video.frames?.[0];
     let assembling = head?.hasKeyFrame === true;
-    if (video.replacement !== undefined || (assembling === true && now - head.end < KEYFRAME_IDLE_MS)) {
+    if (video.replacement !== undefined || (assembling === true && now < head.deadline)) {
+      return;
+    }
+    if (this.#decoderReady === true && now < head?.deadline && now - head.end < VIDEO_SILENCE_MS) {
       return;
     }
     if (video.feedback?.recovery?.requests === PLAYBACK_REQUEST_LIMIT) {
-      if (now - video.feedback.requestAt < KEYFRAME_REQUEST_INTERVAL_MS || (assembling === true && now < head.deadline)) {
+      if (now - video.feedback.requestAt < KEYFRAME_REQUEST_INTERVAL_MS) {
         return;
       }
       this.log?.warn?.(
@@ -2252,12 +2269,20 @@ export default class WebRTC {
   #updateMediaBitrate(mediaType, byteLength, now, explicitBitrate = undefined) {
     let track = this[mediaType];
     if (Number.isFinite(explicitBitrate) === true && explicitBitrate > 0) {
+      delete this.#bitrateWindows[mediaType];
       track.bitrate = Math.round(explicitBitrate);
       return;
     }
 
-    this.#bitrateWindows[mediaType] ??= { startedAt: now, bytes: 0 };
+    // Only a sampling window owns an estimate. A declared track rate stays fixed.
     let window = this.#bitrateWindows[mediaType];
+    if (window === undefined) {
+      if (track.bitrate > 0) {
+        return;
+      }
+      window = { startedAt: now, bytes: 0 };
+      this.#bitrateWindows[mediaType] = window;
+    }
     window.bytes += byteLength;
     let elapsed = now - window.startedAt;
     if (elapsed >= MEDIA_BITRATE_MIN_WINDOW_MS) {
@@ -2383,7 +2408,7 @@ export default class WebRTC {
       return false;
     }
 
-    this.#updateMediaBitrate(mediaType, media.bytes, now, media.bitrate ?? this[mediaType].bitrate);
+    this.#updateMediaBitrate(mediaType, media.bytes, now, media.bitrate);
     if (mediaType === 'video') {
       this.#learnVideoMetadata(media, now);
       stats.firstVideoAt ??= now;
@@ -2477,6 +2502,9 @@ export default class WebRTC {
       videoDrops: {},
       videoReorder: { overflowDrops: 0, latePackets: 0, retransmissions: 0 },
     };
+    for (let type of Object.keys(this.#bitrateWindows)) {
+      this[type].bitrate = undefined;
+    }
     this.#bitrateWindows = {};
   }
 

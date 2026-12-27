@@ -65,7 +65,7 @@ Connect your Nest thermostats, cameras, doorbells, alarms and locks to **Apple H
 The features available in Apple Home and other compatible HomeKit apps depend on your device model and account integration. Nest Accfactory does not add devices from other manufacturers through Google Home.
 
 > [!IMPORTANT]
-> Cameras, floodlight cameras and doorbells must be set up in Google Home and support WebRTC. [Transfer older cameras from the Nest app](https://support.google.com/googlehome/answer/13038234?hl=en) before upgrading. See [FFmpeg](#ffmpeg) for video processing requirements.
+> If you still manage a camera or doorbell in the Nest app, [transfer it to Google Home](https://support.google.com/googlehome/answer/13038234?hl=en) before upgrading. You may already see live video in Google Home even if the transfer is incomplete.
 
 > [!WARNING]
 > Google ended online support for 1st and 2nd generation Nest Learning Thermostats on 25 October 2025. These models are no longer supported by this plugin, but can still be controlled directly on the thermostat. [Learn more](https://support.google.com/googlehome/answer/16233096).
@@ -199,11 +199,16 @@ Add each account separately using its own credentials. You can mix account types
 
 ## Cameras and Doorbells
 
-Start with **Standard HomeKit** for live video and HomeKit Secure Video (HKSV). Cameras and doorbells must support WebRTC and be set up in Google Home. The Homebridge host needs [FFmpeg 8.0 or later](#ffmpeg).
+Nest Accfactory supports live video, two-way audio and HomeKit Secure Video (HKSV) for compatible Nest cameras, floodlight cameras and doorbells.
+
+> [!IMPORTANT]
+> Cameras and doorbells must have been set up in the Google Home app or [transferred from the Nest app](https://support.google.com/googlehome/answer/13038234?hl=en). The computer running Homebridge also needs [FFmpeg 8.0 or later](#ffmpeg).
 
 [FFmpeg](#ffmpeg) · [Recording](#setting-up-recording) · [Modern HomeKit](#modern-homekit) · [Doorbell chimes](#doorbell-rings-and-quiet-time) · [Video problems](#video-and-recordings)
 
 ### Camera Modes
+
+**Standard HomeKit** is enabled by default. **Modern HomeKit** is an experimental option for newer Apple devices.
 
 | Feature | Standard HomeKit | Modern HomeKit |
 | :--- | :---: | :---: |
@@ -559,7 +564,7 @@ In **Accounts**, choose **Edit** and select **Check connection**. The status sho
 
 | Symptom | What to check |
 | :--- | :--- |
-| **Camera shows a warning triangle** | Open the device tile for transfer instructions. You can keep your existing HomeKit pairing. The camera must [support WebRTC](#cameras-and-doorbells). |
+| **Camera shows a warning triangle** | Open the device tile for instructions on transferring the camera from the Nest app to Google Home. You can keep your existing HomeKit pairing. |
 | **Heat Link or temperature limits missing** | Heating-only links are hidden. Temperature controls require a compatible Heat Link. Check the [parent thermostat override](#individual-device-settings) for wired models. |
 | **Weather station missing** | Enable **Weather** for the [matching home](#home-settings) and check its exclusions. |
 

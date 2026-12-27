@@ -1049,8 +1049,6 @@ export default class FFmpeg extends EventEmitter {
       '-fflags',
       // Stream copy needs the demuxer to infer decode times from variable-rate pictures.
       encoding !== undefined ? '+discardcorrupt+genpts+nofillin' : '+discardcorrupt+genpts',
-      '-avoid_negative_ts',
-      'make_zero',
       '-flags', 'low_delay',
       '-itsoffset', String(-input.leadSeconds),
       '-f', 'nut', '-i', 'pipe:0',
@@ -1449,9 +1447,9 @@ export default class FFmpeg extends EventEmitter {
 
     if (selection === undefined) {
       selection = null; // Cache a failed validation too, without inventing an encoder configuration.
-      let startedAt = Date.now();
+      let startedAt = performance.now();
       for (let candidate of candidates) {
-        let remaining = HARDWARE_PROBE_BUDGET_MS - (Date.now() - startedAt);
+        let remaining = HARDWARE_PROBE_BUDGET_MS - (performance.now() - startedAt);
         if (remaining <= 0) {
           break;
         }

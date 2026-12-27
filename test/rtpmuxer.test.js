@@ -453,3 +453,18 @@ test('Opus talkback handles RTP rollover and rejects stale packets and excessive
   assert.equal(frame(12000, next), undefined);
   assert.equal(frame(960, next).due, 140);
 });
+
+test('pending video wakes the attached pipe once and FFmpeg owns EPIPE', async (t) => {
+  let ready = t.mock.fn();
+  let output = new MediaMuxer({ videoCodec: 'pending', onReady: ready });
+  t.after(() => output.close());
+  let sink = new NutSink();
+  output.attach(sink);
+  ready.mock.resetCalls();
+  output.configureVideo('h264');
+  output.configureVideo('h264');
+  assert.equal(ready.mock.callCount(), 1);
+  sink.emit('error', Object.assign(new Error('broken pipe'), { code: 'EPIPE' }));
+  assert.equal(output.closed, false);
+  assert.equal(output.error, undefined);
+});

@@ -313,7 +313,7 @@ export default class NestCamera extends HomeKitDevice {
           this.log?.info?.('Audio recording on "%s" was turned %s', this.deviceData.description, value === true ? 'on' : 'off');
         }
       } else if (field === 'homeKitCameraActive' || field === 'manuallyDisabled') {
-        return this.video.updateRecordingActive?.();
+        void this.video.updateRecordingActive?.();
       } else if ((reason === 'restore' || reason === 'reset') && (field === 'nightVision' || field === 'operatingModeIndicator')) {
         // Restore device settings only. HomeKit owns the user's privacy switches.
         this.#updateOperatingMode(this.deviceData, field);
@@ -415,7 +415,14 @@ export default class NestCamera extends HomeKitDevice {
       this.#snapshotRead = undefined;
     }
 
+    if (available === false) {
+      this.video?.stopRecording?.();
+      this.#endMotion();
+    }
     if (webrtc === false) {
+      if (this.streamer !== undefined) {
+        this.log?.warn?.('WebRTC is no longer available for "%s". Check the camera in Google Home', deviceData.description);
+      }
       // Detach before HAP releases its tiers so a retiring peer cannot report recovery.
       let retiring = this.streamer;
       this.streamer = undefined;
@@ -447,9 +454,6 @@ export default class NestCamera extends HomeKitDevice {
 
     if (available === true) {
       this.#updateMotion(deviceData);
-    } else {
-      this.video?.stopRecording?.();
-      this.#endMotion();
     }
   }
 
@@ -1356,6 +1360,12 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       if (home?.source !== DATA_SOURCE.HOMEGRAPH || home.connection !== raw.connection) {
         continue;
       }
+      if (identity.type === deviceType && context?.isSelected?.(serial, objectKey) === false) {
+        let protocols = CAMERA_FIELD_MAP.streaming_protocols.googlehome.translate({ raw, discovery: true });
+        if (protocols?.includes(STREAMING_PROTOCOL.NEXUSTALK) === true && protocols.includes(STREAMING_PROTOCOL.WEBRTC) === false) {
+          camera.transfer = objectKey;
+        }
+      }
       // The linked light must belong to this camera's account/home and Nest provider.
       if (
         light?.source !== DATA_SOURCE.HOMEGRAPH ||
@@ -1379,6 +1389,9 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           continue;
         }
       } else if (context?.isSelected?.(serial, objectKey) !== true) {
+        if (identity.type === deviceType && protocols.includes(STREAMING_PROTOCOL.NEXUSTALK) === true) {
+          camera.transfer = objectKey;
+        }
         continue;
       }
     }
@@ -1399,6 +1412,9 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     }
     try {
       let result = buildMappedObject(fieldMap, camera.context, camera.fields);
+      if (camera.transfer !== undefined && result.data.streaming_protocols?.includes(STREAMING_PROTOCOL.WEBRTC) !== true) {
+        context?.warnTransfer?.(serial, camera.transfer);
+      }
       if (
         result.data.serialNumber === undefined ||
         (typeof deviceType === 'string' && deviceType !== '' && result.data.type !== deviceType)

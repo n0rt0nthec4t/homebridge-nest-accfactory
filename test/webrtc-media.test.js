@@ -221,7 +221,8 @@ test('media statistics initialise and reset independently for each source', () =
   assert.notEqual(first.stats.media.videoDrops, second.stats.media.videoDrops);
 });
 
-test('slim frames retain source metadata learning and declared bitrate on the transport', () => {
+test('slim frames retain source metadata learning and declared bitrate on the transport', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 });
   let frames = [];
   let transport = new WebRTC({ consumer: { media: (frame) => frames.push(frame) } });
   Object.assign(transport.video, { codec: 'h264', width: 320, height: 240, bitrate: 2000000 });
@@ -236,6 +237,8 @@ test('slim frames retain source metadata learning and declared bitrate on the tr
   transport.emitMedia({ type: 'video', data, keyFrame: true, timestamp: 100000 });
   assert.equal(transport.video.width, 1280);
   assert.equal(transport.video.height, 720);
+  t.mock.timers.tick(2000);
+  transport.emitMedia({ type: 'video', data, keyFrame: true, timestamp: 102000 });
   assert.equal(transport.video.bitrate, 2000000);
   assert.deepEqual(
     frames[0].nals,
@@ -408,4 +411,17 @@ test('decoder configuration stays with the originating transport and resets on r
   assert.equal(frames[1].config, undefined);
   assert.equal(frames[2].config, frames[0].config);
   assert.equal(frames[3].config, undefined);
+});
+
+test('H264 bitrate follows larger pictures and starts fresh after reconnect', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 });
+  let transport = new WebRTC();
+  for (let size of [100, 100, 1000]) {
+    let nals = [sequenceParameterSet({ widthMbs: 40, heightMbs: 23 }), Buffer.of(0x68, 2), Buffer.alloc(size, 0x65)];
+    assert.equal(transport.emitMedia({ type: 'video', nals, keyFrame: true }), true);
+    t.mock.timers.tick(1000);
+  }
+  assert.ok(transport.video.bitrate > 4800);
+  transport.setState(WebRTC.STATE.RECONNECTING);
+  assert.equal(transport.video.bitrate, undefined);
 });

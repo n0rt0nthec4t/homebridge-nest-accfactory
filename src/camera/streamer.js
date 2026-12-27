@@ -831,13 +831,13 @@ export default class Streamer {
   }
 
   async #doConnect(recovery = undefined) {
-    if (recovery !== this.#recovery) {
+    if (this.#opening !== undefined && this.#opening.recovery === this.#recovery) {
+      return this.#opening.promise;
+    }
+    if (recovery !== this.#recovery || recovery?.timer !== undefined) {
       return;
     }
     this.#timeline ??= new MediaTimeline();
-    if (this.#opening !== undefined && this.#opening.recovery === recovery) {
-      return this.#opening.promise;
-    }
 
     this.#opening?.controller?.abort();
     let attempt = { recovery };
@@ -1256,6 +1256,7 @@ export default class Streamer {
     let timestamp = performance.timeOrigin + now;
     let muxer = output.muxer;
 
+    muxer.setSourceEpoch(timestamp, 'fallback:' + this.#media.generation);
     if (muxer.blocked('video') === false) {
       muxer.writeVideo(fallbackFrame, timestamp);
     }
@@ -1305,7 +1306,9 @@ export default class Streamer {
       cursor.audio = timeline.start('audio');
     }
     let audio = audioEnabled === true ? timeline.get('audio', cursor.audio) : undefined;
-    if (video === undefined && audio === undefined) {
+    // On reconnect, wait for the first picture before committing a later audio
+    // epoch. The merge below still includes earlier audio in source order.
+    if (video === undefined && (audio === undefined || (output.playoutOffset === undefined && muxer.hasVideoHistory === true))) {
       return 1000;
     }
 
@@ -1398,7 +1401,7 @@ export default class Streamer {
         }
 
         if (paused === true && audio === undefined && audioGap.start === undefined) {
-          audioGap.start = Math.max(time, audioGap.sentUntil ?? time);
+          audioGap.start = Math.max(time, audioGap.sentUntil ?? time, muxer.audioEnd ?? time);
           audioGap.samples = 0;
         }
       } else {

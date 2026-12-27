@@ -1,5 +1,5 @@
 // Verify camera cleanup uses managed FFmpeg completion without Homebridge, media backends or network sockets.
-// Code version 2026.12.27
+// Code version 2026.12.28
 import assert from 'node:assert/strict';
 import { importSource } from './helpers/import-source.js';
 import { Buffer } from 'node:buffer';
@@ -430,19 +430,20 @@ test('HKSV3 reports only finalised uploads for its own accessory until shutdown'
     accessoryUUID: 'front-door', kind: 'clip-finalized', seconds: 32.123, segments: 8, clipID: 'private', sentence: 'private',
   };
   camera.controller.emit('recording-ended', { outcome: 'ended', segments: 8 });
-  assert.deepEqual(debug, []);
+  assert.deepEqual(debug, ['Recording session ended for "Camera"']);
   uploads.publish({ ...clip, accessoryUUID: 'back-door' });
   uploads.publish({ ...clip, accessoryUUID: undefined });
   uploads.publish({ ...clip, kind: 'clip-finalizing' });
   uploads.publish({ ...clip, kind: 'clip-failed' });
   uploads.publish({ ...clip, segments: 'private' });
-  assert.deepEqual(messages, ['Recording session ended for "Camera"']);
+  assert.deepEqual(messages, []);
   uploads.publish(clip);
-  assert.deepEqual(debug, ['HKSV3 clip upload completed for "Camera" (32.1 seconds, 8 segments)']);
+  assert.deepEqual(messages, ['Recording uploaded for "Camera"']);
+  assert.equal(debug[1], 'HKSV3 clip upload completed for "Camera" (32.1 seconds, 8 segments)');
   video.shutdown();
   uploads.publish(clip);
   assert.equal(messages.length, 1);
-  assert.equal(debug.length, 1);
+  assert.equal(debug.length, 2);
 });
 
 test('HKSV3 handles overlapping views and releases only its own controller listeners', async (t) => {
@@ -489,9 +490,9 @@ test('HKSV3 handles overlapping views and releases only its own controller liste
     camera.controller.emit('recording-ended', { outcome, segments: 1 });
   }
   assert.equal(camera.log.warn.mock.callCount(), 2);
-  assert.equal(camera.log.info.mock.callCount(), 5);
+  assert.equal(camera.log.info.mock.callCount(), 4);
   camera.controller.emit('snapshot-refused', { cause: 'disabled' });
-  assert.equal(camera.log.debug.mock.callCount(), 1);
+  assert.equal(camera.log.debug.mock.callCount(), 2);
   await camera.onShutdown();
   assert.deepEqual(camera.controller.updateMotionDetected.mock.calls[0].arguments, [false]);
   assert.deepEqual(camera.controller.eventNames(), ['live-view-started']);

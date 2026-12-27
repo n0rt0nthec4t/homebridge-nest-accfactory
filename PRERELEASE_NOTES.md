@@ -12,7 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 > **Cameras and doorbells now require Google Home and WebRTC.** NexusTalk support has been removed.
 > If you still manage a camera in the Nest app, [transfer it to Google Home](https://support.google.com/googlehome/answer/13038234?hl=en) before upgrading. Cameras that only support NexusTalk can no longer stream or record.
 >
-> A warning triangle in the **Devices** tab identifies cameras that need transferring. Open the device settings for instructions. You can keep your existing HomeKit pairing.
+> A startup warning and a triangle in the **Devices** tab identify cameras that need transferring. Open the device settings for instructions. You can keep your existing HomeKit pairing.
 
 > [!NOTE]
 > **Using a custom FFmpeg build?** Check that it includes the NUT demuxer. Live video and recordings now use a direct pipe to FFmpeg instead of a local RTSP server.
@@ -22,6 +22,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Live views and recordings share one WebRTC connection per camera. Each viewer and recording has its own playback timing, so a slow viewer can catch up independently.
 - Standard HomeKit adjusts live buffering between 200 and 300 ms. Modern HomeKit leaves playback timing to HAP and requests the highest active tier’s quality without changing your Google Home settings.
 - Modern HomeKit uses HAP’s default session limits per camera (five local and six WebRTC). **Maximum simultaneous viewers** now appears only for standard HomeKit.
+- Modern HomeKit confirms recording uploads at info level. Clip duration, segment count and normal session endings appear only in debug logs.
 - Camera diagnostics distinguish gaps in incoming media, delivery to FFmpeg and encoded video output. WebRTC logs include Google timing data when available.
 
 ### Fixed
@@ -29,11 +30,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 #### Cameras and doorbells
 
 - Modern HomeKit starts with the first complete keyframe. A 640×360 preview fills the requested 16:9 HD tier so the stream can show full detail when HD arrives.
-- Reduced video interruptions from late, duplicate or retransmitted packets. After a track or resolution change, playback waits for a keyframe with matching decoder settings.
-- Live views can catch up after a prolonged delay without skipping footage in standard HomeKit recordings. Delayed audio is less likely to stall recording or Modern HomeKit video.
+- WebRTC allows more time for missing packets on slower connections and waits for an incoming keyframe before requesting another. Bitrate estimates follow source changes. After a track or resolution change, playback waits for a keyframe with matching decoder settings.
+- Live views can catch up after a prolonged delay without skipping footage in standard HomeKit recordings. Audio and video keep their timing when a camera reconnects or switches to an offline image.
 - Improved audio and video synchronisation at startup and during long streams, including when only one track supplies clock reports.
 - Pending snapshots no longer delay camera startup. Reconnection can proceed while Google acknowledges the previous session’s end. A timeout from an old viewer can no longer stop its replacement.
-- Standard HomeKit respects camera privacy when restoring the recording buffer, cancels withdrawn recording requests and checks both talkback ports before starting live video.
+- Standard HomeKit respects camera privacy when restoring the recording buffer and retries failed connections without interrupting other devices.
+- Standard HomeKit cancels withdrawn recording requests and checks both talkback ports before starting live video. Repeated talkback turns keep the same packet sequence within a session.
 
 #### Devices and settings
 

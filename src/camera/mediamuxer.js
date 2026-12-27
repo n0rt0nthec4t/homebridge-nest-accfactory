@@ -145,7 +145,8 @@ export default class MediaMuxer {
       pipe.on('drain', this.#onReady);
     }
     pipe.once('error', (error) => {
-      if (this.closed === false) {
+      // FFmpeg owns broken-pipe termination and drains stderr before reporting it.
+      if (this.closed === false && error?.code !== 'EPIPE') {
         this.#fail(error);
       }
     });
@@ -159,7 +160,12 @@ export default class MediaMuxer {
     }
     // WebRTC can select the codec after FFmpeg starts. Bind it once because
     // every picture on this pipe must match the same NUT stream header.
-    this.#codec ??= format;
+    if (this.#codec === undefined) {
+      this.#codec = format;
+      if (this.#pipe !== undefined) {
+        this.#onReady?.();
+      }
+    }
     return this.#codec === format;
   }
 
@@ -396,6 +402,15 @@ export default class MediaMuxer {
     };
   }
 
+  // Express the end of the last write on the current source clock.
+  get audioEnd() {
+    return this.#audio?.endTimestamp === undefined ? undefined : this.#audio.endTimestamp - this.#sourceOffset;
+  }
+
+  get hasVideoHistory() {
+    return this.#video.endTimestamp !== undefined;
+  }
+
   get hasAudio() {
     return this.#audio !== undefined;
   }
@@ -426,8 +441,7 @@ export default class MediaMuxer {
 
     // A late first audio batch can precede the video that established this
     // epoch. Return the previous audio boundary in the new source clock.
-    let audioEnd = this.#audio?.endTimestamp;
-    return audioEnd === undefined ? undefined : audioEnd - this.#sourceOffset;
+    return this.audioEnd;
   }
 
   #writableTrack(type, timestamp) {

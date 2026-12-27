@@ -933,6 +933,23 @@ import { importSource } from './helpers/import-source.js';
   let { processRawData: mapThermostat } = await importSource(new URL('../src/plugins/thermostat.js', import.meta.url));
   let camera = fixtures.find((entry) => entry.name === 'camera');
 
+  test('skipped NexusTalk cameras warn once across updates and become eligible after transfer', async (t) => {
+    let flow = await platformHarness(t, {
+      type: DEVICE_TYPE.CAMERA,
+      value: {},
+      map: (raw, changed, options, context) => mapCamera(undefined, raw, config, DEVICE_TYPE.CAMERA, changed, context),
+    });
+    await flow.send('STRUCTURE_HOME', structuredClone(home.value));
+    let value = structuredClone(camera.value);
+    value.streaming_protocol = { supportedProtocols: ['PROTOCOL_NEXUSTALK'] };
+    await flow.send('DEVICE_TEST', value);
+    await flow.send('DEVICE_TEST', value);
+    assert.equal(flow.device, undefined);
+    assert.equal(flow.logs.filter(([level, message]) => level === 'warn' && message.includes('Transfer camera')).length, 1);
+    await flow.send('DEVICE_TEST', { streaming_protocol: { supportedProtocols: ['PROTOCOL_WEBRTC'] } });
+    assert.ok(flow.device);
+  });
+
   for (let first of ['account', 'other']) {
     test('overlapping protobuf cameras retain owner and fail over without changing accessory: first=' + first, async (context) => {
       let views = new Map();

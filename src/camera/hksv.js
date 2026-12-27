@@ -560,25 +560,33 @@ export default class HKSV {
       enableRecording = camera.controller.recordingAllowed ??
         recording?.recordingManagementService.getCharacteristic(camera.hap.Characteristic.Active).value ===
           camera.hap.Characteristic.Active.ACTIVE;
-    } else if (
+    }
+    if (
       enableRecording === true &&
       recording?.operatingModeService?.getCharacteristic(camera.hap.Characteristic.HomeKitCameraActive).value ===
         camera.hap.Characteristic.HomeKitCameraActive.OFF
     ) {
+      enableRecording = false;
+    }
+
+    if (enableRecording === camera.streamer.isBuffering()) {
       return;
     }
 
-    if (enableRecording === true && camera.streamer.isBuffering() === false) {
-      // Retain pre-event video while waiting for cloud motion notifications.
-      if (restoring === false) {
-        camera.log?.info?.('Recording was turned on for "%s"', camera.deviceData.description);
-      }
-      await camera.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.START_BUFFER, { options: {} });
+    // HAP does not await this delegate. Streamer retains demand and owns retries.
+    try {
+      let action = enableRecording === true ? Streamer.MESSAGE_TYPE.START_BUFFER : Streamer.MESSAGE_TYPE.STOP_BUFFER;
+      await camera.message(Streamer.MESSAGE, action);
+    } catch {
+      camera.log?.debug?.(
+        'Could not %s recording buffer for "%s"', enableRecording === true ? 'start' : 'stop', camera.deviceData.description,
+      );
+      return;
     }
-
-    if (enableRecording === false && camera.streamer.isBuffering() === true) {
-      await camera.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_BUFFER);
-      if (restoring === false) {
+    if (restoring === false) {
+      if (enableRecording === true) {
+        camera.log?.info?.('Recording was turned on for "%s"', camera.deviceData.description);
+      } else {
         camera.log?.warn?.('Recording was turned off for "%s"', camera.deviceData.description);
       }
     }

@@ -882,6 +882,7 @@ test('shutdown waits for a pending source open before close and transport shutdo
 
 test('a failed source open is surfaced and does not poison later lifecycle work', async (context) => {
   let { streamer, transport } = setup(context);
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   let failure = new Error('Source unavailable');
   transport.open = async () => {
     throw failure;
@@ -889,6 +890,9 @@ test('a failed source open is surfaced and does not poison later lifecycle work'
   await assert.rejects(streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER), (error) => error === failure);
   transport.open = Transport.prototype.open;
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  assert.equal(transport.calls.length, 0);
+  context.mock.timers.tick(0);
+  await setImmediate();
   assert.equal(transport.calls.at(-1)[0], 'open');
   await streamer.stopEverything();
   assert.equal(transport.calls.at(-1)[0], 'shutdown');
@@ -1032,6 +1036,8 @@ test('Streamer bounds backoff until media is ready', async (context) => {
     assert.equal(attempts.at(-1), Date.now());
     await streamer.onUpdate({ online: true });
     assert.equal(attempts.length, before + 1, 'device updates cannot bypass backoff');
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+    assert.equal(attempts.length, before + 1, 'buffer demand cannot bypass backoff');
   }
   await streamer.stopEverything();
   context.mock.timers.tick(60000);
@@ -3859,4 +3865,79 @@ test('standard live headroom follows the receiver estimate without retiming RTP 
       assert.equal((packet.timestamp - pictures[0].timestamp) >>> 0, index * 3600);
     }
   }
+});
+
+test('live and recording starts share the pending recovery acquisition', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(t);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  let gate = Promise.withResolvers();
+  let open = t.mock.method(transport, 'open', async () => {
+    await gate.promise;
+    transport.setState(WebRTC.STATE.READY);
+  });
+  transport.setState(WebRTC.STATE.RECONNECTING);
+  transport.setState(WebRTC.STATE.CLOSED);
+  advance(t, 10);
+  await setImmediate();
+  let starts = [Streamer.MESSAGE_TYPE.START_LIVE, Streamer.MESSAGE_TYPE.START_RECORD].map((action) =>
+    streamer.onMessage(action, { sessionID: action }));
+  await setImmediate();
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(hooks.instances.length, 0);
+  gate.resolve();
+  await Promise.all(starts);
+  assert.equal(hooks.instances.length, 2);
+});
+
+test('fallback starts after the previous audio tail when the source runs ahead of local time', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(t);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'ahead', options: { includeAudio: true } });
+  let timestamp = performance.timeOrigin + performance.now() + 5000;
+  addVideo(transport, timestamp);
+  transport.emitMedia({ type: 'audio', codec: 'opus', timestamp, data: Buffer.of(248, 1) });
+  advance(t, 500);
+  let muxer = hooks.instances[0];
+  assert.equal(media(muxer, 'audio').length, 1);
+  await streamer.onUpdate({ online: false });
+  advance(t, 1500);
+  assert.equal(muxer.closed, false);
+  assert.ok(media(muxer, 'audio').length > 1);
+});
+
+test('reconnect waits for a delayed earlier picture before committing a later audio clock', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(t);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'ahead', options: { includeAudio: true } });
+  addVideo(transport, 100000);
+  advance(t, 400);
+  transport.setState(WebRTC.STATE.RECONNECTING);
+  transport.setState(WebRTC.STATE.READY);
+  transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 100020, data: Buffer.of(248, 1) });
+  advance(t, 400);
+  addVideo(transport, 100000);
+  advance(t, 500);
+  let muxer = hooks.instances[0];
+  assert.equal(muxer.closed, false);
+  assert.equal(media(muxer, 'audio').length, 1);
+  assert.equal(media(muxer).filter((packet) => packet.last === true).length, 2);
+});
+
+test('silence after unknown Opus duration cannot move behind the last audio write', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
+  let { streamer, transport } = setup(t);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'silence', options: { includeAudio: true } });
+  addVideo(transport);
+  transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 100200, data: Buffer.of(3) });
+  advance(t, 500);
+  for (let timestamp of [100100, 100180, 100300]) {
+    addVideo(transport, timestamp, false);
+    advance(t, 100);
+  }
+  let muxer = hooks.instances[0];
+  assert.equal(muxer.closed, false);
+  let packets = media(muxer, 'audio');
+  assert.ok(packets.length > 1);
+  assert.ok(packets[1].timestamp > packets[0].timestamp);
 });

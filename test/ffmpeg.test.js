@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.26
+// Code version 2026.12.27
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -196,7 +196,7 @@ test('hardware validation stops at the total deadline and caches the software fa
   t.mock.method(fs, 'readdirSync', (file) => (file === '/dev/dri' ? ['renderD128'] : []));
   t.mock.method(fs, 'accessSync', () => {});
   let elapsed = 0;
-  t.mock.method(Date, 'now', () => elapsed);
+  t.mock.method(performance, 'now', () => elapsed);
   let codecs = [];
   t.mock.method(child_process, 'spawnSync', (binary, args, options) => {
     if (args[0] === '-version') {

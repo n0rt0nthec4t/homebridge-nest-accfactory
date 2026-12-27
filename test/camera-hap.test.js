@@ -628,9 +628,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       'Starting live stream from "camera"',
       'Live stream stopped on "camera"',
       'Started recording from "camera"',
-      'Recording session ended for "camera"',
       'Recording stopped for "camera"',
     ]);
+    assert.equal(format(...debug.mock.calls.at(-1).arguments), 'Recording session ended for "camera"');
     assert.deepEqual(warnings, ['Recording interrupted for "camera" due to a gap in the video', 'Recording failed for "camera"']);
     assert.doesNotMatch(JSON.stringify(debug.mock.calls.map((call) => call.arguments)), /private/);
     device.controller.emit('snapshot-refused', { cause: 'switched-off' });
@@ -1674,6 +1674,29 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     await active.handleSetRequest(C.Active.INACTIVE);
     await setImmediate();
     assert.equal(device.streamer.isBuffering(), false);
+  });
+
+  test('standard HKSV absorbs failed buffer transitions and restores camera privacy on older HAP', async (t) => {
+    let { device } = await setup(t);
+    let buffering = false;
+    t.mock.method(device.streamer, 'isBuffering', () => buffering);
+    let handler = t.mock.method(device.streamer, 'onMessage', async () => {
+      throw new Error('Buffer unavailable');
+    });
+    await device.video.updateRecordingActive(true);
+    buffering = true;
+    await device.video.updateRecordingActive(false);
+    assert.equal(handler.mock.callCount(), 2);
+    let controller = device.controller;
+    Object.defineProperty(controller, 'recordingAllowed', { value: undefined, configurable: true });
+    controller.recordingManagement.recordingManagementService.updateCharacteristic(C.Active, C.Active.ACTIVE);
+    controller.recordingManagement.operatingModeService.updateCharacteristic(C.HomeKitCameraActive, C.HomeKitCameraActive.OFF);
+    await setImmediate();
+    handler.mock.resetCalls();
+    buffering = false;
+    await device.video.updateRecordingActive();
+    assert.equal(handler.mock.callCount(), 0);
+    handler.mock.restore();
   });
 
   test('HKSV active changes start and stop the real retained buffer without recreating its controller', async (context) => {
@@ -2923,7 +2946,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
-  test('Protobuf sends WebRTC loss to the existing doorbell without making a new camera eligible', () => {
+  test('Protobuf sends WebRTC loss to the existing doorbell without making a new camera eligible', (t) => {
     let raw = {
       DEVICE_DOORBELL: {
         kind: 'DEVICE',
@@ -2940,6 +2963,9 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let selected = { isSelected: (serial, id) => serial === 'HELLO' && id === 'DEVICE_DOORBELL' };
     let changes = new Map([['DEVICE_DOORBELL', {}]]);
     assert.equal(processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes).HELLO, undefined);
+    let warnTransfer = t.mock.fn();
+    processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes, { warnTransfer });
+    assert.equal(warnTransfer.mock.callCount(), 1);
     let mapped = processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes, selected).HELLO;
     assert.equal(mapped.full, false);
     assert.equal(mapped.data.nest_google_device_uuid, 'DEVICE_DOORBELL');

@@ -40,10 +40,10 @@ export async function loadDeviceModules() {
       Device.TYPE,
       {
         class: Device,
-        processRawData(log, raw, config, type, changed) {
+        processRawData(log, raw, config, type, changed, context) {
           runtime.raw = raw;
           if (typeof runtime.map === 'function') {
-            return runtime.map(raw, changed, config);
+            return runtime.map(raw, changed, config, context);
           }
           let id = runtime.id ?? 'DEVICE_TEST';
           return raw[id] === undefined

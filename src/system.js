@@ -40,6 +40,7 @@ export default class NestAccfactory {
   #accounts = undefined; // Accounts manager
   #rawData = {}; // Account/source-scoped records and their mapping identities.
   #trackedDevices = new Map(); // One instance, routing and readiness record per accessory serial number.
+  #transferWarnings = new Set(); // Once per skipped camera resource until removal or setup.
   #pendingData = new Map(); // Coalesced fields/removals per account, not queued payloads
   #processingData = false; // One accessory reconciliation worker across account sources
   #deviceModules = undefined; // No loaded device support modules to start
@@ -118,6 +119,7 @@ export default class NestAccfactory {
 
       // Cleanup internal data
       this.#trackedDevices.clear();
+      this.#transferWarnings.clear();
       this.#pendingData.clear();
       this.#rawData = {};
       this.#supportDumpWriter = undefined;
@@ -223,6 +225,7 @@ export default class NestAccfactory {
       if (change.remove === true) {
         // Reconcile cached fallbacks before removing accessories that selected this resource.
         delete this.#rawData[resourceId];
+        this.#transferWarnings.delete(resourceId);
         let changed = changedData.get(resourceId) ?? { fields: new Set(), mappingId };
         changed.remove = changed.remove === true || change.notify === true;
         changedData.set(resourceId, changed);
@@ -403,6 +406,13 @@ export default class NestAccfactory {
           let mapped = deviceModule.processRawData(this.log, view.raw, view.config, deviceType, view.changed, {
             cachedAccessories: this.cachedAccessories,
             api: this.api,
+            warnTransfer: (serial, id) => {
+              let key = view.keys.get(id);
+              if (key !== undefined && this.#trackedDevices.has(serial) === false && this.#transferWarnings.has(key) === false) {
+                this.#transferWarnings.add(key);
+                this.log?.warn?.('Transfer camera "%s" to Google Home to enable live video and recording', serial);
+              }
+            },
             selectedThermostat: (serial, id) => {
               let owner = this.#trackedDevices.get(serial);
               if (owner !== undefined && owner.nest_google_device_uuid === view.keys.get(id)) {
@@ -496,6 +506,7 @@ export default class NestAccfactory {
         // Construction and setup retries both need current account credentials.
         let camera = CAMERA_TYPES.includes(deviceModule.class.TYPE);
         if (camera === true) {
+          this.#transferWarnings.delete(resourceId);
           deviceData.apiAccess = this.#cameraAccess(resourceData);
         }
 
