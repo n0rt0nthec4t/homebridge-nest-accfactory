@@ -403,6 +403,12 @@ export default class NestAccfactory {
           let mapped = deviceModule.processRawData(this.log, view.raw, view.config, deviceType, view.changed, {
             cachedAccessories: this.cachedAccessories,
             api: this.api,
+            selectedThermostat: (serial, id) => {
+              let owner = this.#trackedDevices.get(serial);
+              if (owner !== undefined && owner.nest_google_device_uuid === view.keys.get(id)) {
+                return owner.instance?.deviceData?.associated_thermostat;
+              }
+            },
             isSelected: (serial, id) => this.#trackedDevices.get(serial)?.nest_google_device_uuid === view.keys.get(id),
           });
           if (typeof mapped !== 'object' || mapped === null) {

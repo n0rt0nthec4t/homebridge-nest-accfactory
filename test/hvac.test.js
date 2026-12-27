@@ -707,6 +707,24 @@ import hap from './helpers/homebridge-hap.js';
     };
   }
 
+  test('sensor unlink follows its selected thermostat even in a mixed home or after removal', () => {
+    let raw = fixture();
+    let context = { selectedThermostat: (serial, id) => serial === '22AA_FIXTURE' && id === sensorId ? parentId : undefined };
+    let read = () => processRawData(undefined, raw, { options: {} }, undefined, undefined, context)['22AA_FIXTURE'].data;
+    let trait = 'temperatureSetting.knownThermostatTemperatureSensors';
+    raw.OTHER = structuredClone(raw[parentId]);
+    delete raw.OTHER.value[trait];
+    assert.equal(read().associated_thermostat, parentId);
+    delete raw[parentId].value[trait];
+    assert.equal(read().associated_thermostat, undefined);
+    raw[parentId].value[trait] = { array: { values: [] } };
+    assert.equal(read().associated_thermostat, null);
+    delete raw.OTHER;
+    delete raw[parentId];
+    assert.equal(read().associated_thermostat, null);
+    assert.equal(read().active_sensor, null);
+  });
+
   test('HomeGraph sensors retain physical identity, use shared names and apply normal configuration', () => {
     let raw = fixture();
     let config = { options: { eveHistory: true }, homes: [{ homegraph_home_uuid: homeId, exclude: true }] };

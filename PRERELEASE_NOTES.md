@@ -38,7 +38,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 #### Devices and settings
 
 - Heat Links retain supported hot water temperature controls regardless of which API discovers them first. Settings honour heating-only overrides. [#358](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/358) [@no1knows](https://github.com/no1knows)
-- HomeKit clears the active temperature sensor when Google Home confirms it was unlinked from the thermostat.
+- HomeKit clears the active temperature sensor when Google Home confirms it was unlinked or its thermostat was removed, including in homes with different thermostat models.
 - Eve shows when a Nest Protect alarm is silenced and retains the last known state during incomplete updates.
 - Nest × Yale locks report offline status without a Homebridge `StatusFault` warning.
 - Blank duration settings, including spaces, use their defaults.

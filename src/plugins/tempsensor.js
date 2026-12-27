@@ -23,7 +23,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, RESOURCE_KIND, PROTOBUF_RESOURCES, DEVI
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.23'; // Code version
+  static VERSION = '2026.12.27'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -326,7 +326,7 @@ const TEMPSENSOR_FIELD_MAP = {
 };
 
 // Process thermostat-linked protobuf sensors and discovered Google Home sensors.
-export function processRawData(log, rawData, config, deviceType = undefined, changedData = undefined) {
+export function processRawData(log, rawData, config, deviceType = undefined, changedData = undefined, context = undefined) {
   if (
     rawData === null ||
     typeof rawData !== 'object' ||
@@ -439,6 +439,9 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         parent.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' &&
         parent.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true,
     );
+    // A different model in this home may never report a sensor list. Only the
+    // selected sensor's previous parent can confirm that it has been unlinked.
+    let previous = context?.selectedThermostat?.(identity.serialNumber, objectKey);
     let parents = thermostats.filter(
       ([, parent]) =>
         parent.value['temperatureSetting.knownThermostatTemperatureSensors']?.array?.values?.some?.(
@@ -458,8 +461,13 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       }
     } else if (
       parents.length === 0 &&
-      thermostats.length > 0 &&
-      thermostats.every(([, parent]) => {
+      (typeof previous === 'string'
+        ? rawData[previous] === undefined || thermostats.some(([key]) => key === previous)
+        : thermostats.length > 0) &&
+      thermostats.every(([key, parent]) => {
+        if (typeof previous === 'string' && key !== previous) {
+          return true;
+        }
         let known = parent.value['temperatureSetting.knownThermostatTemperatureSensors']?.array?.values;
         return Array.isArray(known) === true && known.every((sensor) => {
           let properties = sensor?.properties?.properties;
