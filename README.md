@@ -9,9 +9,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/latest?label=npm%40latest&color=%234CAF50" alt="npm latest">
-  <img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/beta?label=npm%40beta&color=%23FF9800" alt="npm beta">
-  <img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/alpha?label=npm%40alpha&color=%239E9E9E" alt="npm alpha">
+  <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/latest?label=npm%40latest&color=%234CAF50" alt="npm latest"></a>
+  <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/beta?label=npm%40beta&color=%23FF9800" alt="npm beta"></a>
+  <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/alpha?label=npm%40alpha&color=%239E9E9E" alt="npm alpha"></a>
   <a href="https://github.com/homebridge/homebridge/wiki/Verified-Plugins"><img src="https://img.shields.io/badge/homebridge-verified-blueviolet?color=%23491F59&style=flat" alt="Verified by Homebridge"></a>
 </p>
 
@@ -19,44 +19,53 @@
   <a href="https://www.buymeacoffee.com/n0rt0nthec4t"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee"></a>
 </p>
 
-Bring your supported Nest devices into Apple Home through Homebridge, with HomeKit Secure Video for compatible cameras and doorbells. Connect multiple accounts and customise settings for individual devices.
+Bring your Nest devices into Apple Home through Homebridge, including thermostats, smoke and carbon monoxide alarms, cameras, doorbells, locks and more.
 
-[Getting Started](#getting-started) · [Supported Devices](#supported-devices) · [Configuration](#configuration) · [FFmpeg](#ffmpeg) · [HomeKit Secure Video](#homekit-secure-video-hksv) · [Additional HomeKit Features](#additional-homekit-features) · [Configuration Reference](#configuration-reference) · [Support](#support-policy)
+Nest Accfactory supports multiple accounts, individual device settings and HomeKit Secure Video for compatible cameras. Compatible HomeKit apps such as Eve also provide access to additional device controls, information and history.
+
+[Getting Started](#getting-started) · [Supported Devices](#supported-devices) · [Configuration](#configuration) · [FFmpeg](#ffmpeg) · [HomeKit Secure Video](#homekit-secure-video-hksv) · [Doorbell Rings and Quiet Time](#doorbell-rings-and-quiet-time) · [Additional HomeKit Features](#additional-homekit-features) · [Configuration Reference](#configuration-reference) · [Support](#support-policy)
 
 ## Getting Started
-
-1. Install `homebridge-nest-accfactory` from the **Plugins** page in the Homebridge UI.
-2. Open the plugin settings and add your [Google or Nest account credentials](#configuration).
-3. For cameras and doorbells, check that [FFmpeg is installed](#ffmpeg).
-4. Save the configuration and restart Homebridge, or the plugin's child bridge if configured.
-5. Add the Homebridge bridge to Apple Home if it is not already paired. Follow the pairing instructions shown in the Homebridge UI.
 
 ### Requirements
 
 - **Homebridge 2.6.0 or later** for all devices.
 - **Node.js 22, 24 or 26** supported by your Homebridge version. Node.js 22 requires **22.20.0 or later**. Support for Node.js 22 ends on 30 April 2027.
 - A **Nest or Google account** with access to your devices.
-- **[FFmpeg 8.0 or later](#ffmpeg)** for cameras and doorbells only.
+- **[FFmpeg 8.0 or later](#ffmpeg)** for cameras, floodlights and doorbells only.
+
+### Installation
+
+1. Install `homebridge-nest-accfactory` from the **Plugins** page in the Homebridge UI.
+2. Open the plugin settings and add your [Google or Nest account credentials](#configuration).
+3. For cameras, floodlights and doorbells, check that [FFmpeg is installed](#ffmpeg).
+4. Save the configuration and restart Homebridge, or the plugin's child bridge if configured.
+5. Add the Homebridge bridge to Apple Home if it is not already paired. Follow the pairing instructions shown in the Homebridge UI.
 
 ## Supported Devices
 
-Nest Accfactory supports the following device families:
+| Device | Features |
+| --- | --- |
+| Nest Thermostats | Heating and cooling control, temperature, humidity, fan control and additional thermostat features |
+| Nest Protect | Smoke and carbon monoxide detection, and motion detection where supported |
+| Nest Temperature Sensors | Temperature monitoring and active sensor selection |
+| Nest Cameras | Live video, motion detection, HomeKit Secure Video and two-way audio |
+| Nest Floodlight Cameras | Camera features and floodlight control |
+| Nest Doorbells | Camera features, doorbell notifications and HomePod chimes |
+| Nest Heat Links | Hot water control, boost and supported temperature settings |
+| Nest × Yale Locks | Lock status and control |
 
-- Nest Thermostats
-- Nest Protect smoke and carbon monoxide alarms
-- Nest Temperature Sensors
-- Nest Cameras
-- Nest Floodlight Cameras
-- Nest Doorbells
-- Nest Heat Links
-- Nest × Yale Locks
+### Virtual Accessories
 
-The plugin also provides these **virtual accessories** in Apple Home:
+| Accessory | Features |
+| --- | --- |
+| Home/Away | Reflects your Nest or Google home's occupancy status |
+| Weather | Provides weather information for each home where enabled |
 
-- Home/Away, based on your Nest/Google home's status
-- An optional weather accessory for each configured home
+The features available in Apple Home and other compatible HomeKit apps depend on your device model and account integration. Nest Accfactory does not add devices from other manufacturers through Google Home.
 
-The features you see in Apple Home depend on your device model and what your Nest or Google account allows you to control. This plugin supports the devices listed above; it does not add other brands of devices from Google Home.
+> [!IMPORTANT]
+> Cameras, floodlight cameras and doorbells must be set up in Google Home and support WebRTC. [Transfer older cameras from the Nest app](https://support.google.com/googlehome/answer/13038234?hl=en) before upgrading. See [FFmpeg](#ffmpeg) for video processing requirements.
 
 > [!WARNING]
 > Google ended online support for 1st and 2nd generation Nest Learning Thermostats on 25 October 2025. These models are no longer supported by this plugin, but can still be controlled directly on the thermostat. [Learn more](https://support.google.com/googlehome/answer/16233096).
@@ -65,25 +74,31 @@ The features you see in Apple Home depend on your device model and what your Nes
 
 Open the plugin settings in Homebridge to connect your accounts and configure your homes and devices.
 
-Select the authentication method appropriate for your account and installed plugin version.
+### Choosing an Account Type
 
-| Account type | Authentication credentials |
-| --- | --- |
-| Google Home **(v1.0.0 betas only)** | Refresh Token and optional Device ID |
-| Google (Nest) | Issue Token URL and Cookie |
-| Nest | Access Token |
+Choose the authentication method appropriate for your account and installed plugin version.
 
-Advanced settings can also be configured directly in `config.json`. See the [configuration reference](#configuration-reference) for available options.
+| Account type | When to choose this option | Authentication credentials |
+| --- | --- | --- |
+| [Google Home](#google-home-account) **(v1.0.0 betas only)** | You have a Google account and want to use the macOS sign-in helper instead of capturing browser credentials | Refresh Token and optional Device ID |
+| [Google (Nest)](#google-account) | You sign in to the Nest website using a Google account | Issue Token URL and Cookie |
+| [Nest (unmigrated)](#nest-account) | You still sign in using an original Nest account | Access Token |
+
+Google Home authentication and the experimental Google Home API are separate choices. Choosing Google Home as your account type does not enable the experimental API.
+
+Obtain your credentials using the instructions for your account type, then follow the common [account connection process](#connecting-your-account).
 
 > [!CAUTION]
 > Authentication credentials should be treated as passwords. Never share them in GitHub issues, screenshots, logs or configuration examples.
+
+Advanced settings can also be configured directly in `config.json`. See the [configuration reference](#configuration-reference).
 
 <a id="google-home-account"></a>
 
 ### Google Home
 
 > [!IMPORTANT]
-> Only the v1.0.0 beta releases of Nest Accfactory support Google Home sign in. This experimental option is unavailable in the current stable release.
+> Only the v1.0.0 beta releases of Nest Accfactory support Google Home sign-in. This experimental option is unavailable in the current stable release.
 
 Google Home authentication uses a refresh token obtained through Google Single Sign-On (SSO).
 
@@ -91,7 +106,7 @@ Unlike the Google (Nest) authentication method, this method does not require cap
 
 #### Obtaining Your Credentials
 
-Use the macOS command line sign in helper to obtain your Google Home credentials.
+Use the macOS command line sign-in helper to obtain your Google Home credentials.
 
 1. Download the **universal DMG** from [GitHub Releases](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/releases/tag/mac-sign-in-v0.1.1).
 2. Open the disk image and run the following command in Terminal:
@@ -105,32 +120,23 @@ Use the macOS command line sign in helper to obtain your Google Home credentials
 
 Keep the disk image mounted until the command finishes. The universal download includes native binaries for both Apple Silicon and Intel Macs running **macOS 14 or later**. Neither Node.js nor Xcode is required. The helper is not included in the npm plugin package.
 
-See the [macOS sign in helper documentation](tools/macos-sign-in/README.md) for further information.
+See the [macOS sign-in helper documentation](tools/macos-sign-in/README.md) for further information.
 
-> [!NOTE]
-> The sign in helper runs independently of Homebridge. Homebridge can continue to run on a Raspberry Pi, Linux server or any other supported platform.
+The sign-in helper runs independently of Homebridge. Homebridge can continue to run on a Raspberry Pi, Linux server or any other supported platform.
 
-#### Connecting Your Account
+Continue to [Connecting Your Account](#connecting-your-account) once you have your credentials.
 
-1. Open the plugin settings in Homebridge.
-2. Under **Accounts**, select **Connect Account**.
-3. Select **Google Home** as the account type.
-4. Enter your **Refresh Token** and **Device ID**.
-5. Select **Check connection** to verify your credentials.
-6. Enter a name to identify your account.
-7. Select **Add account**.
-8. Select **Save** to apply your configuration.
-
-> [!TIP]
-> Although the Device ID is optional, it is recommended that you retain the original Device ID obtained alongside your Refresh Token. If omitted, the plugin will generate a Device ID for the account.
+Although the Device ID is optional, retain the original Device ID obtained alongside your Refresh Token where possible. If omitted, the plugin will generate a Device ID for the account.
 
 Browser `oauth_token` cookies and Android master tokens are not supported by this authentication method.
 
-#### Reconnecting Your Account
+If your credentials become invalid, obtain new credentials using the sign-in helper and follow [Updating an Existing Account](#updating-an-existing-account).
 
-If your authentication credentials become invalid, obtain new credentials using the sign in helper. Select **Edit** for the existing account, replace the credentials and select **Check connection** to verify them. Select **Apply account**, then **Save**.
+#### Experimental Google Home API
 
-For Google Home accounts, leave **Use Google Home API (experimental)** off unless you want to try a different way to find and control your devices. Some features may be unavailable when this setting is on.
+Google Home authentication works without enabling **Use Google Home API (experimental)**. This separate setting selects the experimental Google Home API integration for device discovery and control.
+
+Leave it off unless you want to try the experimental integration. Device and feature availability may differ between integrations.
 
 <a id="google-account"></a>
 
@@ -153,18 +159,7 @@ This authentication method requires capturing credentials from the Nest web app 
    - **Summary → URL:** This is your Issue Token URL.
    - **Request → Cookie:** This is your Cookie. It must include a `SIDCC=` entry. If this entry is missing, the cookie is incomplete and authentication will fail.
 
-#### Connecting Your Account
-
-1. Open the plugin settings in Homebridge.
-2. Under **Accounts**, select **Connect Account**.
-3. Select **Google (Nest)** as the account type.
-4. Enter your **Issue Token URL** and **Cookie**.
-5. Select **Check connection** to verify your credentials.
-6. Enter a name to identify your account.
-7. Select **Add account**.
-8. Select **Save** to apply your configuration.
-
-If your credentials expire or become invalid, repeat the credential capture procedure and update your existing account using **Edit**, as described below.
+Continue to [Connecting Your Account](#connecting-your-account) once you have your credentials. If your credentials expire or become invalid, repeat the credential capture procedure and [update your existing account](#updating-an-existing-account).
 
 Safari is the supported browser for this credential capture procedure. If credentials obtained using another browser fail, repeat the procedure using Safari.
 
@@ -192,31 +187,36 @@ If you use an original Nest Account that has not been migrated to Google, you wi
 > {"2fa_state":"enrolled","access_token":"XXX"}
 > ```
 
-#### Connecting Your Account
-
-1. Open the plugin settings in Homebridge.
-2. Under **Accounts**, select **Connect Account**.
-3. Select **Nest** as the account type.
-4. Enter your **Access Token**.
-5. Select **Check connection** to verify your credentials.
-6. Enter a name to identify your account.
-7. Select **Add account**.
-8. Select **Save** to apply your configuration.
+Continue to [Connecting Your Account](#connecting-your-account) once you have your credentials.
 
 > [!WARNING]
 > Do not sign out of [home.nest.com](https://home.nest.com), as this will invalidate your authentication credentials.
 
-### Settings UI and Connection Checks
+<a id="settings-ui-and-connection-checks"></a>
 
-Under **Accounts**, select **Connect Account**, choose your account type and enter the sign in details described above. Select **Check connection** to verify your credentials. A green check icon indicates a successful check. Select **Add account**, then **Save**.
+### Connecting Your Account
 
-To update an existing account, select **Edit**, replace or update its credentials and use **Check connection** to verify them. Select **Apply account**, then **Save**. Checking the connection is recommended but is not required before applying changes.
+The same procedure applies to all supported account types.
 
-You can verify an existing account at any time by selecting **Check connection**. The connection status reflects the most recent check.
+1. Under **Accounts**, select **Connect Account**.
+2. Choose your account type and enter the credentials obtained above.
+3. Select **Check connection** to verify the credentials. A green check icon indicates a successful check.
+4. Enter a name to identify your account.
+5. Select **Add account**, then **Save** to apply your configuration.
+
+<a id="reconnecting-your-account"></a>
+
+### Updating an Existing Account
+
+Select **Edit** for the account, replace or update its credentials and use **Check connection** to verify them. Select **Apply account**, then **Save**.
+
+You can verify an existing account at any time using **Check connection**. The connection status reflects the most recent check. Checking the connection is recommended, but is not required before applying changes.
+
+### Discovering Homes and Devices
 
 Select **Refresh homes and devices** to update the **Homes** and **Devices** tabs for your enabled accounts.
 
-You can also add homes and devices manually before running discovery or if discovery is unsuccessful.
+You can also add homes and devices manually before running discovery or if discovery is unsuccessful. See [Device Overrides](#device-overrides) and [Home Settings](#home-settings) for further details.
 
 ### Multiple Accounts
 
@@ -226,54 +226,74 @@ To temporarily skip an account, enable its `exclude` setting. Leave `fieldTest` 
 
 ## FFmpeg
 
-Only cameras and doorbells need FFmpeg for live video, recordings and two-way audio. The plugin checks FFmpeg automatically and reports any missing requirements in the Homebridge log.
+Only cameras, floodlight cameras and doorbells need FFmpeg for live video, recordings and two-way audio. The plugin checks FFmpeg automatically and reports missing requirements in the Homebridge log.
 
 > [!IMPORTANT]
-> **FFmpeg 8.0 or later** is required. If you choose your own build, check that it includes the `libx264`, `libfdk_aac` and `libopus` encoders and the `h264` decoder. Prebuilt versions are available from [ffmpeg-for-homebridge](https://github.com/homebridge/ffmpeg-for-homebridge).
+> **FFmpeg 8.0 or later** is required. Prebuilt versions are available from [ffmpeg-for-homebridge](https://github.com/homebridge/ffmpeg-for-homebridge). If using your own build, check that it includes the following components.
 
-> [!NOTE]
-> **HomeKit Secure Video 3 (HKSV3)** also requires `libx265` or a supported hardware HEVC encoder.
->
-> **NexusTalk cameras with speakers** need the `libspeex` encoder for two-way audio. Without it, they use standard HKSV with one-way audio.
+| Component | Requirement |
+| --- | --- |
+| Video encoder | `libx264` |
+| Audio encoders | `libfdk_aac`, `libopus` |
+| Video decoder | `h264` |
+| Demuxers | `nut`, `sdp` |
+| Input protocols | `pipe`, `udp`, `rtp` |
+| Output protocols | `pipe`, `udp`, `rtp`, `srtp` |
+| Modern HomeKit cameras | Additionally, `libx265` or a supported hardware HEVC encoder |
 
-> [!TIP]
-> **Example FFmpeg configuration**
->
-> If the plugin cannot find FFmpeg, set `ffmpegPath` to the executable, its folder (such as `/opt/homebrew/bin`) or a command name (such as `ffmpeg`). For manual setup, add `ffmpegPath` to your existing `options` in `config.json`.
->
-> ```json
-> {
->     "options": {
->         "ffmpegPath": "/usr/local/bin/ffmpeg"
->     }
-> }
-> ```
+### Custom FFmpeg Path
 
-Enabling HKSV3 in the settings turns on **Video hardware acceleration** when available. You can turn it off afterwards. The plugin checks the encoder before use and falls back to software encoding where supported.
+If the plugin cannot find FFmpeg, set `ffmpegPath` to the executable, its folder (such as `/opt/homebrew/bin`) or a command name (such as `ffmpeg`). For manual setup, add `ffmpegPath` to your existing `options` in `config.json`.
+
+```json
+{
+    "options": {
+        "ffmpegPath": "/usr/local/bin/ffmpeg"
+    }
+}
+```
 
 ## HomeKit Secure Video (HKSV)
 
-Supported Nest cameras, doorbells and floodlights use H.264 by default. Live video and recording require [FFmpeg](#ffmpeg). Apple Home saves event clips to the timeline.
+Supported Nest cameras, doorbells and floodlight cameras provide live video and event recordings in Apple Home. Both live video and recording require [FFmpeg](#ffmpeg).
 
-HomeKit video modes are based on the camera’s aspect ratio. Changing video quality in the Nest or Google Home app does not change the advertised resolutions or require a Homebridge restart. The actual source resolution can vary during a stream.
+### Camera Modes
 
-**Set up recording**
+| Feature | Standard HomeKit (default) | Modern HomeKit (experimental) |
+| --- | --- | --- |
+| Video | H.264 | HEVC (H.265) |
+| Live video | Supported | Supported |
+| Recording | HomeKit Secure Video | HomeKit Secure Video 3 (HKSV3) |
+| Live view session limits | Configurable (1–4) | Managed by HAP |
+| Hardware acceleration | Off by default | On by default when available |
+
+HomeKit video modes are based on the camera's aspect ratio. Changing video quality in the Google Home app does not change the advertised resolutions or require a Homebridge restart. The actual source resolution can vary during a stream.
+
+### Setting Up Recording
 
 1. Set up a compatible home hub and an eligible iCloud+ plan using [Apple's setup guide](https://support.apple.com/guide/icloud/mm7c90d21583/icloud).
-2. Turn on motion detection in the Nest or Google Home app so the camera can trigger recordings.
+2. Turn on motion detection in the Google Home app so the camera can trigger recordings.
 3. In Apple Home, choose when to record while you're home or away. Select any motion or specific events such as people, animals, vehicles or packages. Apple Home uses its own video analysis to identify these events.
 
+### Using Modern HomeKit (Experimental)
+
+Enable **Modern HomeKit cameras (experimental)** globally or **Modern HomeKit (experimental)** per camera, then restart Homebridge.
+
+Enabling Modern HomeKit in the settings turns on **Video hardware acceleration** when available. You can turn it off afterwards. The plugin checks the encoder before use and falls back to software encoding where supported.
+
 > [!IMPORTANT]
-> To use HEVC (H.265) for live video and recording, enable **Modern HomeKit cameras (experimental)** globally or **Modern HomeKit (experimental)** per camera and restart Homebridge. Recording in this mode can increase CPU use and shorten camera battery life.
->
-> HKSV3 requires a camera microphone and FFmpeg with HEVC encoding. Use version 27 or later on all Apple home hubs and viewing devices.
+> Modern HomeKit requires a camera microphone, FFmpeg with HEVC encoding and version 27 or later of the applicable Apple operating system on all home hubs and viewing devices. Recording in this mode can increase CPU usage and shorten camera battery life.
 
-> [!NOTE]
-> Save important clips before switching modes. Earlier clips may disappear from the timeline. If live video won’t start after switching to standard HKSV, quit Apple Home and reopen it.
->
-> Starting in standard HKSV clears the camera’s HKSV3 upload credentials. When you return to HKSV3, your home hub must supply them again. If new clips are missing, check that **Stream & Record** is enabled in Apple Home and restart Homebridge once more.
+If the plugin cannot configure Modern HomeKit for a camera, it automatically falls back to Standard HomeKit and logs a warning.
 
-For HKSV3, **Recording session ended** means the camera finished recording. **HKSV3 clip upload completed** confirms the upload finished. Apple Home may still need time to show the clip.
+> [!WARNING]
+> Save important clips before switching between Standard HomeKit and Modern HomeKit. Earlier clips may disappear from the timeline.
+
+### Recording and Mode-Switching Troubleshooting
+
+- If live video will not start after switching to Standard HomeKit, quit Apple Home and reopen it.
+- Switching to Standard HomeKit clears the camera's recording upload credentials. When you return to Modern HomeKit, your home hub must supply new credentials. If new clips are missing, check that **Stream & Record** is enabled in Apple Home and restart Homebridge once more.
+- For Modern HomeKit, **Recording session ended** means the camera finished recording. **HKSV3 clip upload completed** confirms the upload finished. Apple Home may still need time to show the clip.
 
 ## Doorbell Rings and Quiet Time
 
@@ -304,8 +324,7 @@ Availability and support for scenes and automations depend on your device, accou
 
 Most users can manage settings through the Homebridge UI. This section explains the options available there and the additional settings you can enter in `config.json`.
 
-> [!TIP]
-> For manual setup, add the example entry below to the `platforms` list in `config.json`. Keep only the accounts you use and replace the placeholder credentials and device details.
+For manual setup, add the example entry below to the `platforms` list in `config.json`. Keep only the accounts you use and replace the placeholder credentials and device details.
 
 <details>
 <summary>Example config.json entry for Nest and Google (Nest) accounts</summary>
@@ -354,6 +373,22 @@ Most users can manage settings through the Homebridge UI. This section explains 
 
 </details>
 
+### Account Settings
+
+Add one entry to `accounts` for each account. The reference below covers the JSON settings for Nest and Google (Nest) accounts. Use the settings UI for Google Home authentication.
+
+| Name | Description |
+| --- | --- |
+| `name` | Label used to identify an account |
+| `type` | Authentication method; `nest` for an unmigrated Nest account or `google` for Google (Nest) |
+| `access_token` | Access Token for a Nest account |
+| `issueToken` | Issue Token URL for a Google (Nest) account |
+| `cookie` | Cookie for a Google (Nest) account |
+| `exclude` | Temporarily skip this account |
+| `fieldTest` | Use Nest's test service; leave off unless specifically required |
+
+See the [credential handling warning](#configuration) before sharing configuration examples.
+
 ### Global Options
 
 In the UI, event logging defaults are under **Devices → Global defaults → Event logging**. Verbose logging, video processing logs and support dumps remain under **Options → Diagnostics and Troubleshooting**.
@@ -366,18 +401,18 @@ These settings apply to all devices. Most can be customised using device overrid
 | `eveHistory` | Provide device history in the Eve app where supported | `true` |
 | `exclude` | Exclude all devices from Apple Home | `false` |
 | `ffmpegDebug` | Collect camera troubleshooting details; also enable `debug` to see the logs | `false` |
-| `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | `true` for HKSV3, otherwise `false` |
+| `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | `true` for Modern HomeKit, otherwise `false` |
 | `ffmpegPath` | Location of FFmpeg. Leave unset for automatic detection | Automatic detection |
 | `ffmpegTranscode` | Transcode live video for compatibility. Increases CPU usage | `false` |
 | `logHotWaterEvents` | Log Heat Link hot water requests and boost, heating activity and target changes unless overridden per device | `false` |
 | `logMotionEvents` | Log supported camera, doorbell and Nest Protect motion events unless overridden per device | `true` |
 | `logThermostatEvents` | Log thermostat mode and target temperature changes with their source unless overridden per device | `false` |
-| `maxStreams` | Maximum simultaneous live views per camera (1–4); HKSV recording is separate | `2` |
+| `maxStreams` | Maximum simultaneous live views per Standard HomeKit camera (1–4). Modern HomeKit uses HAP’s session limits. | `2` |
 | `modernCamera` | Enable [Modern HomeKit cameras (experimental)](#homekit-secure-video-hksv) for supported cameras | `false` |
 | `supportDump` | Log Nest/Google device data to help investigate a problem | `false` |
 
 > [!NOTE]
-> Use `supportDump` when requested for troubleshooting. These dumps hide sign in details, personal information, network addresses and camera URLs. Other logs can still include device names and identifiers, so check them before sharing.
+> Use `supportDump` when requested for troubleshooting. These dumps hide sign-in details, personal information, network addresses and camera URLs. Other logs can still include device names and identifiers, so check them before sharing.
 
 ### Device Overrides
 
@@ -389,8 +424,7 @@ Select **Refresh homes and devices** to update discovery for enabled accounts, i
 
 When no devices have been discovered, you can manually add a device using its serial number. Serial numbers are not case sensitive.
 
-> [!NOTE]
-> Device discovery may take a few moments, and some devices may not appear immediately. Existing overrides are retained even if a device is temporarily unavailable. Discovering devices does not change your saved configuration.
+Device discovery may take a few moments, and some devices may not appear immediately. Existing overrides are retained even if a device is temporarily unavailable. Discovering devices does not change your saved configuration.
 
 Device names shown in the settings are provided by Nest or Google. You can also assign a description to an override for easier identification. This does not change the device's name in Apple Home.
 
@@ -402,12 +436,33 @@ Use one override per device serial number and one per home name. Matching ignore
 
 #### Settings Inheritance
 
-By default, devices inherit applicable home and global settings. Motion, thermostat and hot water event logging use the corresponding global default unless explicitly set for a device. A subtle outline marks controls with an explicit device override, even when the value matches the default. Changing a setting creates an override for that device.
+By default, devices inherit applicable home and global settings. Changing a setting creates an explicit override for that device. A subtle outline marks controls with an explicit device override, even when the value matches the inherited default.
+
+For device inclusion or exclusion, the plugin checks the device first, then its home, then the global setting.
+
+```mermaid
+flowchart TD
+    A{"Device exclude explicitly set?"}
+    A -->|"Yes"| B["Use device setting"]
+    A -->|"No"| C{"Home exclude explicitly set?"}
+    C -->|"Yes"| D["Use home setting"]
+    C -->|"No"| E{"Global exclude configured?"}
+    E -->|"Yes"| F["Use global setting"]
+    E -->|"No"| G["Use built-in default: false"]
+    B --> H{"Exclude?"}
+    D --> H
+    F --> H
+    G --> H
+    H -->|"Yes"| I["Exclude device"]
+    H -->|"No"| J["Include eligible device"]
+```
+
+An explicit `false` can include an eligible device even if its home or the global setting excludes it. An explicit `true` excludes the device.
+
+This flow applies to inclusion settings for devices from enabled accounts. A weather station also requires Weather to be enabled for its home. Other device settings do not necessarily use every level of inheritance. Motion, thermostat and hot water event logging, for example, use the global default unless overridden for the device.
 
 > [!TIP]
-> Hover over a setting to see whether it uses a home setting, a global default, a built in default or an explicit override.
-
-An explicit device setting takes priority over its global default, including when set to off. For device inclusion, the plugin checks the device first, then its home, then the global setting. A weather station also requires Weather to be enabled for its home.
+> Hover over a setting to see whether it uses a home setting, a global default, a built-in default or an explicit override.
 
 #### Individual Device Settings
 
@@ -426,7 +481,7 @@ Options for individual devices include:
 | `ffmpegDebug` | Collect camera troubleshooting details; also enable global `debug` to see the logs | Inherits global setting |
 | `ffmpegHWAccel` | Use hardware acceleration for camera video when supported by your system | Inherits the global preference if set, otherwise follows the camera’s video mode |
 | `ffmpegTranscode` | Transcode live video for compatibility. Increases CPU usage | Inherits global setting |
-| `heatLinkSerialNumber` | Physical Heat Link serial to use when missing; set on the parent thermostat entry in JSON | Reported by device |
+| `heatLinkSerialNumber` | Physical Heat Link serial number used when missing to identify the hardware and its capabilities; set on the parent thermostat entry in JSON | Reported by device |
 | `heatLinkSoftwareVersion` | Heat Link firmware version to use when missing; set on the parent thermostat entry in JSON | Reported by device |
 | `hotwaterBoostTime` | Heat Link hot water boost duration, rounded to 30, 60 or 120 minutes | `30m` |
 | `hotwaterMaxTemp` | Upper hot water target limit in °C, where temperature control is supported | `70` |
@@ -435,7 +490,7 @@ Options for individual devices include:
 | `logHotWaterEvents` | Log Heat Link hot water requests and boost, heating activity and target changes | Inherits global setting |
 | `logMotionEvents` | Log supported camera, doorbell and Nest Protect motion events | Inherits global setting |
 | `logThermostatEvents` | Log thermostat mode and target temperature changes, including their source | Inherits global setting |
-| `maxStreams` | Maximum simultaneous live views for this camera or doorbell (1–4); HKSV is separate | Inherits global setting |
+| `maxStreams` | Maximum simultaneous live views in Standard HomeKit mode (1–4). Ignored in Modern HomeKit mode. | Inherits global setting |
 | `modernCamera` | Enable [Modern HomeKit (experimental)](#homekit-secure-video-hksv) for this device or set `false` to use H.264 | Inherits global setting |
 | `motionCooldown` | How long motion remains active after the latest event | `30s` |
 | `name` | Optional label to help identify this device entry | — |
@@ -467,7 +522,7 @@ For forks, renamed packages or modified versions, contact their maintainer. Thes
 Supported environments include Homebridge installations running on common platforms such as Linux or macOS, as well as official container or image distributions such as **docker-homebridge**, **homebridge-vm-image**, and **homebridge-raspbian-image**.
 
 > [!IMPORTANT]
-> Platforms that bundle, modify, or wrap Homebridge, including **HOOBS**, **Home Assistant add-ons that bundle Homebridge**, and similar third party environments, are **not officially supported**. Issues specific to unsupported environments are outside the scope of this project.
+> Platforms that bundle, modify, or wrap Homebridge, including **HOOBS**, **Home Assistant add-ons that bundle Homebridge**, and similar third-party environments, are **not officially supported**. Issues specific to unsupported environments are outside the scope of this project.
 
 ### Reporting Issues
 
@@ -484,9 +539,9 @@ Please include the following details:
 - The affected account type (Nest, Google (Nest) or Google Home). For Google Home, indicate whether **Use Google Home API (experimental)** was enabled when the problem occurred.
 - The affected device model and what you expected to happen.
 - What happened instead and the steps needed to repeat the problem.
-- Original log lines showing the problem and any errors. Remove credentials, cookies, tokens, sign in URLs, personal details and device identifiers before posting. A summary alone is insufficient.
+- Original log lines showing the problem and any errors. Remove credentials, cookies, tokens, sign-in URLs, personal details and device identifiers before posting. A summary alone is insufficient.
 
-For camera problems, also include your FFmpeg version and whether the problem affects live view, recordings or two way audio.
+For camera problems, also include your FFmpeg version and whether the problem affects live view, recordings or two-way audio.
 
 <details>
 
@@ -499,7 +554,7 @@ For camera timing problems:
 1. Turn on global `debug` in the plugin settings.
 2. Turn on `ffmpegDebug` globally or for the affected camera.
 3. Reproduce the problem, then close the live view or recording.
-4. Include any `Live video skip` or `WebRTC video gap` messages around the problem and the `Media stream summary` when the output stops. An HKSV3 tier used for recording can stay active after you close live view.
+4. Include any `Live video skip` or `WebRTC video gap` messages around the problem and the `Media stream summary` when the output stops. A Modern HomeKit recording stream can stay active after you close live view.
 
 Enable `supportDump` separately if requested for a Nest/Google account or device data problem. Turn these troubleshooting options off when finished. Support dumps hide sensitive API data, but other logs can still contain device names and identifiers. Check all logs before sharing them.
 
@@ -523,6 +578,6 @@ Nest Accfactory is not affiliated with or endorsed by Apple or Google. The autho
 
 Apple, Apple Home and HomeKit are trademarks of Apple Inc. Google, Google Home and Nest are trademarks of Google LLC or its affiliates. Other trademarks belong to their respective owners.
 
-The Google Nest logo, Google Home app icon and Nest app icon displayed in the account type selector are trademarks of Google LLC or its affiliates and identify the corresponding account types. These third party brand assets are not covered by this project's Apache-2.0 licence. Their inclusion does not imply sponsorship, affiliation or endorsement.
+The Google Nest logo, Google Home app icon and Nest app icon displayed in the account type selector are trademarks of Google LLC or its affiliates and identify the corresponding account types. These third-party brand assets are not covered by this project's Apache-2.0 licence. Their inclusion does not imply sponsorship, affiliation or endorsement.
 
 Account selector artwork comes directly from the official [Google Home Google Play listing](https://play.google.com/store/apps/details?id=com.google.android.apps.chromecast.app), [Google Nest developer page](https://developers.google.com/home/smart-device-management), and [Nest Google Play listing](https://play.google.com/store/apps/details?id=com.nest.android). The downloaded PNG artwork is preserved unchanged; the UI only scales its display size.
