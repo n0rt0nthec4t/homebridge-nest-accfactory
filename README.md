@@ -1,38 +1,31 @@
 <p align="center">
-  <a href="https://github.com/n0rt0nthec4t/homebridge-nest-accfactory"><img src="branding/homebridge-nest-accfactory-256.png" alt="Nest Accfactory" width="116" height="116"></a>
-</p>
-
-<h1 align="center">Nest Accfactory</h1>
-
-<p align="center">
-  <b>Your Nest devices. In Apple Home.</b>
-</p>
-
-<p align="center">
+  <a id="nest-accfactory"></a>
+  <a href="https://n0rt0nthec4t.dev/homebridge-nest-accfactory"><img src="branding/readme/banner.png" width="100%" alt="Nest Accfactory — Your Nest devices. In Apple Home. A Homebridge plugin."></a><br>
   <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/latest?label=npm%40latest&color=%234CAF50" alt="npm latest"></a>
   <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/beta?label=npm%40beta&color=%23FF9800" alt="npm beta"></a>
   <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/alpha?label=npm%40alpha&color=%239E9E9E" alt="npm alpha"></a>
-  <a href="https://github.com/homebridge/homebridge/wiki/Verified-Plugins"><img src="https://img.shields.io/badge/homebridge-verified-blueviolet?color=%23491F59&style=flat" alt="Verified by Homebridge"></a>
-</p>
-
-<p align="center">
+  <a href="https://github.com/homebridge/homebridge/wiki/Verified-Plugins"><img src="https://img.shields.io/badge/homebridge-verified-blueviolet?color=%23491F59&style=flat" alt="Verified by Homebridge"></a><br>
   <a href="https://www.buymeacoffee.com/n0rt0nthec4t"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee"></a>
 </p>
 
 <p align="center">
-  <a href="#getting-started">Get started</a> · <a href="#supported-devices">Devices</a> · <a href="#configuration">Sign in</a> · <a href="#cameras-and-doorbells">Cameras</a> · <a href="#additional-homekit-features">Additional features</a> · <a href="#configuration-reference">Settings</a> · <a href="#troubleshooting">Troubleshooting</a> · <a href="#support-policy">Support</a>
+  <a href="#getting-started">Get started</a> · <a href="#supported-devices">Devices</a> · <a href="#configuration">Sign in</a> · <a href="#cameras-and-doorbells">Cameras</a> · <a href="#additional-homekit-features">Features</a> · <a href="#configuration-reference">Settings</a> · <a href="#troubleshooting">Troubleshooting</a> · <a href="#support-policy">Support</a>
 </p>
 
-Connect your Nest thermostats, cameras, doorbells, alarms and locks to **Apple Home** through Homebridge. Add multiple accounts, customise individual devices and record camera events with HomeKit Secure Video.
+Connect your Nest thermostats, cameras, doorbells, smoke and carbon monoxide alarms and locks to **Apple Home** through Homebridge. Add multiple accounts, customise individual devices and record camera events with HomeKit Secure Video.
 
 ## Getting Started
 
 ### Requirements
 
-- **Homebridge 2.6.0 or later** for all devices.
-- **Node.js 22, 24 or 26** supported by your Homebridge version. Node.js 22 requires **22.20.0 or later**. Support for Node.js 22 ends on 30 April 2027.
-- A **Nest or Google account** with access to your devices.
-- **[FFmpeg 8.0 or later](#ffmpeg)** for cameras, floodlights and doorbells only.
+| | Requirement | What you need |
+| :---: | :--- | :--- |
+| <img src="https://raw.githubusercontent.com/homebridge/branding/latest/logos/homebridge-color-round.svg" width="24" height="24" alt=""> | **Homebridge** | 2.6.0 or later within 2.x |
+| <img src="https://nodejs.org/static/logos/nodejsHex.svg" width="24" height="24" alt=""> | **Node.js** | 22.x (22.20.0 or later), 24.x or 26.x, depending on your Homebridge version |
+| <img src="homebridge-ui/public/icons/accounts.png" width="24" height="24" alt=""> | **Account** | A [Nest or Google account](#choosing-an-account-type) with access to your devices |
+| <img src="https://ffmpeg.org/favicon.ico" width="24" height="24" alt=""> | **[FFmpeg](#ffmpeg)** | 8.0 or later for cameras, floodlight cameras and doorbells only |
+
+Support for Node.js 22 ends on [**30 April 2027**](https://github.com/nodejs/Release#release-schedule).
 
 ### Installation
 
@@ -44,23 +37,70 @@ Connect your Nest thermostats, cameras, doorbells, alarms and locks to **Apple H
 
 ## Supported Devices
 
-| Device | Features |
-| :--- | :--- |
-| **Nest Thermostats** | Heating and cooling control, temperature, humidity, fan control and additional thermostat features |
-| **Nest Protect** | Smoke and carbon monoxide detection, and motion detection where supported |
-| **Nest Temperature Sensors** | Temperature monitoring and active sensor selection |
-| **Nest Cameras** | Live video, motion detection, HomeKit Secure Video and two-way audio |
-| **Nest Floodlight Cameras** | Camera features and floodlight control |
-| **Nest Doorbells** | Camera features, doorbell notifications and HomePod chimes |
-| **Nest Heat Links** | Hot water control, boost and supported temperature settings |
-| **Nest × Yale Locks** | Lock status and control |
-
-### Virtual Accessories
-
-| Accessory | Features |
-| :--- | :--- |
-| **Home/Away** | Reflects your Nest or Google home's occupancy status |
-| **Weather** | Provides weather information for each home where enabled |
+<table>
+  <tbody>
+    <tr>
+      <td align="center" valign="top" width="33%">
+        <img src="homebridge-ui/public/icons/thermostat-c.png" width="42" height="42" alt=""><br>
+        <strong>Nest Thermostats</strong><br>
+        Heating, cooling, fan control, temperature and humidity
+      </td>
+      <td align="center" valign="top" width="34%">
+        <img src="homebridge-ui/public/icons/camera.png" width="42" height="42" alt=""><img src="homebridge-ui/public/icons/doorbell.png" width="42" height="42" alt=""><br>
+        <strong><a href="#cameras-and-doorbells">Cameras and Doorbells</a></strong><br>
+        Live video, motion alerts, two-way audio and secure recording
+      </td>
+      <td align="center" valign="top" width="33%">
+        <img src="homebridge-ui/public/icons/protect.png" width="42" height="42" alt=""><br>
+        <strong>Nest Protect</strong><br>
+        Smoke and CO alarms, plus motion where supported
+      </td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <td align="center" valign="top">
+        <img src="homebridge-ui/public/icons/heatlink.png" width="42" height="42" alt=""><br>
+        <strong>Nest Heat Links</strong><br>
+        Hot water boost and optional temperature control
+      </td>
+      <td align="center" valign="top">
+        <img src="homebridge-ui/public/icons/sensor.png" width="42" height="42" alt=""><br>
+        <strong>Nest Temperature Sensors</strong><br>
+        Room temperature and active sensor selection
+      </td>
+      <td align="center" valign="top">
+        <img src="homebridge-ui/public/icons/lock.png" width="42" height="42" alt=""><br>
+        <strong>Nest × Yale Locks</strong><br>
+        Check status, lock or unlock your door
+      </td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th colspan="3" align="center"><a id="virtual-accessories"></a><a id="additional-features"></a>Additional Features</th>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <td align="center" valign="top">
+        <img src="homebridge-ui/public/icons/weather.png" width="42" height="42" alt=""><br>
+        <strong>Weather</strong><br>
+        Local weather for each home
+      </td>
+      <td align="center" valign="top">
+        <img src="homebridge-ui/public/icons/homeaway.png" width="42" height="42" alt=""><br>
+        <strong>Home/Away</strong><br>
+        Occupancy status for each home
+      </td>
+      <td align="center" valign="top">
+        <img src="branding/readme/device-history.png" width="42" height="42" alt=""><br>
+        <strong><a href="#additional-homekit-features">Device History</a></strong><br>
+        View device history in the Eve app
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 The features available in Apple Home and other compatible HomeKit apps depend on your device model and account integration. Nest Accfactory does not add devices from other manufacturers through Google Home.
 
@@ -199,7 +239,7 @@ Add each account separately using its own credentials. You can mix account types
 
 ## Cameras and Doorbells
 
-Nest Accfactory supports live video, two-way audio and HomeKit Secure Video (HKSV) for compatible Nest cameras, floodlight cameras and doorbells.
+Nest Accfactory supports live video, two-way audio and HomeKit Secure Video (HKSV) for compatible Nest cameras, floodlight cameras and doorbells. You can also control the floodlight on supported models and receive doorbell alerts and HomePod chimes.
 
 > [!IMPORTANT]
 > Cameras and doorbells must have been set up in the Google Home app or [transferred from the Nest app](https://support.google.com/googlehome/answer/13038234?hl=en). The computer running Homebridge also needs [FFmpeg 8.0 or later](#ffmpeg).
@@ -665,6 +705,8 @@ Nest Accfactory is an independent open source project provided **"as is"**, with
 Nest Accfactory is not affiliated with or endorsed by Apple or Google. The author of this project shall not be held liable for any damages or issues arising from its use.
 
 Apple, Apple Home and HomeKit are trademarks of Apple Inc. Google, Google Home and Nest are trademarks of Google LLC or its affiliates. Other trademarks belong to their respective owners.
+
+The requirements table uses the [Homebridge](https://github.com/homebridge/branding), [Node.js](https://nodejs.org/en/about/branding) and [FFmpeg](https://ffmpeg.org/) logos to identify their respective projects. These marks belong to their owners.
 
 The Google Nest logo, Google Home app icon and Nest app icon displayed in the account type selector are trademarks of Google LLC or its affiliates and identify the corresponding account types. These third-party brand assets are not covered by this project's Apache-2.0 licence. Their inclusion does not imply sponsorship, affiliation or endorsement.
 
