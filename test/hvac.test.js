@@ -359,6 +359,11 @@ import hap from './helpers/homebridge-hap.js';
   // Product families from no1knows's EU capture and the local Thermostat E
   // capture; numeric suffixes within the EU family retain one product name.
   for (let [model, expected] of [
+    // HomeGraph technical model identifiers reported in issue #402.
+    ['NEST_THERMOSTAT_DISPLAY_3.7', 'Learning Thermostat (3rd gen)'],
+    ['NEST_THERMOSTAT_DISPLAY_3', 'Learning Thermostat (3rd gen)'],
+    ['NEST_LEARNING_THERMOSTAT_4.8', 'Learning Thermostat (4th gen)'],
+    ['NEST_LEARNING_THERMOSTAT_4', 'Learning Thermostat (4th gen)'],
     ['NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.4', 'Learning Thermostat (3rd gen, EU/UK)'],
     ['NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.6', 'Learning Thermostat (3rd gen, EU/UK)'],
     ['NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK.7', 'Learning Thermostat (3rd gen, EU/UK)'],
@@ -373,6 +378,7 @@ import hap from './helpers/homebridge-hap.js';
       raw[id].value.googleHome.hardware.model = 'Thermostat';
       let result = mappedHomeGraph(raw);
       assert.equal(result.data.model, expected);
+      assert.equal(result.data.battery_rechargeable, true);
       assert.equal(result.data.serialNumber, 'THERMOSTAT');
       assert.equal(result.data.nest_google_device_uuid, id);
       let changed = new Map([[id, { fields: new Set(['technicalInformation']) }]]);
@@ -395,6 +401,8 @@ import hap from './helpers/homebridge-hap.js';
       'NEST_THERMOSTAT_2_DISPLAY.7',
       'NEST_THERMOSTAT_E_DISPLAY_OTHER.8',
       'NEST_THERMOSTAT_3_DISPLAY_OTHER.8',
+      'NEST_THERMOSTAT_DISPLAY_30.7',
+      'NEST_LEARNING_THERMOSTAT_40.8',
       'NEST_THERMOSTAT_3_DISPLAY_WITH_HEAT_LINK_OTHER.8',
       'NEST_THERMOSTAT_30_DISPLAY_WITH_HEAT_LINK.7',
     ]) {
@@ -656,7 +664,7 @@ import hap from './helpers/homebridge-hap.js';
   let location = new URL('../src/plugins/tempsensor.js', import.meta.url);
   let parent = 'data:text/javascript,' + encodeURIComponent('export default class { static makeValidHKName(name) { return name; } }');
   let source = (await readFile(location, 'utf8')).replace('from \'../HomeKitDevice.js\'', 'from ' + JSON.stringify(parent));
-  let { default: NestTemperatureSensor, processRawData } = await importSource(location, source);
+  let { default: NestTemperatureSensor, identifyDevice, processRawData } = await importSource(location, source);
   let sensorId = getResourceKey('account', 'HomeGraph', 'sensor');
   let parentId = getResourceKey('account', 'HomeGraph', 'parent');
   let homeId = getResourceKey('account', 'HomeGraph', 'home', 'STRUCTURE');
@@ -723,6 +731,22 @@ import hap from './helpers/homebridge-hap.js';
     delete raw[parentId];
     assert.equal(read().associated_thermostat, null);
     assert.equal(read().active_sensor, null);
+  });
+
+  test('HomeGraph sensor discovery and updates recognise only the captured first-generation model', () => {
+    let raw = fixture();
+    let changed = new Map([[sensorId, { fields: new Set(['technicalInformation']) }]]);
+    for (let [model, expected] of [
+      ['NEST_TEMPERATURE_SENSOR.0', 'Temperature Sensor (1st gen)'],
+      ['NEST_TEMPERATURE_SENSOR.1', 'Temperature Sensor'],
+      [undefined, 'Temperature Sensor'],
+    ]) {
+      raw[sensorId].value.technicalInformation.model = model;
+      assert.equal(identifyDevice(raw, sensorId).model, expected);
+      let data = processRawData(undefined, raw, { options: {} }, undefined, changed)['22AA_FIXTURE'].data;
+      assert.equal(data.model, expected);
+      assert.equal(data.nest_google_device_uuid, sensorId);
+    }
   });
 
   test('HomeGraph sensors retain physical identity, use shared names and apply normal configuration', () => {

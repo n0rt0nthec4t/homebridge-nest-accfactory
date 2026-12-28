@@ -23,7 +23,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, RESOURCE_KIND, PROTOBUF_RESOURCES, DEVI
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.27'; // Code version
+  static VERSION = '2026.12.28'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -204,9 +204,9 @@ const TEMPSENSOR_FIELD_MAP = {
     },
     prefer: 'googlehome',
     googlehome: {
-      fields: ['googleHome'],
-      // Current samples do not identify the temperature-sensor generation.
-      translate: () => 'Temperature Sensor',
+      fields: ['googleHome', 'technicalInformation'],
+      translate: ({ raw }) =>
+        raw.value.technicalInformation?.model === 'NEST_TEMPERATURE_SENSOR.0' ? 'Temperature Sensor (1st gen)' : 'Temperature Sensor',
     },
   },
 

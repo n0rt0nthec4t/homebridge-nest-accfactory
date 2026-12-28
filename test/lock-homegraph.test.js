@@ -141,7 +141,7 @@ test('HomeGraph locks require own home, Nest provider and physical serial', () =
 });
 
 for (let reverse of [false, true]) {
-  test('lock fields prefer HomeGraph, fall back individually and preserve writable capabilities, reverse=' + reverse, () => {
+  test('lock fields prefer HomeGraph and keep auto-lock limits with the selected source, reverse=' + reverse, () => {
     let raw = fixture();
     let protobuf = fixtures.find((entry) => entry.name === 'lock');
     raw.STRUCTURE_HOME = { kind: 'STRUCTURE', source: DATA_SOURCE.PROTOBUF, value: {} };
@@ -170,6 +170,12 @@ for (let reverse of [false, true]) {
     assert.equal(fallback.data.nest_google_device_uuid, deviceId);
     assert.equal(fallback.data.auto_relock_duration, null);
     assert.equal(fallback.data.max_auto_relock_duration, null);
+    raw[deviceId].value.lockSettings = { autoRelockSeconds: 0, maxAutoRelockDurationSeconds: 600 };
+    let selected = map(raw).data;
+    assert.equal(selected.auto_relock_duration, 0);
+    assert.equal(selected.max_auto_relock_duration, 600);
+    delete raw[deviceId].value.lockSettings.maxAutoRelockDurationSeconds;
+    assert.equal(map(raw).data.max_auto_relock_duration, null);
     delete raw[deviceId].value.technicalInformation;
     fallback = map(raw);
     assert.equal(fallback.data.nest_google_device_uuid, 'DEVICE_PROTO');

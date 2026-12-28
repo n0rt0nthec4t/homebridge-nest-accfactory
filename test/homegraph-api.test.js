@@ -3456,7 +3456,9 @@ test('Protect discovery reads page 25 serial and technical model without exposin
   assert.equal(JSON.stringify(flow.client.resources.get('protect').value).includes('private-address'), false);
 });
 
-test('lock discovery reads only physical identity from device settings page 11', async (context) => {
+test('lock discovery probes page 178 once when it has no explicit auto-lock choices', async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
   let reads = [];
   let flow = sensorPreferences(context, async (...args) => {
     reads.push(args[3]);
@@ -3473,12 +3475,158 @@ test('lock discovery reads only physical identity from device settings page 11',
   await flushPush();
   assert.deepEqual(reads, [
     { structureId: 'home', pageCode: [11], uuid: { value: 'lock' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
+    { structureId: 'home', pageCode: [178], uuid: { value: 'lock' }, clientContext: GOOGLE_HOME_CLIENT_ENVIRONMENT },
   ]);
   assert.deepEqual(flow.client.resources.get('lock').value.technicalInformation, { serialNumber: 'LOCKTEST123' });
   assert.equal(JSON.stringify(flow.client.resources.get('lock').value).includes('private-address'), false);
+  now += 120000;
   await flow.client.refresh();
   await flushPush();
-  assert.equal(reads.length, 1);
+  assert.equal(reads.length, 2);
+});
+
+test('rejected lock refresh retries the selection without rereading unrelated preference pages', async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  let reads = [];
+  let reject = false;
+  let enabled = false;
+  let flow = sensorPreferences(
+    context,
+    async (prefix, service, method, request) => {
+      let page = request.pageCode[0];
+      reads.push(page);
+      let item = { itemRef: { id: 238 }, subtitle: 'Serial no.: LOCKTEST123' };
+      if (page === 178) {
+        item = {
+          itemRef: { id: 1946, associatedId: { value: 'lock' } },
+          subitems: [
+            { itemRef: { id: 1947 }, selected: { state: enabled === true ? 2 : 1 } },
+            { itemRef: { id: 1951 }, selected: { state: enabled === true ? 1 : 2 } },
+          ],
+        };
+      } else if (page === 198) {
+        item = { itemRef: { id: 2101 }, selected: { state: 1 } };
+      }
+      return { status: 0, data: [{ item }] };
+    },
+    { onData: () => reject === false },
+  );
+  delete flow.graph.homes[0].devices[1].hardware;
+  flow.graph.homes[0].devices[2].hardware = { model: 'Nest x Yale Lock' };
+  flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
+  flow.traits.push({ uuid: { value: 'protect' }, category: [] });
+  await flow.client.connect();
+  assert.deepEqual(reads.toSorted((a, b) => a - b), [11, 178, 198]);
+  reads.length = 0;
+  now += 60000;
+  enabled = true;
+  reject = true;
+  await assert.rejects(flow.client.refresh());
+  assert.deepEqual(flow.client.resources.get('lock').value.lockSettings, { autoRelockSeconds: 0, maxAutoRelockDurationSeconds: 30 });
+  reject = false;
+  await flow.client.refresh();
+  assert.deepEqual(reads, [178, 178]);
+  assert.deepEqual(flow.client.resources.get('lock').value.lockSettings, { autoRelockSeconds: 30, maxAutoRelockDurationSeconds: 30 });
+  assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
+});
+
+test('HomeGraph lock timeout accepts only one owned, explicit time choice and retains no page text', async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  let reads = 0;
+  let group = (selected, choices = [1947, 1951, 1952, 1953, 1954]) => ({
+    itemRef: { id: 1946, associatedId: { value: 'lock' } },
+    subitems: choices.map((id) => ({
+      itemRef: { id },
+      name: 'private label',
+      selected: { state: id === selected ? 1 : 2 },
+    })),
+  });
+  let item = group(1947);
+  let flow = sensorPreferences(context, async (prefix, service, method, request) => {
+    if (request.pageCode[0] === 11) {
+      return { status: 0, data: [{ item: { itemRef: { id: 238 }, subtitle: 'Serial no.: LOCKTEST123' } }] };
+    }
+    reads++;
+    return typeof item === 'number' ? { status: item } : { status: 0, data: [{ item }] };
+  });
+  delete flow.graph.homes[0].devices[1].hardware;
+  flow.graph.homes[0].devices[2].hardware = { model: 'Nest x Yale Lock' };
+  await flow.client.connect();
+  await flushPush();
+  let settings = () => flow.client.resources.get('lock').value.lockSettings;
+  assert.deepEqual(settings(), { autoRelockSeconds: 0, maxAutoRelockDurationSeconds: 600 });
+  await flow.client.refresh();
+  assert.equal(reads, 1);
+  for (let [id, seconds] of [
+    [1951, 30],
+    [1952, 120],
+    [1953, 300],
+    [1954, 600],
+  ]) {
+    now += 60000;
+    item = group(id);
+    await flow.client.refresh();
+    assert.deepEqual(settings(), { autoRelockSeconds: seconds, maxAutoRelockDurationSeconds: 600 });
+  }
+  // The longest choice can disappear while the current setting remains unchanged.
+  for (let [choices, maximum] of [
+    [[1953, 1947, 1951], 300],
+    [[1947, 1952, 1951], 120],
+  ]) {
+    now += 60000;
+    item = group(1951, choices);
+    await flow.client.refresh();
+    assert.deepEqual(settings(), { autoRelockSeconds: 30, maxAutoRelockDurationSeconds: maximum });
+  }
+  item = 14;
+  now += 60000;
+  await flow.client.refresh();
+  assert.deepEqual(settings(), { autoRelockSeconds: 30, maxAutoRelockDurationSeconds: 120 });
+  let command = flow.transports[0].command;
+  let calls = command.mock.callCount();
+  await assert.rejects(flow.client.set('lock', { auto_relock_duration: 120 }), /unsupported/);
+  assert.equal(command.mock.callCount(), calls);
+  let changedChoice = (choice) => {
+    let invalid = group(1947);
+    Object.assign(invalid.subitems[1], choice);
+    return invalid;
+  };
+  for (let invalid of [
+    [group(1947), group(1952)],
+    group(0),
+    { ...group(1947), itemRef: { id: 1946, associatedId: { value: 'foreign' } } },
+    { ...group(1947), itemRef: { id: 1946 } },
+    { ...group(1947), subitems: [group(1947).subitems[0]] },
+    changedChoice({ selected: { state: 1 } }),
+    changedChoice({ itemRef: { id: 1951, associatedId: { value: 'foreign' } } }),
+    changedChoice({ selected: { number: 2 } }),
+    changedChoice({ itemRef: { id: 1947 } }),
+    changedChoice({ itemRef: { id: 1955 } }),
+  ]) {
+    item = invalid;
+    now += 60000;
+    await flow.client.refresh();
+    assert.deepEqual(settings(), {});
+  }
+  item = group(1951);
+  now += 60000;
+  await flow.client.refresh();
+  assert.deepEqual(settings(), { autoRelockSeconds: 30, maxAutoRelockDurationSeconds: 600 });
+  item = 7;
+  now += 60000;
+  await flow.client.refresh();
+  assert.equal(settings(), undefined);
+  let deniedReads = reads;
+  now += 120000;
+  await flow.client.refresh();
+  assert.equal(reads, deniedReads);
+  // A new physical identity at the same routing UUID must get its own probe.
+  flow.graph.homes[0].devices[2].id.thirdPartyId.id = 'replacement';
+  item = group(1947);
+  await flow.client.refresh();
+  assert.deepEqual(settings(), { autoRelockSeconds: 0, maxAutoRelockDurationSeconds: 600 });
 });
 
 test('camera discovery reads physical serial and technical model from page 25', async (context) => {
@@ -3638,7 +3786,9 @@ for (let reason of [
   });
 }
 
-test('unavailable camera audio preferences preserve identity without scheduling more reads', async (context) => {
+test('rejected camera audio page preserves identity and waits for reconnection', async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
   let flow = cameraVolumePreferences(context);
   let create = runtime.create;
   runtime.create = (options) => {
@@ -3653,7 +3803,8 @@ test('unavailable camera audio preferences preserve identity without scheduling 
   };
   await flow.client.connect();
   assert.equal(flow.client.resources.get('camera').value.technicalInformation.serialNumber, 'CAMERATEST123');
-  assert.deepEqual(flow.client.resources.get('camera').value.cameraSettings, {});
+  assert.equal(flow.client.resources.get('camera').value.cameraSettings, undefined);
+  now += 120000;
   await flow.client.refresh();
   assert.equal(
     flow.transports[0].command.mock.calls.filter(
@@ -3662,6 +3813,10 @@ test('unavailable camera audio preferences preserve identity without scheduling 
     2,
   );
   assert.equal(JSON.stringify(flow.client.resources.get('camera').value).includes('fabricated-private-value'), false);
+  flow.client.disconnect();
+  runtime.create = create;
+  await flow.client.connect();
+  assert.equal(flow.client.resources.get('camera').value.cameraSettings.speakerVolume, 80);
 });
 
 test('a replacement camera identity gets its own audio baseline', async (context) => {
@@ -5158,7 +5313,9 @@ test('Protect preference updates accepted during reconciliation survive the olde
   assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 2 });
 });
 
-test('failed Protect preference reads retain state and wait for another modes notification', async (context) => {
+test('transient Protect push failures retain state and reconcile after one minute despite more pushes', async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
   let flow = setup(context, { registerPush: pushRegistration });
   flow.graph.homes[0].devices.push(device('protect', 'SMOKE_DETECTOR'));
   flow.traits.push({ uuid: { value: 'protect' }, category: [] });
@@ -5172,7 +5329,7 @@ test('failed Protect preference reads retain state and wait for another modes no
     if (args[2] === 'GetUserPreferences') {
       reads++;
       if (failed === true) {
-        return Promise.resolve({ status: 7, data: [] });
+        return Promise.resolve({ status: 14, data: [] });
       }
     }
     return command(...args);
@@ -5182,14 +5339,16 @@ test('failed Protect preference reads retain state and wait for another modes no
   context.mock.timers.tick(250);
   await flushPush();
   assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 1 });
-  context.mock.timers.tick(60000);
-  await flushPush();
-  assert.equal(reads, 1);
+  now += 59999;
   failed = false;
   flow.preferences.item.selected.state = 2;
   await flow.pushes.at(-1).options.onData(modes, () => true);
   context.mock.timers.tick(250);
   await flushPush();
+  await flow.client.refresh();
+  assert.equal(reads, 1);
+  now++;
+  await flow.client.refresh();
   assert.equal(reads, 2);
   assert.deepEqual(flow.client.resources.get('protect').value.protectSettings, { nightlyPromise: 2 });
 });
@@ -5599,6 +5758,8 @@ test('failed initial Protect preferences retry with backoff and stop polling aft
   await flow.client.refresh();
   assert.equal(reads, 1);
   now++;
+  await flow.client.refresh();
+  assert.equal(reads, 2);
   await flow.client.refresh();
   assert.equal(reads, 2);
   now += 60000;
@@ -6300,7 +6461,7 @@ for (let kind of ['CAMERA', 'DOORBELL']) {
   });
 }
 
-test('video refresh preserves the previous page on failure and limits overlapping status reads to one follow-up', async (context) => {
+test('video refresh ignores empty or foreign pages and coalesces overlapping reads', async (context) => {
   let flow = cameraVideoPreferences(context, 'CAMERA', { registerPush: pushRegistration });
   await flow.client.connect();
   let push = flow.pushes.at(-1).options;
@@ -6308,7 +6469,6 @@ test('video refresh preserves the previous page on failure and limits overlappin
   let transport = flow.transports[0];
   let gate = Promise.withResolvers();
   let replies = [
-    { status: 7, data: [] },
     { status: 0, data: [{ item: [] }] },
     { status: 0, data: [{ item: [{ itemRef: { associatedId: { value: 'foreign' }, id: 517 } }] }] },
     gate.promise,
@@ -6316,7 +6476,7 @@ test('video refresh preserves the previous page on failure and limits overlappin
   ];
   transport.command = context.mock.fn(async () => replies.shift());
   let settings = () => flow.client.resources.get('camera').value.cameraVideoSettings;
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 3; i++) {
     await push.onData(status, () => true);
     context.mock.timers.tick(250);
     await flushPush();
@@ -6325,7 +6485,7 @@ test('video refresh preserves the previous page on failure and limits overlappin
   await push.onData(status, () => true);
   await push.onData(status, () => true);
   context.mock.timers.tick(500);
-  assert.equal(transport.command.mock.callCount(), 4);
+  assert.equal(transport.command.mock.callCount(), 3);
   gate.resolve({ status: 0, data: [structuredClone(flow.preferences)] });
   await flushPush();
   let items = flow.preferences.item.at(-1).subitems;
@@ -6334,7 +6494,7 @@ test('video refresh preserves the previous page on failure and limits overlappin
   context.mock.timers.tick(250);
   await flushPush();
   assert.equal(settings().night_vision_mode, 'on');
-  assert.equal(transport.command.mock.callCount(), 5);
+  assert.equal(transport.command.mock.callCount(), 4);
 });
 
 test('a camera page accepted during discovery survives the older snapshot', async (context) => {
@@ -6485,27 +6645,83 @@ for (let reason of ['missing', 'duplicate', 'owner', 'item-owner', 'root-owner',
   });
 }
 
-test('camera video preference failure preserves identity and is not polled', async (context) => {
-  let flow = cameraVideoPreferences(context);
-  let transportCommand = undefined;
+test('camera audio and video retry transient failures independently without extra updates or polling after recovery', async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  let batches = [];
+  let flow = cameraVideoPreferences(context, 'CAMERA', { onData: (batch) => batches.push(batch) });
+  let reads = [];
+  let failures = { 49: 1, 50: 2 };
   let create = runtime.create;
   runtime.create = (options) => {
     let transport = create(options);
-    transportCommand = transport.command;
-    transport.command = context.mock.fn((...args) => args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 50
-      ? Promise.resolve({ status: 5, data: [] }) : transportCommand(...args));
+    let command = transport.command;
+    transport.command = context.mock.fn((...args) => {
+      if (args[2] === 'GetUserPreferences') {
+        let page = args[3].pageCode[0];
+        reads.push(page);
+        if (failures[page] > 0) {
+          failures[page]--;
+          return { status: 14, data: [] };
+        }
+      }
+      return command(...args);
+    });
     return transport;
   };
   await flow.client.connect();
-  assert.deepEqual(flow.client.resources.get('camera').value.cameraVideoSettings, {});
-  await flow.client.refresh();
-  let videoReads = flow.transports[0].command.mock.calls.filter(
-    (call) => call.arguments[2] === 'GetUserPreferences' && call.arguments[3].pageCode[0] === 50,
-  );
-  assert.equal(videoReads.length, 1);
+  assert.deepEqual(reads, [25, 49, 50]);
   await assert.rejects(flow.client.set('camera', { status_led_brightness: 'auto' }), /unsupported/);
+  now += 59999;
+  await flow.client.refresh();
+  assert.deepEqual(reads, [25, 49, 50]);
+  now++;
+  await flow.client.refresh();
+  assert.deepEqual(reads, [25, 49, 50, 49, 50]);
+  assert.equal(flow.client.resources.get('camera').value.cameraSettings.speakerVolume, 80);
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings, undefined);
+  now += 59999;
+  await flow.client.refresh();
+  assert.equal(batches.length, 2);
+  assert.equal(reads.length, 5);
+  now++;
+  await flow.client.refresh();
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.night_vision_mode, 'auto');
+  now += 120000;
+  await flow.client.refresh();
+  assert.deepEqual(reads, [25, 49, 50, 49, 50, 50]);
+  assert.equal(batches.length, 3);
 });
 
+test('denied camera video page stops both push and scheduled reads until the device is replaced', async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  let flow = cameraVideoPreferences(context, 'CAMERA', { registerPush: pushRegistration });
+  await flow.client.connect();
+  let transport = flow.transports[0];
+  let command = transport.command;
+  let reads = 0;
+  transport.command = context.mock.fn((...args) => {
+    if (args[2] === 'GetUserPreferences' && args[3].pageCode[0] === 50 && ++reads === 1) {
+      return { status: 12, data: [] };
+    }
+    return command(...args);
+  });
+  for (let i = 0; i < 2; i++) {
+    await flow.pushes.at(-1).options.onData(pushed('camera', 'deviceStatus', {}), () => true);
+    context.mock.timers.tick(250);
+    await flushPush();
+    now += 120000;
+    await flow.client.refresh();
+  }
+  assert.equal(reads, 1);
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings, undefined);
+  await assert.rejects(flow.client.set('camera', { status_led_brightness: 'auto' }), /unsupported/);
+  flow.graph.homes[0].devices.at(-1).id.thirdPartyId.id = 'replacement';
+  await flow.client.refresh();
+  assert.equal(reads, 2);
+  assert.equal(flow.client.resources.get('camera').value.cameraVideoSettings.night_vision_mode, 'auto');
+});
 
 test('replacement camera identity reads new video settings and rejects failed writes', async (context) => {
   let flow = cameraVideoPreferences(context);

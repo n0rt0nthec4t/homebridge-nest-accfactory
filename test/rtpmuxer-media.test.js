@@ -1170,7 +1170,10 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
         assert.equal(manager.supportsHardwareEncoder('h264'), true);
       }
       let warnings = '';
+      let submitted = new Set();
+      let reported = [];
       let [handle, returnAudio] = manager.startLive({
+        onVideoProgress: (frames, pts) => reported.push(pts),
         onStderr(data) {
           warnings += data.toString();
         },
@@ -1252,12 +1255,15 @@ for (let [sourceAudio, videoDelay, variableRate = false, transcode = false, addr
         assert.equal(stopped, false, 'FFmpeg exited before source completion');
         if (event.type === 'video') {
           output.writeVideo(event.data, event.timestamp);
+          submitted.add(output.videoPts);
         } else {
           output.writeAudio({ data: event.data, samples: WebRTC.opusPacketSamples(event.data) }, event.timestamp);
         }
       }
       await output.close();
       let result = await finished;
+      assert.ok(reported.length > 0, warnings);
+      assert.ok(reported.every((pts) => transcode === true ? submitted.has(pts) : pts === undefined), JSON.stringify(reported));
       await delay(50);
       assert.equal(result.code, 0, handle.diagnosticLines.join('\n'));
       assert.equal(warnings.includes('Timestamps are unset in a packet for stream 0'), false);
@@ -1632,7 +1638,16 @@ for (let [sourceAudio, tier, inputSize, expectedSize, sourceVideo = 'h264', upgr
       transport.close = async () => transport.setState(WebRTC.STATE.CLOSED);
       let debug = inputSize === '1152x864';
       let device = { online: true, streaming_enabled: true, audio_enabled: true };
-      let streamer = new Streamer('modern-media', device, { webrtc: transport, ffmpegDebug: debug });
+      let summary = undefined;
+      let log = {
+        info() {}, warn() {}, error() {}, success() {},
+        debug(message, ...args) {
+          if (message.startsWith('Media stream summary')) {
+            summary = args.at(-1);
+          }
+        },
+      };
+      let streamer = new Streamer('modern-media', device, { webrtc: transport, ffmpegDebug: debug, log });
       context.after(async () => {
         await streamer.stopEverything();
         await manager.shutdown();
@@ -1717,6 +1732,9 @@ for (let [sourceAudio, tier, inputSize, expectedSize, sourceVideo = 'h264', upgr
         assert.ok(keys.some((time) => Math.abs(time - second) < 0.01), JSON.stringify(keys));
       }
       await output.stop();
+      if (debug === true) {
+        assert.ok(summary.matchedVideoFrames >= 60, JSON.stringify(summary));
+      }
     },
   );
 }

@@ -395,7 +395,7 @@ export default class WebRTC {
         }
         if (channel.label === 'lms_notifications') {
           this.#watchNotifications(session, channel);
-        } else if (channel.label === 'lms_timing' && this.ffmpegDebug === true) {
+        } else if (channel.label === 'lms_timing') {
           this.#watchTiming(session, channel);
         }
       });
@@ -658,6 +658,20 @@ export default class WebRTC {
       }
     });
     video.timing = subscription;
+  }
+
+  // Compare the first fragment with Google's rolling baseline. Unsigned subtraction
+  // handles RTP wrap and rejects pictures preceding the reference.
+  #relativeArrivalMs(video, timestamp, arrival) {
+    let reference = video.reference;
+    if (reference === undefined || arrival < reference.receivedAt || arrival - reference.receivedAt >= GOOGLE_TIMING_WINDOW_MS) {
+      return;
+    }
+    let elapsed = (((timestamp - reference.timestamp) >>> 0) * 1000) / video.hz;
+    let delay = arrival - reference.time - elapsed;
+    if (elapsed < GOOGLE_TIMING_WINDOW_MS && delay >= 0 && delay < GOOGLE_TIMING_WINDOW_MS) {
+      return Math.round(delay);
+    }
   }
 
   // Google reports camera ingress separately from delivery to this peer.
@@ -1266,20 +1280,14 @@ export default class WebRTC {
           if (video.google !== undefined) {
             gap.google = { ...video.google.status, ageMs: now - video.google.receivedAt };
           }
-          // Compare the resumed packet with Google's video clock, before local assembly.
-          // Like the Google player, accept only forward RTP offsets within 30 seconds.
-          let reference = video.reference;
-          if (reference !== undefined && now - reference.receivedAt < GOOGLE_TIMING_WINDOW_MS) {
-            let elapsed = (((rtpTimestamp - reference.timestamp) >>> 0) * 1000) / video.hz;
-            let delay = now - reference.time - elapsed;
-            if (elapsed < GOOGLE_TIMING_WINDOW_MS && delay >= 0 && delay < GOOGLE_TIMING_WINDOW_MS) {
-              gap.timing = {
-                referenceAgeMs: now - reference.receivedAt,
-                relativeArrivalMs: Math.round(delay),
-                previousFrameSpanMs: video.frameSpan,
-                previousFrameWaitMs: video.frameWait,
-              };
-            }
+          let relativeArrivalMs = this.#relativeArrivalMs(video, rtpTimestamp, now);
+          if (relativeArrivalMs !== undefined) {
+            gap.timing = {
+              referenceAgeMs: now - video.reference.receivedAt,
+              relativeArrivalMs,
+              previousFrameSpanMs: video.frameSpan,
+              previousFrameWaitMs: video.frameWait,
+            };
           }
           // Limit cumulative receiver stats to one outstanding read per track.
           video.gapPending = true;
@@ -2366,6 +2374,7 @@ export default class WebRTC {
         return false;
       }
       if (frame !== undefined) {
+        media.relativeArrivalMs = this.#relativeArrivalMs(session.video, frame.ts, frame.start);
         media.timestamp = this.#time(session, session.video, frame.ts, frame.anchor ?? frame.start);
         if (media.timestamp === undefined || parser.prepareFrame(media) === false) {
           return false;

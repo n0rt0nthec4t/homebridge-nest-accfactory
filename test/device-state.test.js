@@ -1827,9 +1827,17 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     };
     let mapped = processRawData(undefined, raw, { options: {} }).YALE_NATIVE_FIXTURE;
     assert.equal(mapped.full, true);
-    let flow = await setup(context, 'lock', { serialNumber: 'YALE_NATIVE_FIXTURE' });
+    raw[getResourceKey('account', 'HomeGraph', 'lock')].value.lockSettings = { autoRelockSeconds: 120, maxAutoRelockDurationSeconds: 600 };
+    let selected = processRawData(undefined, raw, { options: {} }).YALE_NATIVE_FIXTURE.data;
+    let flow = await setup(context, 'lock', { ...selected, tampered: false });
     let uuid = flow.device.accessory.UUID;
     let service = flow.device.lockService;
+    assert.equal(service.testCharacteristic(C.LockManagementAutoSecurityTimeout), true);
+    let timeout = service.getCharacteristic(C.LockManagementAutoSecurityTimeout);
+    assert.equal(timeout.value, 120);
+    assert.equal(timeout.props.maxValue, 600);
+    await flow.device.update({ auto_relock_duration: 0 });
+    assert.equal(timeout.value, 0);
     await flow.device.update(mapped.data);
     assert.equal(service.testCharacteristic(C.StatusTampered), true);
     assert.equal(service.testCharacteristic(C.LockManagementAutoSecurityTimeout), true);
@@ -1851,7 +1859,12 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     assert.equal(flow.device.accessory.UUID, uuid);
   });
 
-  for (let fields of [{ auto_relock_duration: undefined }, { max_auto_relock_duration: undefined }, { auto_relock_duration: '0' }]) {
+  for (let fields of [
+    { auto_relock_duration: undefined },
+    { max_auto_relock_duration: undefined },
+    { auto_relock_duration: 600, max_auto_relock_duration: null },
+    { auto_relock_duration: '0' },
+  ]) {
     test('lock omits auto-relock control for unavailable fields: ' + inspect(fields, { breakLength: Infinity }), async (context) => {
       let flow = await setup(context, 'lock', fields);
       assert.equal(flow.device.lockService.testCharacteristic(C.LockManagementAutoSecurityTimeout), false);

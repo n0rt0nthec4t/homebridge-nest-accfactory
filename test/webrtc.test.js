@@ -3502,6 +3502,19 @@ test('video gap diagnostics compare primary sequence and timestamp across rollov
   assert.equal(gap.inbound.nacks, 5);
 });
 
+test('Google timing follows pictures across RTP wrap with diagnostics disabled', async (t) => {
+  let flow = await videoFlow(t);
+  let channel = { label: 'lms_timing', onMessage: new Event() };
+  flow.peers[0].onDataChannel.emit(channel);
+  let origin = 0xfffff000;
+  flow.keyframe(origin);
+  assert.equal(flow.media.at(-1).relativeArrivalMs, undefined);
+  channel.onMessage.execute(Writer.create().uint32(24).uint32(origin).uint32(48).int64(1000000).uint32(56).int64(1000000).finish());
+  t.mock.timers.tick(200);
+  flow.keyframe((origin + 9000) >>> 0);
+  assert.equal(flow.media.at(-1).relativeArrivalMs, 100);
+});
+
 test('Google timing compares resumed RTP arrival with a rolling clock baseline without changing delivery', async (t) => {
   let flow = await videoFlow(t);
   let gaps = [];
@@ -3515,9 +3528,8 @@ test('Google timing compares resumed RTP arrival with a rolling clock baseline w
   let peer = flow.peers[0];
   let channel = { label: 'lms_timing', onMessage: new Event() };
   peer.onDataChannel.emit(channel);
-  assert.equal(channel.onMessage.length, 0);
+  assert.equal(channel.onMessage.length, 1);
   flow.transport.ffmpegDebug = true;
-  peer.onDataChannel.emit(channel);
   let replacement = { label: 'lms_timing', onMessage: new Event() };
   peer.onDataChannel.emit(replacement);
   let timing = (timestamp, sent) => Writer.create().uint32(24).uint32(timestamp).uint32(48).int64(sent).uint32(56).int64(sent).finish();

@@ -57,13 +57,13 @@ const THERMOSTAT_MODELS = [
     voltage: [3.6, 4.0],
   },
   {
-    pattern: /^(?:nest\.resource\.(?:NestLearningThermostat3(?:v2)?Resource|NestAmber2DisplayResource)$|NEST_THERMOSTAT_3_DISPLAY(?:\.|$))/,
+    pattern: /^nest\.resource\.Nest(?:LearningThermostat3(?:v2)?|Amber2Display)Resource$|^NEST_THERMOSTAT_(?:3_DISPLAY|DISPLAY_3)(?:\.|$)/,
     name: 'Learning Thermostat (3rd gen)',
     rechargeable: true,
     voltage: [3.6, 4.0],
   },
   {
-    pattern: /^google\.resource\.GoogleBismuth1Resource$/,
+    pattern: /^google\.resource\.GoogleBismuth1Resource$|^NEST_LEARNING_THERMOSTAT_4(?:\.|$)/,
     name: 'Learning Thermostat (4th gen)',
     rechargeable: true,
     voltage: [3.6, 4.0],
@@ -89,7 +89,7 @@ function thermostatModel(raw) {
 
 export default class NestThermostat extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.THERMOSTAT;
-  static VERSION = '2026.12.22'; // Code version
+  static VERSION = '2026.12.28'; // Code version
 
   thermostatService = undefined;
   batteryService = undefined;

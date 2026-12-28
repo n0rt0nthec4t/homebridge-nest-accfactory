@@ -17,7 +17,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.27
+// Code version 2026.12.28
 // Mark Hulskamp
 'use strict';
 
@@ -407,6 +407,7 @@ export default class Streamer {
       // Link indexes only so an evicted picture cannot pin earlier payloads.
       let previousKeyframe = keyFrame === true ? this.#media.lastKeyframe : undefined;
       retained = timeline.add({
+        relativeArrivalMs: media.relativeArrivalMs,
         type, arrivedAt, time, presentationTime: timestamp, bytes, codec, config, keyFrame, rasl, nals, startNals, previousKeyframe,
       }, cutoff);
     } else if (type === 'audio') {
@@ -978,6 +979,9 @@ export default class Streamer {
         durationMs: Math.round(now - stats.startedAt),
         ...output.muxer.deliveryStats(stats.startedAt),
         ffmpegSampledFrames: stats.progress?.frames,
+        matchedVideoFrames: stats.progress?.matched,
+        maxVideoBacklogMs: stats.progress?.maxBacklogMs,
+        maxFfmpegMs: stats.progress?.maxFfmpegMs,
         videoProgressGaps: stats.progress?.gaps,
         playoutDelayMs: Math.round(output.playoutDelay),
         maxProgressGapMs: stats.progress === undefined ? undefined : Math.round(stats.progress.maxGapMs),
@@ -1021,6 +1025,7 @@ export default class Streamer {
     let picture = undefined;
 
     // Only a new recording drains pre-roll. Reconnects always start at the live edge.
+    output.stats?.progress?.pending?.clear();
     output.prebufferEnd = undefined;
     if (recording === true && options !== undefined) {
       timeline.trim(now - this.#bufferDuration);
@@ -1161,8 +1166,12 @@ export default class Streamer {
     let settings = { ...requirements, id: sessionID, input: muxer, ports: muxer.ports, talkback };
     if (output.stats !== undefined) {
       let progress = { maxGapMs: 0, gaps: 0 };
+      if (type === Streamer.STREAM_TYPE.RECORD || requirements.tier !== undefined || settings.transcode === true) {
+        progress.pending = new Map();
+        progress.matched = 0;
+      }
       output.stats.progress = progress;
-      settings.onVideoProgress = (frames) => {
+      settings.onVideoProgress = (frames, pts) => {
         if (output.state !== 'active' || frames <= (progress.frames ?? 0)) {
           return;
         }
@@ -1170,6 +1179,24 @@ export default class Streamer {
         let now = performance.now();
         let gap = Math.round(now - (progress.lastAt ?? now));
         progress.lastAt = now;
+
+        // A filter can omit pictures and an encoder can reorder them. Match only
+        // the exact PTS submitted to this process, never the nearest frame.
+        let sample = progress.pending?.get(pts);
+        if (sample !== undefined) {
+          progress.pending.delete(pts);
+          progress.matched++;
+          let ffmpegMs = Math.round(now - sample.submittedAt);
+          progress.maxFfmpegMs = Math.max(progress.maxFfmpegMs ?? 0, ffmpegMs);
+          if (Math.max(sample.relativeArrivalMs ?? 0, sample.backlogMs, sample.queueMs, ffmpegMs) >= 1000 &&
+            now - (progress.reportedAt ?? -Infinity) >= 10000) {
+            progress.reportedAt = now;
+            this.log?.debug?.('Video timing for "%s": %j', sessionID, {
+              relativeArrivalMs: sample.relativeArrivalMs, backlogMs: sample.backlogMs, queueMs: sample.queueMs, ffmpegMs,
+            });
+          }
+        }
+
         progress.maxGapMs = Math.max(progress.maxGapMs, gap);
         if (gap >= LIVE_BACKLOG_MS) {
           progress.gaps++;
@@ -1384,6 +1411,23 @@ export default class Streamer {
         }
 
         muxer.writeVideo(starting === true ? item.startNals ?? item.nals : item.nals, presentationTime, item.config);
+
+        // Measure against the latest video watermark, independently of audio.
+        // Exclude intentional recording pre-roll and bound unmatched filter inputs.
+        let progress = output.stats?.progress;
+        if (progress !== undefined && item.index >= (output.prebufferEnd?.video ?? 0)) {
+          let backlogMs = Math.round(media.video - item.time);
+          progress.maxBacklogMs = Math.max(progress.maxBacklogMs ?? 0, backlogMs);
+          if (progress.pending !== undefined) {
+            let submittedAt = performance.now();
+            if (progress.pending.size >= 256) {
+              progress.pending.delete(progress.pending.keys().next().value);
+            }
+            progress.pending.set(muxer.videoPts, {
+              submittedAt, backlogMs, queueMs: Math.round(submittedAt - item.arrivedAt), relativeArrivalMs: item.relativeArrivalMs,
+            });
+          }
+        }
 
         // Slew the shared A/V deadline only during regular direct live playback.
         // Keep recording timing fixed and leave Modern tier pacing to HAP.

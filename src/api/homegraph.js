@@ -11,7 +11,7 @@
 // GoogleHomePush owns receiver enrollment/recovery; this API owns state ingestion
 // and optional persistence of that receiver's enrollment through HAP storage.
 //
-// Code version 2026.12.27
+// Code version 2026.12.28
 // Mark Hulskamp
 
 // Define node.js modules
@@ -64,14 +64,23 @@ const PREFERENCE_ITEM_LIMIT = 4096;
 const PREFERENCE_SUBTITLE_LIMIT = 65536;
 const PUSH_REFRESH_DELAY = 250;
 const DEVICE_READ_CONCURRENCY = 4;
-// Observed invalidations. The category can repeat unchanged while the page changes.
-const PREFERENCE_REFRESH_RULES = [
+// Read each optional page separately. Only observed push categories invalidate
+// a page. Locks have no known push signal, so reconcile confirmed settings.
+const DEVICE_PREFERENCES = [
+  {
+    devices: [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL],
+    page: GOOGLE_HOME_PREFERENCE_PAGE.CAMERA_AUDIO_SETTINGS,
+    decode: readCameraAudioPreferences,
+    property: 'cameraSettings',
+    failure: 'HomeGraph camera audio preferences unavailable',
+  },
   {
     devices: [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL],
     categories: ['deviceStatus'],
     page: GOOGLE_HOME_PREFERENCE_PAGE.CAMERA_VIDEO_SETTINGS,
     decode: readCameraVideoPreferences,
     property: 'cameraVideoSettings',
+    failure: 'HomeGraph camera video preferences unavailable',
   },
   {
     devices: [DEVICE_TYPE.PROTECT],
@@ -79,6 +88,16 @@ const PREFERENCE_REFRESH_RULES = [
     page: GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS,
     decode: readProtectPreferences,
     property: 'protectSettings',
+    failure: 'HomeGraph Protect settings unavailable',
+  },
+  {
+    devices: [DEVICE_TYPE.LOCK],
+    page: GOOGLE_HOME_PREFERENCE_PAGE.LOCK_DEVICE_SETTINGS,
+    decode: readLockPreferences,
+    property: 'lockSettings',
+    requiresIdentity: true,
+    refreshInterval: 60000,
+    failure: 'HomeGraph lock preferences unavailable',
   },
 ];
 const SNAPSHOT_RETRY_INTERVAL = 60000; // Reuse the existing image after a capture resource limit.
@@ -369,7 +388,7 @@ function readThermostatPreferences(page, deviceId) {
   return {};
 }
 
-function readCameraPreferences(page, deviceId) {
+function readCameraAudioPreferences(page, deviceId) {
   let matches = page?.items.get(GOOGLE_HOME_PREFERENCE_ITEM.CAMERA_AUDIO_OUTPUT_VOLUME);
   if (matches === undefined || matches.length !== 1) {
     return {};
@@ -451,6 +470,51 @@ function readCameraVideoPreferences(page, deviceId) {
     }
   }
   return settings;
+}
+
+// Only the explicit time choices have units. Legacy Low/Medium/High levels
+// and the SDK's autoRelockTime attribute use different representations.
+const LOCK_TIMEOUT_SECONDS = new Map([
+  [GOOGLE_HOME_PREFERENCE_ITEM.LOCK_AUTO_LOCK_OFF, 0],
+  [GOOGLE_HOME_PREFERENCE_ITEM.LOCK_AUTO_LOCK_30_SECONDS, 30],
+  [GOOGLE_HOME_PREFERENCE_ITEM.LOCK_AUTO_LOCK_2_MINUTES, 120],
+  [GOOGLE_HOME_PREFERENCE_ITEM.LOCK_AUTO_LOCK_5_MINUTES, 300],
+  [GOOGLE_HOME_PREFERENCE_ITEM.LOCK_AUTO_LOCK_10_MINUTES, 600],
+]);
+
+function readLockPreferences(page, deviceId) {
+  let groups = page.items.get(GOOGLE_HOME_PREFERENCE_ITEM.LOCK_AUTO_LOCK_TIME);
+  if (page.rootMatches !== true || groups?.length !== 1) {
+    return;
+  }
+  let { item, owner, children } = groups[0];
+  if ((owner !== undefined && owner !== deviceId) || (item.itemRef.associatedId?.value ?? owner) !== deviceId || children.length < 2) {
+    return;
+  }
+  let seconds = undefined;
+  let maximum = 0;
+  for (let child of children) {
+    let id = child?.itemRef?.id;
+    let state = child?.selected?.state;
+    let duration = LOCK_TIMEOUT_SECONDS.get(id);
+    if (
+      duration === undefined ||
+      page.items.get(id)?.length !== 1 ||
+      (child.itemRef.associatedId !== undefined && child.itemRef.associatedId?.value !== deviceId) ||
+      (state !== 1 && state !== 2)
+    ) {
+      return;
+    }
+    // The highest listed choice is specific to this page, independent of the selection.
+    maximum = Math.max(maximum, duration);
+    if (state === 1) {
+      if (seconds !== undefined) {
+        return;
+      }
+      seconds = duration;
+    }
+  }
+  return seconds === undefined ? undefined : { autoRelockSeconds: seconds, maxAutoRelockDurationSeconds: maximum };
 }
 
 function readIdentityPreferences(page, deviceId) {
@@ -729,6 +793,38 @@ export default class HomeGraphAPI {
     return response === undefined ? undefined : indexPreferencePage(response, resource.id);
   }
 
+  // Discovery and push share one retry policy. Only reconciliation retries a
+  // failed read, so repeated push notifications cannot bypass its deadline.
+  async #readDevicePreference(connection, resource, rule, isCurrent) {
+    let previous = resource.value[rule.property];
+    try {
+      let result = await this.#readPreferencePage(connection, resource, rule.page, isCurrent);
+      if (result === undefined || isCurrent() !== true) {
+        return;
+      }
+      if (rule.categories !== undefined && previous !== undefined && (result.rootMatches !== true || result.items.size === 0)) {
+        return { settings: previous, nextRead: null };
+      }
+      let settings = rule.decode(result, resource.id);
+      // Only poll a page once the device has returned a supported selection.
+      if (rule.refreshInterval !== undefined && settings === undefined && previous === undefined) {
+        return { settings: undefined, nextRead: null };
+      }
+      return { settings: settings ?? {}, nextRead: rule.refreshInterval === undefined ? null : Date.now() + rule.refreshInterval };
+    } catch (error) {
+      if (isCurrent() !== true) {
+        return;
+      }
+      this.#options.log?.debug?.(rule.failure);
+      // Invalid argument, permission denied and unimplemented are permanent
+      // for this device identity. A new device or session starts fresh.
+      if ([3, 7, 12].includes(error.status) === true) {
+        return { settings: undefined, nextRead: Infinity };
+      }
+      return { settings: previous, nextRead: Date.now() + PREFERENCE_RETRY_INTERVAL };
+    }
+  }
+
   // Build discovery and traits together before publishing changes. A failed or retired
   // read leaves the previous complete snapshot available to GET and later comparisons.
   async refresh() {
@@ -928,11 +1024,6 @@ export default class HomeGraphAPI {
             connection.technicalRetry.delete(id);
           }
         }
-        for (let id of connection.protectSettingsReads?.keys() ?? []) {
-          if (resources.get(id)?.metadata.type !== DEVICE_TYPE.PROTECT) {
-            connection.protectSettingsReads.delete(id);
-          }
-        }
         for (let resource of resources.values()) {
           let device = resource.device;
           resource.value = {
@@ -959,7 +1050,13 @@ export default class HomeGraphAPI {
         // initial device baseline. Reuse accepted metadata for unchanged ownership.
         for (let resource of resources.values()) {
           if (this.#isDeviceCurrent(resource.id, resource) === true) {
-            let value = this.resources.get(resource.id).value;
+            let previous = this.resources.get(resource.id);
+            let value = previous.value;
+            // Stage deadlines with the matching identity. A failed discovery
+            // must not change the schedule owned by the committed snapshot.
+            if (connection.ready === true && previous.preferenceSchedule !== undefined) {
+              resource.preferenceSchedule = { ...previous.preferenceSchedule };
+            }
             if (value.technicalInformation !== undefined) {
               resource.value.technicalInformation = value.technicalInformation;
             }
@@ -986,16 +1083,10 @@ export default class HomeGraphAPI {
             if (value.floodlightId !== undefined) {
               resource.value.floodlightId = value.floodlightId;
             }
-            for (let { devices, property } of PREFERENCE_REFRESH_RULES) {
+            for (let { devices, property } of DEVICE_PREFERENCES) {
               if (devices.includes(resource.metadata.type) === true && value[property] !== undefined) {
                 resource.value[property] = value[property];
               }
-            }
-            if (
-              [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL].includes(resource.metadata.type) === true &&
-              value.cameraSettings !== undefined
-            ) {
-              resource.value.cameraSettings = value.cameraSettings;
             }
           }
         }
@@ -1040,10 +1131,14 @@ export default class HomeGraphAPI {
                 }
               }
             }
-            for (let [id, settings] of preferenceUpdates) {
+            for (let [id, rules] of preferenceUpdates) {
               let resource = resources.get(id);
               if (this.#isDeviceCurrent(id, resource) === true) {
-                Object.assign(resource.value, settings);
+                let latest = this.resources.get(id);
+                for (let { page, property } of rules) {
+                  resource.value[property] = latest.value[property];
+                  resource.preferenceSchedule[page] = latest.preferenceSchedule[page];
+                }
               }
             }
             return { homes, resources, graph };
@@ -1139,8 +1234,11 @@ export default class HomeGraphAPI {
             }
             changes.push(change);
           } else if (kind === RESOURCE_KIND.DEVICE) {
-            // An identical poll must not retire an in-flight command.
-            next.resources.set(resourceId, this.resources.get(resourceId));
+            // A changed retry deadline must commit even when the values match.
+            let previous = this.resources.get(resourceId);
+            if (isDeepStrictEqual(previous?.preferenceSchedule, next.resources.get(resourceId)?.preferenceSchedule) === true) {
+              next.resources.set(resourceId, previous);
+            }
           }
         };
 
@@ -1236,8 +1334,10 @@ export default class HomeGraphAPI {
         if (next.thermostatStatus !== undefined && connection.statusUpdates !== undefined) {
           connection.statusUpdates.add(next.id);
         }
-        if (next.preferences !== undefined && connection.preferenceUpdates !== undefined) {
-          connection.preferenceUpdates.set(next.id, { ...connection.preferenceUpdates.get(next.id), ...next.preferences });
+        if (next.preference !== undefined && connection.preferenceUpdates !== undefined) {
+          let rules = connection.preferenceUpdates.get(next.id) ?? new Set();
+          rules.add(next.preference);
+          connection.preferenceUpdates.set(next.id, rules);
         }
         return true;
       });
@@ -1504,8 +1604,10 @@ export default class HomeGraphAPI {
         ) {
           return accepted;
         }
-        for (let { devices, categories, page, decode, property } of PREFERENCE_REFRESH_RULES) {
+        for (let rule of DEVICE_PREFERENCES) {
+          let { devices, categories, page, property } = rule;
           if (
+            categories === undefined ||
             devices.includes(resource.metadata.type) !== true ||
             state.category?.some((category) => categories.includes(category.name) === true) !== true
           ) {
@@ -1516,18 +1618,25 @@ export default class HomeGraphAPI {
             page,
             isCurrent: () => isCurrent() === true && pushCurrent() === true && this.#isDeviceCurrent(id, resource) === true,
             read: async (current) => {
-              let result = await this.#readPreferencePage(connection, resource, page, current);
-              if (result?.rootMatches !== true || result.items.size === 0 || current() !== true) {
+              let target = this.resources.get(id);
+              if (typeof target.preferenceSchedule?.[page] === 'number') {
                 return;
               }
-              let preferences = { [property]: decode(result, id) ?? {} };
+              let result = await this.#readDevicePreference(connection, target, rule, current);
+              if (result === undefined) {
+                return;
+              }
               await this.#commit(
                 connection,
                 () => {
                   let latest = this.resources.get(id);
                   let resources = new Map(this.resources);
-                  resources.set(id, { ...latest, value: { ...latest.value, ...preferences } });
-                  return { homes: this.homes, resources, graph: connection.graph, id, preferences };
+                  resources.set(id, {
+                    ...latest,
+                    value: { ...latest.value, [property]: result.settings },
+                    preferenceSchedule: { ...latest.preferenceSchedule, [page]: result.nextRead },
+                  });
+                  return { homes: this.homes, resources, graph: connection.graph, id, preference: rule };
                 },
                 current,
               );
@@ -2923,7 +3032,7 @@ export default class HomeGraphAPI {
 
   // Gather identity and initial preference/status baselines before discovery commits.
   // Identity failures retain per-device backoff; optional state failures keep the
-  // previous value. Push refreshes own subsequent settings/status reads.
+  // previous value unless the device explicitly rejects the page.
   async #refreshDeviceInformation(connection, resources, refreshStatus) {
     let token = this.#token();
     let isCurrent = () => this.#connection === connection && this.#token() === token;
@@ -3003,91 +3112,30 @@ export default class HomeGraphAPI {
       }
     };
 
-    // One optional audio baseline per camera identity, without a settings timer.
-    // Google rejects combining the audio and device-information page codes.
-    let readCameraAudio = async (resource) => {
-      if (
-        this.#options.discoveryOnly === true ||
-        [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL].includes(resource.metadata.type) !== true ||
-        resource.value.cameraSettings !== undefined ||
-        typeof resource.structureId !== 'string'
-      ) {
+    // Pages on one device are read sequentially within the shared worker limit.
+    // Absent means unread, null stops polling, Infinity also blocks pushes.
+    let readPreferences = async (resource) => {
+      if (this.#options.discoveryOnly === true || typeof resource.structureId !== 'string') {
         return;
       }
-      try {
-        let page = await this.#readPreferencePage(connection, resource, GOOGLE_HOME_PREFERENCE_PAGE.CAMERA_AUDIO_SETTINGS, isCurrent);
-        if (page === undefined || isCurrent() !== true) {
+      for (let rule of DEVICE_PREFERENCES) {
+        if (
+          rule.devices.includes(resource.metadata.type) === false ||
+          (rule.requiresIdentity === true && resource.value.technicalInformation === undefined)
+        ) {
+          continue;
+        }
+        let { page, property } = rule;
+        let schedule = (resource.preferenceSchedule ??= {});
+        if (schedule[page] === null || schedule[page] > Date.now()) {
+          continue;
+        }
+        let result = await this.#readDevicePreference(connection, resource, rule, isCurrent);
+        if (result === undefined) {
           return false;
         }
-
-        // Even an empty result marks this identity's initial read as complete.
-        // Reconciliation carries it forward without adding a volume polling loop.
-        resource.value.cameraSettings = readCameraPreferences(page, resource.id);
-      } catch {
-        // An unavailable optional page must not block identity or trigger polling.
-        resource.value.cameraSettings = {};
-        this.#options.log?.debug?.('HomeGraph camera audio preferences unavailable');
-      }
-    };
-
-    // Seed video settings once per camera identity. Status pushes refresh the page.
-    // Missing choices stay unknown and cannot expose unsupported controls.
-    let readCameraVideo = async (resource) => {
-      if (
-        this.#options.discoveryOnly === true ||
-        [DEVICE_TYPE.CAMERA, DEVICE_TYPE.DOORBELL].includes(resource.metadata.type) !== true ||
-        typeof resource.structureId !== 'string' ||
-        resource.value.cameraVideoSettings !== undefined
-      ) {
-        return;
-      }
-      try {
-        let page = await this.#readPreferencePage(connection, resource, GOOGLE_HOME_PREFERENCE_PAGE.CAMERA_VIDEO_SETTINGS, isCurrent);
-        if (page === undefined || isCurrent() !== true) {
-          return false;
-        }
-        resource.value.cameraVideoSettings = readCameraVideoPreferences(page, resource.id);
-      } catch {
-        resource.value.cameraVideoSettings = {};
-        this.#options.log?.debug?.('HomeGraph camera video preferences unavailable');
-      }
-    };
-
-    // Read Nightly Promise initially; failed reads retry with backoff. After a
-    // successful read, modes pushes own refreshes instead of ordinary polling.
-    let readProtect = async (resource) => {
-      let previousRead = connection.protectSettingsReads?.get(resource.id);
-      if (
-        this.#options.discoveryOnly === true ||
-        resource.metadata.type !== DEVICE_TYPE.PROTECT ||
-        typeof resource.structureId !== 'string' ||
-        (previousRead?.home === resource.structureId &&
-          isDeepStrictEqual(previousRead.identity, resource.device.id) === true &&
-          (previousRead.retryAfter === undefined || previousRead.retryAfter > Date.now()))
-      ) {
-        return;
-      }
-
-      // Bind read bookkeeping to the physical identity and home. A replacement
-      // device must not inherit the previous device's successful-read marker.
-      let settingsRead = { home: resource.structureId, identity: structuredClone(resource.device.id) };
-      (connection.protectSettingsReads ??= new Map()).set(resource.id, settingsRead);
-      try {
-        let page = await this.#readPreferencePage(connection, resource, GOOGLE_HOME_PREFERENCE_PAGE.PROTECT_SETTINGS, isCurrent);
-        if (page === undefined || isCurrent() !== true) {
-          return false;
-        }
-        let settings = readProtectPreferences(page, resource.id);
-        // Preserve only the verified selection. Missing/unknown values remain
-        // unknown; they must not manufacture an Off value or retain an old On.
-        resource.value.protectSettings = settings ?? {};
-      } catch {
-        // Keep the failed attempt scoped to this device identity. A later full
-        // reconciliation retries it; a successful marker has no retry deadline.
-        if (isCurrent() === true && connection.protectSettingsReads.get(resource.id) === settingsRead) {
-          settingsRead.retryAfter = Date.now() + PREFERENCE_RETRY_INTERVAL;
-        }
-        this.#options.log?.debug?.('HomeGraph Protect settings unavailable; existing state retained');
+        schedule[page] = result.nextRead;
+        resource.value[property] = result.settings;
       }
     };
 
@@ -3144,7 +3192,7 @@ export default class HomeGraphAPI {
 
     // Finish each phase's worker pool before advancing. In particular, the typed
     // thermostat baseline depends on identity accepted by the first phase.
-    for (let read of [readIdentity, readCameraAudio, readCameraVideo, readProtect, readThermostatBaseline]) {
+    for (let read of [readIdentity, readPreferences, readThermostatBaseline]) {
       if ((await readDevices(read)) !== true) {
         return false;
       }

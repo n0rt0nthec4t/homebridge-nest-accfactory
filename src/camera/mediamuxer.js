@@ -6,7 +6,7 @@
 // Own the separate UDP reservations and encrypted return-audio routing for
 // standard HomeKit, and read decrypted talkback packets for Modern HomeKit.
 //
-// Code version 2026.12.27
+// Code version 2026.12.28
 // Mark Hulskamp
 'use strict';
 
@@ -407,6 +407,11 @@ export default class MediaMuxer {
     return this.#audio?.endTimestamp === undefined ? undefined : this.#audio.endTimestamp - this.#sourceOffset;
   }
 
+  // Last submitted 90 kHz timestamp after FFmpeg removes the NUT lead.
+  get videoPts() {
+    return this.#video.pts;
+  }
+
   get hasVideoHistory() {
     return this.#video.endTimestamp !== undefined;
   }
@@ -531,7 +536,7 @@ export default class MediaMuxer {
     if (size === 0) {
       throw new TypeError('Expected complete ' + codec.name + ' access units');
     }
-    this.#write(track, timestamp, key, chunks, size, config);
+    track.pts = this.#write(track, timestamp, key, chunks, size, config);
     // A reconnect must follow the highest PTS, even when the last unit was a B-frame.
     track.endTimestamp = Math.max(track.endTimestamp ?? -Infinity, timestamp + 1);
     if (this.#videoTiming !== undefined) {

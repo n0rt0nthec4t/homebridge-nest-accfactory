@@ -24,7 +24,7 @@ import { DATA_SOURCE, RESOURCE_KIND, DEVICE_TYPE, PROTOBUF_RESOURCES, LOW_BATTER
 
 export default class NestLock extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.LOCK;
-  static VERSION = '2026.12.23'; // Code version
+  static VERSION = '2026.12.28'; // Code version
 
   // Define lock bolt states
   static STATE = {
@@ -506,10 +506,13 @@ const LOCK_FIELD_MAP = {
     },
   },
 
-  // Auto-relock controls require the selected API to support their writes.
-  // Protobuf-only controls must not appear on HomeGraph-backed accessories.
+  // Keep the duration and its upper limit on the same source.
   auto_relock_duration: {
-    merge: ({ values, context }) => (context.sources.googlehome === undefined ? values.google : undefined),
+    merge: ({ values, context }) => (context.sources.googlehome === undefined ? values.google : values.googlehome),
+    googlehome: {
+      fields: ['lockSettings'],
+      translate: ({ raw }) => raw.value.lockSettings?.autoRelockSeconds,
+    },
     google: {
       fields: ['bolt_lock_settings'],
       translate: ({ raw }) =>
@@ -520,7 +523,11 @@ const LOCK_FIELD_MAP = {
   },
 
   max_auto_relock_duration: {
-    merge: ({ values, context }) => (context.sources.googlehome === undefined ? values.google : undefined),
+    merge: ({ values, context }) => (context.sources.googlehome === undefined ? values.google : values.googlehome),
+    googlehome: {
+      fields: ['lockSettings'],
+      translate: ({ raw }) => raw.value.lockSettings?.maxAutoRelockDurationSeconds,
+    },
     google: {
       fields: ['bolt_lock_capabilities'],
       translate: ({ raw }) =>

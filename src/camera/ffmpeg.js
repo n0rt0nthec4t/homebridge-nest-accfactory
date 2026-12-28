@@ -20,7 +20,7 @@
 // after exit; requested stop may discard an incomplete tail. HKSV owns the recording
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.27
+// Code version 2026.12.28
 // Mark Hulskamp
 'use strict';
 
@@ -271,7 +271,12 @@ export default class FFmpeg extends EventEmitter {
 
   #startVideo({ id, args, encoding, label }, { input, onCommand, onStderr, onVideoProgress }) {
     if (typeof onVideoProgress === 'function') {
-      args.unshift('-progress', 'pipe:3');
+      // FFmpeg 8.0 omits pre-mux statistics for stream copy.
+      if (encoding === undefined) {
+        args.unshift('-progress', 'pipe:3');
+      } else {
+        args.splice(args.indexOf('-map'), 0, '-stats_mux_pre:v', 'pipe:3', '-stats_mux_pre_fmt:v', '{pts},{tb}');
+      }
     }
     onCommand?.(label, args);
     let handle = this.start({ id, args, media: input, onStderr, onVideoProgress });
@@ -777,17 +782,24 @@ export default class FFmpeg extends EventEmitter {
     let stdio = typeof onVideoProgress === 'function' ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'];
     let child = child_process.spawn(this.#binary, args, { stdio, env: process.env });
 
-    // FFmpeg periodically reports output frame counts independently of the
-    // input media writes. Leave stdout untouched and retain only a partial line.
+    // Only video packets count as progress. Convert their pre-mux PTS to
+    // the input's 90 kHz clock. Copy sessions report cumulative frame counts.
     if (typeof onVideoProgress === 'function') {
       let partial = '';
+      let frames = 0;
       child.stdio[3].on('data', (chunk) => {
         let lines = (partial + chunk.toString('ascii')).split('\n');
         partial = lines.pop().slice(-64);
         for (let line of lines) {
-          let match = /^frame=\s*(\d+)\s*$/.exec(line);
-          if (match !== null) {
-            onVideoProgress(Number(match[1]));
+          let count = /^frame=\s*(\d+)\s*$/.exec(line);
+          if (count !== null) {
+            onVideoProgress(Number(count[1]));
+            continue;
+          }
+          let match = /^(-?\d+),(\d+)\/(\d+)\r?$/.exec(line);
+          if (match !== null && Number(match[2]) > 0 && Number(match[3]) > 0) {
+            let pts = Math.round((Number(match[1]) * Number(match[2]) * 90000) / Number(match[3]));
+            onVideoProgress(++frames, Number.isSafeInteger(pts) === true ? pts : undefined);
           }
         }
       });

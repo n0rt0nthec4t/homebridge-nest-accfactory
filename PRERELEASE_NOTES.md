@@ -10,20 +10,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 > [!IMPORTANT]
 > **Cameras and doorbells now require Google Home and WebRTC.** NexusTalk support has been removed.
-> If you still manage a camera in the Nest app, [transfer it to Google Home](https://support.google.com/googlehome/answer/13038234?hl=en) before upgrading. Cameras that only support NexusTalk can no longer stream or record.
+> If you still manage a camera in the Nest app, [transfer it to Google Home](https://support.google.com/googlehome/answer/13038234?hl=en) before upgrading. Cameras that only support NexusTalk can no longer stream or record through this plugin.
 >
-> A startup warning and a triangle in the **Devices** tab identify cameras that need transferring. Open the device settings for instructions. You can keep your existing HomeKit pairing.
+> Look for a startup warning or a triangle in the **Devices** tab. Open the camera’s settings for transfer instructions. You can keep your existing HomeKit pairing.
 
 > [!NOTE]
 > **Using a custom FFmpeg build?** Check that it includes the NUT demuxer. Live video and recordings now use a direct pipe to FFmpeg instead of a local RTSP server.
 
+### Added
+
+- **Nest × Yale locks** — HomeGraph can now show the auto-lock duration in HomeKit when Google Home reports the selected setting and available options. The longest listed option sets the upper limit. Changes through HomeGraph will fail until write support is available. Protobuf controls are unchanged.
+
 ### Changed
 
-- Live views and recordings share one WebRTC connection per camera. Each viewer and recording has its own playback timing, so a slow viewer can catch up independently.
-- Standard HomeKit adjusts live buffering between 200 and 300 ms. Modern HomeKit leaves playback timing to HAP and requests the highest active tier’s quality without changing your Google Home settings.
+- Live views and recordings share one WebRTC connection per camera. Each viewer can catch up independently without affecting recordings or other viewers.
+- Standard HomeKit adjusts the live video buffer between 200 and 300 ms. In Modern HomeKit, HAP controls playback timing and the plugin requests the highest quality in use without changing your Google Home settings.
 - Modern HomeKit uses HAP’s default session limits per camera (five local and six WebRTC). **Maximum simultaneous viewers** now appears only for standard HomeKit.
-- Modern HomeKit confirms recording uploads at info level. Clip duration, segment count and normal session endings appear only in debug logs.
-- Camera diagnostics distinguish gaps in incoming media, delivery to FFmpeg and encoded video output. WebRTC logs include Google timing data when available.
+- Modern HomeKit logs successful recording uploads at info level. Enable debug logging to see clip duration, segment counts and normal session endings.
+- Camera diagnostics distinguish time spent in the video queue from FFmpeg processing time by matching frame timestamps. Streams that skip encoding report frame counts. When Google supplies timing data, diagnostics also show relative arrival delay.
+- Updated ESLint Stylistic to `6.1.1`, the TypeScript ESLint parser to `8.77.0` and `globals` to `17.15.1`. Runtime dependencies are unchanged.
 
 ### Fixed
 
@@ -39,6 +44,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Devices and settings
 
+- HomeGraph waits at least a minute before retrying temporary settings failures for cameras, doorbells, Nest Protect and Nest × Yale locks. It stops requesting unsupported or denied pages until the device is replaced or the account reconnects.
+- HomeGraph now recognises additional model codes for third- and fourth-generation Nest Learning Thermostats and reports their batteries as rechargeable. [#402](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/402)
+- HomeGraph shows **Temperature Sensor (1st gen)** for model `NEST_TEMPERATURE_SENSOR.0`. Other models keep the **Temperature Sensor** name.
 - Heat Links retain supported hot water temperature controls regardless of which API discovers them first. Settings honour heating-only overrides. [#358](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/358) [@no1knows](https://github.com/no1knows)
 - HomeKit clears the active temperature sensor when Google Home confirms it was unlinked or its thermostat was removed, including in homes with different thermostat models.
 - Eve shows when a Nest Protect alarm is silenced and retains the last known state during incomplete updates.

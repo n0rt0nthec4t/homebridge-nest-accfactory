@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.27
+// Code version 2026.12.28
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -2029,7 +2029,7 @@ test('software-only FFmpeg sessions skip hardware validation until requested', (
   assert.equal(attempts, 1);
 });
 
-test('video progress reads only frame counts across split pipe writes', (t) => {
+test('video progress rescales video timestamps across split pipe writes', (t) => {
   let { ffmpeg, spawn } = createMockFFmpeg(t);
   t.mock.method(FFmpeg.prototype, 'supportsEncoder', (name) => name === 'libx265');
   let counts = [];
@@ -2038,12 +2038,15 @@ test('video progress reads only frame counts across split pipe writes', (t) => {
     sourceAudio: 'opus',
     tier: { id: 1, width: 1920, height: 1080, frameRate: 30, bitrate: 1700 },
     onData() {},
-    onVideoProgress: (frames) => counts.push(frames),
+    onVideoProgress: (frames, pts) => counts.push([frames, pts]),
   });
-  assert.deepEqual(spawn.mock.calls.at(-1).arguments[1].slice(0, 2), ['-progress', 'pipe:3']);
+  let args = spawn.mock.calls.at(-1).arguments[1];
+  let index = args.indexOf('-stats_mux_pre:v');
+  assert.ok(index > args.indexOf('-i'));
+  assert.deepEqual(args.slice(index, index + 4), ['-stats_mux_pre:v', 'pipe:3', '-stats_mux_pre_fmt:v', '{pts},{tb}']);
   let pipe = processFor(session).stdio[3];
-  pipe.write('frame=1');
-  pipe.write('2\r\nout_time_ms=1234\nframe=unknown\nfra');
-  pipe.write('me= 34\nprogress=end\n');
-  assert.deepEqual(counts, [12, 34]);
+  pipe.write('12,1/');
+  pipe.write('90000\r\ninvalid\n12,1/0\n-2,1');
+  pipe.write('/1000\n0,1/90000\n');
+  assert.deepEqual(counts, [[1, 12], [2, -180], [3, 0]]);
 });

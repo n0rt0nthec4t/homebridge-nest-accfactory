@@ -3532,6 +3532,44 @@ test('live startup waits for a fresh keyframe when the retained index has expire
   assert.equal(media(hooks.instances[0]).length, 3);
 });
 
+test('tier timing matches only submitted pictures, including out-of-order FFmpeg reports', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
+  let logs = [];
+  let { streamer, transport } = setup(t, {}, {
+    ffmpegDebug: true,
+    log: { info() {}, warn() {}, error() {}, success() {}, debug: (...args) => logs.push(args) },
+  });
+  let tier = { id: 1, width: 1280, height: 720 };
+  let output = await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'tier-1', options: { tier } });
+  let done = Promise.withResolvers();
+  let startTier = t.mock.fn(() => ({ finished: done.promise, stop: () => done.resolve({ expected: true }) }));
+  output.start({ startTier }, { tier });
+  let { onVideoProgress } = startTier.mock.calls[0].arguments[0];
+  addVideo(transport);
+  advance(t, 10);
+  transport.emitMedia({
+    type: 'video', codec: 'h264', data: Buffer.from([0, 0, 0, 1, 0x61, 2]), timestamp: 100040, relativeArrivalMs: 1200,
+  });
+  addVideo(transport, 100080, false);
+  advance(t, 100);
+  onVideoProgress(1, 3599);
+  onVideoProgress(2, 7200);
+  onVideoProgress(3, 3600);
+  onVideoProgress(4, 3600);
+  transport.setState(WebRTC.STATE.RECONNECTING);
+  transport.setState(WebRTC.STATE.READY);
+  onVideoProgress(5, 0); // A delayed report from the previous source must no longer match.
+  await output.stop();
+  let summary = logs.find(([message]) => message.startsWith('Media stream summary'))[4];
+  assert.equal(summary.matchedVideoFrames, 2);
+  assert.equal(summary.maxVideoBacklogMs, 40);
+  let timing = logs.find(([message]) => message.startsWith('Video timing'))[2];
+  assert.equal(timing.relativeArrivalMs, 1200);
+  assert.equal(timing.backlogMs, 40);
+  assert.equal(timing.queueMs + timing.ffmpegMs, 100);
+  assert.equal(summary.maxFfmpegMs, timing.ffmpegMs);
+});
+
 test('tier debug mode passes media straight through without a packet monitor', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
   let logs = [];
