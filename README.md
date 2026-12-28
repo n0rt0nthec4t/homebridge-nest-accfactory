@@ -248,14 +248,14 @@ Nest Accfactory supports live video, two-way audio and HomeKit Secure Video (HKS
 
 ### Camera Modes
 
-**Standard HomeKit** is enabled by default. **Modern HomeKit** is an experimental option for newer Apple devices.
+**Standard HomeKit** is enabled by default. **Modern HomeKit** is an experimental option that requires [newer versions of Apple’s operating systems](#modern-homekit).
 
 | Feature | Standard HomeKit | Modern HomeKit |
 | :--- | :---: | :---: |
 | **Mode** | Default | Experimental |
 | **Video codec** | `H.264` | `HEVC (H.265)` |
 | **Live video** | Supported | Supported |
-| **Recording** | HomeKit Secure Video | HomeKit Secure Video 3 (HKSV3) |
+| **Recording** | HomeKit Secure Video (HKSV) | HomeKit Secure Video 3 (HKSV3) |
 | **Live view session limits** | Configurable (1–4) | Managed by HAP |
 | **Hardware acceleration** | Off by default | On by default when available |
 
