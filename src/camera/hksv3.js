@@ -9,7 +9,7 @@
 // while another continues streaming. Local and remote sessions can overlap
 // during a single live view.
 //
-// Code version 2026.12.28
+// Code version 2026.12.29
 // Mark Hulskamp
 'use strict';
 
@@ -113,6 +113,7 @@ export default class HKSV3 {
       dimensions: { width: tiers[0].width, height: tiers[0].height },
       intent: hap.CameraSensorIntent.MAIN,
       tiers,
+      // Per-tier sound lets a low-only viewer leave the high encoder idle when recording is off.
       audio: { bitrate: 24 },
     };
     let delegate = {
@@ -173,7 +174,16 @@ export default class HKSV3 {
       typeof camera.log?.warn === 'function' &&
       typeof camera.log?.error === 'function'
     ) {
-      let problems = camera.hap.onCameraProblem(camera.accessory.UUID, ({ kind, level, sentence }) => {
+      let problems = camera.hap.onCameraProblem(camera.accessory.UUID, ({ kind, level, sentence, cause }) => {
+        // Keep HAP's explanation and severity. Only include documented cause codes.
+        if (
+          (kind === 'stream-failed' && ['plugin', 'refused', 'silent-start', 'silent-gap', 'silent-reconnect'].includes(cause) === true) ||
+          (kind === 'recording-declined' && ['buffer-filling', 'undecodable-keyframe'].includes(cause) === true) ||
+          (kind === 'recording-timed-out' && ['no-picture', 'no-keyframe', 'no-segment'].includes(cause) === true)
+        ) {
+          sentence = '[' + kind + '/' + cause + '] ' + sentence;
+        }
+
         if (kind === 'tier-stalled' || kind === 'tier-resumed') {
           camera.log.debug?.('[%s] %s', camera.deviceData.description, sentence);
         } else if (level === 'error') {
@@ -236,10 +246,11 @@ export default class HKSV3 {
           return;
         }
         try {
-          camera.log?.info?.('Recording uploaded for "%s"', camera.deviceData.description);
+          let seconds = event.seconds.toFixed(1);
+          camera.log?.info?.('Recording uploaded for "%s" (%s seconds)', camera.deviceData.description, seconds);
           camera.log?.debug?.(
             'HKSV3 clip upload completed for "%s" (%s seconds, %s segments)',
-            camera.deviceData.description, event.seconds.toFixed(1), event.segments,
+            camera.deviceData.description, seconds, event.segments,
           );
         } catch {
           // A subscriber exception would terminate the bridge.
@@ -250,7 +261,7 @@ export default class HKSV3 {
     }
 
     listen('recording-started', () => {
-      camera.log?.info?.('Started recording from "%s"', camera.deviceData.description);
+      camera.log?.debug?.('Started recording from "%s"', camera.deviceData.description);
     });
     listen('recording-ended', ({ outcome }) => {
       if (outcome === 'failed' || outcome === 'gap') {
@@ -261,7 +272,7 @@ export default class HKSV3 {
       } else if (outcome === 'ended') {
         camera.log?.debug?.('Recording session ended for "%s"', camera.deviceData.description);
       } else {
-        camera.log?.info?.('Recording stopped for "%s"', camera.deviceData.description);
+        camera.log?.debug?.('Recording stopped for "%s"', camera.deviceData.description);
       }
     });
     listen('snapshot-refused', ({ cause }) => {
@@ -289,14 +300,12 @@ export default class HKSV3 {
         includeAudio: tier.sound === true,
         signal,
         waitForReady: 2000,
-        // Reuse a recent keyframe from the remote view's early buffer.
-        startupBufferMs: this.#viewSource === source ? 1000 : 0,
         onClose: (error, cause) => {
           // Reporting a failure asks HAP to request the tier again. A release
           // during startup is expected when HomeKit settles on another tier.
           if (error !== undefined && signal.aborted === false) {
-            camera.log?.debug?.('HomeKit %s for "%s" failed (%s)', label, camera.deviceData.description, cause ?? 'output closed');
-            stream.fail('Camera tier ended unexpectedly');
+            // Streamer's cause is safe to report. The error can contain private FFmpeg output.
+            stream.fail(cause ?? 'Camera tier ended unexpectedly');
           } else if (started === true && camera.deviceData.ffmpeg?.debug === true) {
             camera.log?.debug?.('Stopped HomeKit %s for "%s"', label, camera.deviceData.description);
           }

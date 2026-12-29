@@ -23,7 +23,7 @@ import { LOW_BATTERY_LEVEL, DATA_SOURCE, RESOURCE_KIND, PROTOBUF_RESOURCES, DEVI
 
 export default class NestTemperatureSensor extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.TEMPSENSOR;
-  static VERSION = '2026.12.28'; // Code version
+  static VERSION = '2026.12.30'; // Code version
 
   batteryService = undefined;
   temperatureService = undefined;
@@ -439,8 +439,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         parent.value?.googleHome?.type === 'action.devices.types.THERMOSTAT' &&
         parent.value.googleHome.id?.thirdPartyId?.idType?.startsWith('nest') === true,
     );
-    // A different model in this home may never report a sensor list. Only the
-    // selected sensor's previous parent can confirm that it has been unlinked.
+    // Track the previous parent even when it has moved out of this home.
     let previous = context?.selectedThermostat?.(identity.serialNumber, objectKey);
     let parents = thermostats.filter(
       ([, parent]) =>
@@ -461,9 +460,7 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       }
     } else if (
       parents.length === 0 &&
-      (typeof previous === 'string'
-        ? rawData[previous] === undefined || thermostats.some(([key]) => key === previous)
-        : thermostats.length > 0) &&
+      (typeof previous === 'string' || thermostats.length > 0) &&
       thermostats.every(([key, parent]) => {
         if (typeof previous === 'string' && key !== previous) {
           return true;
@@ -479,12 +476,13 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
         });
       })
     ) {
-      // Only complete lists confirm an unlink. Undefined preserves the cached relationship on partial updates.
+      // A parent still in this home must supply a complete list before we clear its link.
       parentUUID = null;
       active_sensor = null;
     }
     addSource(objectKey, raw, identity, 'googlehome', { homeUUID, parentUUID, active_sensor }, [
       homeUUID,
+      previous,
       ...thermostats.map(([key]) => key),
     ]);
   }

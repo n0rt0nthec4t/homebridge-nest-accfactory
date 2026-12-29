@@ -587,6 +587,20 @@ message LiveViewNotification {
     INGRESS_FAILED = 7;
   }
 
+  enum FailureReason {
+    FAILURE_REASON_UNSPECIFIED = 0;
+    CAMERA_OFFLINE = 1;
+    STREAM_LIMIT_REACHED = 2;
+    CAMERA_OFF = 3;
+    AUTHENTICATION_ERROR = 4;
+    DEVICE_COMMAND_TIMEOUT = 5;
+    BATTERY_DEPLETED = 6;
+    INGRESS_CONNECTION_FAILED = 7;
+    INGRESS_STREAM_STALLED = 8;
+    EGRESS_CONNECTION_FAILED = 9;
+    INTERNAL_ERROR = 10;
+  }
+
   message KeyframeStatus {
     optional bool ingressPending = 1;
     optional bool egressPending = 3;
@@ -609,7 +623,7 @@ message LiveViewNotification {
     optional StreamState streamState = 4;
     optional IngressState ingressState = 5;
     KeyframeStatus keyframe = 6;
-    optional int32 failureReason = 7;
+    optional FailureReason failureReason = 7;
     UplinkStats uplink = 9;
   }
 

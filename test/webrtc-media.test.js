@@ -53,7 +53,7 @@ test('reconnect during a consumer callback cannot restore stale video readiness 
   let transport = new WebRTC({ consumer: { media: () => transport.setState(WebRTC.STATE.RECONNECTING) } });
   assert.equal(transport.emitMedia({ type: 'video', keyFrame: true, nals: [Buffer.of(0x65, 1)] }), false);
   assert.equal(transport.decoderReady, false);
-  assert.equal(transport.stats.media.videoFrames, 0);
+  assert.equal(transport.stats.media.lastVideoAt, undefined);
 });
 
 test('reconnecting invalidates the accepted picture of the previous session', () => {
@@ -76,7 +76,6 @@ test('transport lifecycle publishes each state once and resets session-learned m
     assert.equal(transport.setState(state), false);
   }
   assert.equal(states.length, 6);
-  assert.equal(transport.stats.lifecycle.reconnectReasons.fixture, 1);
 });
 test('transport metadata is learned from SPS and source timing without duplicate complete-shape logs', (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 100000 });
@@ -116,7 +115,7 @@ test('transport metadata is learned from SPS and source timing without duplicate
   }
   assert.equal(logs.length, 3);
 });
-test('encoded audio derives bitrate and gap counters from emitted frames', (context) => {
+test('encoded audio preserves timestamps across gaps while estimating bitrate', (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 100000 });
   let frames = [];
   let transport = new WebRTC({ consumer: { media: (frame) => frames.push(frame) } });
@@ -129,8 +128,7 @@ test('encoded audio derives bitrate and gap counters from emitted frames', (cont
   transport.emitMedia({ type: 'audio', data: Buffer.alloc(80), timestamp: 101000 });
   assert.equal(transport.audio.bitrate, 1920);
   assert.deepEqual(Object.keys(frames[0]).sort(), ['bytes', 'codec', 'data', 'keyFrame', 'samples', 'timestamp', 'type']);
-  assert.equal(transport.stats.media.maxAudioGapMs, 800);
-  assert.equal(transport.stats.media.largeAudioGaps, 2);
+  assert.deepEqual(frames.map((frame) => frame.timestamp), [100000, 100200, 101000]);
 });
 test('transport initializes diagnostic counters and contains failing consumer callbacks', async () => {
   let logs = [];
@@ -188,7 +186,6 @@ test('WebRTC derives Opus duration from the packet and rejects oversized audio b
     transport.emitMedia({ type: 'audio', data, samples: 960 });
   }
   assert.deepEqual(frames.map((frame) => frame.samples), [240, 5760, undefined]);
-  assert.equal(transport.stats.media.audioFrames, 3);
 });
 
 test('transport drops unresolved codecs and normalizes missing timing before emission', (context) => {
@@ -199,7 +196,6 @@ test('transport drops unresolved codecs and normalizes missing timing before emi
   transport.audio.codec = undefined;
   transport.emitMedia({ type: 'audio', data });
   assert.deepEqual(frames, []);
-  assert.equal(transport.stats.media.audioFrames, 0);
   transport.audio.codec = ' OPUS ';
   transport.emitMedia({ type: 'AUDIO', data, timestamp: NaN });
   transport.emitMedia({ type: 'audio', data, timestamp: 0.25 });
@@ -212,8 +208,8 @@ test('media statistics initialise and reset independently for each source', () =
   let first = new WebRTC();
   let second = new WebRTC();
   let initial = structuredClone(second.stats.media);
-  first.emitMedia({ type: 'audio', data: Buffer.of(0xf8, 0xff, 0xfe) });
-  assert.equal(first.stats.media.audioFrames, 1);
+  first.emitMedia({ type: 'video', keyFrame: true, nals: [Buffer.of(0x65, 1)] });
+  assert.notEqual(first.stats.media.lastVideoAt, undefined);
   assert.deepEqual(second.stats.media, initial);
   first.setState(WebRTC.STATE.CONNECTING);
   assert.deepEqual(first.stats.media, initial);

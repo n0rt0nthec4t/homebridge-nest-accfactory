@@ -207,6 +207,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       assert.equal(controller.webrtc.options.maxSessions, 6);
       // HAP assigns the class maximum as the peak, or the target bitrate for an unlisted size.
       let tiers = controller.streaming.tiers[0].tiers;
+      assert.ok([...tiers.values()].every((tier) => tier.sound === true), 'Each tier must serve a standalone view with sound');
       assert.deepEqual([...tiers.values()].map((tier) => tier.peakBitrate), [1800, 800, 190]);
       let sensor = options.cameraCapabilities.videoSensors[0];
       assert.deepEqual(sensor.tiers.map((tier) => tier.frameRate), [30, 30, 15]);
@@ -449,7 +450,8 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     await setImmediate();
     assert.equal(requests.length, 3);
     assert.equal(new Set(requests.map((request) => request.sessionID)).size, 3);
-    assert.ok(requests.every((request) => request.options.startupBufferMs === 1000));
+    assert.deepEqual(requests.map((request) => request.options.tier.id), [1, 2, 3]);
+    assert.ok(requests.every((request) => request.options.startupBufferMs === undefined), 'Early connection must not enable replay');
     for (let release of releases) {
       release();
     }
@@ -473,6 +475,28 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     await device.message(HomeKitDevice.TIMER, { timer: TIMERS.MOTION_COOLDOWN.name });
     assert.equal(motion.value, false);
     assert.equal(report.mock.callCount(), 0);
+  });
+
+  test('modern HomeKit keeps independent live mutes across Nest updates', {
+    skip: HKSV3.isSupported(hap) === false,
+  }, async (context) => {
+    let { device } = await setup(context, 'camera', { modernCamera: true });
+    let microphone = device.controller.microphoneService.getCharacteristic(C.Mute);
+    let speaker = device.controller.speakerService.getCharacteristic(C.Mute);
+    await microphone.handleSetRequest(true, {});
+    await device.update({ battery_level: 79 });
+    assert.equal(microphone.value, true);
+    assert.equal(speaker.value, false);
+
+    await speaker.handleSetRequest(true, {});
+    await microphone.handleSetRequest(false, {});
+    for (let enabled of [false, true]) {
+      await device.update({ audio_enabled: enabled, speaker_volume: 65 });
+      assert.equal(device.streamer.audioEnabled, enabled);
+      assert.equal(device.controller.speakerService.getCharacteristic(C.Volume).value, 65);
+      assert.equal(microphone.value, false);
+      assert.equal(speaker.value, true);
+    }
   });
 
   test('HKSV3 honours Motion Enabled through the controller and clears motion after cooldown', {
@@ -627,10 +651,12 @@ import { fixtures } from './helpers/discovery-fixtures.js';
       'Live stream stopped on "camera"',
       'Starting live stream from "camera"',
       'Live stream stopped on "camera"',
+    ]);
+    assert.deepEqual(debug.mock.calls.slice(-3).map((call) => format(...call.arguments)), [
       'Started recording from "camera"',
+      'Recording session ended for "camera"',
       'Recording stopped for "camera"',
     ]);
-    assert.equal(format(...debug.mock.calls.at(-1).arguments), 'Recording session ended for "camera"');
     assert.deepEqual(warnings, ['Recording interrupted for "camera" due to a gap in the video', 'Recording failed for "camera"']);
     assert.doesNotMatch(JSON.stringify(debug.mock.calls.map((call) => call.arguments)), /private/);
     device.controller.emit('snapshot-refused', { cause: 'switched-off' });
@@ -2946,7 +2972,7 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     });
   }
 
-  test('Protobuf sends WebRTC loss to the existing doorbell without making a new camera eligible', (t) => {
+  test('Protobuf sends WebRTC loss to the existing doorbell without making a new camera eligible', () => {
     let raw = {
       DEVICE_DOORBELL: {
         kind: 'DEVICE',
@@ -2963,9 +2989,6 @@ import { fixtures } from './helpers/discovery-fixtures.js';
     let selected = { isSelected: (serial, id) => serial === 'HELLO' && id === 'DEVICE_DOORBELL' };
     let changes = new Map([['DEVICE_DOORBELL', {}]]);
     assert.equal(processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes).HELLO, undefined);
-    let warnTransfer = t.mock.fn();
-    processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes, { warnTransfer });
-    assert.equal(warnTransfer.mock.callCount(), 1);
     let mapped = processRawData(undefined, raw, config, DEVICE_TYPE.DOORBELL, changes, selected).HELLO;
     assert.equal(mapped.full, false);
     assert.equal(mapped.data.nest_google_device_uuid, 'DEVICE_DOORBELL');

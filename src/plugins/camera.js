@@ -74,7 +74,7 @@ const CAMERA_IMAGE_CACHE = new Map(); // Immutable fallback JPEGs shared across 
 
 export default class NestCamera extends HomeKitDevice {
   static TYPE = DEVICE_TYPE.CAMERA;
-  static VERSION = '2026.12.27'; // Code version
+  static VERSION = '2026.12.30'; // Code version
 
   controller = undefined; // HomeKit Camera/Doorbell controller service
   streamer = undefined; // Streamer object for live/recording stream
@@ -439,17 +439,16 @@ export default class NestCamera extends HomeKitDevice {
 
     this.#updateOperatingMode(deviceData);
 
-    let volume = deviceData.speaker_volume;
-    let muted = deviceData.audio_enabled === false;
-    if (this.controller.microphoneService !== undefined) {
+    // Modern HAP persists live mute settings independently of Nest audio availability.
+    // Streamer still blocks microphone audio and talkback when Nest disables audio.
+    if (this.video instanceof HKSV) {
+      let muted = deviceData.audio_enabled === false;
       this.controller.setMicrophoneMuted(muted);
-    }
-    if (this.controller.speakerService !== undefined) {
-      // Volume remains readable while the microphone is muted.
-      if (Number.isFinite(volume) === true && volume >= 0 && volume <= 100) {
-        this.controller.speakerService.updateCharacteristic(this.hap.Characteristic.Volume, volume);
-      }
       this.controller.setSpeakerMuted(muted);
+    }
+    let volume = deviceData.speaker_volume;
+    if (this.controller.speakerService !== undefined && Number.isFinite(volume) === true && volume >= 0 && volume <= 100) {
+      this.controller.speakerService.updateCharacteristic(this.hap.Characteristic.Volume, volume);
     }
 
     if (available === true) {
@@ -1360,12 +1359,6 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
       if (home?.source !== DATA_SOURCE.HOMEGRAPH || home.connection !== raw.connection) {
         continue;
       }
-      if (identity.type === deviceType && context?.isSelected?.(serial, objectKey) === false) {
-        let protocols = CAMERA_FIELD_MAP.streaming_protocols.googlehome.translate({ raw, discovery: true });
-        if (protocols?.includes(STREAMING_PROTOCOL.NEXUSTALK) === true && protocols.includes(STREAMING_PROTOCOL.WEBRTC) === false) {
-          camera.transfer = objectKey;
-        }
-      }
       // The linked light must belong to this camera's account/home and Nest provider.
       if (
         light?.source !== DATA_SOURCE.HOMEGRAPH ||
@@ -1389,9 +1382,6 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
           continue;
         }
       } else if (context?.isSelected?.(serial, objectKey) !== true) {
-        if (identity.type === deviceType && protocols.includes(STREAMING_PROTOCOL.NEXUSTALK) === true) {
-          camera.transfer = objectKey;
-        }
         continue;
       }
     }
@@ -1412,9 +1402,6 @@ export function processRawData(log, rawData, config, deviceType = undefined, cha
     }
     try {
       let result = buildMappedObject(fieldMap, camera.context, camera.fields);
-      if (camera.transfer !== undefined && result.data.streaming_protocols?.includes(STREAMING_PROTOCOL.WEBRTC) !== true) {
-        context?.warnTransfer?.(serial, camera.transfer);
-      }
       if (
         result.data.serialNumber === undefined ||
         (typeof deviceType === 'string' && deviceType !== '' && result.data.type !== deviceType)

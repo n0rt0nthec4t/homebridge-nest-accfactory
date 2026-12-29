@@ -167,11 +167,19 @@ export default class NestLock extends HomeKitDevice {
     }
 
     // Optional characteristics retain their last value when an update has no reading.
-    if (
-      this.lockService.testCharacteristic(this.hap.Characteristic.LockManagementAutoSecurityTimeout) === true &&
-      typeof deviceData.auto_relock_duration === 'number'
-    ) {
-      this.lockService.updateCharacteristic(this.hap.Characteristic.LockManagementAutoSecurityTimeout, deviceData.auto_relock_duration);
+    if (this.lockService.testCharacteristic(this.hap.Characteristic.LockManagementAutoSecurityTimeout) === true) {
+      // Apply the new limit before HomeKit validates the reported duration.
+      if (
+        typeof deviceData.max_auto_relock_duration === 'number' &&
+        this.lockService.getCharacteristic(this.hap.Characteristic.LockManagementAutoSecurityTimeout).props.maxValue !==
+          deviceData.max_auto_relock_duration
+      ) {
+        this.lockService.getCharacteristic(this.hap.Characteristic.LockManagementAutoSecurityTimeout)
+          .setProps({ maxValue: deviceData.max_auto_relock_duration });
+      }
+      if (typeof deviceData.auto_relock_duration === 'number') {
+        this.lockService.updateCharacteristic(this.hap.Characteristic.LockManagementAutoSecurityTimeout, deviceData.auto_relock_duration);
+      }
     }
 
     if (this.lockService.testCharacteristic(this.hap.Characteristic.StatusTampered) === true && typeof deviceData.tampered === 'boolean') {

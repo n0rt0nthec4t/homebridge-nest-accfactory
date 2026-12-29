@@ -1,5 +1,5 @@
 // Verify FFmpeg hardware discovery, capability queries, diagnostics, and session lifecycle.
-// Code version 2026.12.28
+// Code version 2026.12.29
 import assert from 'node:assert/strict';
 import child_process from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -154,10 +154,14 @@ for (let platform of ['darwin', 'win32']) {
       let ffmpeg = new FFmpeg('ffmpeg-' + platform + '-' + outcome.replace(/ /g, '-'));
       assert.equal(ffmpeg.supportsHardwareEncoder('h264'), outcome === 'success');
       assert.equal(ffmpeg.getVideoEncoderOptions('h264', true).codec, outcome === 'success' ? codec : 'libx264');
-      assert.deepEqual(
-        ffmpeg.getVideoEncoderOptions('h264', true).outputArguments,
-        outcome === 'success' && platform === 'darwin' ? ['-realtime', 'true'] : ['-preset', 'veryfast', '-bf', '0'],
-      );
+      let output = ffmpeg.getVideoEncoderOptions('h264', true).outputArguments;
+      if (outcome !== 'success') {
+        assert.deepEqual(output, ['-preset', 'veryfast', '-bf', '0']);
+      } else if (platform === 'darwin') {
+        assert.deepEqual(output, ['-realtime', 'true']);
+      } else {
+        assert.deepEqual(output, ['-preset', 'veryfast', '-bf', '0', '-async_depth', '1']);
+      }
     });
   }
 }
@@ -1942,6 +1946,7 @@ for (let [platform, encoder, filter, device] of [
       });
       let { args } = start.mock.calls.at(-1).arguments[0];
       assert.deepEqual(onCommand.mock.calls[0].arguments, ['video tier 3', args]);
+      assert.equal(args[args.indexOf('-tag:v') + 1], encoder === 'hevc_vaapi' ? 'hev1' : 'hvc1');
       assert.equal(args.includes('-probesize'), true);
       assert.equal(args[args.indexOf('-analyzeduration') + 1], '200000');
       assert.equal(args[args.indexOf('-g') + 1], '15');
@@ -1952,13 +1957,28 @@ for (let [platform, encoder, filter, device] of [
         assert.equal(args[args.indexOf('-ar') + 1], '48000');
       }
       let videoFilter = args[args.indexOf('-filter:v') + 1];
-      assert.ok(videoFilter.includes('scale=w=min(iw\\,320):h=min(ih\\,240)'));
-      assert.doesNotMatch(videoFilter, /pad=/);
+      if (encoder === 'hevc_vaapi') {
+        assert.ok(videoFilter.endsWith(
+          'scale=w=320:h=240:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
+          'pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1,format=nv12,hwupload',
+        ));
+      } else {
+        assert.ok(videoFilter.includes('scale=w=min(iw\\,320):h=min(ih\\,240)'));
+        assert.doesNotMatch(videoFilter, /pad=/);
+      }
       assert.ok(videoFilter.endsWith(',' + filter));
       assert.doesNotMatch(videoFilter, /fps=/);
       assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough');
       assert.equal(args[args.indexOf('-enc_time_base:v') + 1], '1:90000');
       assert.equal(args[args.indexOf('-force_key_frames:v') + 1], 'expr:gte(t+1/90000,n_forced)');
+      if (encoder === 'hevc_qsv') {
+        for (let command of [probes[0], args]) {
+          assert.ok(command.indexOf('-async_depth') > command.indexOf(encoder));
+          assert.equal(command[command.indexOf('-async_depth') + 1], '1');
+        }
+      } else {
+        assert.equal(args.includes('-async_depth'), false);
+      }
       if (device !== undefined) {
         for (let command of [probes[0], args]) {
           assert.ok(command.indexOf(device) >= 0 && command.indexOf(device) < command.indexOf('-i'));

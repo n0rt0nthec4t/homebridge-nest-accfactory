@@ -92,6 +92,7 @@ for (let codec of ['H264', 'H265']) {
     let camera = new WebRTC({
       uuid: 'local',
       allowHEVC: hevc,
+      ffmpegDebug: true,
       apiAccess: { oauth2: 'fixture', accountUUID: 'fixture' },
       cameraIds: { googleDeviceId: 'local', streamingDeviceId: 'local' },
       consumer: { active: () => true, media: (item) => received.execute(item) },

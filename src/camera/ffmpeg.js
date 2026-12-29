@@ -20,7 +20,7 @@
 // after exit; requested stop may discard an incomplete tail. HKSV owns the recording
 // generator adapter. Caller-owned streams outlive the individual FFmpeg process.
 //
-// Code version 2026.12.28
+// Code version 2026.12.29
 // Mark Hulskamp
 'use strict';
 
@@ -305,13 +305,18 @@ export default class FFmpeg extends EventEmitter {
       ...(sound === true ? TIER_AUDIO : []),
       '-map', '0:v:0',
       '-filter:v',
-      // The tier can open before the first frame reveals the camera dimensions.
-      this.#liveFilter(this.#scaleFilter(tier, { upscale: false, pad: false }), frameRate, encoding.filter),
+      // VAAPI needs a fixed canvas before hwupload when the source changes size.
+      this.#liveFilter(
+        this.#scaleFilter(tier, encoding.codec === 'hevc_vaapi' ? {} : { upscale: false, pad: false }),
+        frameRate,
+        encoding.filter,
+      ),
       '-codec:v',
       encoding.codec,
       ...encoding.outputArguments,
+      // Keep VAAPI's in-band parameter sets when they differ from the MP4 headers (#392).
       '-tag:v',
-      'hvc1',
+      encoding.codec === 'hevc_vaapi' ? 'hev1' : 'hvc1',
       ...this.#encoderTiming({ fps: frameRate, bitrate, peak: tier.peakBitrate ?? bitrate, intervalMs: 1000 }),
       '-movflags',
       'empty_moov+default_base_moof',
@@ -1095,7 +1100,7 @@ export default class FFmpeg extends EventEmitter {
   }
 
   // Standard HKSV keeps a fixed canvas if the source shrinks mid-clip.
-  // Modern tiers use the first scaled picture to set the encoder dimensions.
+  // Modern tiers other than VAAPI use the first scaled picture to set the encoder dimensions.
   #scaleFilter({ width, height }, { flags, upscale = true, pad = true } = {}) {
     let size = upscale === true
       ? 'w=' + width + ':h=' + height
@@ -1410,15 +1415,17 @@ export default class FFmpeg extends EventEmitter {
       }
     };
 
+    // Keep QSV from holding earlier pictures while it waits for more input during a camera stall.
+    let qsvOutput = ['-async_depth', '1'];
     if (platform === 'darwin') {
       add('videotoolbox', 'format=yuv420p', [], hevc === true ? ['-allow_sw', '0', '-realtime', '1', '-bf', '0'] : ['-realtime', 'true']);
     } else if (platform === 'win32' || (platform === 'linux' && isPi === false)) {
       if (platform === 'win32') {
-        add('qsv', 'format=nv12', [], [], 'veryfast');
+        add('qsv', 'format=nv12', [], qsvOutput, 'veryfast');
       }
       add('nvenc', 'format=yuv420p', [], ['-tune', 'll', '-zerolatency', '1'], 'p4');
       for (let device of renderDevices) {
-        add('qsv', 'format=nv12', ['-qsv_device', device], [], 'veryfast');
+        add('qsv', 'format=nv12', ['-qsv_device', device], qsvOutput, 'veryfast');
       }
       for (let device of renderDevices) {
         add('vaapi', 'format=nv12,hwupload', ['-vaapi_device', device], hevc === true ? ['-bf', '0'] : []);

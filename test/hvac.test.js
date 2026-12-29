@@ -733,6 +733,20 @@ import hap from './helpers/homebridge-hap.js';
     assert.equal(read().active_sensor, null);
   });
 
+  for (let id of [parentId, sensorId]) {
+    for (let structureId of ['other', undefined]) {
+      test('HomeGraph clears the sensor link when ' + id + ' moves to ' + (structureId ?? 'unassigned'), () => {
+        let raw = fixture();
+        let context = { selectedThermostat: () => parentId };
+        let changed = new Map([[id, { fields: new Set(['structureId']) }]]);
+        raw[id].value.structureId = structureId;
+        let result = processRawData(undefined, raw, { options: {} }, undefined, changed, context);
+        assert.equal(result['22AA_FIXTURE']?.data.associated_thermostat, null);
+        assert.equal(result['22AA_FIXTURE'].data.active_sensor, null);
+      });
+    }
+  }
+
   test('HomeGraph sensor discovery and updates recognise only the captured first-generation model', () => {
     let raw = fixture();
     let changed = new Map([[sensorId, { fields: new Set(['technicalInformation']) }]]);

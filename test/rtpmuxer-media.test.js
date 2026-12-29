@@ -1703,9 +1703,10 @@ for (let [sourceAudio, tier, inputSize, expectedSize, sourceVideo = 'h264', upgr
       }
       assert.equal(handle.active, true, handle.diagnosticLines.join(' '));
       let bytes = Buffer.concat(chunks);
-      assert.ok(bytes.includes('hvc1') && bytes.includes('Opus') && bytes.includes('prft'), handle.diagnosticLines.join(' '));
+      let tag = encoder === 'hevc_vaapi' ? 'hev1' : 'hvc1';
+      assert.ok(bytes.includes(tag) && bytes.includes('Opus') && bytes.includes('prft'), handle.diagnosticLines.join(' '));
       // The first track supplies the producer clock even when the video cadence changes.
-      assert.ok(bytes.indexOf('Opus') < bytes.indexOf('hvc1'));
+      assert.ok(bytes.indexOf('Opus') < bytes.indexOf(tag));
       assert.equal(bytes.readUInt32BE(bytes.indexOf('prft') + 8), 1);
       let decoded = spawnSync(
         binary,
@@ -1716,7 +1717,8 @@ for (let [sourceAudio, tier, inputSize, expectedSize, sourceVideo = 'h264', upgr
         { input: bytes, timeout: 5000 },
       );
       assert.equal(decoded.status, 0, decoded.stderr.toString());
-      assert.ok(decoded.stdout.toString().includes('#dimensions 0: ' + expectedSize));
+      let size = encoder === 'hevc_vaapi' ? tier.width + 'x' + tier.height : expectedSize;
+      assert.ok(decoded.stdout.toString().includes('#dimensions 0: ' + size));
       if (upgraded !== undefined) {
         assert.match(decoded.stderr.toString(), /mean:\[235 128 128\]/, 'The white HD picture must reach the decoder');
       }
@@ -1896,7 +1898,8 @@ test(
     assert.ok(keyframe?.movie.length > 0);
     let high = start.mock.calls.find((call) => call.arguments[0].tier.id === 1).arguments[0].tier;
     assert.deepEqual([high.width, high.height, high.bitrate, high.peakBitrate], [1600, 1200, 1700, 1800]);
-    assert.deepEqual([keyframe.width, keyframe.height], [1152, 864]);
+    let vaapi = camera.ffmpeg.getVideoEncoderOptions('hevc', hardware)?.codec === 'hevc_vaapi';
+    assert.deepEqual([keyframe.width, keyframe.height], vaapi === true ? [1600, 1200] : [1152, 864]);
     let convert = t.mock.method(camera.ffmpeg, 'convertToJpeg');
     let snapshot = camera.video.controllerOptions.cameraCapabilities.snapshot;
     let picture = await snapshot({ keyframe, width: 320, height: 240 });

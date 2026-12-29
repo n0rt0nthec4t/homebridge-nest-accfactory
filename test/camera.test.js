@@ -438,7 +438,7 @@ test('HKSV3 reports only finalised uploads for its own accessory until shutdown'
   uploads.publish({ ...clip, segments: 'private' });
   assert.deepEqual(messages, []);
   uploads.publish(clip);
-  assert.deepEqual(messages, ['Recording uploaded for "Camera"']);
+  assert.deepEqual(messages, ['Recording uploaded for "Camera" (32.1 seconds)']);
   assert.equal(debug[1], 'HKSV3 clip upload completed for "Camera" (32.1 seconds, 8 segments)');
   video.shutdown();
   uploads.publish(clip);
@@ -490,9 +490,10 @@ test('HKSV3 handles overlapping views and releases only its own controller liste
     camera.controller.emit('recording-ended', { outcome, segments: 1 });
   }
   assert.equal(camera.log.warn.mock.callCount(), 2);
-  assert.equal(camera.log.info.mock.callCount(), 4);
+  assert.equal(camera.log.info.mock.callCount(), 2);
+  assert.equal(camera.log.debug.mock.callCount(), 3);
   camera.controller.emit('snapshot-refused', { cause: 'disabled' });
-  assert.equal(camera.log.debug.mock.callCount(), 2);
+  assert.equal(camera.log.debug.mock.callCount(), 4);
   await camera.onShutdown();
   assert.deepEqual(camera.controller.updateMotionDetected.mock.calls[0].arguments, [false]);
   assert.deepEqual(camera.controller.eventNames(), ['live-view-started']);
@@ -592,11 +593,8 @@ test('modern tiers share the existing camera source and release only their own o
   assert.equal(outputs[1].stopped, false);
   assert.equal(camera.log.debug.mock.callCount(), 0);
   camera.message.mock.calls[1].arguments[2].options.onClose(new Error('rtsp://private-token'), 'FFmpeg exited with code 28');
-  assert.equal(
-    format(...camera.log.debug.mock.calls.at(-1).arguments),
-    'HomeKit low tier for "Camera" failed (FFmpeg exited with code 28)',
-  );
-  assert.deepEqual(stream.fail.mock.calls[0].arguments, ['Camera tier ended unexpectedly']);
+  assert.equal(camera.log.debug.mock.callCount(), 0);
+  assert.deepEqual(stream.fail.mock.calls[0].arguments, ['FFmpeg exited with code 28']);
   camera.deviceData.ffmpeg.debug = true;
   stream.statistics = t.mock.fn();
   await releases[1]();
@@ -1161,9 +1159,13 @@ test('HKSV yields fragmented MP4 initialisation before media and stops a waiting
       resolution: [1280, 720, 30],
     },
   });
+  let debug = [];
+  camera.log.debug = (...args) => debug.push(format(...args));
   let recording = camera.video.handleRecordingStreamRequest('clip');
   let initial = recording.next();
   await setImmediate();
+  assert.deepEqual(info, []);
+  assert.ok(debug.includes('Started recording from "Camera" without audio'));
   let filter = processes[0].args[processes[0].args.indexOf('-filter:v') + 1];
   assert.ok(filter.startsWith('scale=w=min(iw\\,1280):h=min(ih\\,720):'));
   let init = Buffer.concat([mp4Box('ftyp', Buffer.from([1])), mp4Box('moov', mp4Box('free', Buffer.from([2])))]);
@@ -1176,7 +1178,7 @@ test('HKSV yields fragmented MP4 initialisation before media and stops a waiting
   assert.deepEqual((await next).value, { data: media, isLast: false });
   let pending = recording.next();
   await camera.video.closeRecordingStream('clip', camera.hap.HDSProtocolSpecificErrorReason.NORMAL);
-  assert.deepEqual(info, ['Started recording from "Camera" without audio', 'Completed recording from "Camera"']);
+  assert.deepEqual(info, ['Recording completed for "Camera"']);
   assert.equal((await pending).done, true);
   assert.equal(handles[0].active, false);
   processes[0].emit('exit', 0, null);

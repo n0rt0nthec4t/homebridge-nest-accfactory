@@ -1839,6 +1839,7 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
     await flow.device.update({ auto_relock_duration: 0 });
     assert.equal(timeout.value, 0);
     await flow.device.update(mapped.data);
+    assert.equal(timeout.props.maxValue, 600);
     assert.equal(service.testCharacteristic(C.StatusTampered), true);
     assert.equal(service.testCharacteristic(C.LockManagementAutoSecurityTimeout), true);
     assert.equal(flow.device.deviceData.auto_relock_duration, null);
@@ -1850,6 +1851,11 @@ HomeKitDevice.EVEHOME = HomeKitHistory;
       auto_relock_duration: 0,
       max_auto_relock_duration: 300,
     });
+    assert.equal(timeout.props.maxValue, 300);
+    await flow.device.update({ auto_relock_duration: 600, max_auto_relock_duration: 600 });
+    assert.equal(timeout.props.maxValue, 600);
+    assert.equal(timeout.value, 600);
+    await flow.device.update({ auto_relock_duration: 0, max_auto_relock_duration: 300 });
     assert.equal(service.testCharacteristic(C.StatusTampered), true);
     await flow.device.onAdd();
     assert.equal(service.testCharacteristic(C.StatusTampered), true);

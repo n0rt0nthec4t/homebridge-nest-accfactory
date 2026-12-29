@@ -6,7 +6,7 @@
 // Own the separate UDP reservations and encrypted return-audio routing for
 // standard HomeKit, and read decrypted talkback packets for Modern HomeKit.
 //
-// Code version 2026.12.28
+// Code version 2026.12.30
 // Mark Hulskamp
 'use strict';
 
@@ -98,9 +98,7 @@ export default class MediaMuxer {
   #talkbackSocket = undefined;
   #prepared = undefined;
   #closing = undefined;
-  #audioTiming = undefined; // Opt-in counters only; no audio bytes or per-packet history retained.
-  #videoTiming = undefined; // Opt-in PTS range, including backwards presentation order.
-  #nextAudioTimestamp = undefined; // Expected next Opus sample.
+  #diagnostics = undefined; // Optional delivery summary, with no packet history.
 
   constructor({
     videoCodec = 'h264', videoFrameRate = 30, audio, includeAudio = true, audioDiagnostics = false,
@@ -130,8 +128,7 @@ export default class MediaMuxer {
     this.#audioControl = audioControl === true || talkback !== undefined;
     this.#talkback = talkback === undefined ? undefined : { ...talkback };
     if (audioDiagnostics === true) {
-      this.#videoTiming = { minTimestamp: Infinity, units: 0 };
-      this.#audioTiming = { units: 0, gaps: 0, overlaps: 0, maxGapMs: 0, unknownDurations: 0 };
+      this.#diagnostics = { stops: 0, maxAudioGapMs: 0, nextAudioTimestamp: undefined };
     }
   }
 
@@ -360,32 +357,9 @@ export default class MediaMuxer {
     return this.#failure;
   }
 
-  // Detached snapshot for stop-time diagnostics.
-  get audioTiming() {
-    if (this.#audioTiming === undefined) {
-      return undefined;
-    }
-    let end = this.#audio?.endTimestamp;
-    return { ...this.#audioTiming, endOffsetMs: end === undefined ? undefined : end - this.#epochMs };
-  }
-
-  get videoTiming() {
-    if (this.#videoTiming === undefined) {
-      return undefined;
-    }
-    let timing = this.#videoTiming;
-    // The reconnect boundary is one millisecond beyond the highest PTS.
-    let end = this.#video.endTimestamp;
-    return {
-      units: timing.units,
-      startOffsetMs: timing.units === 0 ? undefined : timing.minTimestamp - this.#epochMs,
-      endOffsetMs: end === undefined ? undefined : end - 1 - this.#epochMs,
-    };
-  }
-
   // Write times use the local monotonic clock. Audio gaps use RTP sample time.
   deliveryStats(startedAt) {
-    if (this.#videoTiming === undefined) {
+    if (this.#diagnostics === undefined) {
       return;
     }
     let video = this.#video;
@@ -393,12 +367,12 @@ export default class MediaMuxer {
     return {
       firstVideoMs: video.firstAt === undefined ? undefined : Math.round(video.firstAt - startedAt),
       firstAudioMs: audio?.firstAt === undefined ? undefined : Math.round(audio.firstAt - startedAt),
-      videoFrames: this.#videoTiming.units,
-      audioFrames: this.#audioTiming.units,
+      videoFrames: video.units ?? 0,
+      audioFrames: audio?.units ?? 0,
       maxVideoWriteGapMs: Math.round(video.maxGapMs ?? 0),
       maxAudioWriteGapMs: Math.round(audio?.maxGapMs ?? 0),
-      maxAudioGapMs: this.#audioTiming.maxGapMs,
-      backpressureStops: (video.stops ?? 0) + (audio?.stops ?? 0),
+      maxAudioGapMs: this.#diagnostics.maxAudioGapMs,
+      backpressureStops: this.#diagnostics.stops,
     };
   }
 
@@ -440,7 +414,9 @@ export default class MediaMuxer {
     // clock starts earlier, shift both tracks together to preserve A/V sync.
     let end = Math.max(timestamp, this.#video.endTimestamp ?? timestamp, this.#audio?.endTimestamp ?? timestamp);
     this.#sourceOffset = end - timestamp;
-    this.#nextAudioTimestamp = undefined;
+    if (this.#diagnostics !== undefined) {
+      this.#diagnostics.nextAudioTimestamp = undefined;
+    }
     this.#generation = generation;
     this.#epochMs ??= end;
 
@@ -499,16 +475,16 @@ export default class MediaMuxer {
     return pts;
   }
 
-  #finishUnit(track, timing) {
+  #finishUnit(track) {
     let blocked = this.blocked(track.name);
-    if (timing !== undefined) {
+    if (this.#diagnostics !== undefined) {
       let now = performance.now();
-      timing.units++;
+      track.units = (track.units ?? 0) + 1;
       track.firstAt ??= now;
       track.maxGapMs = Math.max(track.maxGapMs ?? 0, now - (track.lastAt ?? now));
       track.lastAt = now;
       if (blocked === true) {
-        track.stops = (track.stops ?? 0) + 1;
+        this.#diagnostics.stops++;
       }
     }
     return blocked === false;
@@ -539,10 +515,7 @@ export default class MediaMuxer {
     track.pts = this.#write(track, timestamp, key, chunks, size, config);
     // A reconnect must follow the highest PTS, even when the last unit was a B-frame.
     track.endTimestamp = Math.max(track.endTimestamp ?? -Infinity, timestamp + 1);
-    if (this.#videoTiming !== undefined) {
-      this.#videoTiming.minTimestamp = Math.min(this.#videoTiming.minTimestamp, timestamp);
-    }
-    return this.#finishUnit(track, this.#videoTiming);
+    return this.#finishUnit(track);
   }
 
   writeAudio(frame, timestamp) {
@@ -561,28 +534,18 @@ export default class MediaMuxer {
     // predecessor. This changes only the common generation offset, never the
     // spacing or relative presentation times within a source session.
     track.endTimestamp = timestamp + (samples === undefined ? 1 : (samples * 1000) / track.rate);
-    if (this.#audioTiming !== undefined) {
-      let timing = this.#audioTiming;
-      timing.startOffsetMs ??= timestamp - this.#epochMs;
-      if (this.#nextAudioTimestamp !== undefined) {
+    let timing = this.#diagnostics;
+    if (timing !== undefined) {
+      if (timing.nextAudioTimestamp !== undefined) {
         // Ignore sub-millisecond quantisation.
-        let difference = ((pts - this.#nextAudioTimestamp) * 1000) / track.rate;
+        let difference = ((pts - timing.nextAudioTimestamp) * 1000) / track.rate;
         if (difference >= 1) {
-          timing.gaps++;
-          timing.maxGapMs = Math.max(timing.maxGapMs, difference);
-        } else if (difference <= -1) {
-          timing.overlaps++;
+          timing.maxAudioGapMs = Math.max(timing.maxAudioGapMs, difference);
         }
       }
-      if (samples === undefined) {
-        // Diagnostics must not reject media or guess the next clock position.
-        timing.unknownDurations++;
-        this.#nextAudioTimestamp = undefined;
-      } else {
-        this.#nextAudioTimestamp = pts + samples;
-      }
+      timing.nextAudioTimestamp = samples === undefined ? undefined : pts + samples;
     }
-    return this.#finishUnit(track, this.#audioTiming);
+    return this.#finishUnit(track);
   }
 
   close() {

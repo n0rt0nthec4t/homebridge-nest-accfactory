@@ -33,8 +33,8 @@ test('one NUT header binds a pending codec and tracks variable picture times in 
   assert.ok(sink.header.includes('30/1'));
   assert.deepEqual(sink.frames.map(({ timestamp, key }) => [timestamp, key]), [[1920, true], [0, true], [9000, false], [2970, false]]);
   assert.deepEqual(sink.frames[1].data, Buffer.of(0, 0, 0, 1, 0x65, 1));
-  assert.deepEqual(output.videoTiming, { units: 3, startOffsetMs: 0, endOffsetMs: 100 });
-  assert.equal(output.audioTiming.startOffsetMs, 40);
+  assert.equal(output.deliveryStats(0).videoFrames, 3);
+  assert.equal(output.deliveryStats(0).audioFrames, 1);
   assert.equal(output.setSourceEpoch(0, 1), -41);
   output.writeVideo(IDR, 0);
   assert.equal(sink.frames.at(-1).timestamp, 9090);
@@ -53,10 +53,9 @@ test('Opus timing survives rollover, missing samples and a reconnect behind the 
     output.writeAudio(SILENCE, time + offset);
   }
   output.writeAudio({ data: SILENCE.data }, time + 90);
-  assert.equal(output.audioTiming.gaps, 1);
-  assert.equal(output.audioTiming.maxGapMs, 20);
-  assert.equal(output.audioTiming.overlaps, 1);
-  assert.equal(output.audioTiming.unknownDurations, 1);
+  assert.equal(output.deliveryStats(0).maxAudioGapMs, 20);
+  let ticks = sink.frames.slice(1).map((frame) => frame.timestamp);
+  assert.deepEqual(ticks.slice(1).map((tick, index) => tick - ticks[index]), [960, 1920, 480, 960]);
   assert.equal(output.setSourceEpoch(0, 2), 0);
   output.writeAudio(SILENCE, 0);
   assert.equal(sink.frames.at(-1).timestamp, 2 ** 32 + 81 * 48);
@@ -68,8 +67,8 @@ test('a full pipe pauses both tracks after the complete picture and wakes only i
   let sink = new NutSink();
   let output = new MediaMuxer({ audio: AUDIO, audioDiagnostics: true, onReady: () => wake++ });
   output.attach(sink);
-  assert.equal(output.videoTiming.startOffsetMs, undefined);
-  assert.equal(output.audioTiming.endOffsetMs, undefined);
+  assert.equal(output.deliveryStats(0).firstVideoMs, undefined);
+  assert.equal(output.deliveryStats(0).firstAudioMs, undefined);
   sink.receive = () => false;
   assert.equal(output.writeVideo([Buffer.alloc(200000, 0x65)], 100), false);
   assert.equal(sink.frames[0].data.length, 200004);
@@ -101,8 +100,6 @@ test('invalid and oversized units leave no partial header or clock change', asyn
   t.after(() => output.close());
   let sink = new NutSink();
   output.attach(sink);
-  assert.equal(output.videoTiming, undefined);
-  assert.equal(output.audioTiming, undefined);
   assert.equal(output.deliveryStats(0), undefined);
   assert.throws(() => output.writeAudio(SILENCE, 0), /not configured/);
   assert.throws(() => output.writeVideo([], 0), /complete/);

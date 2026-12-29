@@ -933,7 +933,7 @@ import { importSource } from './helpers/import-source.js';
   let { processRawData: mapThermostat } = await importSource(new URL('../src/plugins/thermostat.js', import.meta.url));
   let camera = fixtures.find((entry) => entry.name === 'camera');
 
-  test('skipped NexusTalk cameras warn once across updates and become eligible after transfer', async (t) => {
+  test('NexusTalk cameras are skipped silently across accounts and become eligible after transfer', async (t) => {
     let flow = await platformHarness(t, {
       type: DEVICE_TYPE.CAMERA,
       value: {},
@@ -944,8 +944,17 @@ import { importSource } from './helpers/import-source.js';
     value.streaming_protocol = { supportedProtocols: ['PROTOCOL_NEXUSTALK'] };
     await flow.send('DEVICE_TEST', value);
     await flow.send('DEVICE_TEST', value);
+    flow.accounts.set('other', { name: 'Other', authorised: true, googleProtobufAPI: { disconnect() {} } });
+    await flow.sendBatch({
+      source: DATA_SOURCE.PROTOBUF,
+      isCurrent: () => true,
+      changes: [
+        { resourceId: 'STRUCTURE_HOME', value: home.value, fields: new Set(Object.keys(home.value)) },
+        { resourceId: 'DEVICE_SHARED', value, fields: new Set(Object.keys(value)) },
+      ],
+    }, 'other');
     assert.equal(flow.device, undefined);
-    assert.equal(flow.logs.filter(([level, message]) => level === 'warn' && message.includes('Transfer camera')).length, 1);
+    assert.equal(flow.logs.some(([level, message]) => level === 'warn' && message.includes('Transfer camera')), false);
     await flow.send('DEVICE_TEST', { streaming_protocol: { supportedProtocols: ['PROTOCOL_WEBRTC'] } });
     assert.ok(flow.device);
   });

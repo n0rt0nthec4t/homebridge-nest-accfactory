@@ -628,7 +628,8 @@ Select **Review setting** to find the invalid field. Check for duplicate home na
 
 - If live video will not start after switching to Standard HomeKit, quit Apple Home and reopen it.
 - Switching to Standard HomeKit clears the camera's recording upload credentials. When you return to Modern HomeKit, your home hub must supply new credentials. If new clips are missing, check that **Stream & Record** is enabled in Apple Home and restart Homebridge once more.
-- For Modern HomeKit, `Recording session ended` means the camera finished recording. `HKSV3 clip upload completed` confirms the upload finished. Apple Home may still need time to show the clip.
+- **Standard HomeKit** logs `Recording completed` when the recording session ends normally. The plugin cannot confirm the upload separately.
+- **Modern HomeKit** logs `Recording uploaded` with the clip duration once the upload finishes. The debug message `Recording session ended` can appear before the upload finishes. Apple Home may still need time to show the clip.
 
 ### Collecting Logs
 

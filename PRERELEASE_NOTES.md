@@ -8,35 +8,44 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.0.0-beta.27.test.1]
+
+**Camera redesign preview** — This opt-in build uses the npm `test` tag. To try it, install `homebridge-nest-accfactory@1.0.0-beta.27.test.1`. To return to beta.27, install `homebridge-nest-accfactory@1.0.0-beta.27`.
+
 > [!IMPORTANT]
 > **Cameras and doorbells now require Google Home and WebRTC.** NexusTalk support has been removed.
 > If you still manage a camera in the Nest app, [transfer it to Google Home](https://support.google.com/googlehome/answer/13038234?hl=en) before upgrading. Cameras that only support NexusTalk can no longer stream or record through this plugin.
 >
-> Look for a startup warning or a triangle in the **Devices** tab. Open the camera’s settings for transfer instructions. You can keep your existing HomeKit pairing.
+> Look for a warning triangle in the **Devices** tab of the plugin settings. Open the camera’s settings for transfer instructions. You can keep your existing HomeKit pairing.
 
 > [!NOTE]
 > **Using a custom FFmpeg build?** Check that it includes the NUT demuxer. Live video and recordings now use a direct pipe to FFmpeg instead of a local RTSP server.
 
 ### Added
 
-- **Nest × Yale locks** — HomeGraph can now show the auto-lock duration in HomeKit when Google Home reports the selected setting and available options. The longest listed option sets the upper limit. Changes through HomeGraph will fail until write support is available. Protobuf controls are unchanged.
+- **Nest × Yale locks** — HomeGraph can now show the auto-lock duration in HomeKit when Google Home reports the selected setting and available options. HomeKit updates the upper limit when the available options or data source change. Changes through HomeGraph will fail until write support is available. Protobuf controls are unchanged.
 
 ### Changed
 
 - Live views and recordings share one WebRTC connection per camera. Each viewer can catch up independently without affecting recordings or other viewers.
 - Standard HomeKit adjusts the live video buffer between 200 and 300 ms. In Modern HomeKit, HAP controls playback timing and the plugin requests the highest quality in use without changing your Google Home settings.
 - Modern HomeKit uses HAP’s default session limits per camera (five local and six WebRTC). **Maximum simultaneous viewers** now appears only for standard HomeKit.
-- Modern HomeKit logs successful recording uploads at info level. Enable debug logging to see clip duration, segment counts and normal session endings.
-- Camera diagnostics distinguish time spent in the video queue from FFmpeg processing time by matching frame timestamps. Streams that skip encoding report frame counts. When Google supplies timing data, diagnostics also show relative arrival delay.
+- Standard HomeKit logs completed recordings at info level. Modern HomeKit logs each confirmed upload with its clip duration. Tier and recording failures include the cause when available. Enable debug logging for recording starts, Modern HomeKit session endings and segment counts.
+- Camera diagnostics identify Google stream failure reasons and distinguish queue time from FFmpeg processing time by matching frame timestamps. Streams that skip encoding report frame counts. Enable Video processing logging to collect receiver statistics and relative arrival delay when Google supplies timing data.
 - Updated ESLint Stylistic to `6.1.1`, the TypeScript ESLint parser to `8.77.0` and `globals` to `17.15.1`. Runtime dependencies are unchanged.
 
 ### Fixed
 
 #### Cameras and doorbells
 
-- Modern HomeKit starts with the first complete keyframe. A 640×360 preview fills the requested 16:9 HD tier so the stream can show full detail when HD arrives.
+- Cameras retry immediately after an isolated interruption. Repeated failures back off until video flows steadily for 15 seconds, so a single picture no longer resets the retry delay.
+- Reduced buffering in Intel Quick Sync (QSV) video encoding so frames can reach HomeKit sooner when camera input pauses.
+- Fixed green and scrambled video in Modern HomeKit with VAAPI HEVC encoding. Thanks to [@leedsdg](https://github.com/leedsdg) for [reporting the issue and testing the fix on an AMD Radeon RX 560](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/392#issuecomment-8164674545).
+- Modern HomeKit preserves microphone and speaker mute settings across Nest updates. Disabling audio in Nest still blocks audio and talkback.
+- Modern HomeKit avoids reserving unused UDP audio ports and keeps VAAPI output dimensions fixed before hardware upload when the source resolution changes.
+- New Modern HomeKit tiers wait for a fresh keyframe so remote views start closer to live video. A 640×360 preview fills the requested 16:9 HD tier so the stream can show full detail when HD arrives.
 - WebRTC allows more time for missing packets on slower connections and waits for an incoming keyframe before requesting another. Bitrate estimates follow source changes. After a track or resolution change, playback waits for a keyframe with matching decoder settings.
-- Live views can catch up after a prolonged delay without skipping footage in standard HomeKit recordings. Audio and video keep their timing when a camera reconnects or switches to an offline image.
+- Long-running live streams now adjust to sustained changes in frame arrival timing to prevent delay building up. Standard HomeKit recordings keep their pre-roll. Audio and video keep their timing when a camera reconnects or switches to an offline image.
 - Improved audio and video synchronisation at startup and during long streams, including when only one track supplies clock reports.
 - Pending snapshots no longer delay camera startup. Reconnection can proceed while Google acknowledges the previous session’s end. A timeout from an old viewer can no longer stop its replacement.
 - Standard HomeKit respects camera privacy when restoring the recording buffer and retries failed connections without interrupting other devices.
@@ -48,7 +57,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - HomeGraph now recognises additional model codes for third- and fourth-generation Nest Learning Thermostats and reports their batteries as rechargeable. [#402](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/402)
 - HomeGraph shows **Temperature Sensor (1st gen)** for model `NEST_TEMPERATURE_SENSOR.0`. Other models keep the **Temperature Sensor** name.
 - Heat Links retain supported hot water temperature controls regardless of which API discovers them first. Settings honour heating-only overrides. [#358](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/358) [@no1knows](https://github.com/no1knows)
-- HomeKit clears the active temperature sensor when Google Home confirms it was unlinked or its thermostat was removed, including in homes with different thermostat models.
+- HomeKit clears a temperature sensor’s link when Google Home reports an unlink, removes the thermostat, or moves either device out of their shared home.
 - Eve shows when a Nest Protect alarm is silenced and retains the last known state during incomplete updates.
 - Nest × Yale locks report offline status without a Homebridge `StatusFault` warning.
 - Blank duration settings, including spaces, use their defaults.
@@ -2013,6 +2022,7 @@ Due to the volume of changes in this release, versioning has been reverted to al
 - Main changes are around the video/audio pipelines in `webrtc.js` and `streamer.js` to improve stability and recovery from packet loss, especially for video streams
 
 [Unreleased]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.27...HEAD
+[1.0.0-beta.27.test.1]: https://www.npmjs.com/package/homebridge-nest-accfactory/v/1.0.0-beta.27.test.1
 [1.0.0-beta.27]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.26...v1.0.0-beta.27
 [1.0.0-beta.26]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.25...v1.0.0-beta.26
 [1.0.0-beta.25]: https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/compare/v1.0.0-beta.24...v1.0.0-beta.25

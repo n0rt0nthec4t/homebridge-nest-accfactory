@@ -9,7 +9,7 @@
 // media and supplies each recording with fragmented MP4 output from FFmpeg.
 // The recording delegate delivers complete fragments to HAP-NodeJS.
 //
-// Code version 2026.12.27
+// Code version 2026.12.28
 // Mark Hulskamp
 'use strict';
 
@@ -499,7 +499,7 @@ export default class HKSV {
         hardware: camera.deviceData.ffmpeg.hwaccel === true,
         onCommand: camera.logCommand,
       });
-      camera.log?.info?.('Started recording from "%s"%s', camera.deviceData.description, includeAudio === false ? ' without audio' : '');
+      camera.log?.debug?.('Started recording from "%s"%s', camera.deviceData.description, includeAudio === false ? ' without audio' : '');
 
       // Keep isLast false for HAP-NodeJS issue #966. The readable owns stdout
       // backpressure and drains complete fragments even after FFmpeg exits.
@@ -536,7 +536,7 @@ export default class HKSV {
     await camera.message(Streamer.MESSAGE, Streamer.MESSAGE_TYPE.STOP_RECORD, { sessionID });
 
     if (closeReason === camera.hap.HDSProtocolSpecificErrorReason.NORMAL) {
-      camera.log?.info?.('Completed recording from "%s"', camera.deviceData.description);
+      camera.log?.info?.('Recording completed for "%s"', camera.deviceData.description);
     } else {
       camera.log?.warn?.(
         'Recording from "%s" completed with error. Reason was "%s"',

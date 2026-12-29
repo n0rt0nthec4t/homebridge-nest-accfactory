@@ -17,7 +17,7 @@
 // STOP, abort and shutdown retire the exact output; late completion cannot close a
 // replacement. Source demand includes prebuffering as well as preparing/active outputs.
 //
-// Code version 2026.12.28
+// Code version 2026.12.30
 // Mark Hulskamp
 'use strict';
 
@@ -38,6 +38,8 @@ import MediaMuxer from './mediamuxer.js';
 import { TIMERS, RESOURCE_FRAMES, RESOURCE_PATH, LOG_LEVELS, __dirname } from '../consts.js';
 
 const MAX_RECONNECT_DELAY = 30000; // Retain demand during an outage without hammering the camera service.
+const RECOVERY_STABLE_MS = 15000;
+const RECOVERY_VIDEO_GAP_MS = 2000; // Match the two-second HomeKit picture gap warning.
 const MAX_TALKBACK_PACKETS = 16;
 const MAX_BUFFERED_ITEMS_PER_OUTPUT_PER_TICK = 20; // Prevent one output starving others
 const MAX_STREAM_FPS = 30;
@@ -46,6 +48,8 @@ const CAMERA_FRAME_CACHE = new Map(); // Read-only parsed fallback NALs shared a
 const LIVE_BACKLOG_MS = 2000; // Rejoin a newer keyframe before a prolonged live backlog consumes retention.
 const LIVE_CATCHUP_RATE = 4; // Compress overdue frame intervals without changing presentation times
 const OUTPUT_PLAYOUT_DELAY_MS = 300; // Direct RTP and recording playout delay
+const LIVE_CLOCK_WINDOW_MS = 1000; // Require sustained movement beyond normal arrival jitter.
+const LIVE_CLOCK_SLEW = 0.05; // Move deadlines by at most 50 ms per second of steady arrivals.
 const LIVE_MIN_DELAY_MS = 200; // Accommodate batched Opus even on steady video.
 const OPUS_SILENCE = { data: Buffer.of(248, 255, 254), samples: 960 }; // 20 ms at 48 kHz
 
@@ -99,7 +103,7 @@ export default class Streamer {
   #cameraFrames = {}; // Encoded resource frames for offline and video off
   // One source epoch. Resetting it invalidates outstanding snapshots and every reader's playout clock.
   #media = { generation: 0 };
-  #recovery = undefined; // One retry sequence per source, retired by readiness or a requested stop.
+  #recovery = undefined; // One retry sequence per source, retired by sustained video or a requested stop.
   #sourceIdle = Promise.resolve(); // Only peer operations block the next open or close.
 
   get videoCodec() {
@@ -187,7 +191,6 @@ export default class Streamer {
       state: (state, reason, previous) => {
         let { READY, CONNECTING, RECONNECTING, CLOSED } = WebRTC.STATE;
         if (state === READY) {
-          this.#cancelRecovery();
           this.#updateVideoDemand();
           this.#wake();
         } else if (state === CLOSED && previous === RECONNECTING) {
@@ -410,6 +413,16 @@ export default class Streamer {
         relativeArrivalMs: media.relativeArrivalMs,
         type, arrivedAt, time, presentationTime: timestamp, bytes, codec, config, keyFrame, rasl, nals, startNals, previousKeyframe,
       }, cutoff);
+
+      // A single keyframe can make a failing peer READY. Count only accepted
+      // pictures from this source generation, independently of audio and PTS.
+      if (retained !== undefined && this.#recovery !== undefined) {
+        if (prior === undefined || arrivedAt - prior.arrivedAt >= RECOVERY_VIDEO_GAP_MS) {
+          this.#media.stableSince = arrivedAt;
+        } else if (arrivedAt - this.#media.stableSince >= RECOVERY_STABLE_MS) {
+          this.#cancelRecovery();
+        }
+      }
     } else if (type === 'audio') {
       if (this.audioEnabled !== true || timestamp <= this.#media.audio || timestamp < this.#media.audioFloor) {
         return false;
@@ -512,7 +525,8 @@ export default class Streamer {
     let { sessionID, type } = output;
     let audio = options.includeAudio === true ? this.#webrtc.audio : undefined;
     let live = type === Streamer.STREAM_TYPE.LIVE;
-    let audioControl = live === true && audio !== undefined;
+    // Only standard live RTP needs a local audio control port. HAP owns modern tier delivery.
+    let audioControl = live === true && options.tier === undefined && audio !== undefined;
     let returnAudio = audioControl === true && this.audioEnabled === true ? options.talkback : undefined;
     let startTime = performance.now();
 
@@ -570,14 +584,14 @@ export default class Streamer {
       output.talkback.on('close', output.speaker.close);
     }
 
-    let picture = this.#join(output, options);
+    this.#join(output, options);
     if (this.ffmpegDebug === true) {
       output.stats = { startedAt: startTime, skippedFrames: 0 };
     }
 
     output.state = 'active';
     Streamer.#schedule(output);
-    if (live === true && picture === undefined && this.#webrtc.state === WebRTC.STATE.READY) {
+    if (live === true && this.#webrtc.state === WebRTC.STATE.READY) {
       this.#webrtc.requestKeyframe();
     }
 
@@ -1021,23 +1035,16 @@ export default class Streamer {
   #join(output, options) {
     let timeline = this.#timeline;
     let recording = output.type === Streamer.STREAM_TYPE.RECORD;
-    let now = performance.now();
     let picture = undefined;
 
-    // Only a new recording drains pre-roll. Reconnects always start at the live edge.
+    // Only a new recording drains pre-roll. HAP paces a new tier from its first
+    // picture, so replaying a retained keyframe would keep the tier behind live.
     output.stats?.progress?.pending?.clear();
     output.prebufferEnd = undefined;
     if (recording === true && options !== undefined) {
-      timeline.trim(now - this.#bufferDuration);
+      timeline.trim(performance.now() - this.#bufferDuration);
       picture = this.#keyframe(options.recordTime ?? -Infinity);
       output.prebufferEnd = { video: timeline.end('video'), audio: timeline.end('audio') };
-    } else if (options?.startupBufferMs > 0 && this.#bufferEnabled === true &&
-      this.#webrtc.state === WebRTC.STATE.READY && this.#webrtc.decoderReady === true) {
-      // A live join must be recent on both clocks, even after a burst or pause.
-      let latest = this.#keyframe();
-      if (latest !== undefined && Math.max(now - latest.arrivedAt, this.#media.video - latest.time) <= options.startupBufferMs) {
-        picture = latest;
-      }
     }
 
     output.audioGap = output.muxer.hasAudio === true ? { samples: 0 } : undefined;
@@ -1048,10 +1055,10 @@ export default class Streamer {
     };
     output.startAtPicture = recording === true || output.videoSize !== undefined;
     output.playoutOffset = undefined;
+    output.liveClock = undefined;
     output.playoutDelay = output.videoSize === undefined ? OUTPUT_PLAYOUT_DELAY_MS : 0;
     output.joinTime = undefined;
     output.nextVideoAt = undefined;
-    return picture;
   }
 
   #recover(output, video, now, overdue) {
@@ -1429,13 +1436,38 @@ export default class Streamer {
           }
         }
 
-        // Slew the shared A/V deadline only during regular direct live playback.
-        // Keep recording timing fixed and leave Modern tier pacing to HAP.
-        if (recording === false && output.videoSize === undefined && starting === false && now - due < STREAM_FRAME_INTERVAL) {
-          let target = Math.min(OUTPUT_PLAYOUT_DELAY_MS, LIVE_MIN_DELAY_MS + (this.#webrtc.videoDelayMs ?? 0));
-          let adjustment = Math.max(-1, Math.min(2, target - output.playoutDelay));
-          output.playoutDelay += adjustment;
-          output.playoutOffset += adjustment;
+        // Compare source time with arrival, never with pipe write time. Move the
+        // anchor only when a full window of arrivals lies on one side of it.
+        // A delayed batch or a blocked pipe must not become permanent latency.
+        if (recording === false) {
+          let { arrivedAt } = item;
+          let offset = arrivedAt - time;
+          let clock = output.liveClock;
+          if (clock === undefined || starting === true || arrivedAt - clock.last >= LIVE_CLOCK_WINDOW_MS) {
+            output.liveClock = {
+              start: arrivedAt, last: arrivedAt, min: offset, max: offset,
+              anchor: output.playoutOffset - output.playoutDelay,
+            };
+          } else {
+            clock.min = Math.min(clock.min, offset);
+            clock.max = Math.max(clock.max, offset);
+            if (arrivedAt - clock.start >= LIVE_CLOCK_WINDOW_MS) {
+              clock.anchor = Math.max(clock.min, Math.min(clock.max, clock.anchor));
+              clock.start = arrivedAt;
+              clock.min = offset;
+              clock.max = offset;
+            }
+
+            // Both tracks follow one deadline offset. HAP paces Modern tiers;
+            // direct live sessions also need the receiver's jitter cushion.
+            let limit = (arrivedAt - clock.last) * LIVE_CLOCK_SLEW;
+            clock.last = arrivedAt;
+            if (output.videoSize === undefined) {
+              output.playoutDelay = Math.min(OUTPUT_PLAYOUT_DELAY_MS, LIVE_MIN_DELAY_MS + (this.#webrtc.videoDelayMs ?? 0));
+            }
+            let error = clock.anchor + output.playoutDelay - output.playoutOffset;
+            output.playoutOffset += Math.max(-limit, Math.min(limit, error));
+          }
         }
 
         // Let a new decoder bootstrap immediately. Pace subsequent overdue

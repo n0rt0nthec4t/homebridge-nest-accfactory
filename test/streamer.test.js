@@ -281,30 +281,28 @@ test('recording reads retained prebuffer while a later live view starts at the l
   advance(context, 500);
   assert.equal(media(hooks.instances[1]).length, 3);
 });
-test('live startup can use the newest buffered IDR and matching audio while fresh', async (context) => {
-  context.mock.method(performance, 'now', () => Date.now());
+test('a new Modern tier waits for fresh video and matching audio despite early buffering', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context, {}, { bufferDuration: 8000 });
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
   addVideo(transport, 100000);
-  addVideo(transport, 100100);
-  addVideo(transport, 100140, false);
-  for (let timestamp of [100080, 100120]) {
-    transport.emitMedia({ type: 'audio', codec: 'opus', timestamp, data: Buffer.from([0xf8, 0xff, 0xfe]) });
-  }
-  advance(context, 200);
-  let options = { includeAudio: true, startupBufferMs: 1000 };
+  advance(context, 833);
+  addVideo(transport, 100833, false);
+  let request = context.mock.method(transport, 'requestKeyframe');
+  let options = { tier: { id: 2, width: 1280, height: 720 }, includeAudio: true };
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'remote', options });
-  advance(context, 400);
-  assert.equal(media(hooks.instances[0]).length, 4, 'SPS, PPS, the latest IDR and its delta');
-  assert.equal(media(hooks.instances[0], 'audio').length, 1);
-  advance(context, 800);
-  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'late', options });
-  advance(context, 400);
-  assert.deepEqual(media(hooks.instances[1]), []);
-  addVideo(transport, Date.now());
-  advance(context, 400);
-  assert.equal(media(hooks.instances[1]).length, 3);
+  let muxer = hooks.instances[0];
+  transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 100840, data: Buffer.from([0xf8, 0xff, 0xfe]) });
+  addVideo(transport, 100866, false);
+  advance(context, 167);
+  assert.deepEqual(muxer.packets, []);
+  assert.equal(request.mock.callCount(), 1);
+
+  addVideo(transport, 101000);
+  transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 101000, data: Buffer.from([0xf8, 0xff, 0xfe]) });
+  advance(context, 50);
+  assert.equal(media(muxer).length, 3, 'SPS, PPS and the fresh IDR');
+  assert.equal(media(muxer, 'audio').length, 1);
 });
 
 test('recording keeps preceding IDR and its audio in the pre-roll window', async (context) => {
@@ -371,8 +369,8 @@ for (let [requested, selected, frames] of [
     assert.equal(written[0], selected);
     assert.equal(written.length, frames);
     let muxer = hooks.instances[0];
-    assert.equal(muxer.audioTiming.units, frames);
-    assert.ok(Math.abs(muxer.audioTiming.startOffsetMs - muxer.videoTiming.startOffsetMs - 20) < 0.001);
+    assert.equal(media(muxer, 'audio').length, frames);
+    assert.ok(Math.abs(media(muxer, 'audio')[0].timestamp / 48 - media(muxer)[0].timestamp / 90 - 20) < 0.001);
   });
 }
 
@@ -405,7 +403,7 @@ for (let codec of ['opus']) {
         advance(context, 500);
       }
       assert.equal(media(muxer, 'audio').length, 1, 'late pre-IDR audio must be discarded just like buffered pre-IDR audio');
-      assert.ok(Math.abs(muxer.audioTiming.startOffsetMs - muxer.videoTiming.startOffsetMs - 20) < 0.001);
+      assert.ok(Math.abs(media(muxer, 'audio')[0].timestamp / 48 - media(muxer)[0].timestamp / 90 - 20) < 0.001);
       context.diagnostic('Selected IDR is 1900ms after the requested cut; accepted audio must remain 20ms after that IDR');
     });
   }
@@ -518,17 +516,13 @@ for (let codec of ['opus']) {
         let firstVideoTime = expire === true ? 104000 : 100000;
         assert.equal(firstIDR.data[1], expire === true ? 5 : 1, 'recording must recover at the expected retained keyframe');
         let expectedAudio = events.filter((event) => event.type === 'audio' && event.timestamp >= firstVideoTime);
-        let relativeStart = muxer.audioTiming.startOffsetMs - muxer.videoTiming.startOffsetMs;
-        if (audioBefore > 0) {
-          let packets = media(muxer, 'audio');
-          let audioTicks = (packets[audioBefore].timestamp - packets[0].timestamp) >>> 0;
-          let videoTicks = (firstIDR.timestamp - media(muxer)[0].timestamp) >>> 0;
-          relativeStart = audioTicks / 48 - videoTicks / 90;
-        }
+        let packets = media(muxer, 'audio');
+        let relativeStart = packets[audioBefore].timestamp / 48 - firstIDR.timestamp / 90;
         assert.ok(Math.abs(relativeStart - (expectedAudio[0].timestamp - firstVideoTime)) < 0.001, 'acquisition shifted the track starts');
-        assert.equal(muxer.audioTiming.units, audioBefore + expectedAudio.length);
-        assert.equal(muxer.audioTiming.gaps, audioBefore > 0 ? 1 : 0);
-        assert.equal(muxer.audioTiming.overlaps, 0);
+        assert.equal(packets.length, audioBefore + expectedAudio.length);
+        let intervals = packets.slice(1).map((packet, index) => packet.timestamp - packets[index].timestamp);
+        assert.equal(intervals.filter((ticks) => ticks > frameDuration * 48).length, audioBefore > 0 ? 1 : 0);
+        assert.ok(intervals.every((ticks) => ticks >= frameDuration * 48));
         assert.equal(muxer.closed, false);
       },
     );
@@ -1010,7 +1004,49 @@ test('Streamer retries a rejected online transition while keeping the original o
   await live.stop();
 });
 
-test('Streamer bounds backoff until media is ready', async (context) => {
+test('Streamer resets retry delay only after sustained video on the same connection', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
+  let open = context.mock.method(transport, 'open');
+  let reconnect = async (delay) => {
+    let attempts = open.mock.callCount();
+    transport.setState(WebRTC.STATE.RECONNECTING);
+    transport.setState(WebRTC.STATE.CLOSED);
+    if (delay > 0) {
+      context.mock.timers.tick(delay - 1);
+      await setImmediate();
+      assert.equal(open.mock.callCount(), attempts);
+    }
+    context.mock.timers.tick(delay > 0 ? 1 : 0);
+    await setImmediate();
+    assert.equal(open.mock.callCount(), attempts + 1);
+    addVideo(transport, Date.now());
+  };
+
+  await reconnect(0);
+  for (let second = 1; second <= 14; second++) {
+    context.mock.timers.tick(1000);
+    addVideo(transport, Date.now(), false);
+  }
+  await reconnect(1000);
+  context.mock.timers.tick(15000);
+  addVideo(transport, Date.now());
+  await reconnect(2000);
+  for (let second = 1; second <= 15; second++) {
+    context.mock.timers.tick(1000);
+    addVideo(transport, Date.now(), false);
+  }
+  await reconnect(0);
+  transport.setState(WebRTC.STATE.RECONNECTING);
+  transport.setState(WebRTC.STATE.CLOSED);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.STOP_BUFFER);
+  context.mock.timers.tick(30000);
+  await setImmediate();
+  assert.equal(open.mock.callCount(), 4);
+});
+
+test('Streamer bounds backoff during repeated startup failures', async (context) => {
   context.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 100000 });
   let { streamer, transport } = setup(context);
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER, { options: { quality: 'high' } });
@@ -1080,7 +1116,6 @@ test('reconnecting excludes viewer settings from the live output', async (contex
       onClose: context.mock.fn(),
       includeAudio: true,
       talkback: { port: 12001, payloadType: 110 },
-      startupBufferMs: 1000,
     },
   });
   await streamer.onUpdate({ online: false });
@@ -1820,10 +1855,10 @@ for (let mode of ['buffer', 'live']) {
       options: { includeAudio: true },
     });
     addVideo(transport);
-    transport.emitMedia({ type: 'audio', timestamp: Date.now(), data: Buffer.from([0xf8, 0xff, 0xfe]) });
+    let audio = { type: 'audio', data: Buffer.from([0xf8, 0xff, 0xfe]) };
+    assert.equal(transport.emitMedia({ ...audio, timestamp: Date.now() }), true);
     advance(context, 200);
-    transport.emitMedia({ type: 'audio', timestamp: Date.now(), data: Buffer.from([0xf8, 0xff, 0xfe]) });
-    assert.equal(transport.stats.media.audioFrames, 2);
+    assert.equal(transport.emitMedia({ ...audio, timestamp: Date.now() }), true);
     assert.equal(logs.filter((entry) => entry[0].includes('source audio gap')).length, 0);
   });
 }
@@ -1889,7 +1924,7 @@ test('a delayed drain can stall audio writes without skipping RTP samples', asyn
   assert.equal(summary.backpressureStops, 1);
 });
 
-test('only live audio outputs pass optional talkback routing to their muxer', async (context) => {
+test('only standard live audio outputs pass optional talkback routing to their muxer', async (context) => {
   let { streamer } = setup(context);
   // Hold preparation at the injected boundary so this checks settings without binding sockets.
   hooks.prepare = async () => {};
@@ -1897,6 +1932,12 @@ test('only live audio outputs pass optional talkback routing to their muxer', as
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'talk', options: { includeAudio: true, talkback } });
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_RECORD, { sessionID: 'record', options: { includeAudio: true, talkback } });
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'silent', options: { includeAudio: false, talkback } });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, {
+    sessionID: 'tier',
+    options: { includeAudio: true, tier: { width: 1280, height: 720, sound: true } },
+  });
+  assert.equal(hooks.instances[3].settings.audioControl, false);
+  assert.equal(hooks.instances[3].settings.audio.codec, 'opus');
   assert.equal(hooks.instances[0].settings.audioControl, true);
   assert.equal(hooks.instances[1].settings.audioControl, false);
   assert.equal(hooks.instances[2].settings.audioControl, false);
@@ -3035,8 +3076,7 @@ for (let missingMedia of [false, true]) {
       assert.ok(entry[4].maxAudioWriteGapMs > 1000);
       assert.equal(entry[4].skippedVideoFrames, 0);
     }
-    assert.equal(transport.stats.media.audioFrames, 35);
-    assert.equal(transport.stats.media.maxAudioGapMs, 1700);
+    assert.deepEqual(summaries.map((entry) => [entry[2], entry[4].audioFrames]), [['second', 15], ['first', 35]]);
   });
 }
 
@@ -3442,7 +3482,7 @@ test('a lost source reference prevents snapshot and live bootstrap until the rep
   assert.ok(streamer.captureFrame());
   assert.equal(addVideo(transport), false, 'duplicate picture invalidates decoder continuity');
   assert.equal(streamer.captureFrame(), undefined);
-  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'joining', options: { startupBufferMs: 1000 } });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'joining' });
   assert.equal(addVideo(transport, 100040, false), false);
   advance(context, 400);
   assert.equal(media(hooks.instances[0]).length, 0);
@@ -3468,7 +3508,7 @@ test('pre-roll follows retained keyframe indexes without scanning intervening de
   assert.ok(media(hooks.instances[0]).length > 0);
 });
 
-test('live startup locates a retained keyframe without scanning the following deltas', async (context) => {
+test('live startup does not search the retained video for a starting picture', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 });
   let { streamer, transport } = setup(context);
   await streamer.onMessage(Streamer.MESSAGE_TYPE.START_BUFFER);
@@ -3477,10 +3517,10 @@ test('live startup locates a retained keyframe without scanning the following de
     addVideo(transport, 100000 + index * 30, false);
   }
   let reads = context.mock.method(MediaTimeline.prototype, 'get');
-  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer', options: { startupBufferMs: 1000 } });
-  assert.equal(reads.mock.calls.filter((call) => call.arguments[0] === 'video').length, 1);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer' });
+  assert.equal(reads.mock.calls.filter((call) => call.arguments[0] === 'video').length, 0);
   advance(context, 400);
-  assert.equal(media(hooks.instances[0]).length, 33);
+  assert.equal(media(hooks.instances[0]).length, 0);
 });
 
 test('a busy camera does not poll an idle camera before its own delivery deadline', async (context) => {
@@ -3524,7 +3564,7 @@ test('live startup waits for a fresh keyframe when the retained index has expire
   addVideo(transport);
   advance(context, 3000);
   addVideo(transport, 103000, false);
-  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer', options: { startupBufferMs: 5000 } });
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'viewer' });
   advance(context, 400);
   assert.equal(media(hooks.instances[0]).length, 0);
   addVideo(transport, 103040);
@@ -3835,8 +3875,8 @@ test('standard live copy anchors both tracks at the first keyframe after early a
     transport.emitMedia({ type: 'audio', timestamp: 100000 + offset, data: Buffer.from([0xf8, 0xff, 0xfe]) });
   }
   advance(context, 500);
-  assert.equal(muxer.videoTiming.startOffsetMs, 0);
-  assert.equal(muxer.audioTiming.startOffsetMs, 19);
+  assert.equal(media(muxer)[0].timestamp, 0);
+  assert.equal(media(muxer, 'audio')[0].timestamp, 19 * 48);
   assert.equal(media(muxer, 'audio').length, 4);
   let pictures = media(muxer).filter(({ last }) => last === true);
   assert.deepEqual(pictures.map(({ timestamp }) => (timestamp - pictures[0].timestamp) >>> 0), [0, 2970, 7470]);
@@ -3978,4 +4018,78 @@ test('silence after unknown Opus duration cannot move behind the last audio writ
   let packets = media(muxer, 'audio');
   assert.ok(packets.length > 1);
   assert.ok(packets[1].timestamp > packets[0].timestamp);
+});
+
+for (let fps of [10, 30]) {
+  test('live clocks follow sustained arrival drift at ' + fps + ' fps without changing A/V timestamps', async (context) => {
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
+    let { streamer, transport } = setup(context);
+    let tier = { width: 1920, height: 1080, sound: true };
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'modern', options: { tier, includeAudio: true } });
+    await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'standard', options: { includeAudio: true } });
+    let [modern, standard] = hooks.instances;
+    let delays = new Map([[modern, {}], [standard, {}]]);
+
+    // Compress the overnight phase change into 80 seconds, then hold the new phase.
+    let arrival = (time) => Math.round(time - Math.min(1600, time / 50));
+    hooks.send = (muxer, data, packet) => {
+      if (packet.last === true) {
+        let rate = packet.track === 'audio' ? 48 : 90;
+        delays.get(muxer)[packet.track] = Date.now() - 100000 - arrival(packet.timestamp / rate);
+      }
+    };
+    for (let tick = 0; tick < 9000; tick++) {
+      let time = tick * 10;
+      advance(context, 100000 + arrival(time) - Date.now());
+      // Submit the whole frame on the nearest 10 ms tick while retaining fractional PTS.
+      let frame = Math.round(time * fps / 1000);
+      let timestamp = frame * 1000 / fps;
+      if (Math.round(timestamp / 10) === tick) {
+        addVideo(transport, 100000 + timestamp, frame % fps === 0);
+      }
+      if (tick % 2 === 0) {
+        transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 100000 + time, data: Buffer.from([248, 255, 254]) });
+      }
+    }
+    for (let track of ['audio', 'video']) {
+      assert.ok(delays.get(modern)[track] <= 50, track + ' queued for ' + delays.get(modern)[track] + ' ms');
+      assert.ok(delays.get(standard)[track] >= 180 && delays.get(standard)[track] <= 320, JSON.stringify(delays.get(standard)));
+    }
+    advance(context, 400);
+    for (let muxer of [modern, standard]) {
+      for (let track of ['audio', 'video']) {
+        let packets = media(muxer, track).filter((packet) => packet.last === true);
+        assert.equal(packets.length, 90 * (track === 'audio' ? 50 : fps));
+        for (let [index, packet] of packets.entries()) {
+          assert.equal(packet.timestamp, index * (track === 'audio' ? 960 : 90000 / fps));
+        }
+      }
+    }
+  });
+}
+
+test('standard live restores its audio and video cushion after the source shifts later', async (context) => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
+  let { streamer, transport } = setup(context);
+  await streamer.onMessage(Streamer.MESSAGE_TYPE.START_LIVE, { sessionID: 'later', options: { includeAudio: true } });
+  let delays = {};
+  hooks.send = (muxer, data, packet) => {
+    if (packet.last === true) {
+      delays[packet.track] = Date.now() - 100000 - packet.timestamp / (packet.track === 'audio' ? 48 : 90);
+    }
+  };
+  for (let time = 0; time < 16000; time += 20) {
+    if (time === 4000) {
+      advance(context, 400);
+    }
+    if (time % 40 === 0) {
+      addVideo(transport, 100000 + time, time % 1000 === 0);
+    }
+    transport.emitMedia({ type: 'audio', codec: 'opus', timestamp: 100000 + time, data: Buffer.from([248, 255, 254]) });
+    advance(context, 20);
+  }
+  for (let track of ['video', 'audio']) {
+    let queued = delays[track] - 400;
+    assert.ok(queued >= 190 && queued <= 220, track + ' queued for ' + queued + ' ms');
+  }
 });

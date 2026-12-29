@@ -8,7 +8,7 @@
 // using RTCP sender reports. Streamer owns media retention, delivery to consumers
 // and reconnect scheduling.
 //
-// Code version 2026.12.28
+// Code version 2026.12.30
 // Mark Hulskamp
 'use strict';
 
@@ -163,18 +163,7 @@ export default class WebRTC {
   video = { codec: CODEC.H264, clockRate: 90000 };
   audio = { codec: CODEC.OPUS, sampleRate: 48000, channels: 2 };
 
-  stats = {
-    lifecycle: {
-      connectingAt: undefined,
-      connectedAt: undefined,
-      readyAt: undefined,
-      closedAt: undefined,
-      reconnects: 0,
-      reconnectReasons: {},
-    },
-
-    media: undefined,
-  };
+  stats = { media: undefined, webrtc: undefined };
 
   #state = WebRTC.STATE.CLOSED; // Current transport lifecycle state
   #decoderReady = undefined; // Live tracks start blocked until the consumer accepts a keyframe.
@@ -395,7 +384,7 @@ export default class WebRTC {
         }
         if (channel.label === 'lms_notifications') {
           this.#watchNotifications(session, channel);
-        } else if (channel.label === 'lms_timing') {
+        } else if (channel.label === 'lms_timing' && this.ffmpegDebug === true) {
           this.#watchTiming(session, channel);
         }
       });
@@ -767,7 +756,9 @@ export default class WebRTC {
     this.#closing = closing.promise;
     // Start the final sample while the peer is attached. A slow stats
     // provider must never hold up speaker release, peer close or reconnect.
-    void this.refreshDiagnostics();
+    if (this.ffmpegDebug === true) {
+      void this.refreshDiagnostics();
+    }
     this.#session = undefined;
     clearInterval(session.watch);
     clearInterval(session.extend);
@@ -1575,7 +1566,8 @@ export default class WebRTC {
     info.payload = payload;
     // Werift owns NACK scheduling. Measure repair delays without sending duplicate feedback.
     let step = video.highest === undefined ? 1 : (sequenceNumber - video.highest) & RTP_SEQUENCE_MASK;
-    if (repaired === false) {
+    // Throughput needs only the bytes between two receiver samples.
+    if (repaired === false && video.sampleAt !== undefined) {
       video.payloadBytes += payload.length;
     }
     if (step > 0 && step < RTP_SEQUENCE_WRAP / 2) {
@@ -2374,7 +2366,9 @@ export default class WebRTC {
         return false;
       }
       if (frame !== undefined) {
-        media.relativeArrivalMs = this.#relativeArrivalMs(session.video, frame.ts, frame.start);
+        if (this.ffmpegDebug === true) {
+          media.relativeArrivalMs = this.#relativeArrivalMs(session.video, frame.ts, frame.start);
+        }
         media.timestamp = this.#time(session, session.video, frame.ts, frame.anchor ?? frame.start);
         if (media.timestamp === undefined || parser.prepareFrame(media) === false) {
           return false;
@@ -2420,31 +2414,15 @@ export default class WebRTC {
     this.#updateMediaBitrate(mediaType, media.bytes, now, media.bitrate);
     if (mediaType === 'video') {
       this.#learnVideoMetadata(media, now);
-      stats.firstVideoAt ??= now;
-      stats.maxVideoGapMs = Math.max(stats.maxVideoGapMs, now - (stats.lastVideoAt ?? now));
       stats.lastVideoAt = now;
-      stats.videoFrames++;
-      if (media.keyFrame === true) {
-        stats.firstKeyframeAt ??= now;
-        stats.lastKeyframeAt = now;
-        stats.keyframes++;
-      }
-    } else {
-      let gapMs = now - (stats.lastAudioAt ?? now);
-      stats.firstAudioAt ??= now;
-      stats.maxAudioGapMs = Math.max(stats.maxAudioGapMs, gapMs);
+    } else if (this.ffmpegDebug === true) {
       stats.lastAudioAt = now;
-      stats.audioFrames++;
-      if (gapMs > 100) {
-        stats.largeAudioGaps++;
-      }
     }
 
     return true;
   }
 
   setState(type, options = {}) {
-    let now = Date.now();
     let reason = typeof options?.reason === 'string' && options.reason !== '' ? options.reason : undefined;
 
     // Ignore invalid state values.
@@ -2458,7 +2436,6 @@ export default class WebRTC {
       return false;
     }
 
-    let lifecycle = this.stats.lifecycle;
     // Each acquisition learns its own clock and decoder configuration.
     if (type === WebRTC.STATE.CONNECTING || type === WebRTC.STATE.RECONNECTING) {
       this.#videoParser = undefined;
@@ -2470,21 +2447,6 @@ export default class WebRTC {
       this.#reportedVideoMetadata = {};
       this.#resetMediaStats();
       this.#decoderReady = type === WebRTC.STATE.CONNECTING ? false : undefined;
-    }
-
-    if (type === WebRTC.STATE.CONNECTING) {
-      lifecycle.connectingAt = now;
-    } else if (type === WebRTC.STATE.CONNECTED) {
-      lifecycle.connectedAt = now;
-    } else if (type === WebRTC.STATE.READY) {
-      lifecycle.readyAt = now;
-    } else if (type === WebRTC.STATE.CLOSED) {
-      lifecycle.closedAt = now;
-    } else if (type === WebRTC.STATE.RECONNECTING) {
-      lifecycle.reconnects++;
-      if (reason !== undefined) {
-        lifecycle.reconnectReasons[reason] = (lifecycle.reconnectReasons[reason] ?? 0) + 1;
-      }
     }
 
     let previous = this.#state;
@@ -2505,9 +2467,9 @@ export default class WebRTC {
 
   #resetMediaStats() {
     this.stats.media = {
-      firstVideoAt: undefined, lastVideoAt: undefined, videoFrames: 0, maxVideoGapMs: 0,
-      firstAudioAt: undefined, lastAudioAt: undefined, audioFrames: 0, maxAudioGapMs: 0, largeAudioGaps: 0,
-      firstKeyframeAt: undefined, lastKeyframeAt: undefined, keyframes: 0, keyframeRequests: 0,
+      lastVideoAt: undefined,
+      lastAudioAt: undefined,
+      keyframeRequests: 0,
       videoDrops: {},
       videoReorder: { overflowDrops: 0, latePackets: 0, retransmissions: 0 },
     };
