@@ -39,7 +39,7 @@
 // - Uses shared protobuf helpers for schema/type loading and traversal
 // - Creates and updates HomeKitDevice-based instances for supported device types
 //
-// Code version 2026.10.19
+// Code version 2026.12.31
 // Mark Hulskamp
 'use strict';
 
@@ -194,6 +194,10 @@ export default class NestAccfactory {
     return Connections.fromConfig(this.config, {
       log: this.log,
       onAuthorised: async (uuid, connection, details = {}) => {
+        // Cancel the retired transport's pending restart before awaiting camera updates.
+        clearTimeout(connection.observeTimer);
+        connection.observeTimer = undefined;
+
         // Notify any camera related devices (camera/doorbell/floodlight) of updated auth details.
         for (let [, trackedDevice] of this.#trackedDevices) {
           if (typeof trackedDevice !== 'object' || trackedDevice === null) {
@@ -228,8 +232,7 @@ export default class NestAccfactory {
           }
         }
 
-        // Initial authorisation/re-authorisation should start ingestion loops.
-        // Token refreshes keep existing loops running.
+        // Only the Nest subscription survives a token refresh.
         if (details?.wasAuthorised !== true) {
           this.#subscribeNestAPI(uuid).catch((error) => {
             this?.log?.debug?.(
@@ -238,14 +241,16 @@ export default class NestAccfactory {
               typeof error?.message === 'string' ? error.message : String(error),
             );
           });
-          this.#observeGoogleAPI(uuid).catch((error) => {
-            this?.log?.debug?.(
-              'Unable to start Google API observe for connection "%s": %s',
-              connection?.name,
-              typeof error?.message === 'string' ? error.message : String(error),
-            );
-          });
         }
+
+        // When enabled, Google Observe needs to start on each new transport.
+        this.#observeGoogleAPI(uuid).catch((error) => {
+          this?.log?.debug?.(
+            'Unable to start Google API observe for connection "%s": %s',
+            connection?.name,
+            typeof error?.message === 'string' ? error.message : String(error),
+          );
+        });
       },
     });
   }

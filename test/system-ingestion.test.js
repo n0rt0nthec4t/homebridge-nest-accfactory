@@ -126,10 +126,9 @@ for (let status of [16]) {
     assert.equal(flow.observations.length, 1);
   });
 }
-test('Observe transient failures back off and token refresh does not duplicate ingestion loops', async (context) => {
+test('Observe transient failures back off', async (context) => {
   context.mock.timers.enable({ apis: ['setTimeout'] });
   let flow = await platformHarness(context);
-  await flow.authorise('account', flow.connection, { wasAuthorised: true });
   assert.equal(flow.observations.length, 1);
   flow.pending.resolve({ status: 14 });
   await setImmediate();
@@ -205,3 +204,39 @@ test('retired Observe callbacks cannot overwrite newer data or remove a replacem
   assert.deepEqual(flow.removed, []);
   replacement.resolve({ status: 0 });
 });
+
+for (let duringBackoff of [false, true]) {
+  test('Token refresh restarts Google Observe once while ' + (duringBackoff === true ? 'waiting for retry' : 'observing'), async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    let flow = await platformHarness(context);
+    let requests = flow.requests.length;
+    if (duringBackoff === true) {
+      flow.pending.resolve({ status: 14 });
+      await setImmediate();
+    }
+    let next = Promise.withResolvers();
+    let calls = [];
+    flow.connection.grpcTransport = {
+      observe: (...args) => {
+        calls.push(args);
+        return next.promise;
+      },
+    };
+    await flow.authorise('account', flow.connection, { wasAuthorised: true });
+    flow.pending.resolve({ status: 16 });
+    await setImmediate();
+    assert.equal(calls.length, 1);
+    context.mock.timers.tick(60000);
+    await setImmediate();
+    assert.equal(calls.length, 1);
+    assert.equal(flow.requests.length, requests);
+    assert.equal(flow.connection.authorised, true);
+    await calls[0].at(-1)({
+      traitStates: [
+        { traitId: { resourceId: 'DEVICE_TEST', traitLabel: 'fixture' }, stateTypes: ['ACCEPTED'], patch: { values: { value: 'fresh' } } },
+      ],
+    });
+    assert.equal(flow.raw.DEVICE_TEST.value.fixture.value, 'fresh');
+    next.resolve({ status: 0 });
+  });
+}

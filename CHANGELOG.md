@@ -13,6 +13,12 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+## v0.4.6 (2026-12-31)
+
+### Fixed
+
+- Live device updates now resume after an account token refresh when `useGoogleAPI` is enabled. Previously, updates could stop until Homebridge restarted.
+
 ## v0.4.5 (2026-12-30)
 
 ### Security
