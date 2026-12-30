@@ -1,10 +1,16 @@
 <p align="center">
   <a id="nest-accfactory"></a>
-  <a href="https://n0rt0nthec4t.dev/homebridge-nest-accfactory"><img src="branding/readme/banner.png" width="100%" alt="Nest Accfactory — Your Nest devices. In Apple Home. A Homebridge plugin."></a><br>
+  <a href="https://n0rt0nthec4t.dev/homebridge-nest-accfactory"><img src="branding/readme/banner.png" width="100%" alt="Nest Accfactory — Your Nest devices. In Apple Home. A Homebridge plugin."></a>
+</p>
+
+<p align="center">
   <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/latest?style=flat&logo=npm&logoColor=white&label=&color=%234CAF50" alt="npm latest"></a>
   <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/beta?style=flat&logo=npm&logoColor=white&label=&color=%23FF9800" alt="npm beta"></a>
   <a href="https://www.npmjs.com/package/homebridge-nest-accfactory?activeTab=versions"><img src="https://img.shields.io/npm/v/homebridge-nest-accfactory/alpha?style=flat&logo=npm&logoColor=white&label=&color=%239E9E9E" alt="npm alpha"></a>
-  <a href="https://github.com/homebridge/plugins/wiki/Certified-by-Homebridge"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/homebridge/plugins/latest/assets/badges/homebridge-nest-accfactory.json&style=flat&logo=homebridge&logoColor=white&label=" alt="Certified by Homebridge"></a><br>
+  <a href="https://github.com/homebridge/plugins/wiki/Certified-by-Homebridge"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/homebridge/plugins/latest/assets/badges/homebridge-nest-accfactory.json&style=flat&logo=homebridge&logoColor=white&label=" alt="Certified by Homebridge"></a>
+</p>
+
+<p align="center">
   <a href="https://www.buymeacoffee.com/n0rt0nthec4t"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee"></a>
 </p>
 
