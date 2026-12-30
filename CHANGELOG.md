@@ -11,6 +11,14 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - Motion sensing on wired Nest Protect devices may report incorrect states due to recent firmware changes
 - Video from Google Home-hosted streams may be slow to start up
 
+## [Unreleased]
+
+## v0.4.5 (2026-12-30)
+
+### Security
+
+- Google and Nest sign-in failures no longer include raw errors or authentication responses in debug logs. This prevents an invalid Google sign-in URL from appearing in logs shared for support.
+
 ## v0.4.4 (2026/10/20)
 
 ### ⚠️ Compatibility Changes

@@ -389,7 +389,7 @@ for (let [failure, retry] of [
     let diagnostic = logs.find((entry) => entry[0] === 'debug');
     assert.equal(diagnostic[2], 'Nest');
     assert.equal(diagnostic[4], retry === true ? 'will retry' : 'will not retry');
-    assert.equal(diagnostic[5], String(failure));
+    assert.equal(diagnostic[5], failure.code ?? failure.status ?? 'unavailable');
     assert.equal(logs.at(-1)[0], 'error');
     context.mock.timers.tick(15000);
     await setImmediate();
@@ -418,7 +418,7 @@ for (let failure of [new Error('Fixture callback failure'), 'Fixture non-error c
     await manager.connect(uuid);
     assert.equal(connection.authorised, true);
     assert.equal(connection.token, session.access_token);
-    assert.equal(logs.at(-1)[2], failure.message ?? String(failure));
+    assert.deepEqual(logs.at(-1).slice(1), [account.name]);
     assert.equal(logs.at(-1)[0].startsWith('Authorised connection callback failed'), true);
     await manager.connect(uuid);
     assert.equal(
@@ -466,7 +466,7 @@ for (let failure of [new Error('Fixture scheduler failure'), 'Fixture non-error 
     });
     manager.start(uuid);
     await setImmediate();
-    assert.equal(logs[0][2], failure.message ?? String(failure));
+    assert.deepEqual(logs[0], ['Unexpected connection lifecycle error for "%s"', account.name]);
     assert.equal(connection.retryDelay, 30000);
     context.mock.timers.tick(14999);
     await setImmediate();
@@ -515,8 +515,8 @@ test('Connections.fromConfig accepts an empty configuration without scheduling n
   manager.shutdown();
 });
 
-for (let reply of [{ error: 'TEMPORARY' }, { error: '' }]) {
-  test('Google OAuth rejection without detail remains retryable: ' + JSON.stringify(reply), async (context) => {
+for (let reply of [{ error: 'TEMPORARY' }, { error: '' }, { error: 'FakeSecretCode', detail: 'FakeSecretDetail' }]) {
+  test('Google OAuth rejection remains retryable: ' + JSON.stringify(reply), async (context) => {
     let logs = [];
     let { manager, uuid, connection } = setup(
       context,
@@ -528,16 +528,21 @@ for (let reply of [{ error: 'TEMPORARY' }, { error: '' }]) {
     assert.equal(connection.authorised, false);
     assert.equal(connection.allowRetry, true);
     assert.equal(requests.mock.callCount(), 1);
-    assert.equal(logs[0][4], reply.error === '' ? '' : ' (TEMPORARY)');
+    assert.equal(logs[0][4], 'unavailable');
+    assert.doesNotMatch(JSON.stringify(logs), /FakeSecret/);
   });
 }
 
 for (let [label, replies, diagnostic] of [
-  ['JWT', [{ access_token: 'fixture-oauth', token_type: 'Bearer', expires_in: 3600 }, {}], 'JWT response object'],
+  [
+    'JWT',
+    [{ access_token: 'fixture-oauth', token_type: 'Bearer', expires_in: 3600 }, { detail: 'FakeSecret' }],
+    'Google response missing JWT',
+  ],
   [
     'session',
-    [{ access_token: 'fixture-oauth', token_type: 'Bearer', expires_in: 3600 }, { jwt: 'fixture-jwt' }, {}],
-    'Nest session response object',
+    [{ access_token: 'fixture-oauth', token_type: 'Bearer', expires_in: 3600 }, { jwt: 'fixture-jwt' }, { detail: 'FakeSecret' }],
+    'Nest session response missing access token',
   ],
 ]) {
   test('Google missing ' + label + ' diagnostic retains failure and retry state', async (context) => {
@@ -551,7 +556,23 @@ for (let [label, replies, diagnostic] of [
     await manager.connect(uuid);
     assert.equal(connection.authorised, false);
     assert.equal(connection.allowRetry, true);
-    assert.deepEqual(logs[0], [diagnostic, {}]);
-    assert.equal(logs[1][4], 'Missing ' + (label === 'JWT' ? 'jwt in JWT' : 'access_token in session') + ' response');
+    assert.deepEqual(logs[0], [diagnostic]);
+    assert.doesNotMatch(JSON.stringify(logs), /FakeSecret/);
   });
 }
+
+test('invalid Google issueToken stays out of every log level', async (context) => {
+  let logs = [];
+  let log = Object.fromEntries(['info', 'debug', 'warn', 'error', 'success'].map((level) => [level, (...args) => logs.push(args)]));
+  let google = { name: 'Google', type: 'google', issueToken: 'FakeSecretissueToken', cookie: 'FakeSecretCookie' };
+  let { manager, uuid, connection } = setup(context, [google], { log });
+  context.mock.method(network, 'request', async (method, url) => {
+    throw Object.assign(new Error('Invalid URL: ' + url), { code: 'ERR_INVALID_URL' });
+  });
+
+  await manager.connect(uuid);
+  assert.equal(connection.authorised, false);
+  assert.equal(connection.allowRetry, false);
+  assert.doesNotMatch(JSON.stringify(logs), /FakeSecret/);
+  assert.match(JSON.stringify(logs), /ERR_INVALID_URL/);
+});

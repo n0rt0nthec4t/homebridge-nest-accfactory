@@ -24,7 +24,7 @@
 // - runtime cleanup releases transient connection resources but keeps scheduled lifecycle timers intact
 // - shutdown() fully cleans up all connections and clears the registry
 //
-// Code version 2026.09.17
+// Code version 2026.12.30
 // Mark Hulskamp
 'use strict';
 
@@ -235,14 +235,10 @@ export default class Connections {
 
     try {
       await this.connect(uuid);
-    } catch (error) {
+    } catch {
       // connect() handles expected auth errors internally. This guard catches
       // unexpected failures and lets the scheduler retry later.
-      this.#log?.debug?.(
-        'Unexpected connection lifecycle error for "%s": %s',
-        connection.name,
-        typeof error?.message === 'string' ? error.message : String(error),
-      );
+      this.#log?.debug?.('Unexpected connection lifecycle error for "%s"', connection.name);
       connection.authorised = false;
       connection.allowRetry = true;
     } finally {
@@ -323,7 +319,7 @@ export default class Connections {
       let jwtData = await jwtResponse.json();
 
       if ((jwtData?.jwt?.trim?.() ?? '') === '') {
-        this.#log?.debug?.('JWT response object', jwtData);
+        this.#log?.debug?.('Google response missing JWT');
         throw new Error('Missing jwt in JWT response');
       }
 
@@ -446,7 +442,7 @@ export default class Connections {
     // Without an access token the connection cannot subscribe, observe, or make
     // authenticated camera/weather requests, so fail this auth attempt clearly.
     if ((data?.access_token?.trim?.() ?? '') === '') {
-      this.#log?.debug?.('Nest session response object', data);
+      this.#log?.debug?.('Nest session response missing access token');
       throw new Error('Missing access_token in session response');
     }
 
@@ -505,12 +501,8 @@ export default class Connections {
       // The manager owns auth state only. Device updates and data-ingestion
       // startup stay with the callback owner.
       await this.#onAuthorised(uuid, connection, { wasAuthorised, isRetry });
-    } catch (error) {
-      this.#log?.debug?.(
-        'Authorised connection callback failed for connection "%s": %s',
-        connection?.name,
-        typeof error?.message === 'string' ? error.message : String(error),
-      );
+    } catch {
+      this.#log?.debug?.('Authorised connection callback failed for connection "%s"', connection?.name);
     }
   }
 
@@ -529,11 +521,8 @@ export default class Connections {
           : undefined;
 
     // Some failures are terminal until the user updates credentials/config.
-    if (nonRetryableCodes.includes(statusCode) === true) {
-      connection.allowRetry = false;
-    } else {
-      connection.allowRetry = true;
-    }
+    let terminal = nonRetryableCodes.includes(statusCode);
+    connection.allowRetry = terminal === false;
 
     connection.authorised = false;
     this.#cleanupRuntime(uuid);
@@ -541,13 +530,15 @@ export default class Connections {
     // Treat anything other than explicit false as retryable.
     let retryState = connection.allowRetry === false ? 'will not retry' : 'will retry';
 
-    // Debug log keeps exact failure detail available without making normal logs noisy.
+    // Error text can echo the sign-in URL. Only report known codes or numeric HTTP statuses.
+    let diagnostic =
+      terminal === true || (Number.isInteger(statusCode) === true && statusCode >= 100 && statusCode <= 599) ? statusCode : 'unavailable';
     this.#log?.debug?.(
-      'Failed to connect using %s credentials for connection "%s" %s: Error was "%s"',
+      'Failed to connect using %s credentials for connection "%s" %s: status=%s',
       accountLabel,
       connection.name,
       retryState,
-      typeof error?.message === 'string' ? error.message : String(error),
+      diagnostic,
     );
 
     this.#log?.error?.(connection.allowRetry === false ? authErrorMessage : retryErrorMessage, connection.name);
