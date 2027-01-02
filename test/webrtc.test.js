@@ -291,7 +291,7 @@ test('WebRTC prevents duplicate opens and sends gathered SDP, not the initial of
   assert.equal(context.peers.length, 1);
   assert.equal(context.calls('JoinStream')[0].sdp, 'gathered-offer');
   assert.equal(context.calls('JoinStream')[0].initialPlaybackState, 'INITIAL_PLAYBACK_STATE_PLAYING');
-  assert.equal(context.calls('JoinStream')[0].requestedVideoResolution, 'VIDEO_RESOLUTION_QUAD_HIGH');
+  assert.equal(context.calls('JoinStream')[0].requestedVideoResolution, 'VIDEO_RESOLUTION_FULL_HIGH');
   assert.equal(context.calls('JoinStream')[0].deviceId, 'camera');
   assert.deepEqual(context.peers[0].remoteDescription, { type: 'answer', sdp: 'answer-sdp' });
   context.peers[0].iceConnectionState = 'connected';
@@ -476,7 +476,7 @@ for (let [types, expected] of [[[96, 97], 'H265'], [[98, 99], 'H264'], [[96, 97,
     let logs = [];
     flow.transport.log = { debug: (...args) => logs.push(format(...args)) };
     await flow.transport.open();
-    assert.equal(flow.calls('JoinStream')[0].requestedVideoResolution, 'VIDEO_RESOLUTION_QUAD_HIGH');
+    assert.equal(flow.calls('JoinStream')[0].requestedVideoResolution, 'VIDEO_RESOLUTION_FULL_HIGH');
     assert.ok(logs.some((line) => line.endsWith('Answer accepted ' + expected)));
     assert.equal(flow.transport.video.codecPending, types.length === 4);
     if (types.length === 2) {
@@ -2496,6 +2496,41 @@ for (let delayedAudio of [true, false]) {
   });
 }
 
+for (let reset of [-2000, 2000]) {
+  test('WebRTC keeps independent sender resets continuous and resumes A/V alignment: ' + reset, async (context) => {
+    let flow = await videoFlow(context);
+    let audio = { ssrc: 20, codec: { payloadType: 111 }, onReceiveRtp: event(), onReceiveRtcp: event() };
+    flow.peers[0].transceivers.find((entry) => entry.kind === 'audio').onTrack.emit(audio);
+
+    // Video changes its NTP origin first. Audio follows three seconds later.
+    // Once the clocks agree again a real video pause still needs correction.
+    for (let time = 0; time <= 11000; time += 20) {
+      let videoTime = time >= 8000 ? time - 1500 : time;
+      if (time % 1000 === 0 && time !== 7000) {
+        flow.track.onReceiveRtcp.emit(senderReport(10, videoTime * 90, 1000000 + time + (time >= 1000 ? reset : 0)));
+        audio.onReceiveRtcp.emit(senderReport(20, time * 48, 1000000 + time + (time >= 4000 ? reset : 0)));
+      }
+      if (time === 0 || time === 8000) {
+        flow.keyframe(videoTime * 90);
+      } else if (time < 6500 || time > 8000) {
+        flow.emit(Buffer.of(0x41, 1), videoTime * 90);
+      }
+      audio.onReceiveRtp.emit({
+        header: { sequenceNumber: time / 20, timestamp: time * 48, payloadType: 111, ssrc: 20 },
+        payload: Buffer.of(248, 255, 254),
+      });
+      context.mock.timers.tick(20);
+    }
+    context.mock.timers.tick(180);
+    for (let type of ['audio', 'video']) {
+      let frames = flow.media.filter((item) => item.type === type);
+      assert.ok(frames.slice(0, 325).every((frame, index) => frame.timestamp === 100000 + index * 20));
+      assert.ok(frames.every((frame, index) => index === 0 || frame.timestamp > frames[index - 1].timestamp));
+      assert.equal(frames.at(-1).timestamp, 111000);
+    }
+  });
+}
+
 for (let lag of ['video', 'audio', 'transient']) {
   test('WebRTC advances only a confirmed lagging source clock after a pause: ' + lag, async (context) => {
     let flow = await videoFlow(context);
@@ -3497,7 +3532,8 @@ test('video gap diagnostics compare primary sequence and timestamp across rollov
   flow.track.onReceiveRtcp.emit(senderReport(10, 100000, 1000000));
   t.mock.timers.tick(500);
   flow.peers[0].getStats = async () => new Map([
-    ['video', { type: 'inbound-rtp', kind: 'video', packetsLost: 3, nackCount: 5 }],
+    ['video', { type: 'inbound-rtp', kind: 'video', packetsLost: 3, nackCount: 5, remoteId: 'sender' }],
+    ['sender', { type: 'remote-outbound-rtp', reportsSent: 17 }],
   ]);
   flow.emit(data, 180000 - 65536, true, { sequenceNumber: 0 });
   assert.equal(flow.media.length, 2);
@@ -3507,8 +3543,61 @@ test('video gap diagnostics compare primary sequence and timestamp across rollov
   assert.equal(gap.sequenceStep, 1);
   assert.equal(gap.rtpStepMs, 2000);
   assert.equal(gap.senderReportAgeMs, 500);
+  assert.equal(gap.inbound.senderReports, 17);
   assert.equal(gap.inbound.lost, 3);
   assert.equal(gap.inbound.nacks, 5);
+});
+
+for (let [scenario, samples, age] of [
+  ['backwards reset', [[500, -59500], [1000, -59000]], 1500],
+  ['forward reset', [[500, 60500], [1000, 61000]], 1500],
+  ['unconfirmed reset', [[500, -59500], [500, -59500]], 2500],
+  ['delayed reports', [[-1000, -1000], [-500, -500]], 2500],
+  ['isolated jump', [[500, 60500], [1000, 1000]], 1500],
+  ['inconsistent reset', [[500, -59500], [1000, -57000]], 2500],
+]) {
+  test('WebRTC sender report acceptance across RTP rollover: ' + scenario, async (context) => {
+    let flow = await videoFlow(context);
+    let logs = [];
+    flow.transport.ffmpegDebug = true;
+    flow.transport.log = { debug: (...args) => logs.push(args) };
+    let origin = 0xffff0000;
+    flow.keyframe(origin);
+    flow.track.onReceiveRtcp.emit(senderReport(10, origin, 1000000));
+    for (let [index, [rtp, ntp]] of samples.entries()) {
+      context.mock.timers.tick(500);
+      flow.keyframe((origin + (index + 1) * 45000) >>> 0);
+      flow.track.onReceiveRtcp.emit(senderReport(10, (origin + rtp * 90) >>> 0, 1000000 + ntp));
+    }
+    context.mock.timers.tick(1500);
+    flow.keyframe((origin + 225000) >>> 0);
+    await setImmediate();
+    let gap = logs.find(([message]) => message.startsWith('WebRTC video gap'))?.at(-1);
+    assert.equal(gap.senderReportAgeMs, age);
+    assert.deepEqual(flow.media.map((frame) => frame.timestamp - flow.media[0].timestamp), [0, 500, 1000, 2500]);
+  });
+}
+
+test('WebRTC replaces a pending report after more than half a video RTP cycle', async (context) => {
+  let flow = await videoFlow(context);
+  let logs = [];
+  flow.transport.ffmpegDebug = true;
+  flow.transport.log = { debug: (...args) => logs.push(args) };
+  flow.keyframe(0);
+  flow.track.onReceiveRtcp.emit(senderReport(10, 0, 1000000));
+  flow.track.onReceiveRtcp.emit(senderReport(10, 9000, 900100));
+
+  // Media keeps advancing while reports are absent for seven hours.
+  for (let time of [14400000, 25200000, 25201000, 25203000]) {
+    context.mock.timers.setTime(100000 + time);
+    flow.keyframe(time * 90);
+    await setImmediate();
+    if (time === 25200000 || time === 25201000) {
+      flow.track.onReceiveRtcp.emit(senderReport(10, time * 90, 1000000 + time));
+    }
+  }
+  let gaps = logs.filter(([message]) => message.startsWith('WebRTC video gap'));
+  assert.equal(gaps.at(-1).at(-1).senderReportAgeMs, 2000);
 });
 
 test('disabled diagnostics skip Google timing and final peer sampling across RTP wrap', async (t) => {
@@ -4254,8 +4343,8 @@ test('WebRTC coalesces quality changes for the active stream and keeps the origi
   pending.resolve({ status: 0, data: [{ streamModificationStatus: 1 }] });
   await first;
   await flow.transport.requestVideoSize(720);
-  await flow.transport.requestVideoSize(720);
-  assert.deepEqual(flow.calls('JoinStream').slice(1), ['STANDARD', 'QUAD_HIGH', 'FULL_HIGH'].map((size) => ({
+  await flow.transport.requestVideoSize(Infinity);
+  assert.deepEqual(flow.calls('JoinStream').slice(1), ['STANDARD', 'FULL_HIGH'].map((size) => ({
     command: 'modify', deviceId: 'camera', streamId: 'stream', requestedVideoResolution: 'VIDEO_RESOLUTION_' + size,
   })));
 });
@@ -4273,6 +4362,7 @@ test('WebRTC ignores a pending quality reply after session replacement', async (
   pending.resolve({ status: 0, data: [{ streamModificationStatus: 1 }] });
   await first;
   await flow.transport.requestVideoSize(1080);
+  assert.equal(flow.calls('JoinStream').at(-1).requestedVideoResolution, 'VIDEO_RESOLUTION_FULL_HIGH');
   assert.equal(flow.calls('JoinStream').filter((call) => call.command === 'modify').length, 1);
 });
 

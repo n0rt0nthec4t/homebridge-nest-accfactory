@@ -8,7 +8,7 @@
 // using RTCP sender reports. Streamer owns media retention, delivery to consumers
 // and reconnect scheduling.
 //
-// Code version 2026.12.30
+// Code version 2026.12.31
 // Mark Hulskamp
 'use strict';
 
@@ -58,6 +58,7 @@ const JOIN_STREAM_REASONS = {
 };
 
 // Foyer session and stream health
+const MAX_VIDEO_RESOLUTION = 'VIDEO_RESOLUTION_FULL_HIGH';
 const EXTEND_INTERVAL = 30000; // Renew remote streams every 30 seconds
 const WATCH_INTERVAL_MS = 250;
 const STARTUP_TIMEOUT_MS = 16000;
@@ -94,6 +95,7 @@ const VIDEO_STARTUP_REMB_BPS = 4_000_000; // Initial hint while waiting for the 
 const GOOGLE_TIMING_WINDOW_MS = 30000; // Google player limits the RTP reference to 30 seconds
 
 // Sender clock estimation
+const NTP_UNITS_PER_MS = 2 ** 32 / 1000; // NTP uses 32 bits for fractional seconds.
 const CLOCK_RATE_WINDOW_MS = 30000;
 const CLOCK_RATE_TOLERANCE = 0.002; // Limit estimated clock drift to 0.2%
 const CLOCK_SYNC_MAX_ADJUSTMENT_MS = 10000;
@@ -303,7 +305,7 @@ export default class WebRTC {
       now: () => Math.floor(origin + performance.now()),
       googleDeviceId,
       streamingDeviceId,
-      resolution: 'VIDEO_RESOLUTION_QUAD_HIGH',
+      resolution: MAX_VIDEO_RESOLUTION,
       rpc: (method, data, options) => client.command(GOOGLE_HOME_FOYER_PREFIX, 'CameraService', method, data, options),
       talk: { active: false, sequenceNumber: 0, timestamp: Math.floor(Math.random() * 0xffffffff) },
       audio: { hz: this.audio.sampleRate, nacks: 0 },
@@ -567,8 +569,7 @@ export default class WebRTC {
     if (session?.id === undefined || this.#state !== WebRTC.STATE.READY) {
       return;
     }
-    let target = shortEdge <= 360 ? 'VIDEO_RESOLUTION_STANDARD'
-      : shortEdge <= 720 ? 'VIDEO_RESOLUTION_FULL_HIGH' : 'VIDEO_RESOLUTION_QUAD_HIGH';
+    let target = shortEdge <= 360 ? 'VIDEO_RESOLUTION_STANDARD' : MAX_VIDEO_RESOLUTION;
     if (session.pendingResolution !== undefined) {
       session.pendingResolution = target;
       return;
@@ -869,6 +870,7 @@ export default class WebRTC {
           if (active !== undefined && entry.ssrc !== undefined && active !== entry.ssrc) {
             continue;
           }
+          let remote = report.get(entry.remoteId);
           inbound[entry.kind] = {
             packets: entry.packetsReceived ?? 0,
             bytes: entry.bytesReceived ?? 0,
@@ -877,6 +879,9 @@ export default class WebRTC {
             nacks: entry.nackCount ?? 0,
             plis: entry.pliCount ?? 0,
           };
+          if (remote?.type === 'remote-outbound-rtp' && Number.isInteger(remote.reportsSent)) {
+            inbound[entry.kind].senderReports = remote.reportsSent;
+          }
         }
       }
 
@@ -1119,34 +1124,44 @@ export default class WebRTC {
       }
       let report = { id: packet.ssrc, ts: sender.rtpTimestamp, ntp: sender.ntpTimestamp, at: session.now() };
       let previous = media.sr?.id === report.id ? media.sr : undefined;
-      if (report.ntp <= (previous?.ntp ?? 0n)) {
+      if (report.ntp <= 0n || report.ntp === previous?.ntp) {
         return;
       }
 
-      // A delayed report can look like a sender clock jump. Compare the next
-      // interval before allowing that offset to affect either presentation clock.
-      if (media.pendingReport?.id === report.id && media.pendingReport.ntp <= report.ntp) {
-        previous = media.pendingReport;
-      }
-      if (previous !== undefined) {
-        let elapsed = Number(report.ntp - previous.ntp) / 4294967.296;
+      // Try the established clock first, then the pending reset. Only the
+      // established clock can account for RTP advancing less during a pause.
+      let halfCycle = (0x80000000 * 1000) / media.hz;
+      while (previous !== undefined) {
+        let received = report.at - previous.at;
         let duration = (((report.ts - previous.ts) | 0) * 1000) / media.hz;
-        if (elapsed === 0) {
+        if (duration <= 0 && received < halfCycle) {
           return;
         }
-        if (elapsed > Math.max(report.at - previous.at, duration) + WebRTC.AUDIO_INTERRUPTION_MS) {
+        let elapsed = Number(report.ntp - previous.ntp) / NTP_UNITS_PER_MS;
+        let tolerance = WebRTC.AUDIO_INTERRUPTION_MS + duration * CLOCK_RATE_TOLERANCE;
+        let upper = previous === media.sr ? Math.max(duration, received) : duration;
+        if (received < halfCycle && elapsed > 0 && elapsed >= duration - tolerance && elapsed <= upper + tolerance) {
+          break;
+        }
+
+        if (session.pair !== undefined) {
+          session.pair.shift = undefined;
+        }
+        if (previous === media.pendingReport || media.pendingReport?.id !== report.id) {
           media.pendingReport = report;
           return;
         }
+        previous = media.pendingReport;
+      }
+
+      // A single sender can establish its rate. Only relative A/V alignment needs both reports.
+      if (previous !== media.sr || media.base?.id !== report.id) {
+        media.base = report;
+        media.rate = undefined;
       }
       media.pendingReport = undefined;
       media.sr = report;
-
-      // A single sender can establish its rate. Only relative A/V alignment needs both reports.
-      if (media.base?.id !== report.id) {
-        media.base = report;
-      }
-      let elapsed = Number(report.ntp - media.base.ntp) / 4294967.296;
+      let elapsed = Number(report.ntp - media.base.ntp) / NTP_UNITS_PER_MS;
       if (media.ssrc !== undefined && elapsed >= CLOCK_RATE_WINDOW_MS) {
         let rate = (((report.ts - media.base.ts) >>> 0) * 1000) / elapsed;
         if (Math.abs(rate - media.hz) <= media.hz * CLOCK_RATE_TOLERANCE) {
@@ -1430,19 +1445,23 @@ export default class WebRTC {
     if (
       !video.sr ||
       !audio.sr ||
+      video.pendingReport !== undefined ||
+      audio.pendingReport !== undefined ||
       (video.time === undefined && audio.time === undefined) ||
       (video.ssrc !== undefined && video.sr.id !== video.ssrc) ||
       (audio.ssrc !== undefined && audio.sr.id !== audio.ssrc) ||
-      (pair !== undefined && (video.sr.ntp <= pair.video || audio.sr.ntp <= pair.audio))
+      (pair !== undefined && (video.sr === pair.video || audio.sr === pair.audio))
     ) {
       return;
     }
+
     let tracks = [video, audio];
 
     // Subtract the 64-bit NTP values before converting to milliseconds to preserve fractional precision.
+    let separation = Number(audio.sr.ntp - video.sr.ntp) / NTP_UNITS_PER_MS;
     let times = tracks.map(
       (track) =>
-        Number(track.sr.ntp - video.sr.ntp) / 4294967.296 +
+        (track === audio ? separation : 0) +
         ((((track.ts ?? track.sr.ts) - track.sr.ts) | 0) * 1000) / (track.rate ?? track.hz),
     );
 
@@ -1461,9 +1480,14 @@ export default class WebRTC {
       session.rejected = true;
       return;
     }
+    // Independent clock resets can temporarily put the senders on different
+    // time origins. Only pair reports whose separation agrees with arrival.
+    if (Math.abs(separation - (audio.sr.at - video.sr.at)) > WebRTC.AUDIO_INTERRUPTION_MS) {
+      return;
+    }
     session.pair = {
-      video: video.sr.ntp,
-      audio: audio.sr.ntp,
+      video: video.sr,
+      audio: audio.sr,
       lead: pair?.lead ?? Math.max(0, origin + times[0] - (video.arrival ?? now), origin + times[1] - (audio.arrival ?? now)),
     };
     // Require two independent reports to confirm a pause after initial alignment.

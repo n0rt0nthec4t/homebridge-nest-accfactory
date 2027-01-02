@@ -1,0 +1,14 @@
+name: Homebridge Checks
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: homebridge/plugins/.github/workflows/check-plugin.yml@latest
+    with:
+      # The build copies shared modules that the upstream checkout omits.
+      install_cmd: git submodule update --init --recursive && npm ci
+      build_cmd: npm run build

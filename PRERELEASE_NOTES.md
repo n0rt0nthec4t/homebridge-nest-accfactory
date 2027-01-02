@@ -8,6 +8,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Cameras now request up to `FULL_HIGH` (1080p) from Google for streaming and recording. Google and the camera determine the actual resolution. This leaves the saved camera quality setting unchanged.
+
+### Fixed
+
+- Camera audio and video can resume clock synchronisation after a confirmed sender clock reset without restarting the stream.
+
 ## [1.0.0-beta.27.test.1]
 
 **Camera redesign preview** — This opt-in build uses the npm `test` tag. To try it, install `homebridge-nest-accfactory@1.0.0-beta.27.test.1`. To return to beta.27, install `homebridge-nest-accfactory@1.0.0-beta.27`.

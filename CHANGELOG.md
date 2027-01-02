@@ -6,10 +6,88 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ### Known Issues
 
-- Some newer Nest/Google cameras may use different video sizes or aspect ratios, causing the video to appear slightly cropped or not fill the screen correctly
-- Enabling HomeKit Secure Video (HKSV) on battery-powered cameras will significantly reduce battery life
-- Motion sensing on wired Nest Protect devices may report incorrect states due to recent firmware changes
-- Video from Google Home-hosted streams may be slow to start up
+- **Battery powered cameras** — HomeKit Secure Video keeps a video stream open while recording is enabled. This can shorten the time between charges.
+- **Modern HomeKit recordings** — After a restart or stream interruption, you may receive a motion alert without a clip if the camera stream has not yet buffered four seconds of video.
+- **Camera streaming** — Some users have reported intermittent video pauses and reconnections. The cause is still under investigation. [#392](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/392)
+- **Nest Temperature Sensors** — A sensor may appear in Google Home but be missing from Apple Home if Google doesn’t supply its serial number to the plugin. [#402](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/402)
+
+## [Unreleased]
+
+### 🎉 A new chapter for Nest Accfactory
+
+Back in 2018, I started working on what would become Nest Accfactory. I wanted to get my Nest thermostat into HomeKit and use a custom Wi-Fi trigger to turn on my air con. I never imagined that would lead to so many late nights, a few rewrites and more walks past my own doorbell with an iPhone in hand than I care to count.
+
+Version 1.0.0 is the biggest update to Nest Accfactory since I started the project. It brings a redesigned settings experience, new sign-in options, expanded device controls and a completely rebuilt camera streaming and recording system. It also prepares the plugin for Google’s transition away from the Nest app.
+
+**Why jump from 0.4.6 to 1.0.0?** Under [Semantic Versioning](https://semver.org/), 0.x is for initial development. With this release, I’m making the plugin’s configuration and public interfaces stable. Future changes that break compatibility will get a new major version. This upgrade does retire some older settings and camera connections, so please check the steps below.
+
+### ❤️ Thank you
+
+To everyone who installed a beta, shared a log, tested a fix on hardware I don’t own or came back to tell me something still wasn’t quite right, thank you. You’ve made this a better plugin for everyone.
+
+A lot of love and work has gone into this release. If Nest Accfactory makes your day a little easier and you’d like to support its continued development, a coffee is always appreciated.
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?logo=buymeacoffee&logoColor=black)](https://www.buymeacoffee.com/n0rt0nthec4t)
+
+— Mark
+
+> [!IMPORTANT]
+> [Google is retiring the Nest app on **25 January 2027**](https://support.google.com/googlehome/answer/18959693). From that date, Google will begin transferring remaining supported devices to Google Home automatically.
+>
+> If you still sign in with **Nest (unmigrated)**, migrate your Nest account to a Google Account **before 25 January** to avoid losing access. Then update your account in the plugin settings. I plan to remove support for unmigrated Nest accounts in a future release.
+
+### ⚠️ Before upgrading from 0.4.x
+
+1. **Back up Homebridge and check your configuration.** The plugin no longer converts old settings automatically. Move top-level `nest` and `google` entries into `accounts[]`. Put device overrides in `devices[]` with a `serialNumber` for each device. If you already use these arrays, keep them.
+2. **Check your runtime.** Use Homebridge 2.6.0 or later within 2.x, with Node.js 22.20.0 or later within 22.x, Node.js 24 or Node.js 26.
+3. **Check cameras and doorbells before installing.** Live video and recording now require Google Home and WebRTC. NexusTalk support has ended. If you still manage a camera in the Nest app, [transfer it to Google Home](https://support.google.com/googlehome/answer/13038234?hl=en). Seeing its live feed in Google Home alone doesn’t confirm the transfer. You can keep your HomeKit pairing.
+4. **For cameras and doorbells, upgrade FFmpeg to 8.0 or later.** Custom builds need both the `nut` and `sdp` demuxers. After restarting Homebridge, check the log for missing components.
+5. **Review automations that use wired Nest Protect motion sensors.** Wired Protects on earlier firmware retain motion detection. Firmware 5.x reports motion unreliably, so the plugin removes the motion sensor from Apple Home the next time it starts with a Protect on 5.x. Smoke and carbon monoxide alarms remain available.
+6. **Update thermostat automations that use `StatusActive` to identify the selected sensor.** Switch those rules to **Active Temperature Sensor** in a compatible HomeKit app. `StatusActive` now tells you whether the thermostat or sensor is online.
+
+### ⚙️ Accounts and settings
+
+- The new Homebridge settings screen lets you check sign-in, discover homes and devices, and override settings for individual devices. A warning triangle flags cameras that still need transferring.
+- You can exclude a whole home and include just the devices you want in Apple Home.
+- Turn on **Thermostat change logging** or **Hot water change logging** for individual devices or globally. Both are off by default.
+- **Google Home SSO** — Use the new [Nest Accfactory Sign-in utility](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/tree/main/tools/macos-sign-in) on an Intel or Apple silicon Mac running macOS 14 or later. You only need the Mac for sign-in. If you already use **Google (Nest)**, you can keep that sign-in method.
+- **Use Google Home API (experimental)** is optional, even after transferring a camera. Turning it on can change which devices and controls are available.
+
+### 📷 Cameras and doorbells
+
+- **Standard HomeKit** remains the default with H.264 video and HomeKit Secure Video. **Modern HomeKit (experimental)** adds multiple live viewing qualities and HEVC recording. Try it on one camera or enable it globally.
+- Modern HomeKit requires a camera with a microphone, an HEVC encoder and version 27 or later of the applicable Apple operating system on home hubs and viewing devices. **Save important clips before switching modes.** Earlier recordings may disappear from the timeline.
+- If the camera connection drops, the plugin automatically tries to reconnect while someone is watching or recording is enabled.
+- In Standard HomeKit, you can set a limit of one to four simultaneous viewers per camera. Recording doesn’t count towards that limit.
+- **Modern HomeKit** uses hardware acceleration by default when available. Use **Options → Check FFmpeg** to see which encoders your system supports.
+- Doorbell alerts in Apple Home now follow Quiet Time independently of the physical indoor chime. You can remove `ignoreIndoorChime`.
+
+### 🌡️ Thermostats and temperature sensors
+
+- **Active Temperature Sensor** lets you choose which room controls heating and cooling in a compatible HomeKit app such as Eve. Turn it on for a paired Nest Temperature Sensor, or turn it off there to return control to the thermostat.
+- **Eco Mode** lets you switch manual Eco on or turn Eco off on supported thermostats in compatible HomeKit apps. Thanks to [@jakemike1](https://github.com/jakemike1) for [#353](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/pull/353).
+
+### 🏠 Other devices
+
+- **Nest Protect** shows its **Replace By Date** in Eve when Nest supplies the date.
+- **Heat Link** settings show the hot water controls available for your device. You can choose a boost duration and set temperature limits on models that support temperature control.
+- **Nest × Yale** users trying the Google Home API can view the auto-lock duration when Google supplies it. This setting is read-only with that API.
+
+Thanks to [@no1knows](https://github.com/no1knows) for helping with [Heat Link controls](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/358) and [@leedsdg](https://github.com/leedsdg) for [testing video encoding on an AMD Radeon RX 560](https://github.com/n0rt0nthec4t/homebridge-nest-accfactory/issues/392#issuecomment-8164674545).
+
+## v0.4.6 (2026-12-31)
+
+Nest Accfactory 0.4.6 was [Certified by Homebridge](https://github.com/homebridge/plugins/issues/808#issuecomment-8240437574) under the programme that replaced Homebridge Verified.
+
+### Fixed
+
+- Live device updates now resume after an account token refresh when `useGoogleAPI` is enabled. Previously, updates could stop until Homebridge restarted.
+
+## v0.4.5 (2026-12-30)
+
+### Security
+
+- Google and Nest sign-in failures no longer include raw errors or authentication responses in debug logs. This prevents an invalid Google sign-in URL from appearing in logs shared for support.
 
 ## v0.4.4 (2026/10/20)
 
